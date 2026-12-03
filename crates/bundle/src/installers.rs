@@ -103,7 +103,7 @@ impl Format {
 }
 
 /// .deb 的包名：只能有小写字母、数字、连字符、点、加号，应用名是中文时不能用。用 Cargo 包名
-fn deb_package_name(package: &str) -> String {
+pub fn deb_package_name(package: &str) -> String {
     package.chars().map(|c| if c == '_' { '-' } else { c.to_ascii_lowercase() }).collect()
 }
 
@@ -132,8 +132,13 @@ pub struct Prepared {
     pub webview: Option<Runtime>,
 }
 
-/// cargo-packager 的配置。`exe` 是编好的可执行文件
+/// cargo-packager 的配置。`exe` 是编好的可执行文件。`flat_runtime` 时 CEF 的运行文件不按资源放，直接放进 AppImage 的
+/// `usr/lib`（见 [`package`]）
 pub fn config(options: &BundleOptions, exe: &Path, prepared: &Prepared, target: Option<&str>) -> Result<Value, String> {
+    config_with(options, exe, prepared, target, false)
+}
+
+fn config_with(options: &BundleOptions, exe: &Path, prepared: &Prepared, target: Option<&str>, flat_runtime: bool) -> Result<Value, String> {
     let (icons, mime) = (&prepared.icons, prepared.mime.as_deref());
     let file_name = exe.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("可执行文件的路径 {} 不对", exe.display()))?;
     let directory = exe.parent().ok_or_else(|| format!("可执行文件的路径 {} 不对", exe.display()))?;
@@ -190,20 +195,34 @@ pub fn config(options: &BundleOptions, exe: &Path, prepared: &Prepared, target: 
         let name = resource.file_name().and_then(|n| n.to_str()).ok_or_else(|| format!("资源路径 {} 没有文件名", resource.display()))?;
         resources.push(json!({ "src": text(resource), "target": name }));
     }
-    // CEF 的运行文件按资源放：Windows 上资源装在安装目录里，就在应用旁边
-    for (target, source) in prepared.webview.iter().flat_map(|runtime| &runtime.files) {
-        resources.push(json!({ "src": text(source), "target": target }));
+    // CEF 的运行文件按资源放：Windows 上资源装在安装目录里，就在应用旁边；Linux 的 .deb 里在 usr/lib/<程序名>（见 `webview`）。
+    // AppImage 里直接放进 usr/lib：打 AppImage 的工具把程序的 rpath 改成那里，还把 libcef.so 拷过去
+    let runtime = prepared.webview.iter().flat_map(|runtime| &runtime.files);
+    let mut appimage_files = Map::new();
+    if flat_runtime {
+        for (target, source) in runtime {
+            appimage_files.insert(text(source), json!(format!("usr/lib/{target}")));
+        }
+    } else {
+        for (target, source) in runtime {
+            resources.push(json!({ "src": text(source), "target": target }));
+        }
     }
     if !resources.is_empty() {
         config.insert("resources".into(), json!(resources));
     }
-    let depends: Vec<&str> = DEB_DEPENDS.iter().copied().chain(options.linux_depends.iter().map(String::as_str)).collect();
+    // 用到 CEF 视图的再加上内核要的系统库
+    let webview_depends = prepared.webview.as_ref().map_or(&[][..], |_| &crate::webview::LINUX_DEPENDS[..]);
+    let depends: Vec<&str> = DEB_DEPENDS.iter().chain(webview_depends).copied().chain(options.linux_depends.iter().map(String::as_str)).collect();
     let mut deb = json!({ "packageName": deb_package_name(&options.package), "depends": depends });
     if let Some(mime) = mime {
         // shared-mime-info 盯着这个目录，装好、卸载时自动更新数据库
         deb["files"] = json!({ text(mime): format!("usr/share/mime/packages/{}.xml", options.identifier) });
     }
     config.insert("deb".into(), deb);
+    if !appimage_files.is_empty() {
+        config.insert("appimage".into(), json!({ "files": appimage_files }));
+    }
     let languages = if options.nsis.languages.is_empty() { vec!["SimpChinese".to_owned(), "English".to_owned()] } else { options.nsis.languages.clone() };
     let mut nsis = json!({ "installMode": options.nsis.install_mode.as_deref().unwrap_or("currentUser"), "languages": languages });
     if let Some(ico) = prepared.installer_icon.as_deref().or(ico.map(PathBuf::as_path)) {
@@ -257,17 +276,27 @@ pub fn package(options: &BundleOptions, exe: &Path, webview: Option<&Runtime>, f
             prepared.installer_icon = Some(out);
         }
     }
-    let config = config(options, exe, &prepared, target)?;
-    // 配置直接放在命令行上（它认 JSON 文本；给文件路径时会把工作目录换到那里，再把路径当目录用）。
-    // 另外写一份文件：打不出来时可以照着看
-    let path = work.join("packager.json");
-    let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    std::fs::write(&path, &text).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
+    // 用到 CEF 视图的 AppImage 里运行文件的位置和 .deb 的不一样：分开打
+    let split = prepared.webview.is_some() && formats.contains(&Format::AppImage) && names.len() > 1;
+    if split {
+        let others: Vec<&str> = names.iter().copied().filter(|n| *n != "appimage").collect();
+        run_packager(&config(options, exe, &prepared, target)?, &others, &work.join("packager.json"), out_dir)?;
+        return run_packager(&config_with(options, exe, &prepared, target, true)?, &["appimage"], &work.join("packager-appimage.json"), out_dir);
+    }
+    let flat = prepared.webview.is_some() && formats.contains(&Format::AppImage);
+    run_packager(&config_with(options, exe, &prepared, target, flat)?, &names, &work.join("packager.json"), out_dir)
+}
+
+/// 照 `config` 打 `formats` 里的包。配置直接放在命令行上（它认 JSON 文本；给文件路径时会把工作目录换到那里，
+/// 再把路径当目录用）；另外写一份文件到 `path`：打不出来时可以照着看
+fn run_packager(config: &Value, formats: &[&str], path: &Path, out_dir: &Path) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    std::fs::write(path, &text).map_err(|e| format!("写入 {} 失败：{e}", path.display()))?;
     let status = Command::new(crate::cargo())
         .arg("packager")
         .arg("--config")
         .arg(&text)
-        .args(["--formats", &names.join(",")])
+        .args(["--formats", &formats.join(",")])
         .arg("--out-dir")
         .arg(out_dir)
         .status()

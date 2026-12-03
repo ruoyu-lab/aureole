@@ -260,9 +260,13 @@ wrap_load_handler! {
             });
         }
 
-        /// 主框架开始加载一个新页面：上一页的出错、崩溃、图标清掉
+        /// 框架开始加载新的文档：在旧文档里等的脚本结果等不到了；主框架的还要清掉上一页的出错、崩溃、图标
         fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition_type: TransitionType) {
-            if frame.is_some_and(|frame| frame.is_main() != 0) {
+            let Some(frame) = frame else { return };
+            let id = crate::FrameId(CefString::from(&frame.identifier()).to_string());
+            let main = frame.is_main() != 0;
+            self.page.on_main(move |shared| crate::script::document_changed(shared, &id, main));
+            if main {
                 crate::status::load_started(&self.page, browser.as_deref());
             }
         }
@@ -467,7 +471,7 @@ wrap_request_handler! {
             _request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut c_int>,
         ) -> Option<ResourceRequestHandler> {
-            crate::intercept::handler(&self.page)
+            crate::network::intercept::handler(&self.page)
         }
 
         /// 网站要用户名和密码

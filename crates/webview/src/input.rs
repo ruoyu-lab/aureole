@@ -12,6 +12,7 @@
 //! 只拿到 `&Shared` 的回调（[`ime_range_changed`]）找到的是同一份。
 
 mod convert;
+mod drag_out;
 mod keys;
 
 use std::cell::{Cell, RefCell};
@@ -55,6 +56,10 @@ pub(crate) struct InputState {
     page_drag: Cell<Option<DragMask>>,
     /// 页面这会儿接受的拖放操作（[`drag_cursor`] 记），结束时告诉页面；没有时是不能放
     drag_operation: Cell<Option<DragMask>>,
+    /// 页面拖的内容（拖出视图时交给系统，见 `drag_out`）
+    drag_data: RefCell<Option<cef::DragData>>,
+    /// 页面的拖动已经交给系统：之后的移动、松开不再交给页面，系统的会话结束时（[`page_drag_out_ended`]）结束
+    handed_off: Cell<bool>,
 }
 
 impl InputState {
@@ -152,7 +157,7 @@ impl InputTarget for WebViewKind {
                 host.send_mouse_click_event(Some(&convert::mouse_event(web, flags)), cef::MouseButtonType::LEFT, 0, clicks);
             }
             PointerEventKind::Move => {
-                if drag_over(&state, &host, web) {
+                if drag_over(&self.shared, &state, &host, web) {
                     return Handled::Yes;
                 }
                 let flags = convert::modifier_flags(event.modifiers) | convert::button_flags(event.buttons & state.pressed.get());
@@ -339,6 +344,14 @@ pub(crate) fn attach(element: Element, shared: &Rc<Shared>) -> Element {
         .on_wheel(move |e: &WheelEvent| wheel.wheel(e))
         .on_external_drag_over(move |e: &ExternalDragEvent| over.external_drag_over(e))
         .on_external_drop(move |e: &ExternalDropEvent| drop.external_drop(e))
+        .on_drag_out_end({
+            let shared = Rc::downgrade(shared);
+            move |accepted: bool| {
+                if let Some(shared) = shared.upgrade() {
+                    page_drag_out_ended(&shared, accepted);
+                }
+            }
+        })
         .on_key_up(move |e: &KeyEvent| handlers.key_up(e))
 }
 
@@ -365,6 +378,8 @@ pub(crate) fn page_drag_started(shared: &Shared, data: cef::DragData, allowed: D
     let (Some(state), Some(host)) = (find_state(shared), host(shared)) else { return };
     state.page_drag.set(Some(allowed));
     state.drag_operation.set(None);
+    state.handed_off.set(false);
+    *state.drag_data.borrow_mut() = Some(<cef::DragData as Clone>::clone(&data));
     let mut data = data;
     let web = [at[0] as f32, at[1] as f32];
     host.drag_target_drag_enter(Some(&mut data), Some(&convert::mouse_event(web, convert::LEFT_BUTTON)), operations(allowed));
@@ -381,18 +396,52 @@ pub(crate) fn drag_cursor(shared: &Shared, operation: DragMask) {
     shared.cursor.set_if_changed(if operation.is_none() { Cursor::NotAllowed } else { Cursor::Grabbing });
 }
 
-/// 页面自己的拖放在进行：这次移动交成拖放的经过。返回是不是
-fn drag_over(state: &InputState, host: &cef::BrowserHost, web: [f32; 2]) -> bool {
+/// 页面自己的拖放在进行：这次移动交成拖放的经过；拖出了视图时交给系统（页面收到离开）。返回是不是在拖
+fn drag_over(shared: &Shared, state: &InputState, host: &cef::BrowserHost, web: [f32; 2]) -> bool {
     let Some(allowed) = state.page_drag.get() else { return false };
+    if state.handed_off.get() {
+        return true;
+    }
+    let size = shared.page.geometry().size;
+    let outside = web[0] < 0.0 || web[1] < 0.0 || web[0] >= size[0] || web[1] >= size[1];
+    if outside && let Some(data) = state.drag_data.borrow().as_ref() {
+        state.handed_off.set(true);
+        host.drag_target_drag_leave();
+        // 元素种类在下一次更新里交给系统（`kind`）
+        *shared.drag_out.borrow_mut() = Some(drag_out::contents(data));
+        shared.frame.update(|n| *n = n.wrapping_add(1));
+        return true;
+    }
     host.drag_target_drag_over(Some(&convert::mouse_event(web, convert::LEFT_BUTTON)), operations(allowed));
     true
 }
 
+/// 交给系统的拖动结束了（元素的 `on_drag_out_end`）：告诉页面拖的那边结束了，`accepted` 时按拷贝算
+pub(crate) fn page_drag_out_ended(shared: &Shared, accepted: bool) {
+    let Some(state) = find_state(shared) else { return };
+    if !state.handed_off.replace(false) {
+        return;
+    }
+    state.page_drag.set(None);
+    state.drag_operation.set(None);
+    state.drag_data.borrow_mut().take();
+    let Some(host) = host(shared) else { return };
+    let web = state.last.get();
+    let operation = if accepted { DragMask::DRAG_OPERATION_COPY } else { DragMask::DRAG_OPERATION_NONE };
+    host.drag_source_ended_at(web[0] as i32, web[1] as i32, operations(operation));
+    host.drag_source_system_drag_ended();
+}
+
 /// 页面自己的拖放结束：`dropped` 时在这里放下，否则（被打断）离开。告诉页面拖的那边结束了。返回是不是在拖
+/// （已经交给系统的不在这里结束，等系统的会话）
 fn drag_end(state: &InputState, host: &cef::BrowserHost, web: [f32; 2], dropped: bool) -> bool {
+    if state.handed_off.get() {
+        return state.page_drag.get().is_some();
+    }
     if state.page_drag.take().is_none() {
         return false;
     }
+    state.drag_data.borrow_mut().take();
     let operation = state.drag_operation.take().filter(|_| dropped);
     if operation.is_some() {
         host.drag_target_drop(Some(&convert::mouse_event(web, 0)));
@@ -428,7 +477,7 @@ impl Handlers {
         }
         let Some(host) = host(&self.shared) else { return };
         let web = self.state.web(event.position);
-        if drag_over(&self.state, &host, web) {
+        if drag_over(&self.shared, &self.state, &host, web) {
             return;
         }
         host.send_mouse_move_event(Some(&convert::mouse_event(web, self.flags(event))), 0);

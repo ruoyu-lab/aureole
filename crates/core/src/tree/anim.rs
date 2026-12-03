@@ -29,6 +29,8 @@ pub(super) struct AnimState {
     active: Vec<(NodeId, usize)>,
     /// 正在退场的节点
     exiting: Vec<NodeId>,
+    /// 等退场的节点卸载的（[`crate::Element::child_keyed`]）：节点卸载以后加一
+    exit_waiters: Vec<(NodeId, reactive::Signal<u64>)>,
     /// 声明了 [`Property::LayoutPosition`] 的元素和它上次相对父元素的布局位置
     slides: Vec<(NodeId, Option<[f32; 2]>)>,
     /// 上一帧结束时还在动的动画数（含时间线、拖放的影子、共享元素的飞行），见 [`super::FrameStats::animations`]
@@ -239,6 +241,15 @@ impl Tree {
                 }
                 return moving;
             }
+            if layer && (property == PropId::BLUR || property == PropId::FILTER) {
+                // 分组的模糊、滤镜由渲染线程推进上屏：主线程只记下当前值，不重建图元。
+                // 停下时重画一次，显示列表里的分组换成最终的值（合成器不再给变化，外面的分组又能用缓存）
+                node.set_value(property, value);
+                if !moving {
+                    self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Property(property));
+                }
+                return moving;
+            }
             if layer && is_compositor(property) {
                 // 合成层的变换、透明度由渲染线程推进上屏；主线程只记下当前值，
                 // 用于命中测试和判断退场结束，不重建图元
@@ -286,12 +297,16 @@ impl Tree {
             let mut out = [0.0; MAX_COMPONENTS];
             track.sample(time, &mut out);
             slot.slide = [out[0], out[1]];
+            #[cfg(feature = "inspect")]
+            let noted = track.clone();
             if !slot.queued {
                 slot.queued = true;
                 self.anim.active.push((id, index));
             }
             self.commit.offset(layer_key(id), node.layer_offset());
             self.paint.mark_worlds();
+            #[cfg(feature = "inspect")]
+            self.note_animation(id, PropId::LAYOUT_POSITION, &noted, time, &[out[0], out[1]]);
             true
         });
         slides.append(&mut self.anim.slides);
@@ -323,7 +338,7 @@ impl Tree {
         // 退场的元素不再参与交互：它的处理器和信号已随作用域释放，不能再收到事件。
         // 焦点、悬停、按下、拖选、拖动、拖放里指向它（或它的子孙）的都清掉
         if self.forget_nodes(Leave::Exit(id)) {
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Exit);
         }
         for (property, value, exit_curve) in exit {
             // 没有为这个属性声明曲线：补一个，从当前值出发
@@ -363,6 +378,16 @@ impl Tree {
             }
             self.set_property(id, property, value);
         }
+    }
+
+    /// 节点还在树里（退场中的也算）
+    pub(crate) fn is_mounted(&self, id: NodeId) -> bool {
+        self.nodes.contains_key(id)
+    }
+
+    /// 退场的 `id` 卸载以后（退场动画播完，或者跟着祖先卸载了）把 `done` 加一（帧末尾、释放借用以后写）
+    pub(crate) fn wait_for_exit(&mut self, id: NodeId, done: reactive::Signal<u64>) {
+        self.anim.exit_waiters.push((id, done));
     }
 
     /// 动画都停下的退场节点：从父元素里移除并卸载
@@ -463,7 +488,7 @@ impl Tree {
                     track.jump(&components[..len]);
                     if node.layer && is_compositor(property) {
                         let track = track.clone();
-                        self.commit.track(LayerTrack { key: layer_key(id), property, track });
+                        self.commit.track(LayerTrack::new(layer_key(id), property, track));
                         // 和动画推进一样：主线程只记下当前值（命中测试用），不重建图元。
                         // 拖动时每帧直接跳到新位置的元素因此只动合成层
                         node.set_value(property, value);
@@ -475,6 +500,8 @@ impl Tree {
                 Some(track) => {
                     // 从此刻的位置（弹簧还有速度）改去新目标；目标没变时什么都不做
                     let retarget = track.target() != &components[..len];
+                    #[cfg(feature = "inspect")]
+                    let from = retarget.then(|| super::inspect::sample_now(track, now));
                     track.retarget(now, &components[..len]);
                     if track.is_moving(now) && !slot.queued {
                         slot.queued = true;
@@ -483,13 +510,81 @@ impl Tree {
                     // 合成层的变换、透明度动画：把轨道整份交给渲染线程，两边按同一个时刻采样
                     if retarget && node.layer && is_compositor(property) {
                         let track = track.clone();
-                        self.commit.track(LayerTrack { key: layer_key(id), property, track });
+                        self.commit.track(LayerTrack::new(layer_key(id), property, track));
+                    }
+                    #[cfg(feature = "inspect")]
+                    if let Some(from) = from {
+                        let track = track.clone();
+                        self.note_animation(id, property, &track, now, &from);
                     }
                     return;
                 }
             }
         }
         self.write(id, property, value);
+    }
+
+    /// 开发工具换一条过渡的曲线：之后的变化按新曲线走。正在动的从此刻的位置、带着此刻的速度换成新曲线，接着走向原来的目标
+    /// （补间不带速度，从此刻的位置按新的时长走完），时间线上前一段算被打断、新的一段从这一刻开始
+    #[cfg(feature = "inspect")]
+    pub(super) fn swap_transition_curve(&mut self, id: NodeId, index: usize, curve: Curve) {
+        let now = self.anim.now();
+        let Some(node) = self.nodes.get_mut(id) else { return };
+        let layer = node.layer;
+        let Some(slot) = node.animations.get_mut(index) else { return };
+        slot.curve = curve;
+        let Some(track) = &slot.track else { return };
+        let target = track.target().to_vec();
+        let len = target.len();
+        let moving = track.is_moving(now);
+        let (mut current, mut velocity) = ([0.0; MAX_COMPONENTS], [0.0; MAX_COMPONENTS]);
+        track.sample(now, &mut current);
+        track.velocity(now, &mut velocity);
+        let mut fresh = CurveTrack::new(curve, &target, slot.property.tolerance());
+        if moving {
+            fresh.restart(now, &current[..len], &velocity[..len]);
+        }
+        let property = slot.property;
+        let mixed = slot.mix.is_some();
+        slot.track = Some(fresh.clone());
+        if !moving {
+            return;
+        }
+        if !slot.queued {
+            slot.queued = true;
+            self.anim.active.push((id, index));
+        }
+        if layer && is_compositor(property) {
+            let mix = match self.nodes[id].animations[index].mix.as_deref() {
+                Some(Mix::Filter(mix)) => Some(mix.clone()),
+                _ => None,
+            };
+            let track = match mix {
+                Some(mix) => LayerTrack::filter(layer_key(id), fresh.clone(), mix),
+                None => LayerTrack::new(layer_key(id), property, fresh.clone()),
+            };
+            self.commit.track(track);
+        }
+        // 按进度混合的（渐变、几层投影、滤镜）轨道是 0 到 1 的进度，不按值记
+        if !mixed {
+            self.note_animation(id, property, &fresh, now, &current[..len]);
+        }
+    }
+
+    /// 开发工具给元素加一条过渡：轨道停在此刻的值上（之后的变化就按它过渡，不用等第一次给值）
+    #[cfg(feature = "inspect")]
+    pub(super) fn add_transition_slot(&mut self, id: NodeId, property: PropId, curve: Curve) {
+        if !self.nodes.contains_key(id) {
+            return;
+        }
+        let current = self.current_value(id, property);
+        let mut slot = AnimSlot::new(property, curve);
+        if current.is_simple() {
+            let mut components = [0.0; MAX_COMPONENTS];
+            let len = current.to_components(&mut components);
+            slot.track = Some(CurveTrack::new(curve, &components[..len], property.tolerance()));
+        }
+        self.nodes[id].animations.push(slot);
     }
 
     /// 宽高：像素值照常走 `set_property`（声明了动画就过渡）；百分比、auto 等直接写进样式，
@@ -523,6 +618,30 @@ impl Tree {
                 self.update_style(id, |s| crate::layout::set_dimension(s, height, length));
             }
         }
+    }
+
+    /// 四边的内边距、两个方向的间距：像素按声明的过渡走（和别的数值属性一样），百分比直接写进布局样式、停掉进行中的过渡
+    pub(super) fn set_spacing(&mut self, id: NodeId, property: PropId, length: Length) {
+        let Length::Pct(_) = length else {
+            let px = if let Length::Px(v) = length { v } else { 0.0 };
+            return self.set_property(id, property, PropertyValue::Float(px));
+        };
+        if !self.interrupt_timeline(id, property, timeline::Incoming::Size(length)) {
+            return;
+        }
+        let Some(node) = self.nodes.get_mut(id) else { return };
+        if let Some(index) = node.animations.iter().position(|slot| slot.property == property) {
+            let slot = &mut node.animations[index];
+            slot.track = None;
+            if mem::take(&mut slot.queued) {
+                self.anim.active.retain(|&entry| entry != (id, index));
+            }
+        }
+        let v = length.lp();
+        self.update_style(id, |s| match property {
+            PropId::PADDING => s.padding = taffy::Rect { left: v, right: v, top: v, bottom: v },
+            _ => s.gap = taffy::Size { width: v, height: v },
+        });
     }
 
     /// 新值是渐变、几层投影、内阴影（或者正在和它们过渡）：从此刻的样子按进度混合到新值。
@@ -559,12 +678,16 @@ impl Tree {
         // 进度从 0 带着投影过来的速度奔向 1
         let mut track = slot.rest(&[1.0]);
         track.restart(now, &[0.0], &[velocity]);
+        #[cfg(feature = "inspect")]
+        let noted = (track.clone(), current.clone(), target.clone());
         slot.track = Some(track);
         slot.mix = Some(Box::new(Mix::new(current, target)));
         if !slot.queued {
             slot.queued = true;
             self.anim.active.push((id, index));
         }
+        #[cfg(feature = "inspect")]
+        self.note_mix(id, property, &noted.0, now, &noted.1, &noted.2);
     }
 }
 
@@ -580,4 +703,27 @@ fn settle_mix(slot: &mut AnimSlot) -> PropertyValue {
         slot.mix = None;
     }
     to
+}
+
+/// 等着的退场节点卸载了的：写它们的信号（树已经释放借用）。返回有没有写
+pub(super) fn flush_exits(tree: &super::TreeRef) -> bool {
+    let done: Vec<reactive::Signal<u64>> = {
+        let mut t = tree.borrow_mut();
+        if t.anim.exit_waiters.is_empty() {
+            return false;
+        }
+        let waiters = mem::take(&mut t.anim.exit_waiters);
+        let (gone, waiting): (Vec<_>, Vec<_>) = waiters.into_iter().partition(|(id, _)| !t.nodes.contains_key(*id));
+        t.anim.exit_waiters = waiting;
+        gone.into_iter().map(|(_, signal)| signal).collect()
+    };
+    if done.is_empty() {
+        return false;
+    }
+    reactive::batch(|| {
+        for signal in &done {
+            signal.update(|n| *n += 1);
+        }
+    });
+    true
 }

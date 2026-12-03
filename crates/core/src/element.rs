@@ -35,17 +35,55 @@ pub trait View {
     fn into_element(self) -> Element;
 }
 
+/// 开发工具记的源码位置：开着 `inspect` 特性时是一个调用位置，不开时什么都不存
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Origin(#[cfg(feature = "inspect")] &'static std::panic::Location<'static>);
+
+impl Origin {
+    /// 调用方的位置（调用的函数要标 `#[track_caller]`，位置才一路传到应用代码里）
+    #[track_caller]
+    #[inline(always)]
+    pub(crate) fn here() -> Self {
+        Self(
+            #[cfg(feature = "inspect")]
+            std::panic::Location::caller(),
+        )
+    }
+
+    /// 记下的位置
+    #[cfg(feature = "inspect")]
+    pub(crate) fn location(self) -> Option<&'static std::panic::Location<'static>> {
+        Some(self.0)
+    }
+
+    /// 视图变成元素。传进来的本身就是元素时用建它的那一行；是控件的建造者、组件这类别的视图时，
+    /// 元素是在框架里建的，换成放它的这一行（调用 `child`、`each` 的地方）
+    #[inline(always)]
+    pub(crate) fn element<V: View>(self, view: V) -> Element {
+        #[cfg_attr(not(feature = "inspect"), allow(unused_mut))]
+        let mut element = view.into_element();
+        #[cfg(feature = "inspect")]
+        if std::any::type_name::<V>() != std::any::type_name::<Element>() {
+            element.location = self.0;
+        }
+        element
+    }
+}
+
 /// 横向排列子元素的容器
+#[track_caller]
 pub fn row() -> Element {
     Element::default().direction(Direction::Row)
 }
 
 /// 纵向排列子元素的容器
+#[track_caller]
 pub fn column() -> Element {
     Element::default().direction(Direction::Column)
 }
 
 /// 一个矩形，也可以有子元素（默认横向排列）
+#[track_caller]
 pub fn rect() -> Element {
     Element::default()
 }
@@ -57,7 +95,9 @@ pub fn rect() -> Element {
 /// 默认的样子：宽 200、高 30、左右内边距 8、圆角 4，白底加 1 像素灰色描边，悬停时描边深一点，
 /// 有焦点时描边变强调色（不另画焦点环），禁用时变淡。都是一个样式对象先用上的，后面的链式方法、
 /// `.style(&s)` 照常盖过它（见 [`Element::style`]）；状态有悬停、焦点（有焦点就算）、禁用。
-/// 输入框的宽度不随内容变化。用户改了内容时调用 [`Element::on_change`]，改完时调用 [`Element::on_commit`]。
+/// 输入框的宽度不随内容变化；宽度设成 [`auto`](crate::auto)`()` 时跟着里面的字变（算上输入法正在组的字，用 `min_width`、
+/// `max_width` 限制，超过时在里面横着滚）。[`Element::select_on_focus`] 让它拿到焦点时全选。
+/// 用户改了内容时调用 [`Element::on_change`]，改完时调用 [`Element::on_commit`]。
 ///
 /// ```no_run
 /// # use aureole::prelude::*;
@@ -65,10 +105,13 @@ pub fn rect() -> Element {
 /// text_field(name).placeholder("名字").width(240).on_commit(|name| println!("改成了 {name}"));
 /// // 没有框的样子：去掉描边和底色
 /// text_field(name).style(&Style::new().border(0, Color::TRANSPARENT).background(Color::TRANSPARENT).padding_x(0));
+/// // 跟着字变宽的小框
+/// text_field(name).width(auto()).min_width(24).max_width(320);
 /// ```
+#[track_caller]
 pub fn text_field(value: Signal<String>) -> Element {
     let el = Element::from_kind(EditorBlock::new(value, false));
-    el.focus_ring(crate::interaction::FocusRing::NONE).style(&crate::defaults::text_field_look(false))
+    el.focus_ring(crate::interaction::FocusRing::NONE).style(&crate::theme::TEXT_FIELD.style())
 }
 
 /// 多行输入框（基础控件之一），内容和 `value` 双向同步。按元素宽度自动换行，回车换行（[`Element::submit_key`] 可以改成提交）。
@@ -92,14 +135,16 @@ pub fn text_field(value: Signal<String>) -> Element {
 ///     .submit_key(SubmitKey::PrimaryEnter)
 ///     .on_submit(|text| println!("{text}"));
 /// ```
+#[track_caller]
 pub fn text_area(value: Signal<String>) -> Element {
     let el = Element::from_kind(EditorBlock::new(value, true)).clip(true);
-    el.focus_ring(crate::interaction::FocusRing::NONE).style(&crate::defaults::text_field_look(true))
+    el.focus_ring(crate::interaction::FocusRing::NONE).style(&crate::theme::TEXT_AREA.style())
 }
 
 /// 文字。内容可以是固定的字符串（字面量、`String`，或者任何 `&str` / `&String`，复制一份），
 /// 也可以绑定：`text(move || format!("{} 项", n.get()))`。
 /// 宽度不够时自动换行；中英文混排、emoji 由系统字体自动回退
+#[track_caller]
 pub fn text<S: Into<String> + 'static>(content: impl IntoProp<S>) -> Element {
     Element::from_kind(crate::text::TextBlock::default()).set(crate::property::TEXT, content)
 }
@@ -112,6 +157,7 @@ pub fn text<S: Into<String> + 'static>(content: impl IntoProp<S>) -> Element {
 /// let check = VectorPath::svg("M4 12 L9 17 L20 6").view_box(0.0, 0.0, 24.0, 24.0);
 /// path(check).size(16, 16).stroke(Stroke::new(2.0).round()).color(Color::hex(0x30d158));
 /// ```
+#[track_caller]
 pub fn path(path: impl IntoProp<VectorPath>) -> Element {
     Element::from_kind(crate::vector::PathBlock::default()).set(crate::property::PATH, path)
 }
@@ -122,7 +168,6 @@ pub fn path(path: impl IntoProp<VectorPath>) -> Element {
 /// 布局属性变化会触发重新布局；绘制属性（颜色、圆角、阴影、透明度、
 /// 平移、缩放、旋转）变化只重建绘制数据，不碰布局。
 /// 用 [`Element::transition`] 声明的属性，变化时按曲线过渡。
-#[derive(Default)]
 pub struct Element {
     /// 设了的属性，按注册表的编号排好（也就是挂载时绑定的顺序），一个属性一条
     pub(crate) props: Props,
@@ -151,6 +196,40 @@ pub struct Element {
     pub(crate) image: Option<Box<crate::image::ImageExtras>>,
     /// 元素的种类（[`Element::from_kind`]）；容器没有
     pub(crate) kind: Option<Box<dyn ElementKind>>,
+    /// 建这个元素的源码位置
+    #[cfg(feature = "inspect")]
+    pub(crate) location: &'static std::panic::Location<'static>,
+    /// 按顺序用了的样式对象（开发工具用）
+    #[cfg(feature = "inspect")]
+    pub(crate) styles: Vec<crate::style::Style>,
+}
+
+impl Default for Element {
+    /// 空的元素。标了 `#[track_caller]`：开发工具记下的源码位置是调用建元素的函数的地方，
+    /// 建元素的函数（[`row`]、[`text`]……）也都标了，位置一路传到应用代码里写它的那一行
+    #[track_caller]
+    fn default() -> Self {
+        Self {
+            props: Props::default(),
+            grid_layout: false,
+            children: Vec::new(),
+            events: Events::default(),
+            animations: Vec::new(),
+            exit: Vec::new(),
+            motion: Vec::new(),
+            scroll: None,
+            input: None,
+            accessibility: None,
+            flow: None,
+            rich: None,
+            image: None,
+            kind: None,
+            #[cfg(feature = "inspect")]
+            location: std::panic::Location::caller(),
+            #[cfg(feature = "inspect")]
+            styles: Vec::new(),
+        }
+    }
 }
 
 /// 自定义着色器：用 WGSL 写一个函数
@@ -248,6 +327,7 @@ impl Element {
     ///
     /// let cross = Element::from_kind(Cross(Drawing::new())).size(40, 40);
     /// ```
+    #[track_caller]
     pub fn from_kind(kind: impl ElementKind) -> Element {
         Element { kind: Some(Box::new(kind)), ..Default::default() }
     }
@@ -276,14 +356,17 @@ impl Element {
     }
 
     /// 添加一个子元素
+    #[track_caller]
     pub fn child(mut self, child: impl View) -> Self {
-        self.children.push(Child::Static(Box::new(child.into_element())));
+        self.children.push(Child::Static(Box::new(Origin::here().element(child))));
         self
     }
 
     /// 添加一组子元素（固定的，不随数据变化；会变的列表用 [`Element::each`]）
+    #[track_caller]
     pub fn children<V: View>(mut self, children: impl IntoIterator<Item = V>) -> Self {
-        self.children.extend(children.into_iter().map(|child| Child::Static(Box::new(child.into_element()))));
+        let origin = Origin::here();
+        self.children.extend(children.into_iter().map(|child| Child::Static(Box::new(origin.element(child)))));
         self
     }
 
@@ -303,6 +386,7 @@ impl Element {
     ///     text(todo.title).color(move || if todo.done.get() { Color::hex(0x8e8e93) } else { Color::WHITE })
     /// });
     /// ```
+    #[track_caller]
     pub fn each<T, Key, V>(
         mut self,
         items: impl Fn() -> Vec<T> + 'static,
@@ -314,13 +398,44 @@ impl Element {
         Key: Eq + Hash + 'static,
         V: View,
     {
-        self.children.push(Child::Dynamic(Box::new(Each { items, key, view })));
+        self.children.push(Child::Dynamic(Box::new(Each { items, key, view, origin: Origin::here(), what: "each" })));
         self
     }
 
     /// 条件为真时显示子元素；条件变假时连同它的绑定和信号一起释放
-    pub fn child_when<V: View>(self, when: impl Fn() -> bool + 'static, view: impl Fn() -> V + 'static) -> Self {
-        self.each(move || if when() { vec![()] } else { Vec::new() }, |_| (), move |_| view())
+    #[track_caller]
+    pub fn child_when<V: View>(mut self, when: impl Fn() -> bool + 'static, view: impl Fn() -> V + 'static) -> Self {
+        let items = move || if when() { vec![()] } else { Vec::new() };
+        self.children.push(Child::Dynamic(Box::new(Each { items, key: |_: &()| (), view: move |_| view(), origin: Origin::here(), what: "child_when" })));
+        self
+    }
+
+    /// 按 `key` 显示一份内容（页签对应的页、一条会变的状态文字）：`key` 变了，**先让旧的退场，退场完再挂上新的**，
+    /// 新旧不会叠在一起。旧的没有声明退场动画（[`Element::exit`]）时马上换。退场期间 `key` 又变了，
+    /// 等退场完只挂最新的那份；`key` 没变时什么都不做。旧的连同它的绑定和信号一起释放。
+    /// 要新旧同时出现（一个淡出、一个同时淡入）用 `each(move || vec![key()], |k| k.clone(), view)`
+    ///
+    /// ```
+    /// # use aureole::prelude::*;
+    /// let page = signal(0);
+    /// // 旧的一页淡出 160 毫秒，之后新的一页淡入
+    /// column().child_keyed(move || page.get(), |page| {
+    ///     let shown = signal(false);
+    ///     text(format!("第 {} 页", page + 1))
+    ///         .opacity(move || if shown.get() { 1.0 } else { 0.0 })
+    ///         .transition(Property::Opacity, Tween::new(ms(160)).ease_out())
+    ///         .exit(Property::Opacity, 0.0)
+    ///         .on_mount(move || shown.set(true))
+    /// });
+    /// ```
+    #[track_caller]
+    pub fn child_keyed<K, V>(mut self, key: impl Fn() -> K + 'static, view: impl Fn(K) -> V + 'static) -> Self
+    where
+        K: PartialEq + Clone + 'static,
+        V: View,
+    {
+        self.children.push(Child::Dynamic(Box::new(crate::dynamic::Keyed { key, view, origin: Origin::here() })));
+        self
     }
 
 }

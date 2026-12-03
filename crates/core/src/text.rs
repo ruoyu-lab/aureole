@@ -1,4 +1,4 @@
-//! 文字：parley 排版（字体回退、整形、断行、双向文本），swash 栅格化，
+//! 文字：parley 排版（字体回退、整形、断行、双向文本），skrifa 读字形、zeno 栅格化（见 `rasterize.rs`），
 //! 字形放进图集，生成字形图元。
 //!
 //! 排版用逻辑像素；栅格化用物理像素（字号 × 窗口缩放）。没有缩放旋转时，
@@ -19,18 +19,15 @@ use parley::{
     OverflowWrap, PositionedLayoutItem, RangedBuilder, Selection, StyleProperty, WordBreak, YieldData,
 };
 use scene::{AtlasKind, AtlasUpdate, Color, GlyphAtlas, Quad};
-use swash::FontRef;
-use swash::scale::image::{Content, Image};
-use swash::scale::outline::Outline;
-use swash::scale::{Render, ScaleContext, Scaler, Source, StrikeWith};
-use swash::zeno::{Angle, Format, Mask, Origin, Point, Transform, Vector, Verb};
 
 use crate::font;
 use crate::geometry::Affine;
 use crate::geometry::Rect;
 use crate::vector::{PathCache, Raster};
+use rasterize::{GlyphRequest, Rasterizer};
 
 mod inline;
+mod rasterize;
 
 pub use inline::InlineAlign;
 pub(crate) use inline::{InlineMetrics, InlineSlot, PLACEHOLDER};
@@ -69,7 +66,7 @@ pub enum TextAlign {
 }
 
 impl TextAlign {
-    fn parley(self) -> Alignment {
+    pub(crate) fn parley(self) -> Alignment {
         match self {
             Self::Start => Alignment::Start,
             Self::Center => Alignment::Center,
@@ -254,7 +251,7 @@ pub(crate) struct Rich {
     inlines: inline::Inlines,
 }
 
-/// 链接的颜色（默认的，见 `defaults.rs`）：平时、悬停、按下
+/// 链接的颜色（默认的，见 `theme.rs`）：平时、悬停、按下
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LinkColors {
     pub normal: Color,
@@ -449,10 +446,11 @@ fn band(around: &[Around], y0: f32, y1: f32) -> (f32, f32) {
 /// 拿到 27.999998），差这么一点不能多断一行。肉眼看不出超出的这一点
 const BREAK_SLACK: f32 = 0.02;
 
-/// 断行。有绕排的地方时一行一行地断（parley 的逐行断行可以给每行不同的起点和宽度）：和旁边的元素在同一高度的行
+/// 按 `alignment` 断行、对齐。有绕排的地方时一行一行地断（parley 的逐行断行可以给每行不同的起点和宽度）：和旁边的元素在同一高度的行
 /// 从元素旁边开始、变短；剩下的宽度放不下两个字时这一行挪到元素下面。行高事先不知道，先按 `line` 估，
 /// 断完发现实际行高碰到了另一组元素就退回去按实际行高重断一次（混排字号时）
-fn break_lines(layout: &mut Layout<SpanId>, width: Option<f32>, around: &[Around], line: f32, size: f32) {
+fn break_lines(layout: &mut Layout<SpanId>, width: Option<f32>, alignment: Alignment, around: &[Around], line: f32, size: f32) {
+    layout.set_alignment(alignment, AlignmentOptions::default());
     let width = width.map(|w| w + BREAK_SLACK);
     if around.is_empty() {
         layout.break_all_lines(width);
@@ -534,8 +532,6 @@ pub(crate) struct TextBlock {
     broken_at: Option<Option<f32>>,
     /// 断行后行数超过 `max_lines` 时截断的结果
     truncated: Option<Box<Truncated>>,
-    /// 断行之后已经按 `style.align` 对齐过
-    aligned: bool,
     /// 能用指针选中、复制（[`crate::Element::selectable`]）
     pub selectable: bool,
     /// 选区，在显示出来的排版上（截断时是截断后的文字）
@@ -600,7 +596,6 @@ impl TextBlock {
         self.layout = None;
         self.broken_at = None;
         self.truncated = None;
-        self.aligned = false;
         self.forget_measures();
     }
 
@@ -619,7 +614,6 @@ impl TextBlock {
         self.clear = clear;
         self.broken_at = None;
         self.truncated = None;
-        self.aligned = false;
         self.forget_measures();
         true
     }
@@ -728,11 +722,14 @@ impl TextBlock {
             return;
         }
         let around = mem::take(&mut self.around);
-        let (line, size) = (self.line_guess(), self.style.size);
-        break_lines(self.layout(text), max_width, &around, line, size);
+        let (line, size, alignment) = (self.line_guess(), self.style.size, self.style.alignment());
+        break_lines(self.layout(text), max_width, alignment, &around, line, size);
         self.around = around;
         self.broken_at = Some(max_width);
-        self.aligned = false;
+        // 排版变了（重新整形、断行）都要经过这里：上次生成的字形图元、算的选区矩形不能再用
+        self.glyphs.clear();
+        self.selection_boxes = None;
+        self.forget_inline_places();
         let truncated = self.truncate(text, max_width);
         if truncated.is_some() || self.truncated.is_some() {
             self.selection = None;
@@ -761,7 +758,7 @@ impl TextBlock {
     fn truncate(&self, text: &mut TextSystem, width: Option<f32>) -> Option<Box<Truncated>> {
         let lines = self.max_lines;
         let full = self.layout.as_ref()?;
-        if lines == 0 || full.len() - self.inline_blank_lines(full) <= lines {
+        if lines == 0 || full.len() <= lines {
             return None;
         }
         let last = full.get(lines - 1)?;
@@ -779,7 +776,8 @@ impl TextBlock {
             if r.start >= range.end || c.is_hard_line_break() {
                 break;
             }
-            advance += c.advance() + self.inline_width_after(&r);
+            // 行内元素是它的占位字符那一簇，宽度就是元素的宽度
+            advance += c.advance();
             if advance > limit {
                 break;
             }
@@ -800,7 +798,7 @@ impl TextBlock {
                 }
                 None => text.build(&shown, &self.style),
             };
-            break_lines(&mut layout, width, &self.around, self.line_guess(), self.style.size);
+            break_lines(&mut layout, width, self.style.alignment(), &self.around, self.line_guess(), self.style.size);
             // 极少数情况下省略号被挤到下一行：再去掉一个字
             if layout.len() <= lines || kept.is_empty() {
                 return Some(Box::new(Truncated { text: shown, layout }));
@@ -822,7 +820,7 @@ impl TextBlock {
         // 空文字不占宽度，但保留一行的高度；向上取整，避免布局把同样的宽度传回来时
         // 因为浮点误差多断一行
         let width = if empty { 0.0 } else { layout.width().ceil() };
-        let height = layout.height() - self.inline_blank_height(layout);
+        let height = layout.height();
         let size = [width, height.max(self.clear).ceil()];
         let baselines = self.shown_baselines();
         self.measured[self.measured_next as usize] = Some(Measured { width: max_width, size, baselines });
@@ -847,18 +845,6 @@ impl TextBlock {
     /// 按最终宽度断行、对齐，用于绘制和选择
     pub fn layout_at(&mut self, text: &mut TextSystem, width: f32) -> &Layout<SpanId> {
         self.break_at(text, Some(width));
-        if !self.aligned {
-            let alignment = self.style.alignment();
-            let layout = match &mut self.truncated {
-                Some(t) => &mut t.layout,
-                None => self.layout.as_mut().expect("刚断过行"),
-            };
-            layout.align(alignment, AlignmentOptions::default());
-            self.aligned = true;
-            // 排版变了都要经过这里（重新整形、断行之后都要重新对齐）：上次生成的字形图元、算的选区矩形不能再用
-            self.glyphs.clear();
-            self.selection_boxes = None;
-        }
         self.shown().expect("刚断过行")
     }
 
@@ -968,11 +954,7 @@ impl TextBlock {
         if let Some(offset) = self.inline_offset([x, y]) {
             return Some(Cursor::from_byte_index(layout, offset, Affinity::Downstream));
         }
-        let caret = Cursor::from_point(layout, x, y);
-        Some(match self.inline_left_behind(caret.index(), y) {
-            Some(before) => Cursor::from_byte_index(layout, before, Affinity::Upstream),
-            None => caret,
-        })
+        Some(Cursor::from_point(layout, x, y))
     }
 
     /// 这一点所在的词（中日文按词典）
@@ -1010,17 +992,20 @@ impl TextBlock {
 
     /// 显示出来有几行
     pub fn shown_line_count(&self) -> usize {
-        self.shown().map_or(0, |layout| layout.len() - self.inline_blank_lines(layout))
+        self.shown().map_or(0, |layout| layout.len())
     }
 
     /// 选区一端的矩形（相对文字原点，宽 1）：上下移动的横坐标、算它在第几行、滚到看得见都用它
     pub fn caret_box(&self, at: Cursor) -> Option<Rect> {
-        if let Some(caret) = self.inline_caret_box(at) {
-            return Some(caret);
-        }
         let layout = self.shown()?;
         let r = at.geometry(layout, 0.0);
         Some(Rect { x: crate::editor::motion::x_of(layout, at), y: r.y0 as f32, width: 1.0, height: (r.y1 - r.y0) as f32 })
+    }
+
+    /// 键盘到行首行尾
+    pub fn line_edge(&self, at: Cursor, end: bool) -> Option<Cursor> {
+        let layout = self.shown()?;
+        Some(if end { crate::editor::motion::line_end(layout, at) } else { crate::editor::motion::line_start(layout, at) })
     }
 
     /// 第 `line` 行上横坐标 `x` 处的位置（上下移动的落点）
@@ -1029,12 +1014,6 @@ impl TextBlock {
         let target = layout.get(line)?;
         let metrics = target.metrics();
         let y = (metrics.block_min_coord + metrics.block_max_coord) * 0.5;
-        // 这一行只有行内元素，没有字：parley 找不到字，落在元素离得近的一头
-        if target.runs().next().is_none()
-            && let Some(offset) = self.inline_nearest(x, y)
-        {
-            return Some(Cursor::from_byte_index(layout, offset, Affinity::Downstream));
-        }
         self.caret_at([x, y])
     }
 
@@ -1059,7 +1038,14 @@ impl TextBlock {
         let reusable = self.with_inlines().is_none() && self.selection_boxes.as_ref().is_some_and(|b| b.anchor == anchor && b.focus == focus);
         if !reusable {
             let Some(layout) = self.shown() else { return &[] };
-            let boxes = self.around_inlines(selection.geometry(layout).into_iter().map(|(rect, _)| rect).collect());
+            let mut boxes = Vec::new();
+            if self.with_inlines().is_some() {
+                // 行内元素占的宽度在各段字之外，中间的行要用排版记的整行宽度
+                selection.geometry_with(layout, |rect, _| boxes.push(rect));
+                boxes = self.around_inlines(boxes);
+            } else {
+                crate::editor::motion::selection_boxes(layout, &selection, |rect| boxes.push(rect));
+            }
             self.selection_boxes = Some(Box::new(SelectionBoxes { anchor, focus, boxes }));
         }
         self.selection_boxes.as_ref().map_or(&[], |b| &b.boxes)
@@ -1377,7 +1363,7 @@ impl GlyphQuads {
 pub(crate) struct TextSystem {
     fonts: FontContext,
     layouts: LayoutContext<SpanId>,
-    scaler: ScaleContext,
+    rasterizer: Rasterizer,
     atlas: GlyphAtlas,
     /// `None` 表示空字形（例如空格）
     glyphs: HashMap<GlyphKey, Option<GlyphEntry>, BuildHasherDefault<GlyphHasher>>,
@@ -1397,12 +1383,30 @@ pub(crate) struct TextSystem {
     pub generated: usize,
 }
 
+/// 在后台扫好的系统字体列表，第一个建文字系统的拿走（见 [`prepare_system_fonts`]）
+static PREPARED_FONTS: std::sync::Mutex<Option<std::thread::JoinHandle<FontContext>>> = std::sync::Mutex::new(None);
+
+/// 在后台线程上先扫一遍系统字体，第一个窗口建文字系统时直接拿来用，不在主线程上扫。
+/// 宿主一启动就调用：这时还在建事件循环（几十毫秒），扫完了窗口才建好。没调用过时文字系统照旧当场扫，结果一样
+pub fn prepare_system_fonts() {
+    let mut prepared = PREPARED_FONTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if prepared.is_none() {
+        *prepared = std::thread::Builder::new().name("aureole-fonts".into()).spawn(FontContext::new).ok();
+    }
+}
+
+/// 系统字体列表：后台扫好了（或者还在扫，等它扫完）就用它，没有就当场扫
+fn system_fonts() -> FontContext {
+    let prepared = PREPARED_FONTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    prepared.and_then(|scan| scan.join().ok()).unwrap_or_default()
+}
+
 impl TextSystem {
     pub fn new() -> Self {
         let mut system = Self {
-            fonts: FontContext::new(),
+            fonts: system_fonts(),
             layouts: LayoutContext::new(),
-            scaler: ScaleContext::new(),
+            rasterizer: Rasterizer::new(),
             atlas: GlyphAtlas::new(),
             glyphs: HashMap::default(),
             paths: PathCache::default(),
@@ -1573,8 +1577,9 @@ impl TextSystem {
         let face = CellFace::of(run.run());
         // 字形号按排版选中的字体的字符表查（一个字不用整形）；不遍历 parley 的字形，免得它的迭代器在绘制文字的
         // 热循环里不再被内联
-        let glyph = FontRef::from_index(face.font.data.data(), face.font.index as usize)?.charmap().map(ch);
-        Some(CellGlyph { face, glyph: glyph as u32, advance: run.advance() })
+        let font = skrifa::FontRef::from_index(face.font.data.data(), face.font.index).ok()?;
+        let glyph = skrifa::MetadataProvider::charmap(&font).map(ch).map_or(0, |glyph| glyph.to_u32());
+        Some(CellGlyph { face, glyph, advance: run.advance() })
     }
 
     /// 整形一段字（字素簇，或者连字开着时同样式连续的一串格子）：字体回退、连字、变音符号的位置、合成都来自这次排版。
@@ -1833,32 +1838,17 @@ impl TextSystem {
         if self.full.is_some() {
             return None;
         }
-        let font_ref = FontRef::from_index(font.data.data(), font.index as usize)?;
-        let mut scaler = self.scaler.builder(font_ref).size(size).hint(false).normalized_coords(coords).build();
-        // 轮廓坐标 y 朝上：x 加上 y·tan(角度)，上端往右倒
-        let skew = (key.skew != 0).then(|| Transform::skew(Angle::from_degrees(key.skew as f32), Angle::from_degrees(0.0)));
-        // 合成粗体只对普通的轮廓有意义（彩色字形、位图不加粗）
-        let image = if key.embolden && scaler.has_outlines() && !scaler.has_color_outlines() && !scaler.has_color_bitmaps() {
-            emboldened(&mut scaler, key.glyph as u16, size / 40.0, skew, offset)
-        } else {
-            let mut render = Render::new(&[Source::ColorOutline(0), Source::ColorBitmap(StrikeWith::BestFit), Source::Outline]);
-            render.format(Format::Alpha).offset(Vector::new(offset, 0.0)).transform(skew);
-            render.render(&mut scaler, key.glyph as u16)
-        };
-        let entry = match image {
-            Some(image) if image.placement.width > 0 && image.placement.height > 0 => {
-                let kind = match image.content {
-                    Content::Color => AtlasKind::Color,
-                    Content::Mask | Content::SubpixelMask => AtlasKind::Mask,
-                };
-                let p = image.placement;
-                let Some(uv) = self.atlas.insert(kind, p.width, p.height, &image.data) else {
+        let request = GlyphRequest { glyph: key.glyph, size, coords, offset, embolden: key.embolden, skew: key.skew };
+        let entry = match self.rasterizer.render(font.data.data(), font.index, &request) {
+            Some(image) => {
+                let kind = if image.color { AtlasKind::Color } else { AtlasKind::Mask };
+                let Some(uv) = self.atlas.insert(kind, image.width, image.height, image.data) else {
                     self.full = Some(kind);
                     return None;
                 };
-                Some(GlyphEntry { kind, uv, left: p.left, top: p.top, width: p.width, height: p.height })
+                Some(GlyphEntry { kind, uv, left: image.left, top: image.top, width: image.width, height: image.height })
             }
-            _ => None,
+            None => None,
         };
         self.glyphs.insert(key, entry);
         entry
@@ -1883,64 +1873,4 @@ fn visit_event(visit: &mut Option<GlyphVisitor<'_>>, event: GlyphEvent<'_>) {
     if let Some(visit) = visit {
         visit(event);
     }
-}
-
-/// 合成粗体的字形：轮廓加粗（[`embolden`]）、倾斜，再画成遮罩
-fn emboldened(scaler: &mut Scaler, glyph: u16, strength: f32, skew: Option<Transform>, offset: f32) -> Option<Image> {
-    let mut outline = scaler.scale_outline(glyph)?;
-    embolden(&mut outline, strength);
-    if let Some(skew) = &skew {
-        outline.transform(skew);
-    }
-    let offset = Vector::new(offset, 0.0);
-    // inspect 先算好大小：placement 的 top 按算好的高度换算
-    let (data, placement) = Mask::new(outline.path()).format(Format::Alpha).origin(Origin::BottomLeft).offset(offset).render_offset(offset).inspect(|_, _, _| {}).render();
-    Some(Image { source: Source::Outline, content: Content::Mask, placement, data })
-}
-
-/// 轮廓往外扩 `strength`。swash 判断轮廓方向时把所有轮廓的点连成一个多边形（[`winding_misjudged`]），
-/// 几条分开的轮廓（i、j、冒号这些）可能判断反，轮廓往里缩，字反而变细变淡。判断反的时候给相反的强度：
-/// 往哪边扩又反回来，和判断对时一样；只有整体的平移（它把字往右上挪一个强度）也反了，补回来
-fn embolden(outline: &mut Outline, strength: f32) {
-    if winding_misjudged(outline.points(), outline.verbs()) {
-        outline.embolden(-strength, -strength);
-        for point in outline.points_mut() {
-            point.x += 2.0 * strength;
-            point.y += 2.0 * strength;
-        }
-    } else {
-        outline.embolden(strength, strength);
-    }
-}
-
-/// 把所有轮廓的点连成一个多边形算出的方向（swash 的算法），和每条轮廓各算各的面积加起来的方向不一样
-fn winding_misjudged(points: &[Point], verbs: &[Verb]) -> bool {
-    let mut area = 0.0;
-    let (mut start, mut end) = (0, 0);
-    for verb in verbs {
-        match verb {
-            Verb::MoveTo | Verb::Close => {
-                area += signed_area(&points[start..end]);
-                start = end;
-                end += usize::from(*verb == Verb::MoveTo);
-            }
-            Verb::LineTo => end += 1,
-            Verb::QuadTo => end += 2,
-            Verb::CurveTo => end += 3,
-        }
-    }
-    area += signed_area(&points[start..end]);
-    (signed_area(points) > 0.0) != (area > 0.0)
-}
-
-/// 多边形面积的两倍，逆时针（y 朝上）是正的
-fn signed_area(points: &[Point]) -> f32 {
-    let Some(&last) = points.last() else { return 0.0 };
-    let mut previous = last;
-    let mut area = 0.0;
-    for &point in points {
-        area += (point.y - previous.y) * (point.x + previous.x);
-        previous = point;
-    }
-    area
 }

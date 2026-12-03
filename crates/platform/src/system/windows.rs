@@ -4,6 +4,8 @@
 //!   主线程的事件循环照常运行；有父窗口时对话框是它的模态窗口（父窗口暂时不能操作，和 macOS 的表单一样）。
 //! - 通知：WinRT 的 ToastNotificationManager。它要应用标识（AppUserModelID）：进程自己设过的、
 //!   从开始菜单快捷方式启动时快捷方式上的，或者 MSIX 包的身份；都没有时返回 `false`（调用方把通知的内容记下来）。
+//!   点了通知由 COM 的激活器（`INotificationActivationCallback`，CLSID 由应用标识算出来）接下：横幅收进通知中心以后、
+//!   应用没在运行时都收得到；通知对象自己的激活事件也接着，激活器登记不上时还有横幅这条路。
 //! - 外观、强调色：注册表（`AppsUseLightTheme`、`SystemUsesLightTheme`、`DWM\AccentColor`），后台线程监视变化。
 //! - 打开：ShellExecuteW；在资源管理器里选中：SHOpenFolderAndSelectItems。
 
@@ -18,12 +20,13 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
+use windows::Win32::UI::Notifications::{INotificationActivationCallback, INotificationActivationCallback_Impl, NOTIFICATION_USER_INPUT_DATA};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED, CoCreateInstance,
+    CoInitializeEx, CoRegisterClassObject, CoTaskMemFree, CoUninitialize, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE,
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::PropertiesSystem::{GPS_DEFAULT, IPropertyStore, SHGetPropertyStoreFromParsingName};
@@ -32,6 +35,7 @@ use windows::Win32::UI::Shell::{
     FileSaveDialog, IFileDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows::core::{HSTRING, IInspectable, Interface, PCWSTR, Ref};
+use windows_core::implement;
 use windows_sys::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_SUCCESS, LPARAM};
 use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows_sys::Win32::System::Registry::{
@@ -45,7 +49,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, PostMessageW, SW_SHOWNORMAL, WM_CLOSE};
 
 use super::{DialogDone, DialogKind, DialogOptions, SettingsChanged, portable};
-use crate::{NotificationRequest, OnNotificationResponse, PlatformError};
+use crate::{NotificationActivation, NotificationRequest, OnNotificationActivation, OnNotificationResponse, PlatformError};
 
 /// 以 0 结尾的 UTF-16
 fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
@@ -678,21 +682,175 @@ struct QueuedToast {
     on_response: Option<OnNotificationResponse>,
 }
 
-/// 带回调的通知：对象要留着，激活的事件才收得到。太老的忘掉（系统也早就收走了）
+/// "通知"线程上做的事
+enum Job {
+    Show(QueuedToast),
+    /// 登记通知的激活器（[`listen_notification_activations`]）
+    Listen,
+}
+
+/// 带回调的通知：对象要留着，它的激活事件才收得到。太老的忘掉（系统也早就收走了）
 static LIVE_TOASTS: Mutex<std::collections::VecDeque<ToastNotification>> = Mutex::new(std::collections::VecDeque::new());
 const KEPT_TOASTS: usize = 64;
 
+/// 等用户点的通知：序号 → 回调。点一次就拿走：通知对象的激活事件和激活器可能都送来，后到的找不到就不管。太老的忘掉
+static WAITING: Mutex<std::collections::VecDeque<(u64, OnNotificationResponse)>> = Mutex::new(std::collections::VecDeque::new());
+const KEPT_WAITING: usize = 256;
+
+/// 别的进程（这个应用以前的运行）发的通知被点了交给谁
+static ACTIVATIONS: OnceLock<OnNotificationActivation> = OnceLock::new();
+
+/// 进程号和进程创建的时刻（`FILETIME` 的数值）；查不到时是 `None`
+fn process_identity(process: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: 句柄由调用方保证有效；四个时间写进栈上的变量
+    let ok = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } != 0;
+    ok.then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// 这个进程的记号：进程号和创建的时刻，写进通知的编号（`<记号>.<序号>`）。进程号会被重用，加上创建的时刻就认得出是不是同一个进程
+fn process_mark() -> &'static str {
+    static MARK: OnceLock<String> = OnceLock::new();
+    MARK.get_or_init(|| {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: 当前进程的伪句柄，不用关
+        let created = process_identity(unsafe { GetCurrentProcess() }).unwrap_or(0);
+        format!("{:x}-{created:x}", std::process::id())
+    })
+}
+
+/// 记号说的那个进程还在运行：同一个应用的另一个实例（没开单实例时）发的通知。
+/// 进程退出以后，别人手里还有它的句柄时进程对象还在（打得开、创建的时刻也对得上），所以还要看它结束了没有
+fn process_running(mark: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    let Some((pid, created)) = mark.split_once('-') else { return false };
+    let (Ok(pid), Ok(created)) = (u32::from_str_radix(pid, 16), u64::from_str_radix(created, 16)) else { return false };
+    // SAFETY: 打开了就在这里关掉；打不开（进程已经不在了）是空句柄。等待的时限是 0，只看有没有结束
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let running = process_identity(process) == Some(created) && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+        running
+    }
+}
+
+/// 通知被点了，在系统的线程上：通知对象的激活事件，或者激活器（横幅、通知中心、为此启动了应用）。
+/// 参数（`portable::toast_arguments`）说明是谁发的哪一条、点了什么
+fn toast_activated(arguments: &str) {
+    let Some(parsed) = portable::parse_toast_arguments(arguments) else { return };
+    let (mark, number) = parsed.key.rsplit_once('.').unwrap_or(("", ""));
+    if mark == process_mark() {
+        let on_response = number.parse::<u64>().ok().and_then(|number| {
+            let mut waiting = lock(&WAITING);
+            let index = waiting.iter().position(|(waiting, _)| *waiting == number)?;
+            waiting.remove(index).map(|(_, on_response)| on_response)
+        });
+        if let Some(on_response) = on_response {
+            on_response(parsed.response);
+        }
+        return;
+    }
+    // 同一个应用别的还在运行的实例发的：回调在那边，这里不当成以前的通知
+    if process_running(mark) {
+        return;
+    }
+    if let Some(on_activation) = ACTIVATIONS.get() {
+        on_activation(NotificationActivation { data: parsed.data.to_owned(), response: parsed.response });
+    }
+}
+
+/// 通知的激活器：开始菜单快捷方式上的 `ToastActivatorCLSID` 指向它的类。点了通知（横幅、收进通知中心以后、
+/// 应用没在运行时系统为此启动了应用），系统在 COM 的线程上调用 `Activate`，参数是通知里写的激活参数
+#[implement(INotificationActivationCallback)]
+struct Activator;
+
+impl INotificationActivationCallback_Impl for Activator_Impl {
+    fn Activate(&self, _app: &PCWSTR, arguments: &PCWSTR, _inputs: *const NOTIFICATION_USER_INPUT_DATA, _count: u32) -> windows::core::Result<()> {
+        // SAFETY: 系统给的以 0 结尾的字符串，调用期间活着；先查了是不是空指针
+        let arguments = if arguments.is_null() { String::new() } else { unsafe { arguments.to_string() }.unwrap_or_default() };
+        toast_activated(&arguments);
+        Ok(())
+    }
+}
+
+/// 激活器的类工厂：系统要一个激活器时建一个
+#[implement(IClassFactory)]
+struct ActivatorFactory;
+
+impl IClassFactory_Impl for ActivatorFactory_Impl {
+    fn CreateInstance(&self, outer: Ref<windows::core::IUnknown>, iid: *const windows::core::GUID, object: *mut *mut c_void) -> windows::core::Result<()> {
+        use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_POINTER};
+        if object.is_null() || iid.is_null() {
+            return Err(E_POINTER.into());
+        }
+        // SAFETY: 上面查过不是空的；先清空，失败时调用方读到的是空
+        unsafe { *object = std::ptr::null_mut() };
+        if outer.as_ref().is_some() {
+            return Err(CLASS_E_NOAGGREGATION.into());
+        }
+        let activator: INotificationActivationCallback = Activator.into();
+        // SAFETY: 接口号和出参是系统给的、查过不是空的
+        unsafe { activator.query(iid, object).ok() }
+    }
+
+    fn LockServer(&self, _lock: windows::core::BOOL) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+/// 登记激活器的类工厂用的应用标识：应用声明的，或者没声明时别处来的（见 [`undeclared_app_id`]）。MSIX 包的激活器写在包的清单里，这里不登记
+fn activator_app_id() -> Option<String> {
+    if packaged() {
+        return None;
+    }
+    let declared = lock(&DECLARED).clone();
+    declared.or_else(|| match undeclared_app_id()? {
+        AppId::Id(id) => Some(id.to_string_lossy()),
+        AppId::Package => None,
+    })
+}
+
+/// 在"通知"线程（多线程套间，一直活着）上登记激活器的类工厂，系统在 COM 的线程上调用它。
+/// 登记到进程结束：不撤销，退出时系统收回
+fn register_activator() {
+    let Some(id) = activator_app_id() else { return };
+    let clsid = windows::core::GUID::from_u128(portable::notification_activator_clsid(&id));
+    let factory: IClassFactory = ActivatorFactory.into();
+    // SAFETY: 这个线程在多线程套间里；类工厂由 COM 持有引用
+    match unsafe { CoRegisterClassObject(&clsid, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE) } {
+        Ok(_) => tracing::debug!("通知的激活器登记好了：{clsid:?}"),
+        Err(error) => tracing::warn!("通知的激活器登记不上（{error}）：通知收进通知中心以后再点，应用收不到"),
+    }
+}
+
 fn show_toast(app: &AppId, queued: QueuedToast) -> windows::core::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let QueuedToast { request, on_response } = queued;
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let key = format!("{}.{number}", process_mark());
     let xml = XmlDocument::new()?;
-    xml.LoadXml(&HSTRING::from(portable::toast_xml(&request.title, &request.body, &request.actions)))?;
+    xml.LoadXml(&HSTRING::from(portable::toast_xml(&request.title, &request.body, &request.actions, &key, &request.data)))?;
     let toast = ToastNotification::CreateToastNotification(&xml)?;
     if let Some(on_response) = on_response {
-        // 在系统的线程上调用：回调自己转回主线程。点通知本身和点按钮都走这里，参数说明是哪个
-        toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_toast, args: Ref<IInspectable>| {
+        {
+            let mut waiting = lock(&WAITING);
+            if waiting.len() >= KEPT_WAITING {
+                waiting.pop_front();
+            }
+            waiting.push_back((number, on_response));
+        }
+        // 激活器登记不上时（没有带 CLSID 的快捷方式）只有这条路：横幅还在、通知对象还活着时点了才收得到
+        toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(|_toast, args: Ref<IInspectable>| {
             let arguments = args.as_ref().and_then(|args| args.cast::<ToastActivatedEventArgs>().ok()).and_then(|args| args.Arguments().ok());
-            if let Some(response) = arguments.and_then(|arguments| portable::notification_response(&arguments.to_string_lossy())) {
-                on_response(response);
+            if let Some(arguments) = arguments {
+                toast_activated(&arguments.to_string_lossy());
             }
             Ok(())
         }))?;
@@ -709,16 +867,23 @@ fn show_toast(app: &AppId, queued: QueuedToast) -> windows::core::Result<()> {
     notifier.Show(&toast)
 }
 
-/// "通知"线程的队列：WinRT 的激活和发送在这个线程上做（多线程套间），调用方不等
-fn notification_queue() -> Option<&'static Sender<QueuedToast>> {
-    static QUEUE: OnceLock<Option<Sender<QueuedToast>>> = OnceLock::new();
+/// "通知"线程的队列：WinRT 的激活和发送、激活器的登记在这个线程上做（多线程套间），调用方不等
+fn notification_queue() -> Option<&'static Sender<Job>> {
+    static QUEUE: OnceLock<Option<Sender<Job>>> = OnceLock::new();
     QUEUE
         .get_or_init(|| {
-            let (sender, receiver) = channel::<QueuedToast>();
+            let (sender, receiver) = channel::<Job>();
             let spawned = std::thread::Builder::new().name("通知".into()).spawn(move || {
                 // SAFETY: 这个线程进入多线程套间，一直到线程结束（不配对释放：线程结束时系统收回）
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                for queued in receiver {
+                for job in receiver {
+                    let queued = match job {
+                        Job::Show(queued) => queued,
+                        Job::Listen => {
+                            register_activator();
+                            continue;
+                        }
+                    };
                     let Some(app) = app_id() else { continue };
                     let (title, body) = (queued.request.title.clone(), queued.request.body.clone());
                     if let Err(error) = show_toast(&app, queued) {
@@ -736,7 +901,18 @@ fn enqueue(queued: QueuedToast) -> Result<(), PlatformError> {
         return Err(PlatformError::NotPackaged("没有应用标识（AppUserModelID）".into()));
     }
     let queue = notification_queue().ok_or_else(|| PlatformError::System("通知的线程开不出来".into()))?;
-    queue.send(queued).map_err(|_| PlatformError::System("通知的线程已经结束".into()))
+    queue.send(Job::Show(queued)).map_err(|_| PlatformError::System("通知的线程已经结束".into()))
+}
+
+/// 开始接收通知被点了（见 [`crate::NotificationService::listen_activations`]）：在"通知"线程上登记激活器的类工厂，
+/// 不等。只算第一次调用
+pub fn listen_notification_activations(on_activation: OnNotificationActivation) {
+    if ACTIVATIONS.set(on_activation).is_err() {
+        return;
+    }
+    if let Some(queue) = notification_queue() {
+        let _ = queue.send(Job::Listen);
+    }
 }
 
 /// 系统的提示音（`MessageBeep(MB_OK)`：声音设置里"默认响声"那一个）
@@ -750,10 +926,10 @@ pub fn beep() -> Result<(), PlatformError> {
 /// 发通知（toast），在"通知"线程上发，调用方不等。没有应用标识（直接运行的可执行文件，比如 `cargo run`）时返回"需要打包"；
 /// 排进队列以后的失败在那个线程上记下通知的内容
 pub fn notify(title: &str, body: &str) -> Result<(), PlatformError> {
-    enqueue(QueuedToast { request: NotificationRequest { title: title.to_owned(), body: body.to_owned(), actions: Vec::new() }, on_response: None })
+    enqueue(QueuedToast { request: NotificationRequest { title: title.to_owned(), body: body.to_owned(), ..NotificationRequest::default() }, on_response: None })
 }
 
-/// 发带按钮的通知，用户点了（进程还活着时）在系统的线程上调用 `on_response`。前提和 [`notify`] 一样
+/// 发带按钮的通知，用户点了（这个进程还在时：横幅上、收进通知中心以后）在系统的线程上调用 `on_response`。前提和 [`notify`] 一样
 pub fn show_notification(request: NotificationRequest, on_response: OnNotificationResponse) -> Result<(), PlatformError> {
     enqueue(QueuedToast { request, on_response: Some(on_response) })
 }

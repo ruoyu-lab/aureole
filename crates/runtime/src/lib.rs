@@ -31,6 +31,10 @@ mod plugin;
 mod print;
 mod render_thread;
 #[cfg(feature = "devtools")]
+mod inspect;
+#[cfg(feature = "devtools")]
+pub use inspect::DevtoolsPlugin;
+#[cfg(feature = "devtools")]
 pub mod restart;
 mod system;
 mod title_bar;

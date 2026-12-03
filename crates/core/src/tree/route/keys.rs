@@ -323,7 +323,7 @@ pub(crate) fn ime(tree: &TreeRef, event: &Ime) {
 /// （键盘：打字、删除、粘贴、撤销、输入法提交；辅助技术：改值、替换文字）
 pub(in crate::tree) fn finish_edit(tree: &TreeRef, edited: Option<Edited>, source: ChangeSource) -> bool {
     let Some(Edited { node, handled, release_focus, edit }) = edited else { return false };
-    let crate::editor::EditReport { changed, submit, text, value, commit, inserted } = edit;
+    let crate::editor::EditReport { changed, submit, text, value, commit, inserted, restored } = edit;
     let (submit, change, commit_handlers, insert) = {
         let t = tree.borrow();
         let submit = if submit { t.handlers_of(node, EventType::Submit, Handler::text) } else { Vec::new() };
@@ -338,6 +338,9 @@ pub(in crate::tree) fn finish_edit(tree: &TreeRef, edited: Option<Edited>, sourc
     let mut text = text;
     let handed = changed && value.is_some() && change.is_empty() && submit.is_empty();
     batch(|| {
+        if let (Some(restored), Some(value)) = (restored, value) {
+            value.set_if_changed(restored);
+        }
         if changed
             && let Some(value) = value
             && let Some(text) = if handed { text.take() } else { text.clone() }

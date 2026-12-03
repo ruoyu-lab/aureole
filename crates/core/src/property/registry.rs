@@ -158,6 +158,7 @@ bitflags::bitflags! {
 
 /// 属性的值存在节点的哪一块（说明用；读写由每条属性自己的函数做）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Storage {
     /// 节点上的名字、子元素这些冷数据
     Node,
@@ -187,6 +188,7 @@ pub enum Storage {
 
 /// 能动画的属性怎么插值
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AnimationKind {
     /// 一个数，按分量插值
     Number,
@@ -204,6 +206,7 @@ pub enum AnimationKind {
 
 /// 能动画的属性的设置
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct AnimationSpec {
     /// 怎么插值
     pub kind: AnimationKind,
@@ -273,6 +276,10 @@ pub struct PropMetadata {
     pub(crate) put: fn(&Stored, &mut dyn Any),
     pub(crate) parse: fn(&str) -> Result<AnyValue, ParseError>,
     pub(crate) format: fn(&AnyValue, &mut String) -> bool,
+    pub(crate) choices: fn() -> &'static [&'static str],
+    /// 存着的值换成值（开发工具显示样式对象里的静态值用）
+    #[allow(dead_code, reason = "开发工具（inspect 特性）用")]
+    pub(crate) stored_value: fn(&Stored) -> Option<AnyValue>,
 }
 
 impl PropMetadata {
@@ -284,6 +291,11 @@ impl PropMetadata {
     /// 按文字解析成这个属性的值：`"12"`、`"50%"`、`"#138a84"`、`"90deg"`、`"center"`……
     pub fn parse(&self, text: &str) -> Result<AnyValue, ParseError> {
         (self.parse)(text)
+    }
+
+    /// 能写的全部值：只有几个固定写法的类型才有（对齐、方向、开关……），别的是空的
+    pub fn choices(&self) -> &'static [&'static str] {
+        (self.choices)()
     }
 
     /// 把值写成文字（[`PropMetadata::parse`] 能读回来的写法；复杂的值是调试格式）。值的类型不对时是 `None`
@@ -370,6 +382,7 @@ impl FromIterator<PropId> for PropSet {
 
 /// 节点上一个属性的值从哪来
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ValueSource {
     /// 没设：默认值
     Default,
@@ -435,6 +448,7 @@ impl Debug for AnyValue {
 
 /// 解析属性的值失败
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParseError {
     /// 这种值还不能按文字写（渐变、投影、路径这些结构化的值）
     Unsupported,
@@ -459,7 +473,7 @@ fn invalid(text: &str, expected: &str) -> ParseError {
 
 // ---- 属性的值类型 ----
 
-/// 能当属性值的类型：能克隆、比较、打印；可以按文字解析和格式化（结构化的值暂时只能格式化）
+/// 能当属性值的类型：能克隆、比较、打印；可以按文字解析和格式化（渐变、投影、滤镜的写法见 `property/text.rs`）
 pub trait PropType: Clone + PartialEq + Debug + 'static {
     /// 按文字解析
     fn parse(text: &str) -> Result<Self, ParseError> {
@@ -470,6 +484,12 @@ pub trait PropType: Clone + PartialEq + Debug + 'static {
     /// 写成文字
     fn format(&self, out: &mut String) {
         let _ = write!(out, "{self:?}");
+    }
+
+    /// 能写的全部值，只有几个固定写法的类型才有（对齐、方向、开关……）；开发工具改值时列出来
+    #[doc(hidden)]
+    fn choices() -> &'static [&'static str] {
+        &[]
     }
 
     #[doc(hidden)]
@@ -570,6 +590,10 @@ macro_rules! inline_types {
                     Format::format(self, out)
                 }
 
+                fn choices() -> &'static [&'static str] {
+                    <$ty as Parse>::CHOICES
+                }
+
                 fn store(self) -> Stored {
                     Stored::$variant(self)
                 }
@@ -648,6 +672,10 @@ macro_rules! boxed_types {
 
                 fn format(&self, out: &mut String) {
                     Format::format(self, out)
+                }
+
+                fn choices() -> &'static [&'static str] {
+                    <$ty as Parse>::CHOICES
                 }
             }
         )*
@@ -753,6 +781,9 @@ converted_values!(Length, Fill, Shadows, String, crate::image::ImageSource, acce
 
 /// 按文字解析：注册表的解析函数用它（默认不支持）
 trait Parse: Sized {
+    /// 能写的全部值（只有几个固定写法的类型才有：对齐、方向、开关……），开发工具改值时列出来
+    const CHOICES: &'static [&'static str] = &[];
+
     fn parse(text: &str) -> Result<Self, ParseError> {
         let _ = text;
         Err(ParseError::Unsupported)
@@ -803,6 +834,8 @@ impl Format for i32 {
 }
 
 impl Parse for bool {
+    const CHOICES: &'static [&'static str] = &["true", "false"];
+
     fn parse(text: &str) -> Result<Self, ParseError> {
         match text.trim() {
             "true" => Ok(true),
@@ -871,16 +904,10 @@ impl Format for Angle {
     }
 }
 
-/// 颜色：`#rrggbb`、`#rrggbbaa`
+/// 颜色：`#rrggbb`、`#rrggbbaa`、`#rgb`、`#rgba`，`rgb(r, g, b)`、`rgba(r, g, b, a)`（见 `property/text.rs`）
 impl Parse for Color {
     fn parse(text: &str) -> Result<Self, ParseError> {
-        let hex = text.trim().strip_prefix('#').ok_or_else(|| invalid(text, "颜色（#rrggbb）"))?;
-        let value = u32::from_str_radix(hex, 16).map_err(|_| invalid(text, "颜色（#rrggbb）"))?;
-        match hex.len() {
-            6 => Ok(Color::hex(value)),
-            8 => Ok(Color([(value >> 24) as u8, (value >> 16) as u8, (value >> 8) as u8, value as u8])),
-            _ => Err(invalid(text, "颜色（#rrggbb）")),
-        }
+        crate::property::text::parse_color(text).map_err(ParseError::Invalid)
     }
 }
 
@@ -891,10 +918,14 @@ impl Format for Color {
     }
 }
 
-/// 填充：纯色按颜色的写法；渐变暂时不能按文字写
+/// 填充：纯色按颜色的写法，渐变写成 `linear(90deg, #ff5f6d 0%, #ffc371 100%)` 这样（见 `property/text.rs`）
 impl Parse for Fill {
     fn parse(text: &str) -> Result<Self, ParseError> {
-        <Color as Parse>::parse(text).map(Fill::Color)
+        let t = text.trim_start();
+        if t.starts_with('#') || t.get(..3).is_some_and(|head| head.eq_ignore_ascii_case("rgb")) {
+            return <Color as Parse>::parse(text).map(Fill::Color);
+        }
+        crate::gradient::Gradient::read_text(text).map(Fill::Gradient).map_err(ParseError::Invalid)
     }
 }
 
@@ -902,9 +933,7 @@ impl Format for Fill {
     fn format(&self, out: &mut String) {
         match self {
             Fill::Color(c) => Format::format(c, out),
-            Fill::Gradient(g) => {
-                let _ = write!(out, "{g:?}");
-            }
+            Fill::Gradient(g) => g.write_text(out),
         }
     }
 }
@@ -913,6 +942,8 @@ impl Format for Fill {
 macro_rules! named {
     ($ty:ty { $($variant:ident => $name:literal),* $(,)? }) => {
         impl Parse for $ty {
+            const CHOICES: &'static [&'static str] = &[$($name),*];
+
             fn parse(text: &str) -> Result<Self, ParseError> {
                 match text.trim() {
                     $($name => Ok(<$ty>::$variant),)*
@@ -947,46 +978,427 @@ named!(crate::text::InlineAlign { Baseline => "baseline", Center => "center", Te
 named!(crate::image::ImageFit { Stretch => "stretch", Contain => "contain", Cover => "cover", None => "none", ScaleDown => "scale_down" });
 named!(crate::editor::SubmitKey { Enter => "enter", PrimaryEnter => "primary_enter" });
 
-impl Parse for Shadows {}
-impl Format for Shadows {}
-impl Parse for Filter {}
-impl Format for Filter {}
-impl Parse for VectorPath {}
-impl Format for VectorPath {}
-impl Parse for crate::layout::Tracks {}
-impl Format for crate::layout::Tracks {}
-impl Parse for crate::layout::Place {}
-impl Format for crate::layout::Place {}
-impl Parse for crate::interaction::Cursor {}
-impl Format for crate::interaction::Cursor {}
-impl Parse for crate::interaction::FocusRing {}
-impl Format for crate::interaction::FocusRing {}
-impl Parse for crate::image::ImageSource {}
-impl Format for crate::image::ImageSource {}
-impl Parse for crate::visual_effects::BlendMode {}
-impl Format for crate::visual_effects::BlendMode {}
-impl Parse for crate::visual_effects::Mask {}
-impl Format for crate::visual_effects::Mask {}
-impl Parse for crate::vector::Stroke {}
-impl Format for crate::vector::Stroke {}
-impl Parse for crate::drag_drop::DragPreview {}
-impl Format for crate::drag_drop::DragPreview {}
-impl Parse for crate::element::Shader {}
-impl Format for crate::element::Shader {}
-impl Parse for crate::accessibility::RangeValue {}
-impl Format for crate::accessibility::RangeValue {}
+/// 几层投影：`0 2 8 #00000033, inset 0 1 2 #ffffff80`，没有是 `none`（见 `property/text.rs`）
+impl Parse for Shadows {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        Shadows::read_text(text).map_err(ParseError::Invalid)
+    }
+}
+
+impl Format for Shadows {
+    fn format(&self, out: &mut String) {
+        self.write_text(out);
+    }
+}
+
+/// 滤镜：`brightness(1.2) blur(4)`，没有是 `none`（见 `property/text.rs`）
+impl Parse for Filter {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        Filter::read_text(text).map_err(ParseError::Invalid)
+    }
+}
+
+impl Format for Filter {
+    fn format(&self, out: &mut String) {
+        self.write_text(out);
+    }
+}
+/// 按名字写的枚举，类型在别的 crate 里、以后可能加种类：没列出来的按调试格式换成下划线的写法
+macro_rules! named_open {
+    ($ty:ty { $($variant:ident => $name:literal),* $(,)? }) => {
+        impl Parse for $ty {
+            const CHOICES: &'static [&'static str] = &[$($name),*];
+
+            fn parse(text: &str) -> Result<Self, ParseError> {
+                match text.trim() {
+                    $($name => Ok(<$ty>::$variant),)*
+                    _ => Err(invalid(text, concat!($($name, " "),*))),
+                }
+            }
+        }
+
+        impl Format for $ty {
+            fn format(&self, out: &mut String) {
+                #[allow(unreachable_patterns, reason = "类型在别的 crate 里，以后可能加种类")]
+                match self {
+                    $(<$ty>::$variant => out.push_str($name),)*
+                    other => out.push_str(&snake(&format!("{other:?}"))),
+                }
+            }
+        }
+    };
+}
+
+/// `GenericContainer` → `generic_container`
+fn snake(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+named!(crate::interaction::Cursor {
+    Default => "default",
+    Pointer => "pointer",
+    Text => "text",
+    VerticalText => "vertical_text",
+    Grab => "grab",
+    Grabbing => "grabbing",
+    Move => "move",
+    Crosshair => "crosshair",
+    NotAllowed => "not_allowed",
+    ResizeHorizontal => "resize_horizontal",
+    ResizeVertical => "resize_vertical",
+    ResizeDiagonal => "resize_diagonal",
+    ResizeAntiDiagonal => "resize_anti_diagonal",
+    ColumnResize => "column_resize",
+    RowResize => "row_resize",
+    ZoomIn => "zoom_in",
+    ZoomOut => "zoom_out",
+    Wait => "wait",
+    Progress => "progress",
+    Help => "help",
+    ContextMenu => "context_menu",
+    Copy => "copy",
+    Alias => "alias",
+    Cell => "cell",
+    AllScroll => "all_scroll",
+});
+named!(crate::drag_drop::DragPreview { Copy => "copy", Lift => "lift", None => "none" });
+named_open!(crate::visual_effects::BlendMode {
+    Normal => "normal",
+    Multiply => "multiply",
+    Screen => "screen",
+    Overlay => "overlay",
+    Darken => "darken",
+    Lighten => "lighten",
+    ColorDodge => "color_dodge",
+    ColorBurn => "color_burn",
+    HardLight => "hard_light",
+    SoftLight => "soft_light",
+    Difference => "difference",
+    Exclusion => "exclusion",
+    Hue => "hue",
+    Saturation => "saturation",
+    Color => "color",
+    Luminosity => "luminosity",
+});
+named_open!(accesskit::Live { Off => "off", Polite => "polite", Assertive => "assertive" });
+named_open!(accesskit::Toggled { False => "false", True => "true", Mixed => "mixed" });
+
+/// 无障碍的角色：种类很多，按名字写（`generic_container`、`button`），不能按文字改
 impl Parse for accesskit::Role {}
-impl Format for accesskit::Role {}
-impl Parse for accesskit::Live {}
-impl Format for accesskit::Live {}
-impl Parse for accesskit::Toggled {}
-impl Format for accesskit::Toggled {}
-impl Parse for animation::Curve {}
-impl Format for animation::Curve {}
-impl Parse for [f32; 4] {}
-impl Format for [f32; 4] {}
-impl Parse for [f32; 2] {}
-impl Format for [f32; 2] {}
+impl Format for accesskit::Role {
+    fn format(&self, out: &mut String) {
+        out.push_str(&snake(&format!("{self:?}")));
+    }
+}
+
+/// 一个数：最多三位小数
+fn num(v: f32) -> String {
+    crate::property::text::number(v)
+}
+
+fn parse_num(text: &str, what: &str) -> Result<f32, ParseError> {
+    text.trim().parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(|| invalid(text, what))
+}
+
+/// 焦点环：`2 #2563eb`（线宽、颜色），间距、自己的圆角接在后面 `offset 2`、`radius 6`；不画是 `none`
+impl Parse for crate::interaction::FocusRing {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        let t = text.trim();
+        if t == "none" {
+            return Ok(Self::NONE);
+        }
+        let shape = "焦点环（2 #2563eb offset 2 radius 6）";
+        let (color, before, after) = crate::property::text::find_color(t).ok_or_else(|| invalid(text, shape))?;
+        let color = crate::property::text::parse_color(color).map_err(ParseError::Invalid)?;
+        let width = parse_num(before, shape)?;
+        let mut ring = Self { color, width, offset: 0.0, radius: None };
+        let words: Vec<&str> = after.split_whitespace().collect();
+        for pair in words.chunks(2) {
+            match pair {
+                ["offset", v] => ring.offset = parse_num(v, shape)?,
+                ["radius", v] => ring.radius = Some(parse_num(v, shape)?),
+                _ => return Err(invalid(text, shape)),
+            }
+        }
+        Ok(ring)
+    }
+}
+
+impl Format for crate::interaction::FocusRing {
+    fn format(&self, out: &mut String) {
+        if self.width <= 0.0 || self.color.0[3] == 0 {
+            out.push_str("none");
+            return;
+        }
+        let _ = write!(out, "{} ", num(self.width));
+        Format::format(&self.color, out);
+        if self.offset != 0.0 {
+            let _ = write!(out, " offset {}", num(self.offset));
+        }
+        if let Some(r) = self.radius {
+            let _ = write!(out, " radius {}", num(r));
+        }
+    }
+}
+
+/// 描边：线宽，不是默认的接在后面：`2 cap round join bevel dash 4 2 dash_offset 1`
+impl Parse for crate::vector::Stroke {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        use crate::vector::{LineCap, LineJoin};
+        let shape = "描边（2 cap round join round dash 4 2）";
+        let mut words = text.split_whitespace();
+        let mut stroke = Self::new(parse_num(words.next().unwrap_or_default(), shape)?);
+        while let Some(word) = words.next() {
+            let mut next = || words.next().ok_or_else(|| invalid(text, shape));
+            match word {
+                "cap" => stroke.cap = match next()? { "butt" => LineCap::Butt, "round" => LineCap::Round, "square" => LineCap::Square, _ => return Err(invalid(text, shape)) },
+                "join" => stroke.join = match next()? { "miter" => LineJoin::Miter, "round" => LineJoin::Round, "bevel" => LineJoin::Bevel, _ => return Err(invalid(text, shape)) },
+                "dash" => stroke.dash = [parse_num(next()?, shape)?, parse_num(next()?, shape)?],
+                "dash_offset" => stroke.dash_offset = parse_num(next()?, shape)?,
+                _ => return Err(invalid(text, shape)),
+            }
+        }
+        Ok(stroke)
+    }
+}
+
+impl Format for crate::vector::Stroke {
+    fn format(&self, out: &mut String) {
+        use crate::vector::{LineCap, LineJoin};
+        let _ = write!(out, "{}", num(self.width));
+        match self.cap {
+            LineCap::Butt => {}
+            LineCap::Round => out.push_str(" cap round"),
+            LineCap::Square => out.push_str(" cap square"),
+        }
+        match self.join {
+            LineJoin::Miter => {}
+            LineJoin::Round => out.push_str(" join round"),
+            LineJoin::Bevel => out.push_str(" join bevel"),
+        }
+        if self.dash[0] > 0.0 && self.dash[1] > 0.0 {
+            let _ = write!(out, " dash {} {}", num(self.dash[0]), num(self.dash[1]));
+        }
+        if self.dash_offset != 0.0 {
+            let _ = write!(out, " dash_offset {}", num(self.dash_offset));
+        }
+    }
+}
+
+/// 网格里的位置：`2`、`span 2`、`1 / 3`、`2 / span 3`、`1 / -1`，都自动是 `auto`（见 `layout.rs`）
+impl Parse for crate::layout::Place {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        crate::layout::Place::read_text(text).map_err(ParseError::Invalid)
+    }
+}
+
+impl Format for crate::layout::Place {
+    fn format(&self, out: &mut String) {
+        self.write_text(out);
+    }
+}
+
+/// 网格的轨道：`220 1fr 1fr`、`repeat(3, 1fr)`、`auto_fill(min_max(240, 1fr))`，没有是 `none`（见 `layout.rs`）
+impl Parse for crate::layout::Tracks {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        crate::layout::Tracks::read_text(text).map_err(ParseError::Invalid)
+    }
+}
+
+impl Format for crate::layout::Tracks {
+    fn format(&self, out: &mut String) {
+        self.write_text(out);
+    }
+}
+
+/// 长度写成文字（网格轨道里用）
+pub(crate) fn length_text(length: Length) -> String {
+    let mut out = String::new();
+    Format::format(&length, &mut out);
+    out
+}
+
+/// 读一个长度（网格轨道里用）
+pub(crate) fn parse_length(text: &str) -> Result<Length, String> {
+    <Length as Parse>::parse(text).map_err(|e| match e {
+        ParseError::Invalid(m) => m,
+        ParseError::Unsupported => format!("“{text}”不是长度"),
+    })
+}
+
+/// 图片来源：文件写成带引号的路径（改了换成那个文件），内存里的是一句话
+impl Parse for crate::image::ImageSource {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        let t = text.trim();
+        // 内存里的图片写成的一句话：读不回来
+        if t.starts_with('‹') {
+            return Err(ParseError::Unsupported);
+        }
+        let path = t.strip_prefix('"').and_then(|t| t.strip_suffix('"')).ok_or_else(|| invalid(text, "带引号的图片路径（\"assets/logo.png\"）"))?;
+        Ok(Self::file(path))
+    }
+}
+
+impl Format for crate::image::ImageSource {
+    fn format(&self, out: &mut String) {
+        out.push_str(&self.text());
+    }
+}
+
+/// 遮罩、着色器、路径：只说是什么，不能按文字改
+impl Parse for crate::visual_effects::Mask {}
+impl Format for crate::visual_effects::Mask {
+    fn format(&self, out: &mut String) {
+        out.push_str(self.summary());
+    }
+}
+impl Parse for crate::element::Shader {}
+impl Format for crate::element::Shader {
+    fn format(&self, out: &mut String) {
+        out.push_str(if self.animated { "‹着色器，跟着时间变›" } else { "‹着色器›" });
+    }
+}
+impl Parse for VectorPath {}
+impl Format for VectorPath {
+    fn format(&self, out: &mut String) {
+        out.push_str(&self.summary());
+    }
+}
+
+/// 无障碍的数值：`0.5 in 0..1`，有步长时接 `step 0.1`
+impl Parse for crate::accessibility::RangeValue {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        let shape = "数值（0.5 in 0..1 step 0.1）";
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let (value, range, step) = match words[..] {
+            [v, "in", r] => (v, r, None),
+            [v, "in", r, "step", s] => (v, r, Some(s)),
+            _ => return Err(invalid(text, shape)),
+        };
+        let (min, max) = range.split_once("..").ok_or_else(|| invalid(text, shape))?;
+        let f = |t: &str| t.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or_else(|| invalid(text, shape));
+        Ok(Self { value: f(value)?, min: f(min)?, max: f(max)?, step: step.map(f).transpose()? })
+    }
+}
+
+impl Format for crate::accessibility::RangeValue {
+    fn format(&self, out: &mut String) {
+        let n = |v: f64| num(v as f32);
+        let _ = write!(out, "{} in {}..{}", n(self.value), n(self.min), n(self.max));
+        if let Some(step) = self.step {
+            let _ = write!(out, " step {}", n(step));
+        }
+    }
+}
+
+/// 曲线：`spring(400ms, 1)`（响应时间、阻尼比）、`tween(300ms, ease_out)`（时长、缓动，循环的接 `forever`、`alternate`）；
+/// 缓动是 `linear`、`ease`、`ease_in`、`ease_out`、`ease_in_out` 或者 `cubic_bezier(0.2, 0, 0, 1)`
+impl Parse for animation::Curve {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        use animation::{Easing, Repeat, Spring, Tween};
+        let shape = "曲线（spring(400ms, 1)、tween(300ms, ease_out)）";
+        let (name, inner) = crate::property::text::call(text).ok_or_else(|| invalid(text, shape))?;
+        let parts = crate::property::text::split_top(inner);
+        let ms = |t: &str| t.trim().strip_suffix("ms").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).map(|v| std::time::Duration::from_secs_f64(v / 1000.0)).ok_or_else(|| invalid(text, shape));
+        match (name, &parts[..]) {
+            ("spring", [response, damping]) => Ok(Spring::new(ms(response)?, parse_num(damping, shape)?).into()),
+            ("tween", [duration, easing, rest @ ..]) => {
+                let easing = match *easing {
+                    "linear" => Easing::Linear,
+                    "ease" => Easing::EASE,
+                    "ease_in" => Easing::EASE_IN,
+                    "ease_out" => Easing::EASE_OUT,
+                    "ease_in_out" => Easing::EASE_IN_OUT,
+                    other => {
+                        let (f, args) = crate::property::text::call(other).filter(|(f, _)| *f == "cubic_bezier").ok_or_else(|| invalid(text, shape))?;
+                        let _ = f;
+                        let v: Vec<f32> = crate::property::text::split_top(args).iter().map(|a| parse_num(a, shape)).collect::<Result<_, _>>()?;
+                        let [a, b, c, d] = v[..] else { return Err(invalid(text, shape)) };
+                        Easing::CubicBezier(a, b, c, d)
+                    }
+                };
+                let repeat = match rest {
+                    [] => Repeat::Once,
+                    ["forever"] => Repeat::Forever,
+                    ["alternate"] => Repeat::Alternate,
+                    _ => return Err(invalid(text, shape)),
+                };
+                let mut tween = Tween::new(ms(duration)?);
+                tween.easing = easing;
+                tween.repeat = repeat;
+                Ok(tween.into())
+            }
+            _ => Err(invalid(text, shape)),
+        }
+    }
+}
+
+impl Format for animation::Curve {
+    fn format(&self, out: &mut String) {
+        use animation::{Curve, Easing, Repeat};
+        let ms = |d: std::time::Duration| num((d.as_secs_f64() * 1000.0) as f32);
+        #[allow(unreachable_patterns, reason = "曲线、缓动以后可能加种类")]
+        let _ = match self {
+            Curve::Spring(s) => write!(out, "spring({}ms, {})", ms(s.response), num(s.damping_ratio)),
+            Curve::Tween(t) => {
+                let easing = match t.easing {
+                    Easing::Linear => "linear".to_owned(),
+                    e if e == Easing::EASE => "ease".to_owned(),
+                    e if e == Easing::EASE_IN => "ease_in".to_owned(),
+                    e if e == Easing::EASE_OUT => "ease_out".to_owned(),
+                    e if e == Easing::EASE_IN_OUT => "ease_in_out".to_owned(),
+                    Easing::CubicBezier(a, b, c, d) => format!("cubic_bezier({}, {}, {}, {})", num(a), num(b), num(c), num(d)),
+                    other => format!("{other:?}"),
+                };
+                let repeat = match t.repeat {
+                    Repeat::Once => "",
+                    Repeat::Forever => ", forever",
+                    _ => ", alternate",
+                };
+                write!(out, "tween({}ms, {easing}{repeat})", ms(t.duration))
+            }
+            other => write!(out, "{other:?}"),
+        };
+    }
+}
+
+/// 几个数：`0 0`、`0 0 0 0`，空格隔开
+impl Parse for [f32; 4] {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        let v: Vec<f32> = text.split_whitespace().map(|w| parse_num(w, "四个数（0 0 0 0）")).collect::<Result<_, _>>()?;
+        v.try_into().map_err(|_| invalid(text, "四个数（0 0 0 0）"))
+    }
+}
+
+impl Format for [f32; 4] {
+    fn format(&self, out: &mut String) {
+        out.push_str(&self.map(num).join(" "));
+    }
+}
+
+impl Parse for [f32; 2] {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        let v: Vec<f32> = text.split_whitespace().map(|w| parse_num(w, "两个数（0 0）")).collect::<Result<_, _>>()?;
+        v.try_into().map_err(|_| invalid(text, "两个数（0 0）"))
+    }
+}
+
+impl Format for [f32; 2] {
+    fn format(&self, out: &mut String) {
+        out.push_str(&self.map(num).join(" "));
+    }
+}
 
 // ---- 建造者里的值 ----
 
@@ -1241,6 +1653,7 @@ macro_rules! props {
             /// 值就是属性的编号（[`Property::id`]）
             #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
             #[repr(u16)]
+            #[non_exhaustive]
             pub enum Property {
                 $($(
                     #[doc = [<property_doc_ $name>]!()]
@@ -1336,6 +1749,8 @@ macro_rules! props {
                         }
                     },
                     parse: |text| <$ty as PropType>::parse(text).map(AnyValue::new),
+                    choices: <$ty as PropType>::choices,
+                    stored_value: |stored| <$ty as PropType>::peek(stored).map(AnyValue::new),
                     format: |value, out| match value.get::<$ty>() {
                         Some(v) => {
                             PropType::format(v, out);

@@ -273,19 +273,105 @@ pub fn notification_response(id: &str) -> Option<NotificationResponse> {
 /// Windows 的通知被点了（不是按钮）时送回来的参数
 const TOAST_CLICK: &str = "aureole-click";
 
-/// Windows 通知（toast）的内容：标题一行、正文一行，可以带动作按钮。点通知本身和点按钮都激活前台，参数原样送回来
-pub fn toast_xml(title: &str, body: &str, actions: &[String]) -> String {
+/// Windows 通知（toast）的激活参数：`<回答>;<编号>;<附带的数据>`。
+///
+/// - 回答是 [`notification_response`] 认的标识：点通知本身是 `aureole-click`，按钮是 `aureole-action:<第几个>`；
+/// - 编号是 `<发通知的进程>.<序号>`：同一个进程认得出是自己发的哪一条，别的进程发的（应用以前的运行）另外处理；
+/// - 数据原样放在最后，可以有分号。
+pub fn toast_arguments(response: &str, key: &str, data: &str) -> String {
+    format!("{response};{key};{data}")
+}
+
+/// 读回来的 [`toast_arguments`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToastArguments<'a> {
+    pub response: NotificationResponse,
+    pub key: &'a str,
+    pub data: &'a str,
+}
+
+/// 读 [`toast_arguments`]。回答不认识时是 `None`；只有回答的（老版本发的）编号和数据是空的
+pub fn parse_toast_arguments(arguments: &str) -> Option<ToastArguments<'_>> {
+    let mut parts = arguments.splitn(3, ';');
+    let response = notification_response(parts.next()?)?;
+    Some(ToastArguments { response, key: parts.next().unwrap_or(""), data: parts.next().unwrap_or("") })
+}
+
+/// Windows 通知（toast）的内容：标题一行、正文一行，可以带动作按钮。点通知本身和点按钮都激活前台，
+/// 参数（[`toast_arguments`]，带上编号 `key` 和数据 `data`）原样送回来
+pub fn toast_xml(title: &str, body: &str, actions: &[String], key: &str, data: &str) -> String {
     let buttons: String = actions
         .iter()
         .enumerate()
-        .map(|(index, action)| format!("<action content=\"{}\" arguments=\"{}\" activationType=\"foreground\"/>", xml_escape(action), notification_action_id(index)))
+        .map(|(index, action)| {
+            let arguments = toast_arguments(&notification_action_id(index), key, data);
+            format!("<action content=\"{}\" arguments=\"{}\" activationType=\"foreground\"/>", xml_escape(action), xml_escape(&arguments))
+        })
         .collect();
     let actions = if buttons.is_empty() { String::new() } else { format!("<actions>{buttons}</actions>") };
     format!(
-        "<toast launch=\"{TOAST_CLICK}\" activationType=\"foreground\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{actions}</toast>",
+        "<toast launch=\"{}\" activationType=\"foreground\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{actions}</toast>",
+        xml_escape(&toast_arguments(TOAST_CLICK, key, data)),
         xml_escape(title),
         xml_escape(body)
     )
+}
+
+/// Windows 通知激活器（COM 类）的 CLSID，由应用标识（包标识符）算出来：名字派生的 UUID 第 5 版（SHA-1），
+/// 命名空间 `4bf37837-ec40-4b4c-a83f-df5682c24a18`，名字是标识的 UTF-8 字节。按 UUID 的书写顺序排成一个数，
+/// 和 `GUID::from_u128` 收的一样。
+///
+/// 安装程序（`aureole-installer` 的 `notification_activator_clsid`）写进快捷方式和注册表的是同一个值，改了要两边一起改
+pub fn notification_activator_clsid(app_id: &str) -> u128 {
+    const NAMESPACE: [u8; 16] = [0x4b, 0xf3, 0x78, 0x37, 0xec, 0x40, 0x4b, 0x4c, 0xa8, 0x3f, 0xdf, 0x56, 0x82, 0xc2, 0x4a, 0x18];
+    let mut name = NAMESPACE.to_vec();
+    name.extend_from_slice(app_id.as_bytes());
+    let digest = sha1(&name);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // 版本号 5、变体 10xx（RFC 9562）
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    u128::from_be_bytes(bytes)
+}
+
+/// SHA-1（FIPS 180-4），只用来派生名字 UUID，不当安全用途
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
+    let mut message = data.to_vec();
+    message.push(0x80);
+    while message.len() % 64 != 56 {
+        message.push(0);
+    }
+    message.extend_from_slice(&(data.len() as u64 * 8).to_be_bytes());
+    for block in message.as_chunks::<64>().0 {
+        let mut words = [0u32; 80];
+        for (word, bytes) in words.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        for i in 16..80 {
+            words[i] = (words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (i, word) in words.iter().enumerate() {
+            let (f, k) = match i {
+                0..20 => ((b & c) | (!b & d), 0x5a82_7999),
+                20..40 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..60 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let next = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*word);
+            (e, d, c, b, a) = (d, c, b.rotate_left(30), a, next);
+        }
+        for (value, add) in state.iter_mut().zip([a, b, c, d, e]) {
+            *value = value.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (bytes, value) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+        *bytes = value.to_be_bytes();
+    }
+    out
 }
 
 /// Linux 通知（`org.freedesktop.Notifications.Notify`）的动作：两两一组（键、文字），`default` 是点通知本身

@@ -26,8 +26,21 @@ impl<T: 'static> Signal<T> {
     #[track_caller]
     pub fn new(value: T) -> Self {
         let value: Value = Rc::new(value);
-        let id = with_runtime(|rt| rt.create(Kind::Signal, Some(value), None));
+        #[cfg(feature = "inspect")]
+        let at = std::panic::Location::caller();
+        let id = with_runtime(|rt| {
+            let id = rt.create(Kind::Signal, Some(value), None);
+            #[cfg(feature = "inspect")]
+            rt.note_created(id, crate::inspect::NodeKind::Signal, at, Some((std::any::TypeId::of::<T>(), std::any::type_name::<T>())));
+            id
+        });
         Self { id, defined: DefinedAt::here(), marker: PhantomData }
+    }
+
+    /// 开发工具认它用的编号（和 [`crate::inspect::NodeInfo::id`] 一样）
+    #[cfg(feature = "inspect")]
+    pub fn inspect_id(&self) -> u64 {
+        slotmap::Key::data(&self.id).as_ffi()
     }
 
     /// 借用读取并订阅：在派生值或副作用里调用时，信号变化会让它们重新执行。
@@ -86,22 +99,32 @@ impl<T: 'static> Signal<T> {
     }
 
     /// 写入并通知下游，即使新值和旧值相等。信号已释放时什么都不做
+    #[track_caller]
     pub fn set(&self, value: T) {
+        #[cfg(feature = "inspect")]
+        let at = std::panic::Location::caller();
         with_runtime(|rt| {
             if rt.set(self.id, value) {
+                #[cfg(feature = "inspect")]
+                rt.note_write(self.id, at);
                 rt.notify(self.id);
             }
         });
     }
 
     /// 只有新值和旧值不同时才写入并通知，返回是否写入
+    #[track_caller]
     pub fn set_if_changed(&self, value: T) -> bool
     where
         T: PartialEq,
     {
+        #[cfg(feature = "inspect")]
+        let at = std::panic::Location::caller();
         with_runtime(|rt| {
             let changed = rt.set_if_changed(self.id, value);
             if changed {
+                #[cfg(feature = "inspect")]
+                rt.note_write(self.id, at);
                 rt.notify(self.id);
             }
             changed
@@ -120,9 +143,14 @@ impl<T: 'static> Signal<T> {
     ///
     /// 闭包里可以读写别的信号，不能读写这一个（闭包的参数就是它的值）；正在读这个信号的时候
     /// （在它自己的 [`Signal::with`] 闭包里）也不能原地修改它：这两种情况 panic，读的时候改用 [`Signal::set`]
+    #[track_caller]
     pub fn update(&self, f: impl FnOnce(&mut T)) {
+        #[cfg(feature = "inspect")]
+        let at = std::panic::Location::caller();
         with_runtime(|rt| {
             if rt.update(self.id, f) {
+                #[cfg(feature = "inspect")]
+                rt.note_write(self.id, at);
                 rt.notify(self.id);
             }
         });

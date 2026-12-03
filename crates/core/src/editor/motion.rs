@@ -1,10 +1,10 @@
 //! 位置怎么走：输入框和选择（选择根、单独一段可选中的文字，见 `tree/selection.rs`）共用的规则。
 //!
-//! 这里有两样：哪个键是往哪走（修饰键按平台惯例，[`Motion::of_key`]），一段排好的文字之内怎么走（交给 parley 的
-//! `Cursor` / `Selection`，中日文按词查词典）。走到段的边上之后去哪归调用的人：输入框到文档的下一段
+//! 这里有三样：哪个键是往哪走（修饰键按平台惯例，[`Motion::of_key`]），一段排好的文字之内怎么走（交给 parley 的
+//! `Cursor` / `Selection`，中日文按词查词典），选区盖住哪些矩形（[`selection_boxes`]）。走到段的边上之后去哪归调用的人：输入框到文档的下一段
 //! （跨过换行符算一步，插入点看得见），选择到下一段文字（要选区变了才算一步，那里没有插入点）。
 
-use parley::{Affinity, Cluster, Cursor, Layout, Selection};
+use parley::{Affinity, BoundingBox, BreakReason, Cluster, Cursor, Layout, Line, Selection};
 
 use crate::event::KeyEvent;
 use crate::input::{Key, NamedKey};
@@ -196,10 +196,9 @@ pub(crate) fn line_at_y(layout: &Layout<SpanId>, y: f32) -> usize {
     (0..lines).find(|&i| layout.get(i).is_some_and(|l| y < l.metrics().block_max_coord)).unwrap_or(lines.saturating_sub(1))
 }
 
-/// 这个位置的横坐标（相对文字原点）。parley 给的矩形不算每行自己的起点（绕排时行从旁边的元素后面开始），这里加上
+/// 这个位置的横坐标（相对文字原点，含每行自己的起点：绕排时行从旁边的元素后面开始）
 pub(crate) fn x_of(layout: &Layout<SpanId>, cursor: Cursor) -> f32 {
-    let start = layout.get(line_index(layout, cursor)).map_or(0.0, |line| line.metrics().inline_min_coord);
-    cursor.geometry(layout, 0.0).x0 as f32 + start
+    cursor.geometry(layout, 0.0).x0 as f32
 }
 
 /// 第 `line` 行上横坐标 `x` 处的位置（上下移动的落点）
@@ -207,4 +206,69 @@ pub(crate) fn on_line(layout: &Layout<SpanId>, line: usize, x: f32) -> Option<Cu
     let target = layout.get(line)?;
     let metrics = target.metrics();
     Some(Cursor::from_point(layout, x, (metrics.block_min_coord + metrics.block_max_coord) * 0.5))
+}
+
+/// 选中的换行符在行尾补的一小段有多宽：这一行最后一个字体的字高的几分之几（和 parley 的 `Selection::geometry` 一样）
+const NEWLINE_WIDTH: f64 = 0.25;
+
+/// 选区盖住的矩形（相对文字原点），自上而下，一行一个；一行里从左到右、从右到左的字混着、只选中一部分时可能几个。
+/// 选中了行尾的换行符时往后补一小段，选中空行也看得见。
+///
+/// 和 parley 的 `Selection::geometry` 一样，几处不同：
+/// - 整行都选中的行不逐个字走，宽度是这一行各段（同样式、同方向的字）的宽度加起来（[`line_box`]）：选择根里一次全选上万段，
+///   每段都要算，逐个字走占了那一帧的大半；
+/// - parley 中间那些行的宽度不算两端对齐加进去的空隙，选区比字短一截；
+/// - parley 按插入点画出来的位置找选区从第几行到第几行，从右到左的字和别的混着时会找偏，把只选中一部分的行画成整行。
+///   这里看每行的范围和选区有没有交集
+pub(crate) fn selection_boxes(layout: &Layout<SpanId>, selection: &Selection, mut f: impl FnMut(BoundingBox)) {
+    let range = selection.text_range();
+    for line in layout.lines() {
+        let text = line.text_range();
+        if text.end <= range.start {
+            continue;
+        }
+        if text.start >= range.end {
+            break;
+        }
+        let whole = line_box(&line);
+        let newline = if line.break_reason() == BreakReason::Explicit && text.end <= range.end { newline_width(layout, &line) } else { 0.0 };
+        let (mut from, mut x) = (whole.x0, whole.x0);
+        if range.start <= text.start && text.end <= range.end {
+            x = whole.x1;
+        } else {
+            for cluster in line.runs().flat_map(|run| run.visual_clusters()) {
+                let advance = f64::from(cluster.advance());
+                if range.contains(&cluster.text_range().start) {
+                    x += advance;
+                    continue;
+                }
+                if x != from {
+                    f(BoundingBox { x0: from, x1: x, ..whole });
+                }
+                x += advance;
+                from = x;
+            }
+        }
+        if x + newline != from {
+            f(BoundingBox { x0: from, x1: x + newline, ..whole });
+        }
+    }
+}
+
+/// 整行字的矩形（相对文字原点）。宽度是各段的宽度加起来：含字距、词距和两端对齐加进去的空隙，不含行内元素
+pub(crate) fn line_box(line: &Line<'_, SpanId>) -> BoundingBox {
+    let m = line.metrics();
+    let x = f64::from(m.offset) + f64::from(m.inline_min_coord);
+    let width: f64 = line.runs().map(|run| f64::from(run.advance())).sum();
+    BoundingBox::new(x, f64::from(m.block_min_coord.min(m.content_block_min_coord)), x + width, f64::from(m.block_max_coord.max(m.content_block_max_coord)))
+}
+
+/// 这一行末尾的换行符补多宽
+fn newline_width(layout: &Layout<SpanId>, line: &Line<'_, SpanId>) -> f64 {
+    let cluster = line.text_range().end.checked_sub(1).and_then(|index| Cluster::from_byte_index(layout, index));
+    cluster.map_or(0.0, |cluster| {
+        let run = cluster.run();
+        let m = run.font_metrics();
+        (f64::from(m.ascent) + f64::from(m.descent)) * NEWLINE_WIDTH
+    })
 }

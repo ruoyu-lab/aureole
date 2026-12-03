@@ -77,6 +77,7 @@ impl From<std::io::Error> for PlatformError {
 
 /// 这个后端此刻能做什么。应用据此调整界面（比如没有菜单栏时把命令放进窗口里）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capabilities {
     /// 窗口能拿到的最好的帧时钟；某个窗口实际拿到的以 [`FrameClock::kind`] 为准（可能退到计时器）
     pub frame_clock: FrameClockKind,
@@ -532,6 +533,13 @@ pub trait WindowService: Send + Sync {
         Ok(())
     }
 
+    /// 窗口刚显示：macOS 上把这次的图层改动马上交给系统合成（`CATransaction::flush`），不等主线程回到事件循环。
+    /// 窗口早一点上屏，系统也早一点把它算成看得见的（看不见的窗口 wgpu 不给画布，第一帧要等到那时才画得上）。
+    /// 别的平台什么都不做
+    fn window_shown(&self, window: &dyn HasWindowHandle) {
+        let _ = window;
+    }
+
     /// 窗口背后的材质。不支持时返回"不支持"，窗口照常不透明
     fn set_window_backdrop(&self, window: &dyn HasWindowHandle, backdrop: WindowMaterial) -> Result<(), PlatformError> {
         let _ = (window, backdrop);
@@ -661,6 +669,7 @@ pub trait ShellService: Send + Sync {
 
 /// 一条要发的通知
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NotificationRequest {
     /// 标题
     pub title: String,
@@ -668,6 +677,15 @@ pub struct NotificationRequest {
     pub body: String,
     /// 动作按钮的文字。回答里按下标说是哪一个
     pub actions: Vec<String>,
+    /// 附带的数据：发通知的进程已经不在了（应用退出过）时再点，原样交给 [`NotificationService::listen_activations`]
+    pub data: String,
+}
+
+impl NotificationRequest {
+    /// 标题是 `title`、正文是 `body`、动作按钮是 `actions` 的通知
+    pub fn new(title: impl Into<String>, body: impl Into<String>, actions: Vec<String>) -> Self {
+        Self { title: title.into(), body: body.into(), actions, data: String::new() }
+    }
 }
 
 /// 用户对通知做了什么
@@ -683,6 +701,18 @@ pub enum NotificationResponse {
 /// 用户点了通知（在系统的线程或主线程上调用，调用方自己转回主线程）
 pub type OnNotificationResponse = Arc<dyn Fn(NotificationResponse) + Send + Sync>;
 
+/// 用户点了别的进程发的通知：同一个应用以前（上一次运行时）发的，那次的回调已经不在了
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationActivation {
+    /// 发通知时的 [`NotificationRequest::data`]
+    pub data: String,
+    /// 点了什么
+    pub response: NotificationResponse,
+}
+
+/// 收到 [`NotificationActivation`]（在系统的线程上调用，调用方自己转回主线程）
+pub type OnNotificationActivation = Box<dyn Fn(NotificationActivation) + Send + Sync>;
+
 /// 系统通知的服务
 pub trait NotificationService: Send + Sync {
     /// 发通知。交给系统（或者排进发送的队列）了返回 `Ok`
@@ -691,6 +721,16 @@ pub trait NotificationService: Send + Sync {
     /// 发带动作按钮的通知，用户点了调用 `on_response`。前提和 [`Self::notify`] 一样：
     /// macOS 没打包时是 [`PlatformError::NotPackaged`]
     fn show(&self, request: NotificationRequest, on_response: OnNotificationResponse) -> Result<(), PlatformError>;
+
+    /// 开始接收应用的通知被点了：这个进程发的交给发的时候给的回调，以前的进程发的交给 `on_activation`。
+    /// 要在启动早期、声明了应用标识以后调用一次。
+    ///
+    /// Windows 上登记通知的激活器（COM 的类工厂，CLSID 由应用标识算出来）：横幅收进通知中心以后再点也收得到，
+    /// 应用没在运行时系统按快捷方式和注册表里的登记启动应用，把这次点击交到这里。
+    /// 别的平台什么都不做：macOS 上以前的通知的回答这里没有接，Linux 的通知随进程结束一起失效
+    fn listen_activations(&self, on_activation: OnNotificationActivation) {
+        let _ = on_activation;
+    }
 
     /// 通知里显示的应用名（Linux 用；macOS 读 Info.plist，Windows 按应用标识）
     fn set_app_name(&self, name: &str);

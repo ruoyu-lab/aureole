@@ -61,7 +61,7 @@ pub(crate) struct Shared {
     pub focused: Cell<bool>,
     /// CEF 要的光标形状（`input` 写，元素种类读）
     pub cursor: Signal<aureole_core::Cursor>,
-    /// 应用接手的事（对话框、选文件、下载、权限、页面发来的消息）
+    /// 应用接手的事（对话框、选文件、下载、权限……）
     pub hooks: RefCell<Hooks>,
     /// 这个网页的下载（`dialogs` 写）
     pub downloads: Signal<Vec<crate::Download>>,
@@ -85,15 +85,24 @@ pub(crate) struct Shared {
     pub history: Signal<crate::History>,
     /// 静音（`status` 管；页面打开之前设的打开时生效）
     pub muted: Signal<bool>,
+    /// 底色改过（`appearance` 管：之后换回白色也要发给内核）
+    pub background_overridden: Cell<bool>,
+    /// 页面的拖动拖出了视图、要交给系统的内容（`input` 写，元素种类在更新里交出去）
+    pub drag_out: RefCell<Option<aureole::DragOut>>,
     /// 网页关了（页面自己 `window.close()`、应用 `close`）：元素不再按地址重新打开，`load`、`reload` 时才开（元素种类读它）
     pub closed: Signal<bool>,
     /// 挂在元素上、在前台（`lifecycle` 管）：没挂上时网页在后台
     pub shown: Cell<bool>,
     /// 生命周期（`lifecycle` 管）
     pub lifecycle: Signal<crate::Lifecycle>,
-    /// 用户脚本经 DevTools 协议注册过的（`scripts` 管）、收结果的观察者（留着它才一直收）
+    /// 用户脚本经 DevTools 协议注册过的（`scripts` 管）
     pub scripts_registered: RefCell<Vec<crate::scripts::Registered>>,
-    pub devtools_observer: RefCell<Option<cef::Registration>>,
+    /// DevTools 协议：等结果的命令、事件的监听（`devtools` 管）
+    pub devtools: RefCell<crate::devtools::DevToolsState>,
+    /// 页面和应用互相说话：哪些框架算数、收消息的、登记的函数（`bridge` 管）
+    pub bridge: RefCell<crate::bridge::BridgeState>,
+    /// 还在等结果的脚本（`script` 管）
+    pub evaluations: RefCell<crate::script::Evaluations>,
     /// 建成空页面、注册完用户脚本再加载的地址（`engine` 管）
     pub initial_load: RefCell<Option<String>>,
     /// 是内核替页面开的新窗口（`engine::adopt` 记）
@@ -116,7 +125,6 @@ pub(crate) struct Hooks {
     pub file_chooser: Option<Rc<dyn Fn(crate::FileChooser)>>,
     pub download: Option<Rc<dyn Fn(crate::DownloadRequest)>>,
     pub permission: Option<Rc<dyn Fn(crate::PermissionRequest)>>,
-    pub message: Option<Rc<dyn Fn(crate::WebMessage)>>,
     pub new_window: Option<Rc<dyn Fn(crate::NewWindow)>>,
     pub context_menu: Option<Rc<dyn Fn(crate::ContextMenu)>>,
     pub auth: Option<Rc<dyn Fn(crate::AuthRequest)>>,
@@ -183,6 +191,12 @@ pub(crate) struct Page {
     profile: crate::WebProfile,
     /// 页面自己的用户脚本（加上配置的一起注入，见 `profile`）
     scripts: Mutex<Vec<crate::UserScript>>,
+    /// 要加载的现成内容（[`WebController::load_html`]）：主框架去这个地址时给它（整理过的地址，内容）
+    document: Mutex<Option<(String, Vec<u8>)>>,
+    /// 有要加载的现成内容（网络线程上不用锁就能问）
+    has_document: std::sync::atomic::AtomicBool,
+    /// 底色（`0xAARRGGBB`，`appearance` 管）：建网页时按它，内核替页面开的新窗口跟着打开它的页面
+    background: AtomicU32,
 }
 
 thread_local! {
@@ -212,12 +226,26 @@ impl Page {
             popup: Mutex::new(None),
             profile,
             scripts: Mutex::new(Vec::new()),
+            document: Mutex::new(None),
+            has_document: std::sync::atomic::AtomicBool::new(false),
+            background: AtomicU32::new(0xFFFF_FFFF),
         }
     }
 
-    /// 和这个网页同一个主线程、同一套数据的新网页（在 CEF 的线程上替页面开新窗口时建）
+    /// 和这个网页同一个主线程、同一套数据、同一个底色的新网页（在 CEF 的线程上替页面开新窗口时建）
     pub(crate) fn sibling(&self) -> Self {
-        Self::new(self.main, self.sender.clone(), self.profile.clone())
+        let page = Self::new(self.main, self.sender.clone(), self.profile.clone());
+        page.set_background(self.background());
+        page
+    }
+
+    /// 底色（`0xAARRGGBB`）
+    pub(crate) fn background(&self) -> u32 {
+        self.background.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_background(&self, argb: u32) {
+        self.background.store(argb, Ordering::Relaxed);
     }
 
     /// 用的哪一套数据
@@ -228,6 +256,27 @@ impl Page {
     /// 页面自己的用户脚本
     pub(crate) fn scripts(&self) -> Vec<crate::UserScript> {
         lock(&self.scripts).clone()
+    }
+
+    /// 主框架去 `url`（整理过的）时给 `html`（只给一次）
+    pub(crate) fn set_document(&self, url: String, html: Vec<u8>) {
+        *lock(&self.document) = Some((url, html));
+        self.has_document.store(true, Ordering::Release);
+    }
+
+    /// 有要加载的现成内容
+    pub(crate) fn has_document(&self) -> bool {
+        self.has_document.load(Ordering::Acquire)
+    }
+
+    /// 主框架要去 `url`：是要加载的现成内容的地址时拿走内容
+    pub(crate) fn take_document(&self, url: &str) -> Option<Vec<u8>> {
+        let mut document = lock(&self.document);
+        if document.as_ref().is_none_or(|(wanted, _)| *wanted != crate::network::document::normalize(url)) {
+            return None;
+        }
+        self.has_document.store(false, Ordering::Release);
+        document.take().map(|(_, html)| html)
     }
 
     /// 编号（在主线程上找 [`Shared`] 用，见 [`find`]）
@@ -444,11 +493,15 @@ impl WebController {
             crash: signal(None),
             history: signal(crate::History::default()),
             muted: signal(false),
+            background_overridden: Cell::new(false),
+            drag_out: RefCell::new(None),
             closed: signal(false),
             shown: Cell::new(false),
             lifecycle: signal(crate::Lifecycle::Active),
             scripts_registered: RefCell::new(Vec::new()),
-            devtools_observer: RefCell::new(None),
+            devtools: RefCell::new(Default::default()),
+            bridge: RefCell::new(Default::default()),
+            evaluations: RefCell::new(Default::default()),
             initial_load: RefCell::new(None),
             popup: Cell::new(false),
         });
@@ -509,11 +562,6 @@ impl WebController {
         crate::client::forward(&self.shared);
     }
 
-    /// 在网页的主框架里执行一段脚本（不等结果）
-    pub fn eval(&self, script: &str) {
-        crate::client::eval(&self.shared, script);
-    }
-
     /// 页面要弹对话框（`alert`、`confirm`、`prompt`、离开页面前的确认）时交给 `handler`，应用用自己的界面问，
     /// 答复 [`crate::Dialog`]。不设时 Windows 上用系统的对话框
     pub fn on_dialog(&self, handler: impl Fn(crate::Dialog) + 'static) {
@@ -555,18 +603,6 @@ impl WebController {
     pub fn on_permission(&self, handler: impl Fn(crate::PermissionRequest) + 'static) {
         self.shared.hooks.borrow_mut().permission = Some(Rc::new(handler));
         self.shared.page.set_hook(Hook::Permission, true);
-    }
-
-    /// 页面发来消息（`aureole.postMessage(...)`）时交给 `handler`。网页视图打开的任何页面都能发：
-    /// 先看 [`crate::WebMessage::url`] 再信它
-    pub fn on_message(&self, handler: impl Fn(crate::WebMessage) + 'static) {
-        self.shared.hooks.borrow_mut().message = Some(Rc::new(handler));
-    }
-
-    /// 发给页面：页面里 `aureole.onmessage`、`aureole.addEventListener('message', ...)` 收到 `event.data`（就是 `text`）。
-    /// 页面还没打开时丢掉
-    pub fn post_message(&self, text: &str) {
-        crate::bridge::post(&self.shared, text);
     }
 
     /// 页面要去一个地址（点链接、脚本跳转、提交表单、重定向，嵌进来的框架也算）以前问 `allow`，返回假就不去
@@ -616,11 +652,6 @@ impl WebController {
         self.shared.find_result
     }
 
-    /// 打开开发者工具（单独的窗口）
-    pub fn show_dev_tools(&self) {
-        crate::tools::show_dev_tools(&self.shared);
-    }
-
     /// 生命周期：活动、冻结、丢弃（[`crate::Lifecycle`]）。挂到视图上时自动变回活动
     pub fn lifecycle(&self) -> Signal<crate::Lifecycle> {
         self.shared.lifecycle
@@ -636,19 +667,15 @@ impl WebController {
         crate::lifecycle::close(&self.shared);
     }
 
-    /// 关掉开发者工具
-    pub fn close_dev_tools(&self) {
-        crate::tools::close_dev_tools(&self.shared);
-    }
-
     /// 打印网页：内核弹系统的打印对话框，按页面的打印样式排版
     pub fn print(&self) {
         crate::tools::print(&self.shared);
     }
 
-    /// 把网页存成 PDF（A4、默认边距、带背景），存到 `path`；等它写完，成功是 `true`
-    pub fn print_to_pdf(&self, path: impl AsRef<std::path::Path>) -> crate::PdfDone {
-        crate::tools::print_to_pdf(&self.shared, path.as_ref())
+    /// 把网页存成 PDF，存到 `path`：页面按打印的样式排版，纸张、边距、页眉页脚、页码范围按 `options`
+    /// （[`crate::PdfOptions::default`] 是 A4、默认边距、带背景）。等它写完
+    pub fn print_to_pdf(&self, path: impl AsRef<std::path::Path>, options: &crate::PdfOptions) -> crate::Reply<()> {
+        crate::tools::print_to_pdf(&self.shared, path.as_ref(), options)
     }
 
     /// 页面要开新窗口（`window.open`、带 `target="_blank"` 的链接）时交给 `handler`。[`crate::NewWindow`] 里是内核已经建好的
@@ -660,7 +687,7 @@ impl WebController {
     }
 
     /// 页面里点了右键时交给 `handler`：点在哪、链接、图片、选中的文字、能不能编辑（[`crate::ContextMenu`]）。菜单由应用画，
-    /// 菜单项用这里的编辑命令（[`WebController::copy`] 这些）、[`WebController::download`]、[`WebController::inspect`] 实现。
+    /// 菜单项用这里的编辑命令（[`WebController::copy`] 这些）、[`WebController::download`]、[`crate::DevTools::inspect`] 实现。
     /// 不设时不弹菜单
     pub fn on_context_menu(&self, handler: impl Fn(crate::ContextMenu) + 'static) {
         self.shared.hooks.borrow_mut().context_menu = Some(Rc::new(handler));
@@ -720,11 +747,6 @@ impl WebController {
     /// 下载 `url`（右键菜单里的"另存图片""链接另存为"），和页面里开始的下载一样经过 [`WebController::on_download`]
     pub fn download(&self, url: &str) {
         crate::menu::download(&self.shared, url);
-    }
-
-    /// 打开开发者工具，选中页面里 `at`（网页视图内容区里的位置，逻辑像素）处的元素
-    pub fn inspect(&self, at: [f32; 2]) {
-        crate::tools::inspect(&self.shared, at);
     }
 
     /// 网站图标（内核下载好的，按窗口的缩放）；换页面时先变成 `None`，网站没有图标时一直是 `None`

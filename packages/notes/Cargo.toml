@@ -1,0 +1,17 @@
+[package]
+name = "aureole-notes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "官方库的示例应用：一行样式都没写的笔记应用，样子能现场换"
+publish = false
+default-run = "aureole-notes"
+
+[lints]
+workspace = true
+
+[dependencies]
+aureole.workspace = true
+aureole-kit.workspace = true
+aureole-theme.workspace = true

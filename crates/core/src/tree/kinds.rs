@@ -287,15 +287,17 @@ pub(crate) fn flush_updates(tree: &TreeRef) -> bool {
         // 在批量更新里做：`update` 里写的信号（命中区域）等放回去、释放树以后才通知
         let slot: Rc<RefCell<Option<Box<dyn ElementKind>>>> = Rc::new(RefCell::new(Some(kind)));
         let dirty = Rc::new(Cell::new(Dirty::PAINT));
+        let drag_out: Rc<RefCell<Option<crate::DragOut>>> = Rc::default();
         reactive::batch(|| {
-            let (inside, flag, first, measure) = (slot.clone(), dirty.clone(), Cell::new(true), measure.clone());
+            let (inside, flag, first, measure, out) = (slot.clone(), dirty.clone(), Cell::new(true), measure.clone(), drag_out.clone());
             let make = move || {
                 Effect::new(move || {
                     if first.replace(false) {
                         if let Some(kind) = inside.borrow_mut().as_mut() {
-                            let mut cx = UpdateContext { size, scale, dirty: Dirty::PAINT, text: Some(measure.clone()) };
+                            let mut cx = UpdateContext { size, scale, dirty: Dirty::PAINT, text: Some(measure.clone()), drag_out: None };
                             kind.update(&mut cx);
                             flag.set(cx.dirty);
+                            *out.borrow_mut() = cx.drag_out.take();
                         }
                     } else {
                         // 读到的信号变了：只标记，下一帧再更新（这个副作用之后不再读信号，等着下次更新时被换掉）
@@ -314,6 +316,11 @@ pub(crate) fn flush_updates(tree: &TreeRef) -> bool {
                 effect.dispose();
             }
         });
+        // 种类要把它自己的拖动交给系统
+        let out = drag_out.borrow_mut().take();
+        if let Some(out) = out {
+            super::drag_drop::begin_kind_out(tree, id, out);
+        }
     }
     true
 }

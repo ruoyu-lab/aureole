@@ -26,7 +26,14 @@ impl<T: 'static> StoredValue<T> {
     #[track_caller]
     pub fn new(value: T) -> Self {
         let value: Value = Rc::new(value);
-        let id = with_runtime(|rt| rt.create(Kind::Signal, Some(value), None));
+        #[cfg(feature = "inspect")]
+        let at = std::panic::Location::caller();
+        let id = with_runtime(|rt| {
+            let id = rt.create(Kind::Signal, Some(value), None);
+            #[cfg(feature = "inspect")]
+            rt.note_created(id, crate::inspect::NodeKind::Stored, at, Some((std::any::TypeId::of::<T>(), std::any::type_name::<T>())));
+            id
+        });
         Self { id, defined: DefinedAt::here(), marker: PhantomData }
     }
 

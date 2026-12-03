@@ -100,7 +100,7 @@ pub fn gauge(value: Signal<f32>) -> Element {
 
 /// 登记到种类表里：之后能按名字 `gauge` 找到并做出一个（读数是新建的信号）
 pub fn register() {
-    register_kind(KindSpec { name: "gauge", kind_mask: KindMask::CUSTOM, create: || gauge(signal(0.5)) });
+    register_kind(KindSpec::new("gauge", KindMask::CUSTOM, || gauge(signal(0.5))));
 }
 
 /// 例子的界面：仪表盘和控制它的滑块

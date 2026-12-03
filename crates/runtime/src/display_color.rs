@@ -8,6 +8,7 @@
 
 /// 窗口表面的颜色输出，见 [`crate::Window::color_output`]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ColorOutput {
     /// 默认：画面里有广色域、HDR 的内容，显示器又支持时用扩展范围的表面，否则用 8 位 sRGB
     #[default]
@@ -20,6 +21,7 @@ pub enum ColorOutput {
 
 /// 窗口所在显示器的颜色能力和窗口此刻的输出方式，见 [`crate::WindowHandle::display_color`]、[`display_color`]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct DisplayColor {
     /// 能显示 Display P3 色域
     pub wide_gamut: bool,

@@ -3,13 +3,16 @@
 //! 平台的回调可能在系统的线程上（macOS 的代理、Windows 的激活、Linux 的信号线程），这里只把"哪条通知、点了什么"投递回主线程
 //! （[`aureole_core::MainThreadSender`]），处理器（不要求 `Send`）在事件循环里、在创建通知时的作用域里、在批量更新里执行。
 //! 创建通知的作用域释放以后（比如发通知的元素卸载了），再点通知什么都不发生。
+//!
+//! 应用以前（上一次运行时）发的通知被点了，处理器早就不在了：交给 [`crate::App::on_open`]
+//! （[`crate::OpenSource::Notification`]），带着发通知时的 [`Notification::data`]。
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use platform::{NotificationRequest, NotificationResponse, PlatformError};
+use platform::{NotificationActivation, NotificationRequest, NotificationResponse, PlatformError};
 use reactive::Scope;
 
 /// 处理器最多留多少条：系统不一定告诉框架通知被划掉了，太老的忘掉
@@ -79,7 +82,9 @@ fn dispatch(id: u64, response: NotificationResponse) {
 /// ```
 ///
 /// 处理器在主线程、在创建通知时的作用域里执行，可以直接写信号；点一次就用掉了。
-/// 通知还在系统的通知中心里、应用已经退出了时再点，处理器已经不在了（系统会重新启动应用，这里没有接这条路）。
+/// 应用退出以后，通知还在系统的通知中心里时再点，处理器已经不在了：Windows 上系统重新启动应用（还在运行时直接交给它），
+/// 这次点击交给 [`crate::App::on_open`]，来源是 [`crate::OpenSource::Notification`]，带着 [`Notification::data`]；
+/// 要能接着做的事（打开哪篇笔记）写在数据里。macOS、Linux 上这时什么都不发生。
 ///
 /// 各平台的前提和 [`crate::notify`] 一样；动作按钮怎么显示由系统决定（macOS 要用户把通知样式设成提醒才一直显示按钮，
 /// Linux 看桌面的通知服务支不支持）。测试工具里不真的发，`Harness::notifications` 读回来，`Harness::click_notification`、
@@ -89,6 +94,7 @@ fn dispatch(id: u64, response: NotificationResponse) {
 pub struct Notification {
     title: String,
     body: String,
+    data: String,
     on_click: Option<Handler>,
     actions: Vec<(String, Handler)>,
 }
@@ -102,6 +108,14 @@ impl Notification {
     /// 正文
     pub fn body(mut self, body: impl Into<String>) -> Self {
         self.body = body.into();
+        self
+    }
+
+    /// 附带的数据：处理器已经不在了（应用退出过）时再点这条通知，原样交给 [`crate::App::on_open`]
+    /// （[`crate::OpenSource::Notification`]）。写成应用自己认得的短字符串，比如 `note/42`：它跟着通知存在系统里，
+    /// 别放密码这类东西，也别太长（Windows 的通知整个不能超过 5 KB）
+    pub fn data(mut self, data: impl Into<String>) -> Self {
+        self.data = data.into();
         self
     }
 
@@ -124,7 +138,7 @@ impl Notification {
     /// 发出去。交给系统（或者排进发送的队列）了是 `Ok`。没打包成 .app（macOS）、没有应用标识（Windows）时是
     /// [`PlatformError::NotPackaged`]，没有通知服务时是 [`PlatformError::Unsupported`]；这时处理器都不会被调用
     pub fn show(self) -> Result<(), PlatformError> {
-        let Self { title, body, on_click, actions } = self;
+        let Self { title, body, data, on_click, actions } = self;
         let (titles, handlers): (Vec<String>, Vec<Handler>) = actions.into_iter().unzip();
         let scope = Scope::current();
         let id = REGISTRY.with(|registry| {
@@ -141,7 +155,8 @@ impl Notification {
         let on_response = Arc::new(move |response: NotificationResponse| {
             main.send(move || dispatch(id, response));
         });
-        let request = NotificationRequest { title, body, actions: titles };
+        let mut request = NotificationRequest::new(title, body, titles);
+        request.data = data;
         let shown = platform::with_backend(|backend| backend.notification().show(request, on_response));
         match shown {
             Ok(()) => {
@@ -157,4 +172,16 @@ impl Notification {
             }
         }
     }
+}
+
+/// 开始接收通知被点了，启动早期调用一次：以前的运行发的通知交给 [`crate::App::on_open`]。
+/// Windows 上在这里登记通知的激活器：横幅收进通知中心以后、应用没在运行时点了也收得到
+pub(crate) fn listen_activations() {
+    platform::with_backend(|backend| {
+        backend.notification().listen_activations(Box::new(|activation: NotificationActivation| {
+            if let Some(request) = crate::open::notification_request(activation) {
+                crate::open::push(request);
+            }
+        }));
+    });
 }

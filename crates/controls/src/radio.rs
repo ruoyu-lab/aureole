@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use reactive::Signal;
 
-use super::look::look;
+use super::parts;
 use super::{Changes, Flag, Press, Stored, caption, on_activate, on_key, part, reader, share};
 use aureole_core::{ChangeSource, Color, Direction, Element, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, KeyEvent, Prop, Role, State, Style, View, column, rect, row};
 
@@ -78,10 +78,23 @@ impl<V: 'static> Clone for RadioState<V> {
 
 impl<V: 'static> Copy for RadioState<V> {}
 
-struct RadioShared<V> {
+pub(crate) struct RadioShared<V> {
     values: Rc<Vec<V>>,
     labels: Vec<Rc<dyn Fn() -> String>>,
     changes: Changes<V>,
+}
+
+impl<V> RadioShared<V> {
+    pub(crate) fn new(values: Rc<Vec<V>>, labels: Vec<Rc<dyn Fn() -> String>>, changes: Changes<V>) -> Self {
+        Self { values, labels, changes }
+    }
+}
+
+impl<V: 'static> RadioState<V> {
+    /// 单选组和分段控件建好逻辑
+    pub(crate) fn new(selected: Signal<V>, disabled: Flag, direction: Direction, focus: Option<FocusHandle>, shared: Stored<RadioShared<V>>) -> Self {
+        Self { selected, disabled, direction, focus, shared }
+    }
 }
 
 impl<V: Clone + PartialEq + 'static> RadioState<V> {
@@ -122,7 +135,7 @@ impl<V: Clone + PartialEq + 'static> RadioState<V> {
         self.disabled.get()
     }
 
-    /// 选项怎么排（[`RadioGroup::direction`]）
+    /// 选项怎么排（[`RadioGroup::direction`]；分段控件总是横着的）
     pub fn direction(self) -> Direction {
         self.direction
     }
@@ -277,11 +290,10 @@ impl<V: Clone + PartialEq + 'static> RadioGroup<V> {
                 FieldValue::Choice { index, text: texts.get(index).map(|text| text()).unwrap_or_default() }
             })
         };
-        let state = RadioState { selected, disabled, direction, focus, shared: Stored::new(RadioShared { values, labels: texts, changes }) };
+        let state = RadioState::new(selected, disabled, direction, focus, Stored::new(RadioShared::new(values, texts, changes)));
         if let Some(view) = view {
             return view(state).field_handle(field);
         }
-        let l = look();
         let press = Press::new();
         let group_states = disabled.state(press.states(), State::Disabled);
         let mut group = disabled.apply(press.attach(column()).accessibility_role(Role::RadioGroup).field_handle(field));
@@ -289,16 +301,16 @@ impl<V: Clone + PartialEq + 'static> RadioGroup<V> {
             group = group.focus_handle(handle);
         }
         let horizontal = direction == Direction::Row;
-        group = part(group, if horizontal { &l.radio_row } else { &l.radio_group }, &style, &group_states);
+        group = part(group, &if horizontal { parts::radio::ROW.style() } else { parts::radio::GROUP.style() }, &style, &group_states);
         for (index, (_, label)) in options.into_iter().enumerate() {
             let is = move || state.is_selected(index);
             let own = Press::new();
             let states = disabled.state(own.pointer_states(), State::Disabled).checked(is);
-            let dot = part(rect().size(6, 6).radius(3).background(Color::WHITE), &l.mark, &mark, &states);
-            let circle = part(row(), &l.radio_circle, &indicator, &states).child(dot);
+            let dot = part(rect().size(6, 6).radius(3).background(Color::WHITE), &parts::radio::MARK.style(), &mark, &states);
+            let circle = part(row(), &parts::radio::CIRCLE.style(), &indicator, &states).child(dot);
             let (shown, name) = share(label);
             let row = own.attach_pointer(row()).accessibility_role(Role::RadioButton).accessibility_name(name).accessibility_checked(is);
-            group = group.child(on_activate(part(row, &l.radio_item, &item, &states), move |source| state.choose(index, source)).child(circle).child(caption(shown)));
+            group = group.child(on_activate(part(row, &parts::radio::ITEM.style(), &item, &states), move |source| state.choose(index, source)).child(circle).child(caption(shown)));
         }
         on_key(group, move |e: &KeyEvent| state.handle_key(e))
     }

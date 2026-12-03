@@ -144,7 +144,7 @@ impl ColorMatrix {
     }
 
     /// 着色器用的布局：四行系数（r、g、b、a 的输入）和一行偏移，各 4 个数
-    pub(crate) fn rows(&self) -> [[f32; 4]; 5] {
+    pub fn rows(&self) -> [[f32; 4]; 5] {
         let m = &self.0;
         let row = |i: usize| [m[i][0], m[i][1], m[i][2], m[i][3]];
         [row(0), row(1), row(2), row(3), [m[0][4], m[1][4], m[2][4], m[3][4]]]

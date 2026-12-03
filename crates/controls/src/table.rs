@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use reactive::{Effect, Memo, Signal, memo, on_cleanup, signal, untracked};
 
-use super::look::look;
+use super::parts;
 use super::{Changes, Flag, Press, on_activate, on_key, part, reader};
 use aureole_core::accessibility::Role;
 use aureole_core::{
@@ -671,7 +671,6 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
 
     fn construct(self) -> Element {
         let Table { source, key, columns, selection, sort, sort_changes, changes, activate, resized, row_height, row_element, disabled, focus, handle, style, header, header_cell, row: row_look, cell, resizer, after: _ } = self;
-        let l = look();
         let rows = source.reader();
         let focus = focus.unwrap_or_default();
         let (list, horizontal) = (handle.unwrap_or_default(), ScrollHandle::new());
@@ -760,26 +759,26 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             });
         }
 
-        let row_parts = Rc::new(RowParts { row: l.table_row.clone().extend(&row_look), cell: l.table_cell.clone().extend(&cell) });
+        let row_parts = Rc::new(RowParts { row: parts::table::ROW.style().extend(&row_look), cell: parts::table::CELL.style().extend(&cell) });
         let list_view = {
             let (shared, columns, key) = (shared.clone(), columns.clone(), key.clone());
             move |item: T| table_row(&shared, &columns, &row_parts, &row_element, &live, key(&item), item, selectable)
         };
         let body = virtual_list(rows, move |item: &T| key(item), row_height, list_view).scroll_handle(list).grow(1).min_height(0.0);
 
-        let header_parts = HeaderParts { cell: l.table_header_cell.clone().extend(&header_cell), resizer: l.table_resizer.clone().extend(&resizer) };
-        let header_row = part(row(), &l.table_header, &header, &States::new())
+        let header_parts = HeaderParts { cell: parts::table::HEADER_CELL.style().extend(&header_cell), resizer: parts::table::RESIZER.style().extend(&resizer) };
+        let header_row = part(row(), &parts::table::HEADER.style(), &header, &States::new())
             .shrink(0)
             .accessibility_role(Role::Row)
             .children(columns.iter().enumerate().map(|(index, column)| header_cell_element(column, index, &header_parts, sort, &sort_changes, &resized)).collect::<Vec<_>>());
 
         let total = memo(move || widths.with(|w| w.iter().sum::<f32>()));
-        let content = column().width(move || total.get().max(viewport.get().width)).height(pct(100)).child(header_row).child(rect().style(&l.table_divider)).child(body);
+        let content = column().width(move || total.get().max(viewport.get().width)).height(pct(100)).child(header_row).child(rect().style(&parts::table::DIVIDER.style())).child(body);
         let scroller = scroll_x(content).scroll_handle(horizontal).report_bounds(viewport).grow(1).min_height(0.0);
 
         let states = disabled.state(States::new(), State::Disabled);
         let root = disabled.apply(column());
-        let root = part(root, &l.table, &style, &states)
+        let root = part(root, &parts::table::ROOT.style(), &style, &states)
             .focus_handle(focus)
             .focusable(true)
             .accessibility_role(if selectable { Role::Grid } else { Role::Table })

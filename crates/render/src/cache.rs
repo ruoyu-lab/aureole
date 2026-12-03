@@ -58,6 +58,13 @@ impl PxRect {
         Self { x: self.x - by, y: self.y - by, w: self.w + 2 * by as u32, h: self.h + 2 * by as u32 }
     }
 
+    /// 左上角对齐到偶数像素（往外多出一个像素）。着色器按 2×2 的像素块算距离场的屏幕空间导数做抗锯齿，
+    /// 离屏纹理的起点对齐了，内容里每个像素在块里的位置和直接画在目标上时一样，抗锯齿（直角、圆角附近）才逐字节相同
+    pub fn even(self) -> Self {
+        let (dx, dy) = (self.x.rem_euclid(2), self.y.rem_euclid(2));
+        Self { x: self.x - dx, y: self.y - dy, w: self.w + dx as u32, h: self.h + dy as u32 }
+    }
+
     /// 宽、高都不超过 `max`（左上角不动，超出的部分截掉）
     pub fn limit(self, max: u32) -> Self {
         Self { w: self.w.min(max), h: self.h.min(max), ..self }
@@ -73,6 +80,17 @@ pub(crate) struct Signature {
     pub mask: u64,
     /// 组内有图片或路径：图片的内容（动图换帧）、路径图集里预留的一块（路径变形、画布重画）变了时作废
     pub images: bool,
+}
+
+impl Signature {
+    /// 加上分组自己这一帧的模糊：缓存的是模糊做完以后的样子，模糊半径也算内容（过渡时每帧不一样，不算的话一直用第一帧的）。
+    /// 模糊可能是渲染线程按合成器给的值改过的，所以用的时候才加
+    pub(crate) fn with_blur(mut self, blur: f32) -> Self {
+        let mut hash = Hash(self.content);
+        hash.word(u64::from(blur.to_bits()));
+        self.content = hash.0;
+        self
+    }
 }
 
 /// 这一帧怎么画一个离屏分组

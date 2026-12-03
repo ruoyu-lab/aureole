@@ -1,0 +1,19 @@
+[package]
+name = "aureole-icons"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# 代码是 Apache-2.0；图标的形状来自 Lucide（ISC，一部分来自 Feather，MIT），声明在 LICENSE-ICONS
+license = "Apache-2.0 AND ISC AND MIT"
+repository.workspace = true
+readme = "README.md"
+keywords = ["gui", "ui", "icons", "framework", "desktop"]
+categories.workspace = true
+description = "Aureole 的图标包：两千多个线条图标，写名字就能用，颜色跟着文字"
+exclude = ["generate.py"]
+
+[lints]
+workspace = true
+
+[dependencies]
+aureole.workspace = true

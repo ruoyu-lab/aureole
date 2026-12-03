@@ -358,7 +358,7 @@ impl Tree {
         let Some(scroll) = self.nodes.get_mut(id).and_then(|n| n.scroll.as_deref_mut()) else { return };
         if scroll.bar != color {
             scroll.bar = color;
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Scroll);
         }
     }
 
@@ -680,7 +680,7 @@ impl Tree {
         if let Some(editor) = self.nodes.kind::<crate::editor::EditorBlock>(content)
             && editor.needs_repaint(Viewport { top: shown[1], height: viewport[1] })
         {
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(content), super::paint::PaintWhy::Scroll);
         }
         self.paint.mark_worlds();
         true
@@ -1114,8 +1114,10 @@ impl Tree {
                     rotation: 0.0,
                     opacity: s.bar_opacity(),
                     offset: if axis == 0 { [position, 0.0] } else { [0.0, position] },
+                    blur: 0.0,
                 },
                 group: false,
+                filter: crate::visual_effects::Filter::NONE,
                 depth: None,
             });
             let mut quad = Quad::new(rect.x, rect.y, rect.width, rect.height).radius(BAR_THICKNESS * 0.5).fill(s.bar.unwrap_or(self.paint.colors().scrollbar));

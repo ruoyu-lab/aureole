@@ -26,6 +26,7 @@
 mod accessibility;
 mod input;
 
+pub use crate::tree::take_ignored_children;
 use std::any::Any;
 use std::sync::{PoisonError, RwLock};
 use std::time::Duration;
@@ -269,9 +270,18 @@ pub struct UpdateContext {
     pub(crate) dirty: Dirty,
     /// 量文字（[`crate::Drawing::record_in`] 交给画笔）
     pub(crate) text: Option<crate::canvas::TextMeasurer>,
+    /// 要交给系统、拖到应用外面的（[`UpdateContext::begin_drag_out`]）
+    pub(crate) drag_out: Option<crate::DragOut>,
 }
 
 impl UpdateContext {
+    /// 把元素自己画出来的内容里开始的拖动（内嵌的页面里拖链接、图片）交给系统，拖到应用外面：`out` 是拖出去的内容，
+    /// 从指针此刻的位置开始。会话结束时元素的 [`crate::Element::on_drag_out_end`] 收到有没有被接住；
+    /// 内容是空的、平台不支持（Linux）时马上收到 `false`
+    pub fn begin_drag_out(&mut self, out: crate::DragOut) {
+        self.drag_out = Some(out);
+    }
+
     /// 元素的大小（布局之后的，含内边距），逻辑像素
     pub fn size(&self) -> [f32; 2] {
         self.size
@@ -366,6 +376,7 @@ impl PaintContext<'_> {
 
 /// 种类对自己的描述（[`ElementKind::describe`]）
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct KindInfo {
     /// 元素树快照里一行的简短说明：文字的内容、图片的来源
     pub summary: Option<String>,
@@ -378,6 +389,7 @@ pub struct KindInfo {
 /// 一种元素的登记：名字、属于哪几类（适用的属性按它从属性表里筛）、做一个这种元素的函数。
 /// 按名字找它（[`kind_spec`]）
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct KindSpec {
     /// 名字：和 [`ElementKind::name`]、工厂函数同名
     pub name: &'static str,
@@ -388,6 +400,11 @@ pub struct KindSpec {
 }
 
 impl KindSpec {
+    /// 叫 `name`、属于 `kind_mask` 这几类、用 `create` 做出来的种类
+    pub const fn new(name: &'static str, kind_mask: KindMask, create: fn() -> Element) -> Self {
+        Self { name, kind_mask, create }
+    }
+
     /// 适用于这种元素的属性，按绑定的顺序
     pub fn properties(&self) -> impl Iterator<Item = PropId> + '_ {
         PropId::all().filter(|id| id.metadata().applies_to.intersects(self.kind_mask))

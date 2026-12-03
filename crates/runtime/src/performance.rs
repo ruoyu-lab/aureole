@@ -7,10 +7,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub use render::{GpuInfo, GpuKind, GpuMemory};
+pub use render::{GpuBackend, GpuInfo, GpuKind, GpuMemory};
 
 /// 本进程此刻的资源用量；这个平台拿不到的项是 `None`
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Usage {
     /// 常驻内存，字节
     pub resident: Option<u64>,

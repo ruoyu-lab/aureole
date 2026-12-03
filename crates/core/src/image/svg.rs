@@ -481,7 +481,10 @@ impl Convert {
         if first.is_none() && second.is_none() {
             return;
         }
-        self.measure(path.stroke_bounding_box(), &transform, true);
+        // 空路径没有范围
+        if let Some(bounds) = path.stroke_bounding_box() {
+            self.measure(bounds, &transform, true);
+        }
         for path in [first, second].into_iter().flatten() {
             self.paths += 1;
             self.bytes += commands.len() * size_of::<Command>() + size_of::<SvgNode>();

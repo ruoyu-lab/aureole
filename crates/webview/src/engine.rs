@@ -26,8 +26,8 @@ use std::time::{Duration, Instant};
 
 use aureole_core::{MainThreadSender, Timer, after, detached, main_thread_sender};
 use cef::{
-    App, BrowserProcessHandler, CefString, ImplApp, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler, ImplCommandLine, WrapApp,
-    WrapBrowserProcessHandler, wrap_app, wrap_browser_process_handler,
+    App, BrowserProcessHandler, CefString, ImplApp, ImplBrowser, ImplBrowserHost, ImplBrowserProcessHandler, ImplCommandLine, ImplTask, Task, WrapApp,
+    WrapBrowserProcessHandler, WrapTask, wrap_app, wrap_browser_process_handler, wrap_task,
 };
 // 包装宏生成的代码要用引用计数的方法
 use cef::rc::Rc as _;
@@ -128,6 +128,14 @@ static CONTEXT_READY: AtomicBool = AtomicBool::new(false);
 /// 已经投递了一轮马上要跑的泵、还没跑：CEF 连着要求时不重复投递
 static IMMEDIATE_POSTED: AtomicBool = AtomicBool::new(false);
 
+/// 内核启动过了（在跑、关了或者启动失败过）：之后不能再登记新的自定义协议。在任何线程上都能问
+pub(crate) fn is_started() -> bool {
+    STARTED.load(Ordering::Acquire)
+}
+
+/// 试过启动内核（[`is_started`]）
+static STARTED: AtomicBool = AtomicBool::new(false);
+
 /// CEF 已经启动好（没启动时启动）。只在主线程上调用；启动失败以后每次都返回同一个错误，不再重试
 pub(crate) fn ensure_started() -> Result<(), EngineError> {
     match ENGINE.with_borrow(|e| e.status.clone()) {
@@ -138,6 +146,7 @@ pub(crate) fn ensure_started() -> Result<(), EngineError> {
     }
     let begin = Instant::now();
     tracing::info!("第一次用到网页视图，启动 CEF");
+    STARTED.store(true, Ordering::Release);
     match start() {
         Ok((args, sender)) => {
             ENGINE.with_borrow_mut(|e| {
@@ -168,8 +177,30 @@ fn start() -> Result<(ProcessArgs, MainThreadSender), EngineError> {
     };
     // Windows 上由改了名的 bootstrap.exe 加载时有沙箱信息：开沙箱，子进程用同一个程序（不用单独的子进程程序）
     let sandbox = SANDBOX_INFO.load(Ordering::Acquire);
-    #[cfg(not(target_os = "macos"))]
-    let helper = if sandbox.is_null() { Some(helper_path()?) } else { None };
+    // Linux：运行文件在 libcef.so 所在的目录（开发时在可执行文件旁边，装好的包里在 /usr/lib/<应用>），看能不能开沙箱
+    #[cfg(target_os = "linux")]
+    let runtime = linux::runtime_dir();
+    #[cfg(target_os = "linux")]
+    if let Some(dir) = &runtime {
+        match linux::sandbox(dir) {
+            linux::Sandbox::Namespaces => LINUX_SANDBOX.store(true, Ordering::Release),
+            linux::Sandbox::Setuid(path) => {
+                // 内核按这个环境变量找 setuid 的沙箱程序（不在可执行文件旁边时）
+                // SAFETY: 还没启动内核、没开别的线程读环境变量（内核的线程在初始化时才开）
+                unsafe { std::env::set_var("CHROME_DEVEL_SANDBOX", &path) };
+                LINUX_SANDBOX.store(true, Ordering::Release);
+            }
+            linux::Sandbox::Unavailable(reason) => {
+                if std::env::var_os("AUREOLE_WEBVIEW_NO_SANDBOX").is_none() {
+                    tracing::warn!("CEF 视图的子进程不开沙箱：{reason}");
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    let helper = if sandbox.is_null() { Some(helper_path_in(runtime.as_deref())?) } else { None };
+    #[cfg(target_os = "windows")]
+    let helper = if sandbox.is_null() { Some(helper_path_in(None)?) } else { None };
     // 选定接口版本（内核按它给出函数表），要在别的 CEF 函数之前
     let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     #[cfg(target_os = "macos")]
@@ -202,6 +233,10 @@ fn start() -> Result<(ProcessArgs, MainThreadSender), EngineError> {
         framework_dir_path: CefString::from(framework.to_string_lossy().as_ref()),
         #[cfg(not(target_os = "macos"))]
         browser_subprocess_path: helper.map(|helper| CefString::from(helper.to_string_lossy().as_ref())).unwrap_or_default(),
+        #[cfg(target_os = "linux")]
+        resources_dir_path: runtime.as_ref().map(|dir| CefString::from(dir.to_string_lossy().as_ref())).unwrap_or_default(),
+        #[cfg(target_os = "linux")]
+        locales_dir_path: runtime.as_ref().map(|dir| CefString::from(dir.join("locales").to_string_lossy().as_ref())).unwrap_or_default(),
         ..Default::default()
     };
     let sender = main_thread_sender();
@@ -212,8 +247,8 @@ fn start() -> Result<(ProcessArgs, MainThreadSender), EngineError> {
         tracing::error!("CEF 初始化失败，退出码 {}（同一个应用已经有一个实例在用数据目录时也会这样）", cef::get_exit_code());
         return Err(EngineError::Initialize);
     }
-    // 应用自带的页面（`app://`）
-    crate::scheme::install();
+    // 自定义协议（`app://` 和应用登记的）
+    crate::network::scheme::install();
     Ok((args, sender))
 }
 
@@ -249,16 +284,16 @@ pub(crate) fn window_info() -> cef::WindowInfo {
     }
 }
 
-/// 离屏网页的设置：页面自己没设背景时是白底（不设的话离屏画出来是透明的，透出窗口的底色）。
+/// 离屏网页的设置：页面自己没设背景时是 `background`（`0xAARRGGBB`，见 `appearance`）。
 /// 帧率：框架发信号时节奏由信号定，离屏回调的最高帧率放开到 240（不卡在默认的 60）；内核自己出帧时是 `frame_rate`
 /// （窗口所在屏幕的刷新率，0 是还不知道，先按 [`DEFAULT_FRAME_RATE`]，元素挂上以后对上）
-pub(crate) fn browser_settings(frame_rate: i32) -> cef::BrowserSettings {
+pub(crate) fn browser_settings(frame_rate: i32, background: u32) -> cef::BrowserSettings {
     let rate = match pacing() {
         Pacing::Signal => 240,
         Pacing::Kernel if frame_rate > 0 => frame_rate,
         Pacing::Kernel => DEFAULT_FRAME_RATE,
     };
-    cef::BrowserSettings { windowless_frame_rate: rate, background_color: 0xFFFF_FFFF, ..Default::default() }
+    cef::BrowserSettings { windowless_frame_rate: rate, background_color: background, ..Default::default() }
 }
 
 /// 还不知道屏幕的刷新率时内核出帧的帧率
@@ -290,7 +325,7 @@ pub(crate) fn pacing() -> Pacing {
 /// 真正建网页
 fn create(shared: &Rc<Shared>) -> Result<(), EngineError> {
     let window = window_info();
-    let settings = browser_settings(shared.frame_rate.get());
+    let settings = browser_settings(shared.frame_rate.get(), shared.page.background());
     let mut client = crate::client::build(shared).unwrap_or_else(|| fallback::client(shared));
     // 用哪一套数据（默认的是全局的，不用给）
     let profile = shared.page.profile();
@@ -376,10 +411,13 @@ pub(crate) fn created(shared: &Rc<Shared>, browser: cef::Browser) {
         }
         crate::accessibility::created(shared, &host);
         crate::lifecycle::created(shared, &host);
+        // DevTools 协议先接上：下面几样都经它
+        crate::devtools::attach(shared, &host);
         crate::profile::apply_overrides(shared);
+        crate::appearance::apply(shared);
         // 用户脚本：内核替页面开的新窗口一建好就在加载，让脚本在已经有的文档里也跑一次。
         // 先建成空页面的，注册的结果都回来以后再加载（`scripts::load_when_ready`）
-        crate::scripts::attach(shared, &host, shared.popup.get());
+        crate::scripts::attach(shared, shared.popup.get());
     }
 }
 
@@ -406,6 +444,9 @@ pub(crate) fn close(shared: &Shared) {
     });
     // 还在建的不等了：建好时直接关掉（见 `created`）
     shared.opening.set(false);
+    // 还在等的命令、脚本的结果都等不到了
+    crate::devtools::detach(shared);
+    crate::script::abandon(shared);
     let browser = shared.browser.borrow_mut().take();
     if let Some(host) = browser.and_then(|b| b.host()) {
         tracing::debug!("关掉网页");
@@ -619,6 +660,38 @@ fn work() -> bool {
     true
 }
 
+// ---------- 内核的界面线程 ----------
+
+/// 在内核的界面线程上做 `f`：已经在上面时直接做（macOS 上就是主线程），否则投递过去
+pub(crate) fn on_ui(f: impl FnOnce() + Send + 'static) {
+    if cef::currently_on(cef::ThreadId::UI) != 0 {
+        f();
+        return;
+    }
+    let f: Box<dyn FnOnce() + Send> = Box::new(f);
+    let mut task = UiTask::new(std::sync::Arc::new(std::sync::Mutex::new(Some(f))));
+    if cef::post_task(cef::ThreadId::UI, Some(&mut task)) == 0 {
+        tracing::warn!("投递不到内核的界面线程");
+    }
+}
+
+type Work = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+wrap_task! {
+    struct UiTask {
+        work: Work,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let work = self.work.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            if let Some(work) = work {
+                work();
+            }
+        }
+    }
+}
+
 // ---------- CEF 的应用对象 ----------
 
 wrap_app! {
@@ -643,12 +716,21 @@ wrap_app! {
             command_line.append_switch_with_value(Some(&CefString::from("disable-features")), Some(&CefString::from("CalculateNativeWinOcclusion")));
             // 网站要认证时都交给客户端的回调（`on_auth`）：内核自己的登录框在离屏的网页上弹不出来，请求会一直挂着
             command_line.append_switch(Some(&CefString::from("disable-chrome-login-prompt")));
-            // 不碰系统的钥匙串：内核要从钥匙串取加密 Cookie 的密钥，程序每次编译签名都变，系统每次运行都弹框要密码；
-            // 没人回答时退出也卡住（退出前要把 Cookie 写回磁盘）。Cookie 改用固定的密钥加密。
-            // 签好名、发布出去的应用要用钥匙串时设 `AUREOLE_WEBVIEW_KEYCHAIN=1`
-            #[cfg(target_os = "macos")]
+            // Linux：内核接哪一种显示系统（剪贴板、开发者工具的窗口、屏幕信息经它）。默认只接 X11，Wayland 的会话里
+            // 没有 X11 时启动不了；跟着会话走（见 `linux_display`）
+            #[cfg(target_os = "linux")]
+            command_line.append_switch_with_value(Some(&CefString::from("ozone-platform")), Some(&CefString::from(linux_display())));
+            // 不碰系统的钥匙串（macOS）、钥匙环（Linux）：内核要从那里取加密 Cookie 的密钥，取到之前 Cookie 一直读不出来，
+            // 要读 Cookie 的请求（打开网站、下载）全都等着。macOS 上程序每次编译签名都变，系统每次运行都弹框要密码，
+            // 没人回答时退出也卡住（退出前要把 Cookie 写回磁盘）；Linux 上登录钥匙环锁着时弹框要密码，没人回答就一直等，
+            // 钥匙环的服务起不来时每次启动等 25 秒（D-Bus 调用的超时）。Cookie 改用固定的密钥加密。
+            // 签好名、发布出去的应用要用钥匙串、钥匙环时设 `AUREOLE_WEBVIEW_KEYCHAIN=1`
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             if std::env::var_os("AUREOLE_WEBVIEW_KEYCHAIN").is_none_or(|v| v != "1") {
+                #[cfg(target_os = "macos")]
                 command_line.append_switch(Some(&CefString::from("use-mock-keychain")));
+                #[cfg(target_os = "linux")]
+                command_line.append_switch_with_value(Some(&CefString::from("password-store")), Some(&CefString::from("basic")));
             }
             if self.log_to_stderr {
                 command_line.append_switch_with_value(Some(&CefString::from("enable-logging")), Some(&CefString::from("stderr")));
@@ -656,7 +738,7 @@ wrap_app! {
         }
 
         fn on_register_custom_schemes(&self, registrar: Option<&mut cef::SchemeRegistrar>) {
-            crate::scheme::register(registrar);
+            crate::network::scheme::register_in_browser(registrar);
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
@@ -680,6 +762,13 @@ wrap_browser_process_handler! {
             request_pump(&self.sender, delay_ms);
         }
 
+        /// 子进程要登记应用的自定义协议：名字加在它的命令行上（见 `network::scheme`）
+        fn on_before_child_process_launch(&self, command_line: Option<&mut cef::CommandLine>) {
+            if let (Some(command_line), Some(names)) = (command_line, crate::network::scheme::child_switch_value()) {
+                command_line.append_switch_with_value(Some(&CefString::from(crate::network::scheme::CHILD_SWITCH)), Some(&CefString::from(names.as_str())));
+            }
+        }
+
         // 同一个应用又启动了一个实例、用着同一个数据目录：什么都不做（默认会开一个浏览器窗口）
         fn on_already_running_app_relaunch(&self, _command_line: Option<&mut cef::CommandLine>, _current_directory: Option<&CefString>) -> ::std::os::raw::c_int {
             1
@@ -693,20 +782,27 @@ wrap_browser_process_handler! {
 static SANDBOX_INFO: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// 网页的子进程（渲染、GPU……）在沙箱里：Windows 上由改了名的 `bootstrap.exe` 启动、经 `run_bootstrapped`（只在 Windows 上有）进来时是；
-/// macOS 上默认是（辅助程序启动时进沙箱，见 [`run_helper`]），设了环境变量 `AUREOLE_WEBVIEW_NO_SANDBOX=1` 时不是
+/// macOS 上默认是（辅助程序启动时进沙箱，见 [`run_helper`]）；Linux 上内核启动时看过、有能用的沙箱时是（之前问是假）。
+/// 设了环境变量 `AUREOLE_WEBVIEW_NO_SANDBOX=1` 时都不是
 pub fn is_sandboxed() -> bool {
     sandbox_enabled(SANDBOX_INFO.load(Ordering::Acquire))
 }
 
-/// 启动内核时开不开沙箱：Windows 上看 bootstrap 交没交来沙箱信息，macOS 上默认开（`AUREOLE_WEBVIEW_NO_SANDBOX=1` 关），
-/// 别的平台不开
+/// 启动内核时开不开沙箱：Windows 上看 bootstrap 交没交来沙箱信息；macOS 上默认开；Linux 上有能用的就开
+/// （见 `linux::sandbox`）。macOS、Linux 上 `AUREOLE_WEBVIEW_NO_SANDBOX=1` 关掉
 fn sandbox_enabled(info: *mut std::ffi::c_void) -> bool {
+    let refused = std::env::var_os("AUREOLE_WEBVIEW_NO_SANDBOX").is_some_and(|v| v == "1");
     if cfg!(target_os = "macos") {
-        std::env::var_os("AUREOLE_WEBVIEW_NO_SANDBOX").is_none_or(|v| v != "1")
+        !refused
+    } else if cfg!(target_os = "linux") {
+        !refused && LINUX_SANDBOX.load(Ordering::Acquire)
     } else {
         !info.is_null()
     }
 }
+
+/// Linux：启动时看过、沙箱用得了（`start` 里定）
+static LINUX_SANDBOX: AtomicBool = AtomicBool::new(false);
 
 /// Windows 上开沙箱的入口（一般用 [`crate::bootstrap_entry!`] 生成，不直接调）。
 ///
@@ -718,7 +814,7 @@ fn sandbox_enabled(info: *mut std::ffi::c_void) -> bool {
 pub fn run_bootstrapped(sandbox_info: *mut std::ffi::c_void, main: impl FnOnce()) -> i32 {
     let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     let args = ProcessArgs::all();
-    let mut app = crate::bridge::helper_app();
+    let mut app = crate::renderer::helper_app();
     let code = cef::execute_process(Some(args.main()), Some(&mut app), sandbox_info.cast());
     if code >= 0 {
         return code;
@@ -746,7 +842,7 @@ pub fn run_helper() -> i32 {
     };
     let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
     // 子进程也要登记 `app://`，渲染进程里给页面注入 `window.aureole`
-    let mut app = crate::bridge::helper_app();
+    let mut app = crate::renderer::helper_app();
     let code = cef::execute_process(Some(args.main()), Some(&mut app), std::ptr::null_mut());
     if code < 0 {
         eprintln!("这是 CEF 的子进程程序，由应用里的网页视图启动，不直接运行");
@@ -842,16 +938,34 @@ pub(crate) fn accept_languages(languages: &[String]) -> String {
     list.join(",")
 }
 
-/// 主程序旁边的子进程程序
-#[cfg(not(target_os = "macos"))]
-fn helper_path() -> Result<PathBuf, EngineError> {
-    let exe = std::env::current_exe().map_err(|e| EngineError::Load(format!("找不到主程序的路径：{e}")))?;
-    let helper = exe.with_file_name(format!("{HELPER}{}", std::env::consts::EXE_SUFFIX));
-    if helper.is_file() {
-        Ok(helper)
-    } else {
-        Err(EngineError::Load(format!("找不到子进程程序 {}，它要放在主程序旁边", helper.display())))
+/// Linux：内核接的显示系统。`AUREOLE_WEBVIEW_OZONE` 给了就用它（`wayland`、`x11`、`headless`）；
+/// 没给时有 Wayland 的会话（`WAYLAND_DISPLAY`）用 Wayland，有 `DISPLAY` 用 X11，都没有（没有显示的环境）是 `headless`
+#[cfg(target_os = "linux")]
+fn linux_display() -> &'static str {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    match std::env::var("AUREOLE_WEBVIEW_OZONE").as_deref() {
+        Ok("wayland") => "wayland",
+        Ok("x11") => "x11",
+        Ok("headless") => "headless",
+        _ if set("WAYLAND_DISPLAY") => "wayland",
+        _ if set("DISPLAY") => "x11",
+        _ => "headless",
     }
+}
+
+/// 子进程程序：主程序旁边的；没有时在运行文件的目录里找（Linux 的包里主程序在 /usr/bin，运行文件在 /usr/lib/<应用>）
+#[cfg(not(target_os = "macos"))]
+fn helper_path_in(runtime: Option<&std::path::Path>) -> Result<PathBuf, EngineError> {
+    let exe = std::env::current_exe().map_err(|e| EngineError::Load(format!("找不到主程序的路径：{e}")))?;
+    let name = format!("{HELPER}{}", std::env::consts::EXE_SUFFIX);
+    let beside = exe.with_file_name(&name);
+    let candidates = std::iter::once(beside.clone()).chain(runtime.map(|dir| dir.join(&name)));
+    for helper in candidates {
+        if helper.is_file() {
+            return Ok(helper);
+        }
+    }
+    Err(EngineError::Load(format!("找不到子进程程序 {}，它要放在主程序旁边（或者 libcef.so 旁边）", beside.display())))
 }
 
 // ---------- 数据目录、开发用的设置 ----------
@@ -919,6 +1033,9 @@ fn log_level() -> Option<cef::LogSeverity> {
 fn debug_port() -> std::os::raw::c_int {
     std::env::var("AUREOLE_WEBVIEW_DEBUG_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok()).map_or(0, |p| p as _)
 }
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 // ---------- 退路的客户端 ----------
 

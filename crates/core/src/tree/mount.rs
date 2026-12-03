@@ -77,14 +77,14 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
                 editor.track_commit(commit);
             }
         }
-        // 借着读，不克隆整段文字（输入框自己写回去的值流回来时，比一遍就放过）
+        // 借着读，不克隆整段文字（输入框自己写回去的值流回来时，比一遍就放过）。值规整过时
+        // （输入框不收的换行、回车）释放树的借用以后写回去，输入框和信号始终一样
         let weak = Rc::downgrade(tree);
         Effect::new(move || {
-            value.with(|v| {
-                if let Some(tree) = weak.upgrade() {
-                    tree.borrow_mut().update_editor_value(id, v);
-                }
-            });
+            let normalized = value.with(|v| weak.upgrade().and_then(|tree| tree.borrow_mut().update_editor_value(id, v)));
+            if let Some(normalized) = normalized {
+                value.set(normalized);
+            }
         });
     }
     // 富文本的各段；放在里面的元素和子元素一起挂载
@@ -98,6 +98,12 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
         }
     }
     let arrangement = Arrangement { scroll: scroll.is_some(), flow: flow.is_some(), grid: element.grid_layout };
+    #[cfg(feature = "inspect")]
+    {
+        let mut t = tree.borrow_mut();
+        let mask = kind_of(&t, id, arrangement);
+        t.note_mount(id, mask, element.location, interaction.as_deref().and_then(|i| i.states), std::mem::take(&mut element.styles));
+    }
     let late = bind_props(tree, id, element.props, arrangement);
     #[cfg(feature = "char-grid")]
     if let Some(version) = grid {
@@ -117,6 +123,12 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
         slots.push(ChildSlot::Static(holder));
         scrolling::Parts { axes, handle, surface, holder, content }
     });
+    if !element.children.is_empty() {
+        let kind = tree.borrow().nodes.element_kind(id).map(|k| (k.name(), k.kind_mask()));
+        if let Some((name, mask)) = kind.filter(|(_, mask)| mask.intersects(CHILDLESS)) {
+            ignored_children(name, mask);
+        }
+    }
     let mut dynamic = Vec::new();
     for child in element.children {
         match child {
@@ -154,7 +166,7 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
     drop(viewport);
     // 要等子元素、视口建好的属性
     for entry in late {
-        (entry.id.metadata().bind)(tree, id, entry.slot);
+        bind_prop(tree, id, entry);
     }
     if !overlays.is_empty() {
         overlays::declare(tree, id, overlays);
@@ -191,10 +203,19 @@ fn bind_props(tree: &TreeRef, id: NodeId, props: Props, arrangement: Arrangement
         if meta.late {
             late.push(entry);
         } else {
-            (meta.bind)(tree, id, entry.slot);
+            bind_prop(tree, id, entry);
         }
     }
     late
+}
+
+/// 绑定一个属性。开发工具在看时，属性的副作用记着绑在哪个元素的哪个属性上（信号的"谁在读"）
+pub(super) fn bind_prop(tree: &TreeRef, id: NodeId, entry: Entry) {
+    let meta = entry.id.metadata();
+    #[cfg(feature = "inspect")]
+    reactive::inspect::labeled(super::inspect::raw(id), meta.name, || (meta.bind)(tree, id, entry.slot));
+    #[cfg(not(feature = "inspect"))]
+    (meta.bind)(tree, id, entry.slot);
 }
 
 /// 节点是哪种元素：带内容的由种类自己说（[`crate::kinds::ElementKind::kind_mask`]），容器是 `CONTAINER`；
@@ -234,6 +255,42 @@ fn misapplied(prop: PropId, kind: KindMask) {
 /// 取走调试构建里记下的"属性设在了不适用的元素上"：(属性, 元素的种类)。测试用；发布构建里总是空的
 pub fn take_misapplied() -> Vec<(PropId, KindMask)> {
     MISAPPLIED.with(|m| std::mem::take(&mut *m.borrow_mut()))
+}
+
+/// 自己画内容、不排子元素的种类：文字、输入框、路径、图片、画布、字符网格。挂在它们上面的子元素不显示
+const CHILDLESS: KindMask = KindMask::TEXT
+    .union(KindMask::EDITOR)
+    .union(KindMask::PATH)
+    .union(KindMask::IMAGE)
+    .union(KindMask::CANVAS)
+    .union(KindMask::CHAR_GRID);
+
+thread_local! {
+    /// 挂了子元素的不排子元素的种类（只在调试构建里记）
+    static IGNORED_CHILDREN: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 子元素挂在了不排子元素的元素上（`text("…").child(..)`，编译得过，但子元素不显示）：调试构建里每种元素提示一次
+fn ignored_children(kind: &'static str, mask: KindMask) {
+    if cfg!(debug_assertions) {
+        IGNORED_CHILDREN.with(|m| {
+            let mut m = m.borrow_mut();
+            if !m.contains(&kind) {
+                let hint = if mask.intersects(KindMask::TEXT) {
+                    "要在文字里放元素用 rich_text().inline(..)，要排在文字旁边就和文字一起放进 row() / column()"
+                } else {
+                    "要叠在它上面，就和它一起放进一个容器（row()、column()、rect()）"
+                };
+                tracing::warn!(element = kind, "{kind} 元素不排子元素，挂在它上面的 .child(..) 不显示；{hint}");
+            }
+            m.push(kind);
+        });
+    }
+}
+
+/// 取走调试构建里记下的"子元素挂在了不排子元素的元素上"：元素种类的名字。测试用；发布构建里总是空的
+pub fn take_ignored_children() -> Vec<&'static str> {
+    IGNORED_CHILDREN.with(|m| std::mem::take(&mut *m.borrow_mut()))
 }
 
 /// 图片淡入：解码好之前透明度是 0，之后是设的透明度（没设时是 1）

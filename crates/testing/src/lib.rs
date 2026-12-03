@@ -26,7 +26,7 @@ use aureole_core::kinds::NextFrame;
 use aureole_core::testing::{Source, typed};
 use aureole_core::{
     Appearance, Cursor, ExternalDataKinds, ExternalDropData, ExternalDropEffect, FrameStats, GesturePhase, Ime, InputEvent, InputKind, Key, KeyInput, Modifiers, MouseButton, NamedKey, PointerId, Rect,
-    View, WheelDelta, defaults,
+    View, WheelDelta, theme,
 };
 
 mod replay;
@@ -37,6 +37,61 @@ pub use aureole_core::testing::{
 };
 pub use platform::NotificationRequest;
 pub use replay::{CallLog, Snapshot, Watch};
+
+/// 测试里模拟的平台（[`Harness::simulate_platform`]）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Platform {
+    /// macOS：隐藏标题栏以后系统还留着窗口按钮，能问到显示器的色域
+    Macos,
+    /// Windows：窗口按钮要应用自己画，自己画的最大化按钮能弹出贴靠布局
+    Windows,
+    /// Linux：窗口按钮要应用自己画，剪贴板只有文字、图片、文件，拖不到应用外面，不能打印
+    Linux,
+}
+
+impl Platform {
+    /// 这个平台上常见的能力，和本机后端在那个平台上报告的一样；系统通知、打开文档的事件这些要打包以后才有的算作有
+    pub fn capabilities(self) -> platform::Capabilities {
+        let mut caps = HeadlessBackend::new().capabilities();
+        match self {
+            Self::Macos => {
+                caps.supports_settings_watch = false;
+                caps.supports_snap_layouts = false;
+            }
+            Self::Windows => {
+                caps.supports_title_bar_controls = false;
+                caps.supports_display_color = false;
+                caps.supports_open_events = false;
+            }
+            Self::Linux => {
+                caps.supports_title_bar_controls = false;
+                caps.supports_snap_layouts = false;
+                caps.supports_window_backdrop = false;
+                caps.supports_display_color = false;
+                caps.supports_open_events = false;
+                caps.supports_clipboard_rich_text = false;
+                caps.supports_clipboard_multiple_formats = false;
+                caps.supports_clipboard_custom = false;
+                caps.supports_drag_out = false;
+                caps.supports_external_drop = false;
+                caps.supports_pointer_position = false;
+                caps.supports_low_power_detection = false;
+                caps.supports_print = false;
+            }
+        }
+        caps
+    }
+
+    /// 这个平台的惯例（主修饰键、编辑键、滚轮步长）
+    pub fn conventions(self) -> aureole_core::Conventions {
+        match self {
+            Self::Macos => aureole_core::Conventions::MACOS,
+            Self::Windows => aureole_core::Conventions::WINDOWS,
+            Self::Linux => aureole_core::Conventions::LINUX,
+        }
+    }
+}
 
 /// 每帧推进的时间：1/120 秒（取整到纳秒）
 pub const FRAME: Duration = Duration::from_nanos(8_333_333);
@@ -118,7 +173,7 @@ impl HostWindow for Headless {
         self.released();
         let mut compositor = self.compositor.borrow_mut();
         match frame {
-            Some(RenderFrame { scene, layers, atlas }) => {
+            Some(RenderFrame { scene, layers, atlas, .. }) => {
                 self.atlas.borrow_mut().extend(atlas);
                 compositor.advance_scrolls(layers.time);
                 // 只原地修补了图元的帧：合成层表没变（换上的话主线程给过的额外平移会被当成过时的丢掉）
@@ -372,6 +427,28 @@ impl Harness {
         HeadlessSystem::with(|s| *s.conventions.lock().unwrap_or_else(|e| e.into_inner()) = conventions);
     }
 
+    /// 换掉平台能力（应用里 `aureole::capabilities()` 读到的）：关掉的服务返回"不支持"。
+    /// 测试工具默认什么都有、隐藏标题栏后留着系统的窗口按钮（和 macOS 一样）；只改一两项时从 [`Platform::capabilities`] 改起
+    pub fn set_capabilities(&self, capabilities: platform::Capabilities) {
+        HeadlessSystem::with(|s| s.backend.set_capabilities(capabilities));
+    }
+
+    /// 模拟在另一个平台上跑：平台能力和平台惯例一起换成那个平台常见的一套（[`Platform::capabilities`]、
+    /// [`Platform::conventions`]）。用来测只在某个平台上走的界面，比如 Windows、Linux 上隐藏标题栏以后要自己画的窗口按钮。
+    /// 换的是应用读到的能力和惯例，元素的布局、文字的排版和在哪个系统上跑测试无关
+    ///
+    /// ```
+    /// # use aureole_core::prelude::*;
+    /// # use aureole_testing::{Harness, Platform};
+    /// let h = Harness::new(400.0, 300.0, column());
+    /// h.simulate_platform(Platform::Windows);
+    /// assert!(!Platform::Windows.capabilities().supports_title_bar_controls);
+    /// ```
+    pub fn simulate_platform(&self, platform: Platform) {
+        self.set_capabilities(platform.capabilities());
+        self.set_conventions(platform.conventions());
+    }
+
     /// 等后台线程把图片全部解码完，再推进一帧把它们画出来。
     /// 没有事件循环，测试里用它代替"解码好了唤醒窗口"。
     ///
@@ -506,9 +583,10 @@ impl Harness {
         self.host.tree().display_list().quads.clone()
     }
 
-    /// 完整的显示列表（图元、裁剪、分组、特效），自己调用渲染器时用（一般用 [`Self::screenshot`] 就够了）
+    /// 完整的显示列表（图元、裁剪、分组、特效），自己调用渲染器时用（一般用 [`Self::screenshot`] 就够了）。
+    /// 是上屏时的样子：模糊、滤镜在渲染线程上动着的分组已经换成此刻的（和 [`Self::layers`] 是同一刻）
     pub fn display_list(&self) -> Arc<DisplayList> {
-        self.host.tree().display_list()
+        self.host.window().compositor.borrow().with_group_changes(self.host.tree().display_list())
     }
 
     /// 动画时间（给自定义着色器）：虚拟时间经动画时钟换算，平时就是虚拟时间；动画时钟暂停、慢放、拖动时跟着它
@@ -567,6 +645,11 @@ impl Harness {
     /// 主线程按自己那份动画状态算出的层变换（命中测试用的就是它），应和 [`Self::layers`] 一致
     pub fn main_thread_layers(&self) -> Vec<LayerTransform> {
         self.probe.layer_transforms()
+    }
+
+    /// 元素树的句柄：开发工具的代理（`aureole::devtools`）、自己写的工具接到这里
+    pub fn window_tree(&self) -> &WindowTree {
+        self.host.tree()
     }
 
     /// 用 [`aureole_core::Element::name`] 命名的元素在最近一次布局后的位置
@@ -656,7 +739,7 @@ impl Harness {
     /// shot.save_png(std::env::temp_dir().join("red.png")).unwrap();
     /// ```
     pub fn screenshot(&self) -> Screenshot {
-        self.screenshot_with(defaults::palette().background)
+        self.screenshot_with(theme::palette().background)
     }
 
     /// 离屏截图，底色用 `background`（比如纯黑，方便检查像素），见 [`Self::screenshot`]
@@ -672,7 +755,7 @@ impl Harness {
     /// 显示器此刻的余量当作 `headroom`（SDR 白的倍数）：比它亮的颜色、HDR 图片按它压缩。
     /// 像素是线性的（sRGB 原色，分量可以小于 0、大于 1），其余同 [`Self::screenshot`]
     pub fn extended_screenshot(&self, headroom: f32) -> ExtendedScreenshot {
-        let background = defaults::palette().background;
+        let background = theme::palette().background;
         let (size, scale) = (self.probe.viewport(), self.probe.scale());
         let [width, height] = size.map(|v| ((v * scale).round() as u32).max(1));
         let viewport = Viewport { width, height, scale_factor: scale };
@@ -893,15 +976,36 @@ impl Harness {
         self.probe.text_state(name)
     }
 
-    /// 点击命名元素的中心
+    /// 点击命名元素在窗口里的中心（[`Self::window_bounds`]：浮层里的、变换过的、滚动过的元素也点得到）。
+    /// 中心上面不是它（被别的元素盖住、滚出了视口、不接收指针）时 panic，不会悄悄点到别处
     pub fn click_named(&self, name: &str) {
-        let [x, y] = self.bounds(name).unwrap_or_else(|| panic!("没有名为 {name} 的元素")).center();
+        let [x, y] = self.reachable_center(name);
         self.click(x, y);
     }
 
+    /// 命名元素在窗口里的中心，并且指针放上去时落在它身上（或者它里面）：先把指针移过去再查
+    fn reachable_center(&self, name: &str) -> [f32; 2] {
+        let [x, y] = self.window_bounds(name).unwrap_or_else(|| panic!("没有名为 {name} 的元素")).center();
+        self.mouse_move(x, y);
+        let under = self.probe.hovered_names();
+        assert!(
+            under.iter().any(|n| n == name),
+            "点不到 {name}：它的中心 ({x}, {y}) 上面是 {under:?}（被别的元素盖住、滚出了视口，或者不接收指针）"
+        );
+        [x, y]
+    }
+
     /// 按住左键从 `from` 拖到 `to`（分 8 步移动，每步之后推进一帧），再松开。
-    /// `to` 可以在元素外、窗口外（负数或超过窗口大小）：拖动开始后指针被捕获
+    /// `to` 可以在元素外、窗口外（负数或超过窗口大小）：拖动开始后指针被捕获。
+    /// 两点之间要超过拖动阈值（平台惯例的 `drag_threshold`，4 个逻辑像素），不然算点击不算拖动，这里直接 panic：
+    /// 要测"按住不动"用 [`Self::mouse_down`]、[`Self::mouse_up`]
     pub fn drag(&self, from: [f32; 2], to: [f32; 2]) {
+        let threshold = HeadlessSystem::with(|s| s.conventions.lock().unwrap_or_else(|e| e.into_inner()).drag_threshold);
+        let distance = (to[0] - from[0]).hypot(to[1] - from[1]);
+        assert!(
+            distance > threshold,
+            "drag 的起点和终点只差 {distance} 个逻辑像素，没超过拖动阈值 {threshold}：这是一次点击，不是拖动（按住不动用 mouse_down、mouse_up）"
+        );
         self.mouse_move(from[0], from[1]);
         self.button(MouseButton::Left, true);
         for i in 1..=8 {
@@ -1060,7 +1164,9 @@ impl Harness {
             Key::Named(NamedKey::Space) => Some(" ".to_owned()),
             _ => None,
         };
-        self.send(InputKind::KeyDown(KeyInput { text: typed.map(Into::into), ..KeyInput::new(key, modifiers) }))
+        let mut input = KeyInput::new(key, modifiers);
+        input.text = typed.map(Into::into);
+        self.send(InputKind::KeyDown(input))
     }
 
     /// 按 Tab，焦点移到下一个元素；返回是否被处理
@@ -1268,6 +1374,7 @@ impl ExtendedScreenshot {
 
 /// 色彩空间：测试和演示里生成带色彩配置的图片用，见 [`encode_with_profile`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ColorProfile {
     /// sRGB（嵌上 sRGB 的配置，和不嵌一样）
     Srgb,
@@ -1300,6 +1407,7 @@ fn profile_bytes(profile: ColorProfile) -> Vec<u8> {
 
 /// 带色彩配置的图片的格式，见 [`encode_with_profile`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TaggedFormat {
     /// PNG（ICC 在 iCCP 块里）
     Png,
@@ -1436,13 +1544,7 @@ impl HeadlessSystem {
             conventions: std::sync::Mutex::new(aureole_core::Conventions::MACOS),
             dialogs: std::sync::Mutex::new(Vec::new()),
             local_time: std::sync::Mutex::new((aureole_core::Date::new(2026, 1, 15), aureole_core::Time::new(9, 30))),
-            displays: std::sync::Mutex::new(vec![aureole_core::DisplayInfo {
-                name: "测试显示器".into(),
-                position: [0.0, 0.0],
-                size: [1440.0, 900.0],
-                scale_factor: 2.0,
-                primary: true,
-            }]),
+            displays: std::sync::Mutex::new(vec![aureole_core::DisplayInfo::new("测试显示器", [0.0, 0.0], [1440.0, 900.0], 2.0).primary(true)]),
         });
         // 应用直接用的剪贴板、通知走平台层的后端：同一个无头后端
         platform::set_thread_backend(Some(system.backend.clone()));

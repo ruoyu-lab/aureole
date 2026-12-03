@@ -1,7 +1,6 @@
 //! 自研的 Rust 应用框架：纯 Rust 链式 API + 细粒度信号。
 //!
-//! 现在是测试版，API 还会改。主要支持 macOS；Windows、Linux 是实验性的：Windows 真机上开窗口、画字、自己画标题栏能用，
-//! 别的还没逐项验证；Linux 还没在真实桌面上验证过。
+//! 现在是测试版，API 还会改。主要支持 macOS 和 Windows；Linux 是实验性的，还没在真实桌面上验证过。
 //!
 //! ```no_run
 //! use aureole::prelude::*;
@@ -55,7 +54,8 @@
 //!   `tokio` 特性的 `spawn_tokio`、`resource_tokio` 在 tokio 运行时上跑（reqwest、sqlx 这些库要它）
 //! - **测试**（`testing` 特性）：`testing::Harness` 不开窗口、不用 GPU 地挂载视图，手动推进帧、模拟指针和键盘、读文字；
 //!   `testing::Harness::screenshot` 离屏截图
-//! - **开发工具**（`devtools` 特性）：`devtools::watch_file` 文件保存后界面跟着变，`App::restarts_on_rebuild` 重新编译后原地重启
+//! - **开发工具**（`devtools` 特性）：`devtools::DevtoolsPlugin` 让工具窗口（`cargo devtools`）查看、现场修改运行中的应用，
+//!   `devtools::watch_file` 文件保存后界面跟着变，`App::restarts_on_rebuild` 重新编译后原地重启
 //! - **自己的宿主**：把界面接到自己的窗口、事件循环、渲染器上，见 [`host`]；真实窗口和测试工具也是这样接的
 //!
 //! # 特性
@@ -69,13 +69,13 @@
 //! | `svg` | 关 | `image()` 认得 SVG 文件（后台解析，画成矢量路径） |
 //! | `tokio` | 关 | `spawn_tokio`、`resource_tokio`、`TokioSpawner`、`TokioPlugin` |
 //! | `testing` | 关 | 测试工具 `aureole::testing`。只在开发依赖里打开 |
-//! | `devtools` | 关 | 开发工具 `aureole::devtools`、`App::restarts_on_rebuild`。发布的应用不开 |
+//! | `devtools` | 关 | 开发工具 `aureole::devtools`（工具窗口连得上的插件、热加载）、`App::restarts_on_rebuild`。发布的应用不开 |
 //!
 //! 特性关着时对应的 API 不存在。测试里用测试工具：
 //!
 //! ```toml
 //! [dev-dependencies]
-//! aureole = { version = "0.0.1-beta.3", features = ["testing"] }
+//! aureole = { version = "0.0.1-beta.4", features = ["testing"] }
 //! ```
 //!
 //! 这个 crate 是门面：只重新导出，加上特性开关。元素树、布局、文字、输入、动画在 `aureole-core`，应用、窗口、
@@ -86,9 +86,11 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 #[doc(inline)]
-pub use aureole_core::{accessibility, defaults, font, host, kinds, property};
+pub use aureole_core::{accessibility, console, font, host, kinds, property, theme};
 #[doc(inline)]
 pub use controls;
+#[doc(inline)]
+pub use controls::parts;
 
 pub use aureole_core::{
     // 无障碍、属性、动画曲线
@@ -109,7 +111,7 @@ pub use aureole_core::{
     ImageCacheStats, ImageFit, PlaybackHandle, ImageSource, ImageState, RgbaImage, image, image_cache_stats, set_image_cache_budget,
     Fill, Gradient, StopColor, ColorSpace, LineCap, LineJoin, VectorPath, VectorPathBuilder, Stroke,
     // 数据加载、按窗口大小切换、系统外观
-    Resource, debounced, resource, SizeClass, TitleBarInfo, is_window_at_least, responsive, set_size_class_widths, title_bar_info, window_size_class, window_size, Appearance, AppearanceMode, appearance_mode, set_appearance_mode, Conventions, DisplayInfo,
+    Resource, debounced, resource, SizeClass, TitleBarInfo, is_window_at_least, responsive, set_size_class_widths, title_bar_info, window_size_class, window_size, Appearance, AppearanceMode, appearance_mode, set_appearance_mode, Conventions, conventions, DisplayInfo,
     // 任务和定时器、时间线
     LocalTask, Sleep, Task, sleep, spawn, spawn_blocking, spawn_local, Timer, after, every,
     // 后台执行器：内置的线程池，或者应用换上的
@@ -154,8 +156,8 @@ pub use devtools::{watch_file, watch_file_with, set_image_watching};
 
 // 基础控件
 pub use controls::{
-    Checkbox, Label, NumberField, ProgressBar, RadioGroup, Select, Slider, Switch, button, checkbox, label, number_field, progress_bar,
-    radio_group, select, slider, switch,
+    Checkbox, Label, NumberField, ProgressBar, RadioGroup, Segmented, Select, Slider, Switch, button, checkbox, label, number_field, progress_bar,
+    radio_group, segmented, select, slider, switch,
 };
 
 pub use runtime::{
@@ -171,7 +173,14 @@ pub use runtime::{FrameInfo, PlatformEvent, PlatformEventKind, Plugin, at_exit};
 
 #[cfg(feature = "devtools")]
 pub mod devtools {
-    //! 开发工具（`devtools` 特性）：热加载和重新编译后接着跑。
+    //! 开发工具（`devtools` 特性）：工具窗口、热加载和重新编译后接着跑。
+    //!
+    //! **工具窗口**：装上插件 [`DevtoolsPlugin`]，再开工具窗口（`cargo devtools`，另一个进程，自己会找到应用连上）。
+    //! 应用照常在它自己的窗口里用；在工具里点"在应用里选取"后到应用的窗口里指一个元素，应用自己画出框和标签。
+    //! 工具里左栏是结构或信号（每个元素在源码哪一行建的），检查器把选中的元素写成代码、值能现场改，
+    //! 也看事件的传播、帧花在哪、动画的曲线、信号的值和谁在读；下面一条时间线放着帧、输入、动画、信号的写。
+    //! 信号的值是应用自己的类型时，用 [`show_value`]（要求 `Debug`）、[`edit_value`]（还要能从文字解析）登记一次才显示得出来。
+    //! 工具里的控制台接得到应用打印的全部（标准输出、标准错误、`tracing`、panic）；想多记一点用 [`crate::console`]。
     //!
     //! **热加载**：[`watch_file`] 把文件内容变成信号，文件保存后界面跟着变（配色、文案、调参数）；
     //! [`set_image_watching`] 让图片文件改了以后自动重新解码。
@@ -184,6 +193,8 @@ pub mod devtools {
     //! **动画的时钟**：[`crate::animation_clock`] 暂停、慢放、拖动所有窗口的动画（两条线程一起），看清楚一段动画的每一刻。
 
     pub use devtools::{watch_file, watch_file_with, set_image_watching};
+    pub use devtools::{edit_value, show_value};
+    pub use runtime::DevtoolsPlugin;
     pub use runtime::restart::{HotReloadPlugin, is_restored, persist, restart};
 }
 
@@ -205,7 +216,7 @@ pub mod performance {
 
     pub use aureole_core::performance::{FrameTimes, percentile, set_frame_recording, take_frame_times};
     pub use runtime::performance::{
-        GpuInfo, GpuKind, GpuMemory, Usage, event_loop_wakeup_count, first_present, gpu_info, gpu_memory, scheduled_wakeup_count, since_start, usage,
+        GpuBackend, GpuInfo, GpuKind, GpuMemory, Usage, event_loop_wakeup_count, first_present, gpu_info, gpu_memory, scheduled_wakeup_count, since_start, usage,
     };
 }
 
@@ -230,4 +241,6 @@ pub mod prelude {
     pub use runtime::{appearance, is_motion_reduced, system_appearance};
     // 选 GPU（`App::gpu`）
     pub use runtime::GpuPreference;
+    // 外观（`App::theme`）
+    pub use aureole_core::theme::Theme;
 }

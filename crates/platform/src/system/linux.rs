@@ -352,7 +352,7 @@ pub fn beep() -> Result<(), PlatformError> {
 /// 发通知（`org.freedesktop.Notifications.Notify`），在"通知"线程上发，调用方不等。
 /// 已经确定没有会话总线时返回"不支持"；排进队列以后的失败在那个线程上记下通知的内容
 pub fn notify(title: &str, body: &str) -> Result<(), PlatformError> {
-    enqueue(QueuedNotification { request: NotificationRequest { title: title.to_owned(), body: body.to_owned(), actions: Vec::new() }, on_response: None })
+    enqueue(QueuedNotification { request: NotificationRequest { title: title.to_owned(), body: body.to_owned(), ..NotificationRequest::default() }, on_response: None })
 }
 
 /// 发带按钮的通知，用户点了在"通知回调"线程上调用 `on_response`（通知服务发 `ActionInvoked` 信号）。前提和 [`notify`] 一样

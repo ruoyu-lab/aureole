@@ -282,6 +282,25 @@ pub fn embed_version(_exe: &std::path::Path, _info: &VersionInfo) -> Result<(), 
     Ok(())
 }
 
+/// 可执行文件头里的子系统：`IMAGE_SUBSYSTEM_WINDOWS_GUI` 是 2，`IMAGE_SUBSYSTEM_WINDOWS_CUI`（控制台程序，启动时带一个
+/// 控制台窗口）是 3。不是 PE 文件、读不到时是 `None`。只读文件头，哪个平台上打包都能查
+pub fn pe_subsystem(bytes: &[u8]) -> Option<u16> {
+    let read_u16 = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let read_u32 = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if bytes.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = read_u32(0x3c)? as usize;
+    if bytes.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    // 文件头 20 字节之后是可选头，子系统在可选头的第 68 字节（32 位和 64 位一样）
+    read_u16(pe + 4 + 20 + 68)
+}
+
+/// 控制台程序的子系统编号（见 [`pe_subsystem`]）
+pub const SUBSYSTEM_CONSOLE: u16 = 3;
+
 /// 资源的类型：图标、图标组、版本信息、清单
 pub const RT_ICON: u16 = 3;
 pub const RT_GROUP_ICON: u16 = 14;

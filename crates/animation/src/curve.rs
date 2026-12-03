@@ -97,6 +97,7 @@ pub enum Repeat {
 
 /// 补间：固定时长，从当前值按缓动曲线走到目标
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Tween {
     /// 时长
     pub duration: Duration,

@@ -199,6 +199,19 @@ impl App {
         self
     }
 
+    /// 装一套外观（[`aureole_core::theme::Theme`]，或者外观包里能变成它的：调色板、尺寸、对控件部位的改动），同 [`aureole_core::theme::set_theme`]，在挂载界面之前生效：
+    /// 所有控件按它建。运行中再换时颜色马上跟着变，尺寸和部位用在之后新建的控件上（见 [`aureole_core::theme`]）
+    ///
+    /// ```no_run
+    /// # use aureole::prelude::*;
+    /// let theme = Theme::new().accent(Color::hex(0x138a84)).metrics(|m| m.radius = 6.0);
+    /// App::new(|| text("你好")).theme(theme).run();
+    /// ```
+    pub fn theme(self, theme: impl Into<aureole_core::theme::Theme>) -> Self {
+        aureole_core::theme::set_theme(theme);
+        self
+    }
+
     /// 主窗口的标题栏：内容铺满整个窗口、自己画标题栏，同 [`Window::title_bar`]
     pub fn title_bar(mut self, title_bar: platform::TitleBar) -> Self {
         self.main = self.main.title_bar(title_bar);
@@ -295,6 +308,11 @@ impl App {
     /// 开了 [`App::single_instance`] 而已经有实例在运行时，把参数转给它后退出进程，不返回
     pub fn run(mut self) {
         crate::performance::startup_mark("进入 App::run");
+        // 系统字体在后台扫，和下面建事件循环、窗口同时进行：第一个窗口建文字系统时扫好了，主线程不用等
+        aureole_core::host::prepare_system_fonts();
+        // Windows 上各个 GPU 适配器的 D3D12 设备也在后台先建好：第一个窗口选 GPU 时 wgpu 拿回的是同一批设备，
+        // 不用等它一块接一块地建（平台层 gpu_warmup 的说明）
+        let gpu_warmup = render::gpu_warmup_allowed().then(platform::warm_up_gpu_devices);
         // 插件最先装：它们可能换执行器、改主窗口、挂钩子
         self = self.build_plugins();
         // 应用和插件都没装订阅者：调试构建里框架的警告打到终端
@@ -311,6 +329,9 @@ impl App {
         }
         // 单实例、命令行参数里的网址和文件：要在创建事件循环之前
         let _instance = open::startup(&self.single_instance, std::mem::take(&mut self.on_open));
+        // 接着登记通知的激活器（Windows，按应用标识算出 CLSID）：系统为了一条通知启动应用时在等它，越早越好；
+        // 转给正在运行的实例的进程在上面就退出了，不登记
+        crate::notification::listen_activations();
         let start = Instant::now();
         let mut builder = EventLoop::<UserEvent>::with_user_event();
         #[cfg(feature = "menus")]
@@ -369,11 +390,13 @@ impl App {
             ids: HashMap::new(),
             instance,
             all_backends: !render::only_native_backend(),
+            gpu_warmup,
             gpu: None,
             gpu_preference: GpuPreference::from_env().unwrap_or(self.gpu),
             warned_low_power: false,
             low_power: false,
             low_power_checked: None,
+            rate_cap: None,
             record: std::env::var_os("AUREOLE_RECORD").map(PathBuf::from),
         };
         event_loop.run_app(&mut runner).expect("事件循环出错");
@@ -415,6 +438,8 @@ struct Runner {
     instance: wgpu::Instance,
     /// 实例开了全部的后端（Windows 上默认只开 DX12，找不到能用的适配器时换成全部的）
     all_backends: bool,
+    /// 后台提前建好的 GPU 设备（Windows）：第一个窗口选好 GPU 以后在后台放掉
+    gpu_warmup: Option<platform::GpuWarmup>,
     /// 所有窗口共用一个 GPU 设备，第一个窗口创建时选适配器
     gpu: Option<Arc<Gpu>>,
     gpu_preference: GpuPreference,
@@ -422,6 +447,8 @@ struct Runner {
     /// 系统开着低电量模式（上次问的时候），和上次问的时刻：开了、关了时换窗口的帧率（[`frame_rate`]）
     low_power: bool,
     low_power_checked: Option<Instant>,
+    /// 每秒最多出几帧（开发工具在模拟慢的机器、低电量时）：变了时换窗口的帧率
+    rate_cap: Option<f32>,
     /// 环境变量 `AUREOLE_RECORD`：第一个打开的窗口把收到的输入录进这个文件
     record: Option<PathBuf>,
 }
@@ -577,12 +604,20 @@ impl HostWindow for WinitWindow {
         self.window.scale_factor() as f32
     }
 
+    /// macOS 上插入点交给系统闪烁：静置时不为每次亮灭画一帧，Metal 驱动给画东西的进程分的那块内存空闲一会儿就放掉。
+    /// 环境变量 `AUREOLE_SYSTEM_CARET=0` 关掉（对照、排查用）
+    fn system_caret(&self) -> bool {
+        // 每帧都问：环境变量只读一次
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        cfg!(target_os = "macos") && *ENABLED.get_or_init(|| std::env::var("AUREOLE_SYSTEM_CARET").map_or(true, |v| v != "0"))
+    }
+
     fn submit(&self, _now: f64, frame: Option<RenderFrame>) {
         match frame {
-            Some(RenderFrame { scene, layers, atlas }) => {
+            Some(RenderFrame { scene, layers, atlas, caret, .. }) => {
                 // 表面的颜色输出要在这一帧的内容之前定下来：第一次出现广色域的颜色时就画在扩展范围的表面上
                 self.output().update(scene.as_ref().map(|s| s.list.extended), &self.sender);
-                let _ = self.sender.send(RenderMsg::Frame { scene, layers, atlas });
+                let _ = self.sender.send(RenderMsg::Frame { scene, layers, atlas, caret });
             }
             None => self.output().update(None, &self.sender),
         }
@@ -899,7 +934,18 @@ impl Runner {
                 self.low_power = low_power;
                 tracing::info!("低电量模式{}，窗口的帧率跟着换", if low_power { "开了" } else { "关了" });
                 for w in self.windows.values() {
-                    w.pacer.set_rate_hint(frame_rate(&w.host.window().window, low_power));
+                    w.pacer.set_rate_hint(frame_rate(&w.host.window().window, low_power, self.rate_cap));
+                }
+            }
+        }
+        // 开发工具在模拟帧率的上限、低电量：窗口的帧率跟着换
+        #[cfg(feature = "devtools")]
+        {
+            let cap = devtools::perf::frame_rate_cap();
+            if cap != self.rate_cap {
+                self.rate_cap = cap;
+                for w in self.windows.values() {
+                    w.pacer.set_rate_hint(frame_rate(&w.host.window().window, self.low_power, cap));
                 }
             }
         }
@@ -1111,6 +1157,9 @@ impl Runner {
         }
         let accessibility = AccessibilityAdapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
         window.set_visible(true);
+        // macOS：显示的改动马上交给系统合成，不等主线程挂载完界面、回到事件循环才交。窗口早上屏，系统早把它算成看得见的，
+        // 渲染线程才拿得到画布
+        crate::system::backend().window().window_shown(&*window);
         crate::performance::startup_step("建窗口、无障碍适配器", start);
 
         let start = Instant::now();
@@ -1145,6 +1194,10 @@ impl Runner {
             gpu_failed(&error)
         });
         self.gpu = Some(gpu.clone());
+        // wgpu 已经拿回了提前建好的设备：放掉留着的，没选中的适配器的设备在后台线程上销毁（设备销毁前等它放完）
+        if let Some(warmup) = self.gpu_warmup.take() {
+            render::release_in_background(move || warmup.release());
+        }
         crate::print::set_gpu(&gpu);
         crate::performance::startup_step("选 GPU、要设备", start);
 
@@ -1222,7 +1275,7 @@ impl Runner {
         // 低电量模式：建窗口时问一次（之后事件循环里隔一会儿问一次）
         self.low_power = crate::system::is_low_power_mode();
         self.low_power_checked = Some(Instant::now());
-        let options = FrameClockOptions { rate: frame_rate(&window, self.low_power), waker: Some(frame_waker(self.proxy.clone())) };
+        let options = FrameClockOptions { rate: frame_rate(&window, self.low_power, self.rate_cap), waker: Some(frame_waker(self.proxy.clone())) };
         let clock = crate::system::backend().frame_clock(&*window, options);
         tracing::debug!(window = %initial_title, clock = clock.kind().as_str(), "帧时钟");
         let feedback = clock.present_feedback();
@@ -1308,6 +1361,12 @@ impl Runner {
         }
         self.ids.insert(handle, window.id());
         self.windows.insert(window.id(), open);
+        // 开发工具的代理认得这个窗口（元素树的句柄不进公开接口，由运行时直接交给它）
+        #[cfg(feature = "devtools")]
+        if let Some(open) = self.windows.get(&window.id()) {
+            let refresh = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|mhz| mhz as f32 / 1000.0);
+            devtools::agent::add_window(handle.raw(), window.title(), refresh, open.host.tree().downgrade());
+        }
         // 窗口建好了：插件的钩子（可能又打开窗口，请求排进队列，下一轮处理）
         window::with_current(handle, || self.hooks.window_open(handle));
     }
@@ -1474,11 +1533,17 @@ impl OpenWindow {
                 aureole_core::host::set_system_appearance(crate::system::reported_appearance(theme));
                 crate::system::refresh_settings();
             }
-            // 窗口被完全挡住时系统会把帧时钟降到约 1Hz；告诉渲染线程这不是主线程卡住
+            // 窗口被完全挡住（macOS、X11 报告）：系统不一定给帧时钟降频（macOS 上被别的应用的窗口盖住时照样每秒 120 帧），
+            // 主线程自己放慢，要帧时最多每秒一帧（见 `pacing`）。露出来时先按此刻出一帧再告诉渲染线程：它露出来以后第一次画的
+            // 就是此刻的样子，不是看不见时最后那一帧。渲染线程知道挡住了，主线程隔得久不是卡住
             WindowEvent::Occluded(occluded) => {
-                let _ = w.sender.send(RenderMsg::Occluded(occluded));
                 // 看不见时动图不换帧
                 self.tree().set_occluded(occluded);
+                self.pacer.set_hidden(occluded);
+                if !occluded && !self.pacer.frame_now_handle().run() {
+                    tracing::debug!("窗口露出来发生在一帧里面：此刻的样子下一帧才到");
+                }
+                let _ = w.sender.send(RenderMsg::Occluded(occluded));
                 // 最小化、还原没有自己的事件（macOS 上大小也不变）：窗口挡没挡住、有没有焦点变了时问一次
                 sync_state(self.handle, &w.window);
             }
@@ -1614,7 +1679,15 @@ fn ticker(
                 hooks.frame_start(frame);
             }
             let start = Instant::now();
+            // 开发工具在模拟慢的 CPU：这一帧干完按用的 CPU 时间多等几倍
+            #[cfg(feature = "devtools")]
+            let work = devtools::perf::begin(devtools::perf::Lane::Main);
             let report = tick(&host, &translate, &refill, now);
+            #[cfg(feature = "devtools")]
+            {
+                devtools::perf::main_frame(handle.raw(), start.elapsed(), report.next == aureole_core::kinds::NextFrame::Continuous);
+                work.end();
+            }
             if std::mem::take(&mut first) {
                 crate::performance::startup_step("第一帧：主线程（布局、排版、生成图元）", start);
             }
@@ -1632,13 +1705,24 @@ const LOW_POWER_CHECK: Duration = Duration::from_secs(1);
 /// 窗口要的帧率。macOS 的显示链接最高声明 120Hz（ProMotion 屏的上限）；开着低电量模式时系统只把窗口画面显示到
 /// 每秒 60 帧（显示链接照样按 120Hz 回调），所以只要 60，不白画另一半。
 /// Windows 的显示器常见 144、165、240Hz：跟着刷新走，不设上限（上限 120 的话 159Hz 的屏上每隔一次刷新出一帧，
-/// 只有约 80 帧）；最想要的是窗口所在显示器的刷新率，等刷新的时钟用不了、退到计时器时按它出帧
-fn frame_rate(window: &winit::window::Window, low_power: bool) -> FrameRateRange {
-    if !cfg!(target_os = "windows") {
-        return unsynced_frame_rate(cfg!(target_os = "macos") && low_power);
+/// 只有约 80 帧）；最想要的是窗口所在显示器的刷新率，等刷新的时钟用不了、退到计时器时按它出帧。
+/// `cap`：开发工具在模拟慢的机器时每秒最多几帧
+fn frame_rate(window: &winit::window::Window, low_power: bool, cap: Option<f32>) -> FrameRateRange {
+    let range = if cfg!(target_os = "windows") {
+        let refresh = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60.0, |mhz| mhz as f32 / 1000.0);
+        FrameRateRange::new(refresh.min(60.0), 1000.0, refresh)
+    } else {
+        unsynced_frame_rate(cfg!(target_os = "macos") && low_power)
+    };
+    capped(range, cap)
+}
+
+/// 帧率范围压到每秒最多 `cap` 帧
+fn capped(range: FrameRateRange, cap: Option<f32>) -> FrameRateRange {
+    match cap {
+        Some(cap) => FrameRateRange::new(range.min.min(cap), range.max.min(cap), range.preferred.min(cap)),
+        None => range,
     }
-    let refresh = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60.0, |mhz| mhz as f32 / 1000.0);
-    FrameRateRange::new(refresh.min(60.0), 1000.0, refresh)
 }
 
 /// macOS、Linux 上要的帧率：最高 120，`capped`（macOS 的低电量模式）时最高 60

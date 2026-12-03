@@ -55,6 +55,8 @@ pub(crate) struct NodeProps {
     pub(super) role: Option<Role>,
     pub(super) label: Option<String>,
     pub(super) description: Option<String>,
+    /// 里面自己没有名字的控件的名字
+    pub(super) control_name: Option<String>,
     tooltip: Option<String>,
     pub(super) hidden: bool,
     pub(super) live: Option<Live>,
@@ -661,6 +663,8 @@ impl Tree {
         } else if !labels.is_empty() {
             let names: Vec<String> = labels.iter().map(|&l| self.subtree_text(l, false)).filter(|s| !s.is_empty()).collect();
             ax.set_label(names.join(" "));
+        } else if let Some(name) = self.control_name(id, role) {
+            ax.set_label(name);
         } else if props.is_some_and(|p| p.live.is_some_and(|l| l != Live::Off)) && role != Role::Label {
             // 实时区域：名字是里面所有文字（声明了 `Live::Off` 的子树除外），变了才念得出来
             let text = self.subtree_text(id, true);
@@ -828,6 +832,32 @@ impl Tree {
             ax.set_children(children);
         }
         self.accessibility.sent[id].virtuals = virtuals;
+    }
+
+    /// 外面的容器给自己没有名字的控件起的名字（[`crate::Element::accessibility_control_name`]），最近的一个容器的算数
+    fn control_name(&self, id: NodeId, role: Role) -> Option<&str> {
+        let nameless = match role {
+            Role::Switch | Role::CheckBox | Role::Slider | Role::SpinButton | Role::ComboBox | Role::TextInput | Role::MultilineTextInput | Role::PasswordInput | Role::RadioGroup | Role::ProgressIndicator => true,
+            Role::Button => self.accessibility.props.get(id).is_none_or(|p| p.tooltip.is_none()) && self.subtree_text(id, false).is_empty(),
+            _ => false,
+        };
+        if !nameless {
+            return None;
+        }
+        let mut at = self.nodes[id].parent;
+        while let Some(container) = at {
+            if let Some(name) = self.accessibility.props.get(container).and_then(|p| p.control_name.as_deref()) {
+                return Some(name);
+            }
+            at = self.nodes.get(container)?.parent;
+        }
+        None
+    }
+
+    /// 换了给里面的控件起的名字：子孙的名字都可能变
+    pub(super) fn accessibility_set_control_name(&mut self, id: NodeId, name: Option<String>) {
+        self.accessibility_set(id, |p| p.control_name = name);
+        self.accessibility_touch_subtree(id);
     }
 
     /// 给这个元素命名的标签（它的焦点句柄和标签的一样）

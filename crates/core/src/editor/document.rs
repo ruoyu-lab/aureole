@@ -296,8 +296,8 @@ impl Document {
                 self.shaped += 1;
             }
             if p.broken != Some(self.wrap) {
+                p.layout.set_alignment(alignment, AlignmentOptions::default());
                 p.layout.break_all_lines(self.wrap);
-                p.layout.align(alignment, AlignmentOptions::default());
                 p.broken = Some(self.wrap);
                 p.height = p.layout.height().round();
                 p.glyphs.clear();
@@ -830,7 +830,7 @@ impl Document {
                     Cursor::from_byte_index(layout, a, Affinity::Downstream),
                     Cursor::from_byte_index(layout, b, Affinity::Upstream),
                 );
-                span.geometry_with(layout, |r, _| f(BoundingBox { y0: r.y0 + top, y1: r.y1 + top, ..r }));
+                motion::selection_boxes(layout, &span, |r| f(BoundingBox { y0: r.y0 + top, y1: r.y1 + top, ..r }));
             }
             if p < pb
                 && let Some(line) = layout.get(layout.len().saturating_sub(1))

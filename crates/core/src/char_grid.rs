@@ -48,6 +48,7 @@ use drawn::is_drawn;
 
 /// 一格的样式：前景色、背景色（`None` 是元素的文字颜色、透明）、粗体、斜体、下划线、删除线、反色
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct CharCellStyle {
     /// 字的颜色；`None` 用元素的文字颜色（继承）
     pub foreground: Option<Color>,
@@ -164,6 +165,7 @@ pub enum CaretShape {
 
 /// 插入点：在第几行第几列、形状、闪不闪、颜色
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct CharGridCaret {
     /// 行
     pub row: usize,
@@ -222,6 +224,7 @@ impl CharGridPosition {
 
 /// 统计：一共重新生成过多少行的图元、整形过多少段字（所有显示这个网格的元素加起来）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CharGridStats {
     /// 重新生成过的行数
     pub rows_built: u64,
@@ -798,6 +801,7 @@ impl GridData {
 /// 指针拖动选择格子（按整个字素簇选，双击选一串不是空格的字，三击选整行），⌘C 复制、⌘A 全选；点它获得键盘焦点，
 /// 按键用 [`Element::on_key_down`] 接（终端把按键交给自己的程序）。没有焦点时方块插入点画成空心的、选区画成不活跃的颜色。
 /// 读屏软件读到的是网格里的全部文字。要字体的连字（编程字体的 `->`）时设 [`Element::ligated`]
+#[track_caller]
 pub fn char_grid(grid: &CharGrid) -> Element {
     Element::from_kind(CharGridBlock::new(grid.clone()))
 }

@@ -26,6 +26,7 @@ use std::ops::Range;
 use parley::{Alignment, Affinity, AlignmentOptions, BoundingBox, BreakReason, Cluster, Cursor, Layout, LineMetrics, Selection as Span};
 use scene::Quad;
 
+use super::motion;
 use crate::geometry::Affine;
 use crate::segmentation;
 use crate::text::{GlyphQuads, Ink, SpanId, TextStyle, TextSystem};
@@ -473,6 +474,7 @@ impl Flow {
         let block = &mut self.blocks[j];
         let head_chars = block.lead_chars as usize + content[block.core..block.core + start as usize].chars().count();
         let y = first as f64 * height;
+        block.window.layout.set_alignment(alignment, AlignmentOptions::default());
         let mut breaker = block.window.layout.break_lines();
         if head_chars > 0 {
             breaker.state_mut().set_line_y(y - height);
@@ -481,7 +483,6 @@ impl Flow {
         breaker.state_mut().set_line_y(y);
         breaker.break_remaining(wrap);
         let window = &mut *block.window;
-        window.layout.align(alignment, AlignmentOptions::default());
         window.glyphs.clear();
         block.head = (head_chars > 0) as u32;
         block.first = first as u32;
@@ -674,11 +675,11 @@ impl Flow {
         }
         // 平台惯例是到下一个词的开头时（Windows）跳过词后面的空白，同 `motion::right`
         let skips = crate::system::conventions().word_forward_skips_spaces;
-        if skips && let Some(start) = super::motion::after_spaces(content, at) {
+        if skips && let Some(start) = motion::after_spaces(content, at) {
             return self.snapped(start, Affinity::Downstream);
         }
         let end = self.word_end(content, from, at);
-        match super::motion::after_spaces(content, end.0).filter(|_| skips) {
+        match motion::after_spaces(content, end.0).filter(|_| skips) {
             Some(start) => self.snapped(start, Affinity::Downstream),
             None => end,
         }
@@ -804,8 +805,8 @@ impl Flow {
         }
     }
 
-    /// `a..b`（段内偏移，`a < b`）的矩形（相对段顶），和 parley 的 `Selection::geometry_with` 一样：头尾两行逐簇算，
-    /// 中间的行直接用整行。只算和 `view`（相对段顶）相交的行
+    /// `a..b`（段内偏移，`a < b`）的矩形（相对段顶），和整段排版时的 [`motion::selection_boxes`] 一样：只选中一部分的行逐簇算，
+    /// 整行都选中的直接用整行。只算和 `view`（相对段顶）相交的行
     pub fn range_rects(&self, a: usize, b: usize, view: Option<[f32; 2]>, f: &mut impl FnMut(BoundingBox)) {
         let (first, last) = (self.line_of(a, Affinity::Downstream), self.line_of(b, Affinity::Upstream));
         for k in first..=last {
@@ -821,14 +822,9 @@ impl Flow {
                     Cursor::from_byte_index(piece.layout, from - piece.base, Affinity::Downstream),
                     Cursor::from_byte_index(piece.layout, to - piece.base, Affinity::Upstream),
                 );
-                span.geometry_with(piece.layout, |rect, _| f(rect));
-            } else {
-                self.with_line(k, |m, _| {
-                    let x = m.offset as f64 + m.inline_min_coord as f64;
-                    let y0 = f32::min(m.block_min_coord, m.content_block_min_coord) as f64;
-                    let y1 = f32::max(m.block_max_coord, m.content_block_max_coord) as f64;
-                    f(BoundingBox::new(x, y0, x + m.advance as f64, y1));
-                });
+                motion::selection_boxes(piece.layout, &span, &mut *f);
+            } else if let Some((_, line)) = self.layout_line(k) {
+                f(motion::line_box(&line));
             }
         }
     }

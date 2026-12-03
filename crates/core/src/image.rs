@@ -69,6 +69,7 @@ pub(crate) use svg_paint::SvgTarget;
 ///     .image_fade(Tween::new(ms(250)))     // 解码好后淡入
 ///     .report_load_state(state);          // 加载状态和原始大小写进信号
 /// ```
+#[track_caller]
 pub fn image<V: Into<ImageSource> + 'static>(source: impl IntoProp<V>) -> Element {
     Element::from_kind(ImageBlock::default()).set(crate::property::SOURCE, source)
 }
@@ -173,6 +174,19 @@ impl fmt::Debug for ImageSource {
             write!(f, ".max_size({max})")?;
         }
         Ok(())
+    }
+}
+
+impl ImageSource {
+    /// 开发工具里显示的写法：文件是带引号的路径（读得回来），内存里的是一句话
+    pub(crate) fn text(&self) -> String {
+        match &self.kind {
+            SourceKind::File(path) => format!("{:?}", path.to_string_lossy()),
+            SourceKind::Bytes(bytes) => format!("‹图片数据，{} 字节›", bytes.len()),
+            SourceKind::Static(bytes) => format!("‹图片数据，{} 字节›", bytes.len()),
+            SourceKind::Rgba { width: 0, .. } | SourceKind::RgbaF32 { width: 0, .. } => "‹没有图片›".to_owned(),
+            SourceKind::Rgba { width, height, .. } | SourceKind::RgbaF32 { width, height, .. } => format!("‹像素，{width}×{height}›"),
+        }
     }
 }
 
@@ -339,6 +353,7 @@ fn image_revision(path: &std::path::Path) -> u64 {
 
 /// 图片缓存的统计，见 [`image_cache_stats`]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ImageCacheStats {
     /// 正在被元素使用的图片（含还在解码的）
     pub images: usize,
@@ -494,6 +509,7 @@ pub(crate) fn bind_source(tree: &TreeRef, id: NodeId, source: crate::property::r
 
 /// 挂载时绑定图片的来源，连同淡入、加载状态、播放句柄（`playing` 设了时播不播按它，由属性表绑定）。
 /// 淡入时返回"有图片在显示了"的信号，透明度乘上它
+#[track_caller]
 pub(crate) fn bind(tree: &TreeRef, id: NodeId, source: Option<crate::property::registry::Slot>, extras: Option<Box<ImageExtras>>, has_playing: bool) -> Option<Signal<bool>> {
     let ImageExtras { fade_in, state, player } = extras.map(|e| *e).unwrap_or_default();
     if let Some(player) = player {

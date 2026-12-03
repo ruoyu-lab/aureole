@@ -59,6 +59,7 @@ impl<F: Fn(App) -> App + 'static> Plugin for F {
 
 /// 一帧的信息，交给每帧开始、结束的钩子（[`App::on_frame_start`]、[`App::on_frame_end`]）
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct FrameInfo {
     /// 推进的是哪个窗口
     pub window: WindowHandle,

@@ -1,0 +1,18 @@
+[package]
+name = "aureole-theme"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Aureole 的外观包：给基础控件和组件换一套样子，侧栏、内容区、分组、控件、圆角、强调色自由组合"
+
+[lints]
+workspace = true
+
+[dependencies]
+aureole.workspace = true
+aureole-kit.workspace = true

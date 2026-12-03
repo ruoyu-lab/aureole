@@ -162,7 +162,7 @@ impl<V: PickerValue<Date>> DatePicker<V> {
         let focus = focus.unwrap_or_default();
         let open = signal(false);
         let icon_name = options.texts.open.clone();
-        let options = Rc::new(CalendarOptions { panel: aureole_core::Style::new().shadow(aureole_core::defaults::OVERLAY_SHADOW).extend(&options.panel), ..options });
+        let options = Rc::new(CalendarOptions { panel: aureole_core::Style::new().shadow(aureole_core::theme::metrics().overlay_shadow).extend(&options.panel), ..options });
         let shown = {
             let format = format.clone();
             move |v: &V| v.picked().map_or_else(String::new, |d| format(d))

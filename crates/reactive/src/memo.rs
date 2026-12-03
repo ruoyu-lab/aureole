@@ -39,7 +39,14 @@ impl<T: PartialEq + 'static> Memo<T> {
     #[track_caller]
     pub fn new(f: impl Fn() -> T + 'static) -> Self {
         let compute: Rc<dyn Compute> = Rc::new(MemoCompute { f, marker: PhantomData });
-        let id = with_runtime(|rt| rt.create(Kind::Memo, None, Some(compute)));
+        #[cfg(feature = "inspect")]
+        let at = std::panic::Location::caller();
+        let id = with_runtime(|rt| {
+            let id = rt.create(Kind::Memo, None, Some(compute));
+            #[cfg(feature = "inspect")]
+            rt.note_created(id, crate::inspect::NodeKind::Memo, at, Some((std::any::TypeId::of::<T>(), std::any::type_name::<T>())));
+            id
+        });
         Self { id, defined: DefinedAt::here(), marker: PhantomData }
     }
 

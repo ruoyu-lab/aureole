@@ -19,7 +19,8 @@ mod canvas;
 mod char_grid;
 mod clock;
 mod compositor;
-pub mod defaults;
+pub mod console;
+pub mod theme;
 mod date;
 mod depth;
 mod drag_drop;
@@ -53,6 +54,8 @@ mod rich_text;
 mod scroll;
 mod segmentation;
 mod shadow;
+#[cfg(feature = "inspect")]
+mod simulate;
 mod style;
 mod system;
 mod task;
@@ -158,6 +161,27 @@ pub mod internal {
 
     /// 测试工具按组合键的写法（`"CmdOrCtrl+K"`）合成按键，和快捷键用同一份解析。写应用用 [`crate::shortcut`]
     pub use crate::interaction::Chord;
+
+    /// 开发工具（`aureole-devtools`）读、改元素树的窄接口和它用的类型（`inspect` 特性）
+    #[cfg(feature = "inspect")]
+    pub use crate::tree::{
+        AnimationCurve, EventCategory, FramePhases, GroupInfo, HighlightBox, HighlightStyle, HighlightTag, Highlights, LayoutPart, Sides, InspectedAnimation, InspectedElement, InspectedHandler,
+        InspectedNode, InspectedDeclaration, InspectedProp, InspectedState, InspectedStateEdit, InspectedStyle, InspectedStyleTransition, InspectedTransition, LayoutCause, LayoutReason, NodeFlags, PaintCause, PaintReason, SourceLine, TraceStop, CauseStep, CauseWrite, ChangeCause, InspectedChange, TracedEvent, TracedHandler, TracedNode, TracedStep, TreeInspector,
+        in_framework, register_value_formats,
+    };
+
+    /// 开发工具（`aureole-devtools`）读此刻的宿主时间：统一时钟的秒数，事件、帧、动画开始的时刻都按它记
+    #[cfg(feature = "inspect")]
+    pub fn host_now() -> f64 {
+        crate::clock::host_now()
+    }
+
+    /// 开发工具模拟慢的机器（`aureole-devtools` 设倍数，运行时在主线程的帧、渲染线程里调，`inspect` 特性）
+    #[cfg(feature = "inspect")]
+    pub mod simulate {
+        pub use crate::simulate::{Lane, Work, begin, extra, set_slowdown, set_thread_clock, slowdown, wait};
+        pub use crate::system::simulate_motion_reduced;
+    }
 
     /// 开发工具（`aureole-devtools`）在这个线程上装上图片文件的修订号从哪里来：文件变了图片重新解码。
     /// 写应用用门面的 `aureole::devtools::set_image_watching`

@@ -5,8 +5,8 @@
 //! [`FrameClockKind::Manual`] 的计时器，帧的时间就是传给 [`FrameClock::dispatch`] 的时间（虚拟时间也行），
 //! 按帧率提示的间隔出帧，暂停时截止时间是 `None`。
 //!
-//! 能力可以改（[`HeadlessBackend::with_capabilities`]）：关掉的服务返回 [`PlatformError::Unsupported`]，
-//! 用来测调用方在没有这项能力的平台上的退路。
+//! 能力可以改（[`HeadlessBackend::with_capabilities`]，建好以后用 [`HeadlessBackend::set_capabilities`]）：
+//! 关掉的服务返回 [`PlatformError::Unsupported`]，用来测调用方在没有这项能力的平台上的退路。
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -124,7 +124,7 @@ struct State {
 
 /// 无头后端，见[模块说明](self)
 pub struct HeadlessBackend {
-    capabilities: Capabilities,
+    capabilities: Mutex<Capabilities>,
     conventions: Conventions,
     state: Mutex<State>,
     instances: InProcessInstances,
@@ -213,7 +213,7 @@ impl HeadlessBackend {
             supports_print: true,
         };
         Self {
-            capabilities,
+            capabilities: Mutex::new(capabilities),
             conventions: *Conventions::current(),
             state: Mutex::new(State {
                 clipboard: ClipboardContent::default(),
@@ -251,9 +251,14 @@ impl HeadlessBackend {
     }
 
     /// 换掉能力：关掉的服务返回"不支持"，菜单栏、托盘关掉时 [`menu`](PlatformBackend::menu)、[`tray`](PlatformBackend::tray) 是 `None`
-    pub fn with_capabilities(mut self, capabilities: Capabilities) -> Self {
-        self.capabilities = capabilities;
+    pub fn with_capabilities(self, capabilities: Capabilities) -> Self {
+        self.set_capabilities(capabilities);
         self
+    }
+
+    /// 建好以后换掉能力（测试工具模拟别的平台），之后的调用按新的算
+    pub fn set_capabilities(&self, capabilities: Capabilities) {
+        *self.capabilities.lock().unwrap_or_else(|e| e.into_inner()) = capabilities;
     }
 
     /// 换掉平台惯例（测别的平台的快捷键、滚动步长）
@@ -267,7 +272,7 @@ impl HeadlessBackend {
     }
 
     fn caps(&self) -> Capabilities {
-        self.capabilities
+        *self.capabilities.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 改了外观设置：在调用方的线程上通知 [`watch_settings`](AppearanceService::watch_settings) 的回调
@@ -718,14 +723,14 @@ impl EnvironmentService for HeadlessBackend {
 impl HeadlessBackend {
     /// 读写一种格式前看它开着没有。一次只能放一种的本机后端（Linux）放什么，无头后端按同一个优先顺序放
     fn clipboard_allows(&self, enabled: bool) -> Result<(), PlatformError> {
-        if self.capabilities.supports_clipboard && enabled { Ok(()) } else { Err(unsupported("剪贴板的这种格式")) }
+        if self.caps().supports_clipboard && enabled { Ok(()) } else { Err(unsupported("剪贴板的这种格式")) }
     }
 }
 
 impl ClipboardService for HeadlessBackend {
     fn read_text(&self) -> Result<Option<String>, PlatformError> {
         let state = self.lock();
-        if !self.capabilities.supports_clipboard {
+        if !self.caps().supports_clipboard {
             return Err(unsupported("剪贴板"));
         }
         Ok(state.clipboard.text.clone())
@@ -733,7 +738,7 @@ impl ClipboardService for HeadlessBackend {
 
     fn write_text(&self, text: &str) -> Result<(), PlatformError> {
         let mut state = self.lock();
-        if !self.capabilities.supports_clipboard {
+        if !self.caps().supports_clipboard {
             return Err(unsupported("剪贴板"));
         }
         state.clipboard = ClipboardContent { text: Some(text.to_owned()), ..ClipboardContent::default() };
@@ -746,28 +751,28 @@ impl ClipboardService for HeadlessBackend {
     }
 
     fn read_rich_text(&self) -> Result<Option<Vec<u8>>, PlatformError> {
-        self.clipboard_allows(self.capabilities.supports_clipboard_rich_text)?;
+        self.clipboard_allows(self.caps().supports_clipboard_rich_text)?;
         Ok(self.lock().clipboard.rich_text.clone())
     }
 
     fn read_image(&self) -> Result<Option<RgbaImage>, PlatformError> {
-        self.clipboard_allows(self.capabilities.supports_clipboard_image)?;
+        self.clipboard_allows(self.caps().supports_clipboard_image)?;
         Ok(self.lock().clipboard.image.clone())
     }
 
     fn read_files(&self) -> Result<Vec<PathBuf>, PlatformError> {
-        self.clipboard_allows(self.capabilities.supports_clipboard_files)?;
+        self.clipboard_allows(self.caps().supports_clipboard_files)?;
         Ok(self.lock().clipboard.files.clone())
     }
 
     fn read_custom(&self, format: &str) -> Result<Option<Vec<u8>>, PlatformError> {
-        self.clipboard_allows(self.capabilities.supports_clipboard_custom)?;
+        self.clipboard_allows(self.caps().supports_clipboard_custom)?;
         Ok(self.lock().clipboard.custom.iter().find(|(name, _)| name == format).map(|(_, bytes)| bytes.clone()))
     }
 
     /// 能力关掉的格式放不进去：一次只能放一种时只留最优先的（文件、图片、文字），和本机后端一样
     fn write(&self, content: &ClipboardContent) -> Result<(), PlatformError> {
-        let caps = self.capabilities;
+        let caps = self.caps();
         self.clipboard_allows(true)?;
         if let Some(image) = content.image.as_ref().filter(|image| !image.is_valid()) {
             return Err(PlatformError::System(format!("图片的像素数不对：{}×{}，{} 字节", image.width, image.height, image.rgba.len()).into()));
@@ -804,7 +809,7 @@ impl DialogService for HeadlessBackend {
     /// 关掉了文件对话框的能力时马上以空列表完成
     fn file_dialog(&self, options: DialogOptions, _parent: Option<&dyn HasWindowHandle>, done: DialogDone) {
         let mut state = self.lock();
-        if !self.capabilities.supports_file_dialog {
+        if !self.caps().supports_file_dialog {
             drop(state);
             return done(Vec::new());
         }
@@ -826,7 +831,7 @@ impl DialogService for HeadlessBackend {
 
     /// 马上选好：A4 纸，四边各 18 点印不到，300 点每英寸
     fn print_dialog(&self, _parent: Option<&dyn HasWindowHandle>, done: crate::PrintDialogDone) {
-        if !self.capabilities.supports_print {
+        if !self.caps().supports_print {
             return done(Err(unsupported("打印")));
         }
         let paper = [595.28, 841.89];
@@ -870,11 +875,11 @@ impl ShellService for HeadlessBackend {
 impl NotificationService for HeadlessBackend {
     fn notify(&self, title: &str, body: &str) -> Result<(), PlatformError> {
         let mut state = self.lock();
-        if !self.capabilities.supports_notification {
+        if !self.caps().supports_notification {
             return Err(unsupported("系统通知"));
         }
         state.notifications.push(ShownNotification {
-            request: NotificationRequest { title: title.to_owned(), body: body.to_owned(), actions: Vec::new() },
+            request: NotificationRequest { title: title.to_owned(), body: body.to_owned(), ..NotificationRequest::default() },
             on_response: None,
         });
         Ok(())
@@ -882,7 +887,7 @@ impl NotificationService for HeadlessBackend {
 
     fn show(&self, request: NotificationRequest, on_response: OnNotificationResponse) -> Result<(), PlatformError> {
         let mut state = self.lock();
-        if !self.capabilities.supports_notification_actions {
+        if !self.caps().supports_notification_actions {
             return Err(unsupported("带动作的系统通知"));
         }
         state.notifications.push(ShownNotification { request, on_response: Some(on_response) });
@@ -912,7 +917,7 @@ impl MenuService for HeadlessBackend {
     /// 照给的样子记下来，不补应用菜单（那是 macOS 的本机后端做的）
     fn set_menu_bar(&self, menu: MenuModel, _app_name: &str, on_item: OnMenuItem) -> Result<(), PlatformError> {
         let mut state = self.lock();
-        if !self.capabilities.supports_menu_bar {
+        if !self.caps().supports_menu_bar {
             return Err(unsupported("菜单栏"));
         }
         state.menu_bar = Some(Menu { model: menu, on_item });
@@ -942,7 +947,7 @@ impl TrayService for HeadlessBackend {
     fn set_tray(&self, tray: TrayModel, on_item: OnMenuItem, on_click: Option<OnTrayClick>) -> Result<(), PlatformError> {
         tray.icons.iter().try_for_each(check_icon)?;
         let mut state = self.lock();
-        if !self.capabilities.supports_tray {
+        if !self.caps().supports_tray {
             return Err(unsupported("托盘"));
         }
         state.tray = Some(Tray { model: tray, on_item, on_click });

@@ -7,6 +7,7 @@
 //! 按名字找属性：`property::PropId::from_name("gap")`
 
 pub(crate) mod registry;
+pub(crate) mod text;
 
 use animation::MAX_COMPONENTS;
 use reactive::{Memo, Signal};
@@ -72,6 +73,7 @@ impl Property {
 
 /// 可动画属性的值：数值、颜色、渐变、投影或滤镜。用于 [`crate::Element::exit`]
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum PropertyValue {
     /// 数值
     Float(f32),

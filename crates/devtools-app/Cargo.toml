@@ -1,0 +1,33 @@
+[package]
+name = "aureole-devtools-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+description = "Aureole 的开发工具窗口：连上运行中的应用，看元素、事件、动画、帧和信号，现场改属性和值"
+
+[lints]
+workspace = true
+
+[lib]
+name = "aureole_devtools_app"
+
+# 叫 cargo-devtools：装好后也能用 `cargo devtools` 打开
+[[bin]]
+name = "cargo-devtools"
+path = "src/main.rs"
+
+[dependencies]
+aureole.workspace = true
+# 协议和发现文件
+devtools.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+aureole = { path = "../aureole", features = ["testing", "devtools"] }
+# 练手的应用里用 tracing 打几条，控制台里看得到
+tracing.workspace = true

@@ -25,26 +25,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use animation::{Clock, CurveTrack, KeyframePlacement, KeyframePlayback, MAX_COMPONENTS, TrackState, Playhead, Track};
-use scene::LayerTransform;
+use scene::{DisplayList, FilterChange, GroupChange, LayerTransform};
 
 use crate::property::PropId;
+use crate::visual_effects::{Filter, FilterMix, combined_blur};
 use crate::geometry::{Affine, DEFAULT_PERSPECTIVE, Local, Transform, inverse_distance};
 use crate::scroll::{Physics, snap};
 
-/// 由渲染线程执行的属性（属性表里标了 `compositor` 的那些）：只影响变换和透明度，不影响布局和图元内容。
+/// 由渲染线程执行的属性（属性表里标了 `compositor` 的那些）：只影响变换、透明度和分组的模糊，不影响布局和图元内容。
 /// 这里定的是每层动画槽位的排法：前 [`FLAT`] 个是平面的，后面是 3D 的（只有用到的层才分配它们的位置）。
 /// 和属性表一致由测试核对
-const PROPERTIES: [PropId; 8] = [
+const PROPERTIES: [PropId; 10] = [
     PropId::OPACITY,
     PropId::SCALE,
     PropId::ROTATION,
     PropId::TRANSLATION_X,
     PropId::TRANSLATION_Y,
+    PropId::BLUR,
+    PropId::FILTER,
     PropId::ROTATION_X,
     PropId::ROTATION_Y,
     PropId::PERSPECTIVE,
 ];
-const FLAT: usize = 5;
+const FLAT: usize = 7;
+/// 模糊、滤镜在 [`PROPERTIES`] 里的位置（滤镜的值是过渡的进度，两端在 [`LayerState::filter`]）
+const BLUR: usize = 5;
+const FILTER: usize = 6;
 /// 3D 的位置：3 个属性加上共享元素的飞行
 const DEPTH: usize = PROPERTIES.len() - FLAT + 1;
 const FLIGHT: usize = DEPTH - 1;
@@ -90,12 +96,16 @@ pub(crate) struct LayerValues {
     pub opacity: f32,
     /// 滚动带来的额外平移（父层坐标），和 `translate` 相加；不做动画，主线程每帧给出
     pub offset: [f32; 2],
+    /// 元素自己的模糊（`.blur(..)`，逻辑像素）。不进层的变换：层是分组时，渲染器按它和显示列表里的差改分组的模糊
+    /// （[`Compositor::blur_changes`]）
+    pub blur: f32,
 }
 
 impl LayerValues {
     fn set(&mut self, property: PropId, value: f32) {
         match property {
             PropId::OPACITY => self.opacity = value,
+            PropId::BLUR => self.blur = value,
             PropId::SCALE => self.scale = value,
             PropId::ROTATION => self.rotation = value,
             PropId::TRANSLATION_X => self.translate[0] = value,
@@ -181,6 +191,8 @@ pub struct LayerInfo {
     pub(crate) values: LayerValues,
     /// 这一层是一个分组：先画到离屏纹理再整体合成，组内图元的透明度从 1 重新累积
     pub(crate) group: bool,
+    /// 生成显示列表时元素的滤镜（分组的颜色矩阵、模糊里滤镜那一份由它来）；滤镜在渲染线程上动时和它比
+    pub(crate) filter: Filter,
     /// 3D 旋转、背面、飞行（用到时才有）
     pub(crate) depth: Option<Box<LayerDepth>>,
 }
@@ -192,6 +204,19 @@ pub struct LayerTrack {
     pub(crate) key: u64,
     pub(crate) property: PropId,
     pub(crate) track: CurveTrack,
+    /// 滤镜的过渡：轨道是 0 到 1 的进度，这是两端
+    pub(crate) filter: Option<Arc<FilterMix>>,
+}
+
+impl LayerTrack {
+    pub(crate) fn new(key: u64, property: PropId, track: CurveTrack) -> Self {
+        Self { key, property, track, filter: None }
+    }
+
+    /// 滤镜的过渡：进度的轨道和两端
+    pub(crate) fn filter(key: u64, track: CurveTrack, mix: FilterMix) -> Self {
+        Self { key, property: PropId::FILTER, track, filter: Some(Arc::new(mix)) }
+    }
 }
 
 /// 时间线在这个窗口里由渲染线程画的部分：合成层上的变换、透明度的目标（主线程每个目标的 `KeyframePlayback`
@@ -291,6 +316,8 @@ const THUMB_BITS: u64 = 0b11 << 62;
 pub struct Handback {
     fresh: AtomicBool,
     snapshot: Mutex<Option<Snapshot>>,
+    /// 交给系统闪烁的插入点退回来了（见 [`Handback::return_caret`]）
+    caret_returned: AtomicBool,
 }
 
 /// 渲染线程某一刻的滚动状态
@@ -305,6 +332,17 @@ pub(crate) struct Snapshot {
 }
 
 impl Handback {
+    /// 渲染线程：交给系统闪烁的插入点（[`crate::host::CaretHandoff::Give`]）做不了、或者自己停下了，退回主线程。
+    /// 之后叫醒主线程（它下一帧接着自己闪）
+    pub fn return_caret(&self) {
+        self.caret_returned.store(true, Ordering::Release);
+    }
+
+    /// 主线程：渲染线程退回过插入点
+    pub(crate) fn take_returned_caret(&self) -> bool {
+        self.caret_returned.swap(false, Ordering::AcqRel)
+    }
+
     /// 渲染线程：放进最新的状态（覆盖上一份）
     pub(crate) fn publish(&self, snapshot: Snapshot) {
         if let Ok(mut slot) = self.snapshot.lock() {
@@ -502,11 +540,13 @@ struct LayerState {
     owned: Option<Box<Owners>>,
     /// 3D 属性和飞行（用到才分配）
     depth: Option<Box<DepthState>>,
+    /// 滤镜过渡的两端（滤镜在渲染线程上动过才有）
+    filter: Option<Arc<FilterMix>>,
 }
 
 impl LayerState {
     fn new(key: u64) -> Self {
-        Self { key, animated: 0, values: [0.0; FLAT], tracks: [NONE; FLAT], offset: None, opacity: None, owned: None, depth: None }
+        Self { key, animated: 0, values: [0.0; FLAT], tracks: [NONE; FLAT], offset: None, opacity: None, owned: None, depth: None, filter: None }
     }
 }
 
@@ -723,6 +763,9 @@ impl Compositor {
         for update in updates.tracks {
             let Some(index) = PROPERTIES.iter().position(|&p| p == update.property) else { continue };
             let slot = self.slot(update.key);
+            if index == FILTER {
+                self.states[slot as usize].filter = update.filter;
+            }
             self.set_track(slot, index, update.track, now);
         }
         if !updates.timelines.is_empty() {
@@ -981,6 +1024,48 @@ impl Compositor {
             }
         }
         values
+    }
+
+    /// 模糊、滤镜在渲染线程上动着的分组层，此刻的模糊和颜色矩阵（和显示列表里一样的不给）。没有时是空的（不分配）。
+    /// 窗口的渲染线程每帧交给渲染器；分组的模糊和颜色矩阵用和主线程生成显示列表时同一组函数算，逐位相同
+    pub fn group_changes(&self) -> Vec<GroupChange> {
+        debug_assert!(!self.unbound && self.bound.len() == self.layers.len(), "层表还没对上槽位");
+        let mut changes = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let Some(state) = self.states.get(self.bound[i].state as usize) else { continue };
+            let timed = state.owned.as_deref().is_some_and(|owned| owned[BLUR].is_some());
+            if !layer.group || (state.animated & (1 << BLUR | 1 << FILTER) == 0 && !timed) {
+                continue;
+            }
+            let blur = self.values(layer, self.bound[i]).blur;
+            let filter = match &state.filter {
+                Some(mix) if state.animated & (1 << FILTER) != 0 => mix.at(state.values[FILTER]),
+                _ => layer.filter.clone(),
+            };
+            let same_filter = filter == layer.filter;
+            if blur == layer.values.blur && same_filter {
+                continue;
+            }
+            let filter_change = match filter.color_matrix() {
+                _ if same_filter => FilterChange::Unchanged,
+                Some(matrix) => FilterChange::Matrix(matrix),
+                None => FilterChange::Cleared,
+            };
+            changes.push(GroupChange { layer: i as u32 + 1, blur: combined_blur(blur, filter.blur_sigma()), filter: filter_change });
+        }
+        changes
+    }
+
+    /// 显示列表上屏时的样子：模糊、滤镜在渲染线程上动着的分组换成此刻的（[`Self::group_changes`]）。截图、打印这些自己画一帧的用
+    /// （窗口的渲染线程把变化交给渲染器，不复制显示列表）；没有在动的时原样返回
+    pub fn with_group_changes(&self, list: Arc<DisplayList>) -> Arc<DisplayList> {
+        let changes = self.group_changes();
+        if changes.is_empty() {
+            return list;
+        }
+        let mut list = Arc::unwrap_or_clone(list);
+        list.apply_group_changes(&changes);
+        Arc::new(list)
     }
 
     /// 每个层此刻的变换和透明度（层号从 1 开始，第 0 个是根层），交给渲染器

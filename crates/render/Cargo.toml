@@ -25,7 +25,14 @@ half.workspace = true
 # 测试：不开窗口，在一个 CAMetalLayer 上建表面，检查扩展范围的输出（格式、色彩空间、EDR）真的配置上了
 # 改窗口大小时画面和窗口一起变：设 Metal 层的内容重力和呈现方式（`presentation.rs`）
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-quartz-core = { workspace = true, features = ["objc2-metal", "CALayer", "CAMetalLayer", "CATransaction"] }
+objc2-quartz-core = { workspace = true, features = ["objc2-metal", "objc2-core-foundation", "CALayer", "CAMetalLayer", "CATransaction", "CAAnimation", "CABase", "CAMediaTiming"] }
+# 插入点交给系统闪烁（`system_caret.rs`）：画好的一小块放进 IOSurface，系统的图层按节奏显示、隐藏它
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSArray", "NSValue", "NSString", "NSObject"] }
+objc2-core-foundation = { workspace = true, features = ["CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
+objc2-core-graphics = { workspace = true, features = ["CGColorSpace"] }
+objc2-io-surface = { workspace = true, features = ["IOSurfaceRef", "IOSurfaceTypes", "objc2-core-foundation"] }
+objc2-metal = { workspace = true, features = ["MTLDevice", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLTypes", "objc2-io-surface"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2.workspace = true

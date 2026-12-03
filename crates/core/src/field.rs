@@ -91,12 +91,14 @@ impl Element {
     ///     .child(text_field(name).name("name"))
     ///     .child(checkbox(agree).label("同意").name("agree"));
     /// ```
+    #[track_caller]
     pub fn on_field_change<M>(self, handler: impl IntoHandler<FieldChangeEvent, M>) -> Self {
         self.listen(EventType::FieldChange, Handler::Field(handler.into_handler()))
     }
 
     /// 改值汇总的捕获阶段：从外往里，在里面的控件之前收到，见 [`Element::on_field_change`]。
     /// 自己做的复合控件用它把里面的部件的改动截下来，只报告自己的值
+    #[track_caller]
     pub fn on_field_change_capture<M>(self, handler: impl IntoHandler<FieldChangeEvent, M>) -> Self {
         self.listen_capture(EventType::FieldChange, Handler::Field(handler.into_handler()))
     }

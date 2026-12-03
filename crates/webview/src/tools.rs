@@ -1,14 +1,11 @@
-//! 页面的几样工具：网页全屏、缩放、页内查找、开发者工具、打印网页（系统的打印对话框、存成 PDF）。
+//! 页面的几样工具：网页全屏、缩放、页内查找、打印网页（系统的打印对话框、存成 PDF）。
 //!
 //! 都是原语：网页全屏只告诉应用页面要全屏了（[`crate::WebController::fullscreen`]），窗口要不要全屏、视图要不要铺满由应用定；
 //! 查找给出匹配的个数和第几个，查找框由应用自己画。
 
-use std::future::Future;
 use std::os::raw::c_int;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Waker};
 
 use cef::rc::Rc as _;
 use cef::{
@@ -16,6 +13,8 @@ use cef::{
     WrapPdfPrintCallback, wrap_find_handler, wrap_pdf_print_callback,
 };
 
+use crate::WebError;
+use crate::reply::{Reply, Responder, reply};
 use crate::state::{Page, Shared};
 
 /// 页内查找的结果（[`crate::WebController::find_result`]）
@@ -73,32 +72,6 @@ pub(crate) fn stop_finding(shared: &Shared, keep_selection: bool) {
     }
 }
 
-/// 开发者工具：单独的窗口（Windows 上是系统的弹出窗口）
-pub(crate) fn show_dev_tools(shared: &Shared) {
-    open_dev_tools(shared, None);
-}
-
-/// 打开开发者工具，选中 `at`（网页视图内容区里的位置，逻辑像素）处的元素
-pub(crate) fn inspect(shared: &Shared, at: [f32; 2]) {
-    open_dev_tools(shared, Some(cef::Point { x: at[0].floor() as c_int, y: at[1].floor() as c_int }));
-}
-
-fn open_dev_tools(shared: &Shared, at: Option<cef::Point>) {
-    let Some(host) = host(shared) else { return };
-    // 开发者工具只能用内核默认的样式（不是网页视图用的 Alloy）
-    #[cfg(target_os = "windows")]
-    let window = cef::WindowInfo::default().set_as_popup(cef::sys::HWND(std::ptr::null_mut()), "开发者工具");
-    #[cfg(not(target_os = "windows"))]
-    let window = cef::WindowInfo::default();
-    host.show_dev_tools(Some(&window), None, Some(&cef::BrowserSettings::default()), at.as_ref());
-}
-
-pub(crate) fn close_dev_tools(shared: &Shared) {
-    if let Some(host) = host(shared) {
-        host.close_dev_tools();
-    }
-}
-
 /// 打印网页：内核自己弹系统的打印对话框、排版、交给打印机
 pub(crate) fn print(shared: &Shared) {
     if let Some(host) = host(shared) {
@@ -106,62 +79,122 @@ pub(crate) fn print(shared: &Shared) {
     }
 }
 
-/// 存成 PDF：页面按打印的样式排版（A4、默认边距、带背景），存到 `path`。返回的 future 在写完时给出成不成功
-pub(crate) fn print_to_pdf(shared: &Shared, path: &Path) -> PdfDone {
-    let done = PdfDone::default();
-    match host(shared) {
-        Some(host) => {
-            let settings = PdfPrintSettings { print_background: 1, ..Default::default() };
-            let mut callback = PdfFinished::new(done.clone());
-            host.print_to_pdf(Some(&CefString::from(path.to_string_lossy().as_ref())), Some(&settings), Some(&mut callback));
-        }
-        None => done.finish(false),
-    }
-    done
+/// 存成 PDF 的设置（[`crate::WebController::print_to_pdf`]）。长度都是毫米
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfOptions {
+    /// 横着放
+    pub landscape: bool,
+    /// 带上背景的颜色和图片（默认带）
+    pub background: bool,
+    /// 缩放，0.1 到 2（默认 1）
+    pub scale: f64,
+    /// 纸的宽和高（默认 A4：210 × 297）
+    pub paper: [f64; 2],
+    /// 页边距
+    pub margins: PdfMargins,
+    /// 只要这些页，按打印对话框的写法（`1-5, 8, 11-13`，从 1 起）；空的是全部
+    pub pages: String,
+    /// 页面的打印样式里写了纸张大小的，按页面写的
+    pub page_size_from_page: bool,
+    /// 每页的页眉、页脚：内容是一段页面片段，里面 `class` 为 `date`、`title`、`url`、`pageNumber`、`totalPages`
+    /// 的元素填上对应的值。`None` 是不要
+    pub header_footer: Option<HeaderFooter>,
+    /// 生成带结构的 PDF（读屏软件、复制文字用得上）
+    pub tagged: bool,
+    /// 按标题生成目录（书签）
+    pub outline: bool,
 }
 
-/// 存成 PDF 的结果：写完时是 `true`，失败、网页没打开时是 `false`
-#[derive(Clone, Default)]
-pub struct PdfDone {
-    state: Arc<Mutex<(Option<bool>, Option<Waker>)>>,
-}
-
-impl PdfDone {
-    fn finish(&self, ok: bool) {
-        let waker = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.0 = Some(ok);
-            state.1.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
+impl Default for PdfOptions {
+    fn default() -> Self {
+        Self {
+            landscape: false,
+            background: true,
+            scale: 1.0,
+            paper: [210.0, 297.0],
+            margins: PdfMargins::Default,
+            pages: String::new(),
+            page_size_from_page: false,
+            header_footer: None,
+            tagged: false,
+            outline: false,
         }
     }
 }
 
-impl Future for PdfDone {
-    type Output = bool;
+/// 页眉和页脚（[`PdfOptions::header_footer`]）
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderFooter {
+    /// 页眉；空的是内核默认的（日期和标题）
+    pub header: String,
+    /// 页脚；空的是内核默认的（地址和页码）
+    pub footer: String,
+}
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.0 {
-            Some(ok) => Poll::Ready(ok),
-            None => {
-                state.1 = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
+/// 页边距（[`PdfOptions::margins`]）
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum PdfMargins {
+    /// 内核默认的（约 1 厘米）
+    Default,
+    /// 没有边距
+    None,
+    /// 上、右、下、左，毫米
+    Custom([f64; 4]),
+}
+
+const MM_PER_INCH: f64 = 25.4;
+
+/// 设置换成内核的（内核的长度是英寸）
+fn pdf_settings(options: &PdfOptions) -> PdfPrintSettings {
+    let inches = |mm: f64| mm.max(0.0) / MM_PER_INCH;
+    let (margin_type, [top, right, bottom, left]) = match options.margins {
+        PdfMargins::Default => (cef::PdfPrintMarginType::DEFAULT, [0.0; 4]),
+        PdfMargins::None => (cef::PdfPrintMarginType::NONE, [0.0; 4]),
+        PdfMargins::Custom(margins) => (cef::PdfPrintMarginType::CUSTOM, margins.map(inches)),
+    };
+    let (header, footer) = options.header_footer.as_ref().map_or((String::new(), String::new()), |h| (h.header.clone(), h.footer.clone()));
+    PdfPrintSettings {
+        landscape: c_int::from(options.landscape),
+        print_background: c_int::from(options.background),
+        scale: options.scale.clamp(0.1, 2.0),
+        paper_width: inches(options.paper[0]),
+        paper_height: inches(options.paper[1]),
+        prefer_css_page_size: c_int::from(options.page_size_from_page),
+        margin_type,
+        margin_top: top,
+        margin_right: right,
+        margin_bottom: bottom,
+        margin_left: left,
+        page_ranges: CefString::from(options.pages.as_str()),
+        display_header_footer: c_int::from(options.header_footer.is_some()),
+        header_template: CefString::from(header.as_str()),
+        footer_template: CefString::from(footer.as_str()),
+        generate_tagged_pdf: c_int::from(options.tagged),
+        generate_document_outline: c_int::from(options.outline),
+        ..Default::default()
     }
+}
+
+/// 存成 PDF：页面按打印的样式排版，存到 `path`。写完时答复；内核写不了（路径不能写、页码范围不对）是 [`WebError::Refused`]
+pub(crate) fn print_to_pdf(shared: &Shared, path: &Path, options: &PdfOptions) -> Reply<()> {
+    let Some(host) = host(shared) else { return Reply::ready(Err(WebError::NotOpen)) };
+    let (reply, responder) = reply();
+    let mut callback = PdfFinished::new(Arc::new(Mutex::new(Some(responder))));
+    host.print_to_pdf(Some(&CefString::from(path.to_string_lossy().as_ref())), Some(&pdf_settings(options)), Some(&mut callback));
+    reply
 }
 
 wrap_pdf_print_callback! {
     struct PdfFinished {
-        done: PdfDone,
+        responder: Arc<Mutex<Option<Responder<()>>>>,
     }
 
     impl PdfPrintCallback {
         fn on_pdf_print_finished(&self, _path: Option<&CefString>, ok: c_int) {
-            self.done.finish(ok != 0);
+            if let Some(responder) = self.responder.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                responder.respond(if ok != 0 { Ok(()) } else { Err(WebError::Refused("内核没能写出 PDF".into())) });
+            }
         }
     }
 }

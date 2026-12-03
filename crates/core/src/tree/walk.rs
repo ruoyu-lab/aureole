@@ -47,8 +47,8 @@ pub(super) enum Step {
     Enter(NodeId, u32),
     /// 进入一个正在飞的共享元素：所有元素画完以后才画它（在最上面），不受祖先的裁剪
     Lift(NodeId, u32),
-    /// 离开一个可能成为分组的元素（这时才知道它的子树有多少图元）
-    Exit { layer: u32, first: u32, blur: f32, clip: u32 },
+    /// 离开一个可能成为分组的元素（这时才知道它的子树有多少图元）。`keep`：一定是分组（模糊在渲染线程上动，此刻是 0 也要）
+    Exit { layer: u32, first: u32, blur: f32, clip: u32, keep: bool },
     /// 有滤镜、混合模式、遮罩的元素：离开它，或者开始画它的遮罩（见 `tree/visual_effects.rs`；平的界面不走这里）
     Effects(EffectsStep),
     /// 离开滚动视口（在子元素上面画滚动条，用自己的上下文 `frame`）或者有键盘焦点的元素
@@ -212,6 +212,19 @@ pub(super) fn style_quad(quad: &mut Quad, paint: &Paint) {
 }
 
 impl Tree {
+    /// 元素的模糊或滤镜交给渲染线程推进（声明了模糊的过渡、滤镜正在过渡，或者时间线在动它的模糊）：它一定是分组
+    /// （模糊是 0、没有滤镜时也是，滤镜也不折进图元），渲染器按合成器给的值改分组的模糊和颜色矩阵。
+    /// 滤镜只在过渡时算：停着时只有一个图元的照旧把滤镜折进图元，画出来和以前逐字节一样（离屏的半精度纹理在半覆盖的边缘可能差一级）
+    pub(super) fn effects_on_render_thread(&self, id: NodeId) -> bool {
+        let node = &self.nodes[id];
+        let now = self.anim.now();
+        node.animations.iter().any(|slot| match slot.property {
+            PropId::BLUR => true,
+            PropId::FILTER => slot.track.as_ref().is_some_and(|track| track.is_moving(now)),
+            _ => false,
+        }) || (node.motion & timeline::TAKEN != 0 && self.motion.is_taken(id, PropId::BLUR))
+    }
+
     /// 自己滚的元素（多行输入框）看得见的部分（内容坐标）；不是自己滚的时是 `None`（全部画）
     pub(super) fn editor_viewport(&self, id: NodeId) -> Option<Viewport> {
         let s = self.nodes.get(id)?.scroll.as_deref().filter(|s| s.own)?;
@@ -308,9 +321,9 @@ impl Tree {
                     self.enter(id, f, false, &mut w, &marks);
                 }
                 Step::Lift(id, f) => self.enter(id, f, true, &mut w, &marks),
-                Step::Exit { layer, first, blur, clip } => {
+                Step::Exit { layer, first, blur, clip, keep } => {
                     let end = w.list.quads.len() as u32;
-                    if blur > 0.0 || end - first >= 2 {
+                    if blur > 0.0 || keep || end - first >= 2 {
                         push_group(&mut w.list, &mut w.layers, first..end, layer, blur, clip);
                     }
                 }
@@ -329,7 +342,7 @@ impl Tree {
                     let first = w.list.quads.len() as u32;
                     if let Some(frame) = self.begin_ghost(id, &mut w.list, &mut w.layers) {
                         let f = w.frame(frame);
-                        w.stack.push(Step::Exit { layer: frame.layer, first, blur: 0.0, clip: 0 });
+                        w.stack.push(Step::Exit { layer: frame.layer, first, blur: 0.0, clip: 0, keep: false });
                         w.stack.push(Step::Enter(id, f));
                     }
                 }
@@ -347,6 +360,8 @@ impl Tree {
             list.layer_bounds.resize(layers.len() + 1, scene::EMPTY_BOUNDS);
             layer_bounds(&mut list);
         }
+        #[cfg(feature = "inspect")]
+        self.paint_inspector_highlight(&mut list, &layers);
         // 拖放的影子把源元素的子树又画了一遍（同一个节点两个图元）：这一份不能原地修补
         self.paint.set_list(list, layers, spans, &folded, ghost.is_none());
         self.paint.put_buffers(WalkBuffers { stack, frames, exits, lifted, folded });
@@ -379,7 +394,8 @@ impl Tree {
         let fading = node.layer
             && ((node.motion & timeline::TAKEN != 0 && self.motion.is_taken(id, PropId::OPACITY))
                 || node.animations.iter().any(|slot| slot.property == PropId::OPACITY));
-        let group = paint.blur > 0.0 || ((paint.opacity < 1.0 || fading) && (paint.opacity > 0.0 || fading)) || paint.effects.is_some();
+        let blurring = node.layer && self.effects_on_render_thread(id);
+        let group = paint.blur > 0.0 || blurring || ((paint.opacity < 1.0 || fading) && (paint.opacity > 0.0 || fading)) || paint.effects.is_some();
         // 绕 x、y 轴转过的、背面不可见的、飞着的元素也是合成层（它们的变换不能烘焙进图元）
         let (local, opacity, layer) = if node.layer || group || extra.is_some_and(NodeExtra::needs_layer) {
             w.layers.push(LayerInfo {
@@ -394,8 +410,10 @@ impl Tree {
                     rotation: paint.rotation,
                     opacity: paint.opacity,
                     offset: node.layer_offset(),
+                    blur: paint.blur,
                 },
                 group: false,
+                filter: paint.effects.as_ref().map_or(crate::visual_effects::Filter::NONE, |e| e.filter.clone()),
                 depth: if extra.is_some() { node.layer_depth(bounds, eye, lifting) } else { None },
             });
             // 层内从布局坐标重新开始；层自身的变换和透明度由渲染线程加上
@@ -512,7 +530,7 @@ impl Tree {
         let child = if same { f } else { w.frame(inner_frame) };
         if group {
             match paint.effects {
-                None => w.stack.push(Step::Exit { layer, first: first as u32, blur: paint.blur, clip }),
+                None => w.stack.push(Step::Exit { layer, first: first as u32, blur: paint.blur, clip, keep: blurring }),
                 // 有效果的元素（还可能有遮罩，在子元素之后画）
                 Some(_) => self.enter_effects(child, EffectsExit { id, layer, first: first as u32, clip, mask: None }, w),
             }

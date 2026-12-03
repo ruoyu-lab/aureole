@@ -5,6 +5,7 @@
 //!   无障碍（角色、状态、数值、操作）都在控件里，用的时候不用自己写事件。
 //! - **默认的样子朴素**：浅色、深色两套（跟着应用的外观），中性的灰加一个偏蓝的强调色，1 像素细线、小圆角；**没有内置动画**，
 //!   状态一变立即换成新的样子。要动画就在样式对象里声明过渡（`.transition(..)`），用不用由应用决定。
+//! - **整个应用换样子**装一套外观（[`aureole_core::theme::Theme`]：调色板、尺寸、对部位的改动），每个控件的每一块是 [`parts`] 里的一个部位。
 //! - **改样子**用普通的链式方法和样式对象（[`aureole_core::Style`]）。`.style(&s)` 改控件本身（最外面的元素），
 //!   控件里面的**部位**各有一个方法：`Slider::new(v).track_style(&s).fill_style(&s).thumb_style(&s)`、`Switch::new(on).thumb_style(&s)`、
 //!   `Select::new(v).list_style(&s).option_style(&s)`、`Checkbox::new(c).mark_style(&s)`……每个部位按自己的状态换值
@@ -26,7 +27,7 @@
 //!   [`aureole_core::Element::on_field_change`]：每次用户改了值，控件往外冒泡一次表单级的改值汇总（名字、焦点句柄、新值的描述）。
 //! - [`label`] 是标签：点它作用到对应的控件上（获得焦点；复选框、开关切换，下拉框打开，按钮被点），
 //!   辅助技术按它念控件的名字。
-//! - 新的控件也放在这里：一个控件一个文件，默认的样子加进 `look.rs`，值的事件照同样的约定；有值的控件要有状态类型和 `.view`，默认的界面只用状态类型的公开方法。
+//! - 新的控件也放在这里：一个控件一个文件，每个部位在 `parts.rs` 里定义一个 `Part`（默认的样子按外观的尺寸建、颜色用 `tone`），构建时用 `Part::style` 取，值的事件照同样的约定；有值的控件要有状态类型和 `.view`，默认的界面只用状态类型的公开方法。
 //!
 //! ```no_run
 //! # use aureole::prelude::*;
@@ -73,11 +74,12 @@ mod color_picker;
 mod date_picker;
 mod file_picker;
 mod label;
-mod look;
+pub mod parts;
 mod number;
 mod picker;
 mod progress;
 mod radio;
+mod segmented;
 mod select;
 mod slider;
 mod switch;
@@ -103,6 +105,7 @@ pub use number::{NumberField, NumberState, number_field};
 pub use picker::PickerValue;
 pub use progress::{ProgressBar, progress_bar};
 pub use radio::{RadioGroup, RadioState, radio_group};
+pub use segmented::{Segmented, segmented};
 pub use select::{Select, SelectState, select};
 pub use slider::{Slider, SliderState, slider};
 pub use switch::{Switch, SwitchState, switch};
@@ -113,8 +116,8 @@ pub use time_picker::{TimePicker, TimeState, TimeTexts, time_picker};
 pub mod prelude {
     pub use super::{
         SortOrder, Table, TableColumn, TableSelection, TableSort, table,
-        Calendar, CalendarState, CalendarTexts, Checkbox, CheckboxState, ColorFormat, ColorPanel, ColorPicker, ColorState, ColorTexts, DatePicker, FilePicker, FileState, FileTexts, Label, NumberField, NumberState, ProgressBar, RadioGroup, RadioState, Select, SelectState, Slider, SliderState, Switch, SwitchState, TimePicker, TimeState, TimeTexts, button, calendar, checkbox, color_panel_view, color_picker, date_picker, file_picker,
-        label, number_field, progress_bar, radio_group, select, slider, switch, time_picker,
+        Calendar, CalendarState, CalendarTexts, Checkbox, CheckboxState, ColorFormat, ColorPanel, ColorPicker, ColorState, ColorTexts, DatePicker, FilePicker, FileState, FileTexts, Label, NumberField, NumberState, ProgressBar, RadioGroup, RadioState, Segmented, Select, SelectState, Slider, SliderState, Switch, SwitchState, TimePicker, TimeState, TimeTexts, button, calendar, checkbox, color_panel_view, color_picker, date_picker, file_picker,
+        label, number_field, progress_bar, radio_group, segmented, select, slider, switch, time_picker,
     };
 }
 
@@ -173,7 +176,7 @@ impl<T: Clone + 'static> Changes<T> {
 
     /// 用户改了
     pub fn changed(&self, value: T, source: ChangeSource) {
-        let event = ChangeEvent { value, source };
+        let event = ChangeEvent::new(value, source);
         self.change.iter().for_each(|h| h(&event));
         self.notify(&event);
     }
@@ -187,13 +190,13 @@ impl<T: Clone + 'static> Changes<T> {
 
     /// 改完了
     pub fn committed(&self, value: T, source: ChangeSource) {
-        let event = ChangeEvent { value, source };
+        let event = ChangeEvent::new(value, source);
         self.commit.iter().for_each(|h| h(&event));
     }
 
     /// 改了，同时也改完了（复选框、开关、单选、下拉框每次改都是改完了）
     pub fn both(&self, value: T, source: ChangeSource) {
-        let event = ChangeEvent { value, source };
+        let event = ChangeEvent::new(value, source);
         self.change.iter().for_each(|h| h(&event));
         self.commit.iter().for_each(|h| h(&event));
         self.notify(&event);

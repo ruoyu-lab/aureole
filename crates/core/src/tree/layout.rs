@@ -32,6 +32,9 @@ pub(super) struct LayoutState {
     styles_dirty: bool,
     /// 布局过几次（文字换了内容、重新断过行都要经过布局）：记着它就知道中间有没有布局过
     passes: u64,
+    /// 开发工具的时间线开着时记的这一帧为什么布局（`inspect` 特性）
+    #[cfg(feature = "inspect")]
+    pub(super) causes: super::inspect::Causes,
 }
 
 impl LayoutState {
@@ -55,6 +58,8 @@ impl LayoutState {
             dirty: true,
             styles_dirty: true,
             passes: 0,
+            #[cfg(feature = "inspect")]
+            causes: Default::default(),
         }
     }
 
@@ -76,6 +81,8 @@ impl LayoutState {
         self.taffy.set_style(self.root, style).expect("更新布局根节点失败");
         self.viewport_dirty = true;
         self.viewport_write = true;
+        #[cfg(feature = "inspect")]
+        self.causes.note(None, super::inspect::Why::Viewport);
     }
 
     pub(super) fn set_metrics(&mut self, metrics: WindowMetrics) {
@@ -115,6 +122,8 @@ impl LayoutState {
 
     pub(super) fn set_children(&mut self, node: taffy::NodeId, children: &[taffy::NodeId]) {
         self.taffy.set_children(node, children).expect("更新子元素失败");
+        #[cfg(feature = "inspect")]
+        self.causes.note(Some(node), super::inspect::Why::Children);
     }
 
     /// 用户的根元素、浮层挂到内部根节点下面
@@ -155,6 +164,8 @@ impl LayoutState {
         if &style != current {
             self.taffy.set_style(node, style).expect("更新布局失败");
             self.dirty = true;
+            #[cfg(feature = "inspect")]
+            self.causes.note(Some(node), super::inspect::Why::Style);
         }
     }
 
@@ -162,6 +173,8 @@ impl LayoutState {
     pub(super) fn mark_dirty(&mut self, node: taffy::NodeId) {
         self.taffy.mark_dirty(node).expect("布局节点丢失");
         self.dirty = true;
+        #[cfg(feature = "inspect")]
+        self.causes.note(Some(node), super::inspect::Why::Content);
     }
 
     // ---- 脏标记 ----
@@ -169,6 +182,8 @@ impl LayoutState {
     /// 要重新布局
     pub(super) fn invalidate(&mut self) {
         self.dirty = true;
+        #[cfg(feature = "inspect")]
+        self.causes.note(None, super::inspect::Why::Other);
     }
 
     /// 文字样式要重新沿树继承
@@ -209,13 +224,17 @@ impl LayoutState {
         self.passes += 1;
         let [width, height] = self.viewport;
         let space = Size { width: AvailableSpace::Definite(width), height: AvailableSpace::Definite(height) };
-        compute_from(&mut self.taffy, self.root, space, text, nodes);
+        #[cfg(feature = "inspect")]
+        let measured = self.causes.on.then_some(&mut self.causes.measured);
+        #[cfg(not(feature = "inspect"))]
+        let measured: Option<&mut u32> = None;
+        compute_from(&mut self.taffy, self.root, space, text, nodes, measured);
     }
 
     /// 布局不挂在内部根节点下面的一棵（富文本里的行内元素）：`width` 是百分比、换行参照的宽度，`None` 时不限
     pub(super) fn compute_detached(&mut self, node: taffy::NodeId, width: Option<f32>, text: &mut TextSystem, nodes: &mut NodeStore) {
         let space = Size { width: width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite), height: AvailableSpace::MaxContent };
-        compute_from(&mut self.taffy, node, space, text, nodes);
+        compute_from(&mut self.taffy, node, space, text, nodes, None);
     }
 
     /// 这个节点的布局结果过时了（自己或子孙标了脏）
@@ -225,10 +244,16 @@ impl LayoutState {
 }
 
 /// 布局 `root` 这一棵（只重算标脏的部分）
-fn compute_from(taffy: &mut TaffyTree<NodeId>, root: taffy::NodeId, space: Size<AvailableSpace>, text: &mut TextSystem, nodes: &mut NodeStore) {
+/// `measured`：开发工具的时间线开着时数一下量了几个带内容的元素
+fn compute_from(taffy: &mut TaffyTree<NodeId>, root: taffy::NodeId, space: Size<AvailableSpace>, text: &mut TextSystem, nodes: &mut NodeStore, mut measured: Option<&mut u32>) {
     taffy
         .compute_layout_with_measure(root, space, |inputs, _, id, style| match id.and_then(|&mut id| nodes.element_kind_mut(id)) {
-            Some(kind) => measure_kind(&mut **kind, inputs, style, text),
+            Some(kind) => {
+                if let Some(count) = measured.as_deref_mut() {
+                    *count += 1;
+                }
+                measure_kind(&mut **kind, inputs, style, text)
+            }
             None => {
                 let mut output = taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |known, _| Size {
                     width: known.width.unwrap_or(0.0),

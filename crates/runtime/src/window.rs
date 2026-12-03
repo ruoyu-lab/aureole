@@ -279,6 +279,12 @@ impl WindowHandle {
         WindowId(self.0)
     }
 
+    /// 编号（开发工具的协议里认窗口用）
+    #[cfg(feature = "devtools")]
+    pub(crate) fn raw(self) -> u64 {
+        self.0
+    }
+
     fn state(self) -> Option<State> {
         with_registry(|r| r.windows.get(&self.0).map(|entry| entry.state))
     }

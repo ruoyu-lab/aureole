@@ -10,7 +10,8 @@ use std::ops::Add;
 use std::rc::Rc;
 
 use animation::Curve;
-use reactive::{Signal, signal};
+use reactive::{Memo, Signal, signal};
+use scene::Color;
 use smallvec::SmallVec;
 
 use crate::element::Element;
@@ -27,6 +28,7 @@ use crate::property::{IntoProp, Prop, Property};
 /// "勾选并且悬停"优先于只写了"勾选"的，"勾选并且按下"又优先于"勾选并且悬停"。禁用时不算悬停和按下。
 /// 这是一个样式对象里的；后面再用的样式对象写了"勾选"时，前面的"勾选并且悬停"让给它（见 [`Style::extend`]）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum State {
     /// 指针在上面（含子元素）
     Hovered,
@@ -95,6 +97,36 @@ struct StatesInner {
     always: u16,
     /// 一般只有悬停、按下、焦点、勾选这几个：放在里面，建状态、给每个部位复制一份时不另外分配
     readers: SmallVec<[Reader; 4]>,
+    /// `style_when` 的条件，第 `i` 个是条件位 `1 << i`。一个条件一个派生值，用它的各个属性都读这一个
+    conditions: SmallVec<[Memo<bool>; 1]>,
+}
+
+/// `style_when` 的条件位：一个元素上第几次 `style_when` 就是第几位
+type Conds = u32;
+
+/// 一层什么时候生效：`mask` 里的状态都成立，`when` 里的条件都成立，`unless` 里的条件都不成立。
+/// 没用 `style_when` 时两个条件都是 0，就是按状态的掩码
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Gate {
+    mask: u16,
+    when: Conds,
+    unless: Conds,
+}
+
+impl Gate {
+    /// 只看状态
+    const fn of(mask: u16) -> Self {
+        Self { mask, when: 0, unless: 0 }
+    }
+
+    /// 要求成立的条件又要求不成立：永远不会生效
+    const fn dead(self) -> bool {
+        self.when & self.unless != 0
+    }
+
+    fn holds(self, now: u16, on: Conds) -> bool {
+        now & self.mask == self.mask && on & self.when == self.when && on & self.unless == 0
+    }
 }
 
 /// 一种状态的读取函数：状态的位，什么时候成立
@@ -187,9 +219,25 @@ impl States {
         self
     }
 
-    /// 两组状态合起来：`top` 给出了的盖过这里的
+    /// 加一个 `style_when` 的条件，返回它的条件位
+    fn with_condition(mut self, on: Memo<bool>) -> (Self, Conds) {
+        let conditions = &mut self.inner().conditions;
+        let index = conditions.len();
+        assert!(index < Conds::BITS as usize, "一个元素上最多用 {} 次 `style_when`", Conds::BITS);
+        conditions.push(on);
+        (self, 1 << index)
+    }
+
+    /// 此刻成立的条件（只读 `needed` 里的，响应式）
+    fn conditions(&self, needed: Conds) -> Conds {
+        let Some(s) = &self.0 else { return 0 };
+        s.conditions.iter().enumerate().fold(0, |on, (i, c)| if needed & (1 << i) != 0 && c.get() { on | 1 << i } else { on })
+    }
+
+    /// 两组状态合起来：`top` 给出了的盖过这里的。条件只在这里加（`top` 是使用的人给的 `States`，没有条件）
     fn overlay(&self, top: &States) -> States {
         let Some(t) = &top.0 else { return self.clone() };
+        debug_assert!(t.conditions.is_empty(), "条件只加在元素记下的状态上");
         if self.0.is_none() {
             return top.clone();
         }
@@ -246,6 +294,54 @@ impl States {
     }
 }
 
+// ---- 按平时的底色算出来的悬停、按下 ----
+
+/// 悬停时底色变深（深色的底变浅）多少
+const HOVER_SHIFT: f32 = 0.08;
+/// 按下时
+const PRESSED_SHIFT: f32 = 0.16;
+
+/// 按平时的底色算悬停、按下时的：浅一些的颜色往黑里调，很深的颜色往白里调，透明度不变。
+/// 全透明的底、渐变算不出来（`None`），绑定的底色算成一个跟着它变的绑定
+fn derived_background(base: &Value, shift: f32) -> Option<Value> {
+    match base {
+        Value::Static(_) => {
+            let mut fill: Option<Fill> = None;
+            base.eval(PropId::BACKGROUND, &mut fill);
+            shifted(fill?, shift).map(|f| Value::Static(f.store()))
+        }
+        Value::Dynamic(f) => {
+            let f = f.clone();
+            let derived = move || {
+                let mut fill: Option<Fill> = None;
+                f.eval(&mut fill);
+                let fill = fill.unwrap_or(Fill::Color(Color::TRANSPARENT));
+                shifted(fill.clone(), shift).unwrap_or(fill)
+            };
+            Some(Value::Dynamic(Rc::new(derived)))
+        }
+    }
+}
+
+/// 纯色按亮度往黑或白里调 `shift`；全透明、渐变不调
+fn shifted(fill: Fill, shift: f32) -> Option<Fill> {
+    let Fill::Color(c) = fill else { return None };
+    let [r, g, b, a] = c.0;
+    if a == 0 {
+        return None;
+    }
+    let linear = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    let luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    let target = if luminance > 0.06 { 0.0 } else { 255.0 };
+    // 往白里调得少一点：深色的底上同样的量显得更跳
+    let amount = if luminance > 0.06 { shift } else { shift * 0.75 };
+    let mix = |v: u8| (f32::from(v) + (target - f32::from(v)) * amount).round().clamp(0.0, 255.0) as u8;
+    Some(Fill::Color(Color([mix(r), mix(g), mix(b), a])))
+}
+
 // ---- 属性值 ----
 
 /// 样式对象里一个属性的值：静态值，或者共用的读取函数（一个样式对象用到几个元素上，每个元素都用这一个闭包，不再分配）
@@ -289,20 +385,23 @@ struct Decl {
     value: Value,
 }
 
-/// 有状态的属性：一个绑定，读状态，选出第一个成立的状态下的值，都不成立时是平时的值
+/// 有状态的属性：一个绑定，读状态（和 `style_when` 的条件），选出第一个成立的层的值，都不成立时是平时的值
 struct Layered {
     id: PropId,
     base: Value,
-    layers: Box<[(u16, Value)]>,
+    layers: Box<[(Gate, Value)]>,
     states: States,
     needed: u16,
+    /// 要读的条件；没用 `style_when` 时是 0，不读
+    conds: Conds,
 }
 
 impl Eval for Layered {
     fn eval(&self, out: &mut dyn Any) {
         let now = self.states.current(self.needed);
-        for (mask, value) in self.layers.iter() {
-            if now & mask == *mask {
+        let on = if self.conds != 0 { self.states.conditions(self.conds) } else { 0 };
+        for (gate, value) in self.layers.iter() {
+            if gate.holds(now, on) {
                 return value.eval(self.id, out);
             }
         }
@@ -312,7 +411,7 @@ impl Eval for Layered {
 
 /// 有状态的属性设到元素上：平时的值是样式对象给的，没给时是元素上原来的，元素上也没有时是注册表里的默认值。
 /// 返回用的平时的值和建出来的绑定的身份
-fn combine(id: PropId, base: Option<&Decl>, layers: &[(u16, &Decl)], el: &mut Element, states: &States) -> (Decl, Option<*const ()>) {
+fn combine(id: PropId, base: Option<&Decl>, layers: &[(Gate, &Decl)], el: &mut Element, states: &States) -> (Decl, Option<*const ()>) {
     let base = match base {
         Some(d) => d.value.clone(),
         None => match el.props.take(id) {
@@ -320,7 +419,7 @@ fn combine(id: PropId, base: Option<&Decl>, layers: &[(u16, &Decl)], el: &mut El
             None => Value::Static((id.metadata().default_stored)()),
         },
     };
-    let layers: Box<[(u16, Value)]> = layers.iter().map(|(m, d)| (*m, d.value.clone())).collect();
+    let layers: Box<[(Gate, Value)]> = layers.iter().map(|(g, d)| (*g, d.value.clone())).collect();
     let slot = bind_layers(id, base.clone(), layers, states);
     let identity = slot.identity();
     el.props.put(id, slot, true);
@@ -328,15 +427,18 @@ fn combine(id: PropId, base: Option<&Decl>, layers: &[(u16, &Decl)], el: &mut El
 }
 
 /// 按状态选值的绑定。最高优先级的那层一直成立时就是那一层的值
-fn bind_layers(id: PropId, base: Value, layers: Box<[(u16, Value)]>, states: &States) -> Slot {
+fn bind_layers(id: PropId, base: Value, layers: Box<[(Gate, Value)]>, states: &States) -> Slot {
     let always = states.always();
-    if let Some((mask, value)) = layers.first()
-        && mask & !always == 0
+    if let Some((gate, value)) = layers.first()
+        && gate.mask & !always == 0
+        && gate.when == 0
+        && gate.unless == 0
     {
         return value.slot();
     }
-    let needed = layers.iter().fold(0, |m, (mask, _)| m | mask);
-    Slot::Bound(Box::new(Layered { id, base, layers, states: states.clone(), needed }))
+    let needed = layers.iter().fold(0, |m, (gate, _)| m | gate.mask);
+    let conds = layers.iter().fold(0, |m, (gate, _)| m | gate.when | gate.unless);
+    Slot::Bound(Box::new(Layered { id, base, layers, states: states.clone(), needed, conds }))
 }
 
 /// 元素上这个属性此刻还是 `identity` 那个绑定（上一个样式对象建的，没被后面的链式方法换掉）
@@ -383,9 +485,12 @@ pub struct Style(Option<Rc<Inner>>);
 
 #[derive(Clone, Default)]
 struct Inner {
+    /// 在源码哪一行建的：`Style::new()` 的那一行；`a + &b` 是 `a` 的
+    #[cfg(feature = "inspect")]
+    origin: Option<&'static std::panic::Location<'static>>,
     /// 平时的值，每种属性一个
     base: Vec<Decl>,
-    /// 各状态（掩码）下的值，按优先级从高到低排
+    /// 各状态（掩码）下的值，按状态的优先级从高到低排；`style_when` 合进来的层还带着条件
     layers: Vec<Layer>,
     animations: Vec<(Property, Curve)>,
     extras: Vec<Rc<dyn Fn(Element) -> Element>>,
@@ -393,7 +498,7 @@ struct Inner {
 
 #[derive(Clone)]
 struct Layer {
-    mask: u16,
+    gate: Gate,
     decls: Vec<Decl>,
     /// 只在这个状态会出现的元素上声明的过渡
     animations: Vec<(Property, Curve)>,
@@ -415,12 +520,20 @@ fn put_animation(animations: &mut Vec<(Property, Curve)>, property: Property, cu
     }
 }
 
+/// 状态的名字，和 [`State::ALL`] 一一对应
+#[cfg(feature = "inspect")]
+const STATE_NAMES: [&str; 7] = ["hovered", "focused", "pressed", "selected", "checked", "open", "disabled"];
+
+/// 开发工具读到的样式对象里的一个值：属性、状态的掩码（平时是 0）、静态值（跟着信号的是 `None`）
+#[cfg(feature = "inspect")]
+pub(crate) type InspectedDecl = (PropId, u16, Option<crate::property::registry::AnyValue>);
+
 /// 用到元素上之后，有状态的一种属性：平时的值、各状态下的值、建出来的绑定的身份
 #[derive(Clone)]
 struct Applied {
     key: PropId,
     base: Decl,
-    layers: Vec<(u16, Decl)>,
+    layers: Vec<(Gate, Decl)>,
     id: *const (),
 }
 
@@ -432,9 +545,76 @@ pub(crate) struct StyleMemo {
 }
 
 impl Style {
-    /// 空的样式对象
+    /// 空的样式对象。开着开发工具（`inspect` 特性）时记下这是源码哪一行建的
+    #[track_caller]
     pub fn new() -> Self {
+        #[cfg(feature = "inspect")]
+        return Self(Some(Rc::new(Inner { origin: Some(std::panic::Location::caller()), ..Inner::default() })));
+        #[cfg(not(feature = "inspect"))]
         Self(None)
+    }
+
+    /// 开发工具读：建它的那一行，和它设的每个值（属性、状态的掩码，静态值；跟着信号的是 `None`），平时的在前
+    #[cfg(feature = "inspect")]
+    pub(crate) fn inspect(&self) -> (Option<&'static std::panic::Location<'static>>, Vec<InspectedDecl>) {
+        let Some(inner) = &self.0 else { return (None, Vec::new()) };
+        let value = |id: PropId, v: &Value| match v {
+            Value::Static(stored) => (id.metadata().stored_value)(stored),
+            Value::Dynamic(_) => None,
+        };
+        let mut out: Vec<InspectedDecl> = inner.base.iter().map(|d| (d.id, 0, value(d.id, &d.value))).collect();
+        // 状态按优先级从低到高列（存的时候是从高到低）
+        for layer in inner.layers.iter().rev() {
+            out.extend(layer.decls.iter().map(|d| (d.id, layer.gate.mask, value(d.id, &d.value))));
+        }
+        (inner.origin, out)
+    }
+
+    /// 开发工具读：它写的过渡（平时的和各状态里的，同一个属性后写的算数），属性和曲线
+    #[cfg(feature = "inspect")]
+    pub(crate) fn inspect_transitions(&self) -> Vec<(PropId, Curve)> {
+        let Some(inner) = &self.0 else { return Vec::new() };
+        let mut out: Vec<(PropId, Curve)> = Vec::new();
+        for &(property, curve) in inner.animations.iter().chain(inner.layers.iter().flat_map(|l| l.animations.iter())) {
+            let id = property.id();
+            match out.iter_mut().find(|(p, _)| *p == id) {
+                Some(existing) => existing.1 = curve,
+                None => out.push((id, curve)),
+            }
+        }
+        out
+    }
+
+    /// 开发工具读：这个属性平时（不看状态、不看条件）的静态值；没设、跟着信号时是 `None`
+    #[cfg(feature = "inspect")]
+    pub(crate) fn plain_value(&self, prop: PropId) -> Option<crate::property::registry::AnyValue> {
+        let inner = self.0.as_ref()?;
+        match &inner.base.iter().find(|d| d.id == prop)?.value {
+            Value::Static(stored) => (prop.metadata().stored_value)(stored),
+            Value::Dynamic(_) => None,
+        }
+    }
+
+    /// 状态的掩码写成名字（`hovered`、`checked+hovered`）
+    #[cfg(feature = "inspect")]
+    pub(crate) fn state_names(mask: u16) -> String {
+        State::ALL.iter().zip(STATE_NAMES).filter(|(s, _)| mask & s.bit() != 0).map(|(_, n)| n).collect::<Vec<_>>().join("+")
+    }
+
+    /// 名字读回掩码（[`Style::state_names`] 反过来；空的是平时，`0`）；有不认识的名字时是 `None`
+    #[cfg(feature = "inspect")]
+    pub(crate) fn state_mask(names: &str) -> Option<u16> {
+        names.split('+').filter(|n| !n.is_empty()).try_fold(0, |mask, name| {
+            let i = STATE_NAMES.iter().position(|n| *n == name.trim())?;
+            Some(mask | State::ALL[i].bit())
+        })
+    }
+
+    /// 这个属性在哪些状态下有值（掩码，按优先级从高到低；平时的值不算）
+    #[cfg(feature = "inspect")]
+    pub(crate) fn state_layers(&self, prop: PropId) -> Vec<u16> {
+        let Some(inner) = &self.0 else { return Vec::new() };
+        inner.layers.iter().filter(|l| l.decls.iter().any(|d| d.id == prop)).map(|l| l.gate.mask).collect()
     }
 
     /// 什么都没设
@@ -477,9 +657,9 @@ impl Style {
             debug_assert!(nested.extras.is_empty(), "状态里只能放属性和过渡，不能放 `.chain(..)`");
             let inner = self.inner();
             let bit = state.bit();
-            inner.merge_layer(bit, &nested.base, &nested.animations);
+            inner.merge_layer(Gate::of(bit), &nested.base, &nested.animations);
             for layer in &nested.layers {
-                inner.merge_layer(bit | layer.mask, &layer.decls, &layer.animations);
+                inner.merge_layer(Gate { mask: bit | layer.gate.mask, ..layer.gate }, &layer.decls, &layer.animations);
             }
         }
         self
@@ -532,31 +712,8 @@ impl Style {
             self.0 = Some(other.clone());
             return self;
         }
-        let inner = self.inner();
-        for decl in &other.base {
-            inner.yield_layers(decl.id, 0);
-        }
-        for layer in &other.layers {
-            for decl in &layer.decls {
-                inner.yield_layers(decl.id, layer.mask);
-            }
-        }
-        for decl in &other.base {
-            put(&mut inner.base, decl.clone());
-        }
-        for layer in &other.layers {
-            inner.merge_layer(layer.mask, &layer.decls, &layer.animations);
-        }
-        for &(property, curve) in &other.animations {
-            put_animation(&mut inner.animations, property, curve);
-        }
-        inner.extras.extend(other.extras.iter().cloned());
+        self.inner().merge(other, 0);
         self
-    }
-
-    /// 用到的状态
-    fn used(&self) -> u16 {
-        self.0.as_ref().map_or(0, |s| s.layers.iter().fold(0, |m, l| m | l.mask))
     }
 
     fn has_layers(&self) -> bool {
@@ -579,31 +736,103 @@ impl Style {
 }
 
 impl Inner {
+    /// 合进 `other`，见 [`Style::extend`]。
+    ///
+    /// `cond` 不是 0 时是 `style_when`：`other` 只在这个条件成立时算数。它平时的值成了带着条件的一层
+    /// （排在所有状态的层后面，仍然盖过平时的值），各层也带上条件；让给它的值不去掉，改成条件不成立时才生效。
+    /// 所以条件成立时和 `extend` 的结果一样，不成立时和没合进来一样
+    fn merge(&mut self, other: &Inner, cond: Conds) {
+        for decl in &other.base {
+            // 这里悬停、按下时换底色，后面只换了平时的底色：配着旧底色的反馈让掉，换成按新底色算出来的（后面自己写了的再盖过它）
+            let derived = if decl.id == PropId::BACKGROUND { self.feedback_gates(decl.id) } else { SmallVec::new() };
+            self.yield_layers(decl.id, 0, cond);
+            for gate in derived {
+                if let Some(value) = derived_background(&decl.value, if gate.mask == PRESSED { PRESSED_SHIFT } else { HOVER_SHIFT }) {
+                    self.merge_layer(Gate { when: gate.when | cond, ..gate }, &[Decl { id: decl.id, value }], &[]);
+                }
+            }
+        }
+        for layer in &other.layers {
+            for decl in &layer.decls {
+                self.yield_layers(decl.id, layer.gate.mask, cond);
+            }
+        }
+        if cond == 0 {
+            for decl in &other.base {
+                put(&mut self.base, decl.clone());
+            }
+        } else {
+            self.merge_layer(Gate { when: cond, ..Gate::of(0) }, &other.base, &[]);
+        }
+        for layer in &other.layers {
+            self.merge_layer(Gate { when: layer.gate.when | cond, ..layer.gate }, &layer.decls, &layer.animations);
+        }
+        for &(property, curve) in &other.animations {
+            put_animation(&mut self.animations, property, curve);
+        }
+        debug_assert!(cond == 0 || other.extras.is_empty(), "`style_when` 的样式对象里不能放 `.chain(..)`");
+        if cond == 0 {
+            self.extras.extend(other.extras.iter().cloned());
+        }
+    }
+
+    /// 用到的状态
+    fn used(&self) -> u16 {
+        self.layers.iter().fold(0, |m, l| m | l.gate.mask)
+    }
+
+    /// 平时的样子上只有悬停、按下（可以带焦点）的层里设了 `id` 的：按它们的悬停、按下各补一层算出来的底色，
+    /// 补的层带着原来那层的条件
+    fn feedback_gates(&self, id: PropId) -> SmallVec<[Gate; 2]> {
+        let mut gates = SmallVec::new();
+        for l in self.layers.iter().filter(|l| l.gate.mask & !FEEDBACK == 0 && l.decls.iter().any(|d| d.id == id)) {
+            for mask in [HOVERED, PRESSED].into_iter().filter(|m| l.gate.mask & m != 0) {
+                let gate = Gate { mask, ..l.gate };
+                if !gates.contains(&gate) {
+                    gates.push(gate);
+                }
+            }
+        }
+        gates
+    }
+
     /// 后面的样式对象在 `mask` 这个状态下设了 `id`：这里这个状态、和它再加上悬停、焦点、按下的组合下的 `id` 去掉
-    /// （空了的层也去掉）。多出勾选、选中、展开、禁用的组合是别的样子，留着
-    fn yield_layers(&mut self, id: PropId, mask: u16) {
+    /// （空了的层也去掉）。多出勾选、选中、展开、禁用的组合是别的样子，留着。
+    /// `cond` 不是 0 时（`style_when`）不去掉，挪到"这个条件不成立时"的层里
+    fn yield_layers(&mut self, id: PropId, mask: u16, cond: Conds) {
+        let mut moved: SmallVec<[(Gate, Decl); 2]> = SmallVec::new();
         for layer in &mut self.layers {
-            if layer.mask & mask == mask && layer.mask & !mask & !FEEDBACK == 0 {
-                layer.decls.retain(|d| d.id != id);
+            if layer.gate.mask & mask == mask
+                && layer.gate.mask & !mask & !FEEDBACK == 0
+                && let Some(i) = layer.decls.iter().position(|d| d.id == id)
+            {
+                let decl = layer.decls.remove(i);
+                let gate = Gate { unless: layer.gate.unless | cond, ..layer.gate };
+                // 这个条件下补出来的（按新底色算的悬停）被同一个样式对象自己写的盖过：直接去掉
+                if cond != 0 && !gate.dead() {
+                    moved.push((gate, decl));
+                }
             }
         }
         self.layers.retain(|l| !l.decls.is_empty() || !l.animations.is_empty());
+        for (gate, decl) in moved {
+            self.merge_layer(gate, &[decl], &[]);
+        }
     }
 
-    fn merge_layer(&mut self, mask: u16, decls: &[Decl], animations: &[(Property, Curve)]) {
+    fn merge_layer(&mut self, gate: Gate, decls: &[Decl], animations: &[(Property, Curve)]) {
         // 空的层（只用来嵌套的外层）不记：不然元素会白记一个用不到的状态
         if decls.is_empty() && animations.is_empty() {
             return;
         }
-        let index = match self.layers.iter().position(|l| l.mask <= mask) {
-            Some(i) if self.layers[i].mask == mask => i,
-            Some(i) => {
-                self.layers.insert(i, Layer { mask, decls: Vec::new(), animations: Vec::new() });
-                i
-            }
+        let index = match self.layers.iter().position(|l| l.gate == gate) {
+            Some(i) => i,
             None => {
-                self.layers.push(Layer { mask, decls: Vec::new(), animations: Vec::new() });
-                self.layers.len() - 1
+                // 按状态的掩码从大到小排。掩码一样、条件不同的几层，同一个属性至多一层生效（后合进来的让前面的带上
+                // "条件不成立时"），谁排前面都一样
+                let i = self.layers.iter().position(|l| l.gate.mask <= gate.mask).unwrap_or(self.layers.len());
+                self.layers.insert(i, Layer { gate, decls: Vec::new(), animations: Vec::new() });
+                i
             }
         };
         let layer = &mut self.layers[index];
@@ -630,7 +859,7 @@ impl Inner {
     /// 返回建了绑定的属性
     fn apply_layers(&self, mut el: Element, states: &States, applied: &mut Vec<Applied>) -> Element {
         let live = states.live();
-        let layers = || self.layers.iter().filter(move |l| l.mask & !live == 0);
+        let layers = || self.layers.iter().filter(move |l| l.gate.mask & !live == 0);
         let mut keyed = PropSet::EMPTY;
         for layer in layers() {
             for decl in &layer.decls {
@@ -652,14 +881,14 @@ impl Inner {
                     }
                 }
             }
-            let mut picked: Vec<(u16, &Decl)> = Vec::new();
+            let mut picked: Vec<(Gate, &Decl)> = Vec::new();
             for key in keys {
                 picked.clear();
-                picked.extend(layers().filter_map(|l| l.decls.iter().find(|d| d.id == key).map(|d| (l.mask, d))));
+                picked.extend(layers().filter_map(|l| l.decls.iter().find(|d| d.id == key).map(|d| (l.gate, d))));
                 let base = self.base.iter().find(|d| d.id == key);
                 let (base, id) = combine(key, base, &picked, &mut el, states);
                 if let Some(id) = id {
-                    let layers = picked.iter().map(|(m, d)| (*m, (*d).clone())).collect();
+                    let layers = picked.iter().map(|(g, d)| (*g, (*d).clone())).collect();
                     applied.push(Applied { key, base, layers, id });
                 }
             }
@@ -674,9 +903,9 @@ impl Inner {
 }
 
 impl StyleMemo {
-    /// 后面又用了一个样式对象：上次建的绑定还在元素上、这次又设了的属性，按状态合进这次的样式对象；
-    /// 被链式方法换掉了的不再记；这次没碰的留着。返回合好的样式对象、合起来的状态、留着的
-    fn merge(self, el: &mut Element, style: &Style, states: &States) -> (Style, States, Vec<Applied>) {
+    /// 后面又用了一个样式对象：上次建的绑定还在元素上、这次又设了的属性，取出上次的值（平时的和各层的），
+    /// 按状态合进这次的样式对象；被链式方法换掉了的不再记；这次没碰的留着。返回取出的、记下的状态、留着的
+    fn split(self, el: &Element, style: &Style) -> (Inner, States, Vec<Applied>) {
         let mut prev = Inner::default();
         let mut kept = Vec::new();
         for a in self.applied {
@@ -685,15 +914,14 @@ impl StyleMemo {
             }
             if style.touches(a.key) {
                 put(&mut prev.base, a.base);
-                for (mask, decl) in a.layers {
-                    prev.merge_layer(mask, &[decl], &[]);
+                for (gate, decl) in a.layers {
+                    prev.merge_layer(gate, &[decl], &[]);
                 }
             } else {
                 kept.push(a);
             }
         }
-        let style = if prev.base.is_empty() { style.clone() } else { Style(Some(Rc::new(prev))).extend(style) };
-        (style, self.states.overlay(states), kept)
+        (prev, self.states, kept)
     }
 }
 
@@ -811,20 +1039,69 @@ impl Element {
 
     /// 按给出的状态用样式对象：自己的元素有"选中""勾选""展开"时交给它（见 [`States`]）。
     /// `states` 里没给的悬停、焦点、按下、禁用由元素自己记；先后规则同 [`Element::style`]
-    pub fn style_with(mut self, style: &Style, states: &States) -> Self {
+    pub fn style_with(self, style: &Style, states: &States) -> Self {
+        self.apply_style(style, states, None)
+    }
+
+    /// 条件成立时才用这个样式对象：`condition` 是 `true` / `false`、信号、派生值、闭包。
+    ///
+    /// - 条件不成立时就像没有它：属性是前面的样式对象、链式方法给的值。
+    /// - 条件成立时就在它所在的位置上用，规则和 [`Element::style`] 完全一样：后调用的算数，按属性、按状态合；
+    ///   它里面的状态（`.hovered(..)` 这些）照常生效，后面的样式对象、链式方法照样盖过它。
+    /// - 条件一变只换属性的值，元素不重建：声明了过渡的属性照常按过渡变过去。
+    /// - 每次 `style_when` 一个读条件的派生值，它设的属性各是一个按状态和条件选值的绑定（和有状态的属性一样）；
+    ///   不用它的元素没有任何额外开销。
+    /// - 里面不能放 `.chain(..)`（不是属性，开关不了；调试构建里断言）。它的过渡（`.transition(..)`）直接声明在元素上。
+    ///
+    /// ```
+    /// # use aureole::prelude::*;
+    /// #[derive(Clone, Copy, PartialEq)]
+    /// enum Page { List, Tree }
+    /// let current = signal(Page::List);
+    /// let tab = Style::new().padding_x(12).height(28).radius(6).hovered(|s| s.background(Color::hex(0xf0f2f5)));
+    /// let tab_active = Style::new().background(Color::hex(0xe7effd)).color(Color::hex(0x2563eb));
+    /// row().style(&tab).style_when(move || current.get() == Page::Tree, &tab_active).child(text("树"));
+    /// ```
+    pub fn style_when(self, condition: impl IntoProp<bool>, style: &Style) -> Self {
         if style.0.is_none() {
             return self;
         }
+        match condition.into_prop() {
+            Prop::Static(true) => self.style(style),
+            Prop::Static(false) => self,
+            Prop::Dynamic(f) => self.apply_style(style, &States::new(), Some(reactive::memo(f))),
+        }
+    }
+
+    /// 用样式对象；`on` 是 `style_when` 的条件
+    fn apply_style(mut self, style: &Style, states: &States, on: Option<Memo<bool>>) -> Self {
+        let Some(other) = &style.0 else { return self };
+        // 开发工具：记下按什么顺序用了哪些样式对象
+        #[cfg(feature = "inspect")]
+        self.styles.push(style.clone());
         let memo = self.input.as_mut().and_then(|i| i.memo.take());
-        if memo.is_none() && !style.has_layers() {
+        if memo.is_none() && on.is_none() && !style.has_layers() {
             return style.apply_plain(self);
         }
-        let (style, states, mut applied) = match memo {
-            Some(memo) => memo.merge(&mut self, style, states),
-            None => (style.clone(), states.clone(), Vec::new()),
+        let (prev, states, mut applied) = match memo {
+            Some(memo) => {
+                let (prev, recorded, kept) = memo.split(&self, style);
+                (prev, recorded.overlay(states), kept)
+            }
+            None => (Inner::default(), states.clone(), Vec::new()),
         };
-        let Some(inner) = style.0.clone() else { return self };
-        let own = style.used() & TRACKABLE & !states.provided();
+        let (states, cond) = match on {
+            Some(on) => states.with_condition(on),
+            None => (states, 0),
+        };
+        let inner = if cond == 0 && prev.base.is_empty() {
+            other.clone()
+        } else {
+            let mut prev = prev;
+            prev.merge(other, cond);
+            Rc::new(prev)
+        };
+        let own = inner.used() & TRACKABLE & !states.provided();
         let (el, states) = if own != 0 {
             let (el, bits) = self.track_states(own);
             (el, states.with_bits(bits, own))

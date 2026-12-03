@@ -5,16 +5,17 @@ use std::rc::Rc;
 use reactive::{Effect, Signal, signal, untracked};
 
 use super::button::button;
-use super::look::look;
+use super::parts;
 use super::picker::{PickerValue, Shell, field_with_popup, line_icon};
 use super::{Changes, Flag, Press, Stored, part};
 use aureole_core::{
     Builtin, ChangeSource, ClickEvent, Direction, Dismiss, Element, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, KeyEvent, Prop, Role, ScrollHandle, State, States, Style, Time, VectorPath, View, column,
-    defaults::OVERLAY_SHADOW, local_date_time, row, scroll_y, text,
+    local_date_time, row, scroll_y, text,
 };
 
 /// 时间选择上的文字。[`TimeTexts::chinese`] 是默认的，[`TimeTexts::english`] 是英文的，也可以只改其中几项
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TimeTexts {
     /// "上午"
     pub am: String,
@@ -320,8 +321,7 @@ struct PanelParts {
 }
 
 /// 一列
-fn time_column(state: TimeState, parts: &PanelParts, name: String, items: Vec<Item>) -> (Element, ColumnFocus) {
-    let l = look();
+fn time_column(state: TimeState, custom: &PanelParts, name: String, items: Vec<Item>) -> (Element, ColumnFocus) {
     let handles: Rc<[FocusHandle]> = items.iter().map(|_| FocusHandle::new()).collect();
     let tests: Vec<Rc<dyn Fn(Time) -> bool>> = items.iter().map(|i| i.matches.clone()).collect();
     let selected: Rc<dyn Fn() -> usize> = Rc::new(move || {
@@ -357,41 +357,40 @@ fn time_column(state: TimeState, parts: &PanelParts, name: String, items: Vec<It
                     e.stop_propagation();
                 })
             });
-        list = list.child(part(el, &l.time_item, &parts.item, &states).child(text(label).tabular_numbers(true)));
+        list = list.child(part(el, &parts::time::ITEM.style(), &custom.item, &states).child(text(label).tabular_numbers(true)));
     }
     // 打开时每一列都露出当前的那项（放在从上往下第四行左右，前后的都看得到）
     let scroll = ScrollHandle::new();
     let at = selected.clone();
-    let scroller = part(scroll_y(list).scroll_handle(scroll), &l.time_column, &parts.column, &States::new()).on_mount(move || scroll.jump_to_index(at().saturating_sub(3)));
+    let scroller = part(scroll_y(list).scroll_handle(scroll), &parts::time::COLUMN.style(), &custom.column, &States::new()).on_mount(move || scroll.jump_to_index(at().saturating_sub(3)));
     (scroller, (handles, selected))
 }
 
 /// 默认的面板：只用 [`TimeState`] 的公开方法
-fn default_time_panel(state: TimeState, parts: &PanelParts) -> Element {
-    let l = look();
+fn default_time_panel(state: TimeState, custom: &PanelParts) -> Element {
     let texts = state.texts();
     let mut columns = Vec::new();
     if state.is_twelve_hour() {
         let hours = [12u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(|hour| {
             item(hour.to_string(), move |t| set(t, hour % 12 + if t.hour() >= 12 { 12 } else { 0 }, t.minute(), t.second()), move |t| twelve_hour_of(t) == hour)
         });
-        columns.push(time_column(state, parts, texts.hour.clone(), hours.into_iter().collect()));
+        columns.push(time_column(state, custom, texts.hour.clone(), hours.into_iter().collect()));
     } else {
         let hours = (0..24u8).map(|hour| item(format!("{hour:02}"), move |t| set(t, hour, t.minute(), t.second()), move |t| t.hour() == hour)).collect();
-        columns.push(time_column(state, parts, texts.hour.clone(), hours));
+        columns.push(time_column(state, custom, texts.hour.clone(), hours));
     }
     let minutes = (0..60u8).step_by(usize::from(state.minute_step())).map(|minute| item(format!("{minute:02}"), move |t| set(t, t.hour(), minute, t.second()), move |t| t.minute() == minute)).collect();
-    columns.push(time_column(state, parts, texts.minute.clone(), minutes));
+    columns.push(time_column(state, custom, texts.minute.clone(), minutes));
     if state.shows_seconds() {
         let list = (0..60u8).step_by(usize::from(state.second_step())).map(|second| item(format!("{second:02}"), move |t| set(t, t.hour(), t.minute(), second), move |t| t.second() == second)).collect();
-        columns.push(time_column(state, parts, texts.second.clone(), list));
+        columns.push(time_column(state, custom, texts.second.clone(), list));
     }
     if state.is_twelve_hour() {
         let periods = vec![
             item(texts.am.clone(), |t| set(t, t.hour() % 12, t.minute(), t.second()), |t| t.hour() < 12),
             item(texts.pm.clone(), |t| set(t, t.hour() % 12 + 12, t.minute(), t.second()), |t| t.hour() >= 12),
         ];
-        columns.push(time_column(state, parts, texts.period.clone(), periods));
+        columns.push(time_column(state, custom, texts.period.clone(), periods));
     }
     let columns_info: Rc<Vec<ColumnFocus>> = Rc::new(columns.iter().map(|(_, focus)| focus.clone()).collect());
     let which: Signal<usize> = signal(0);
@@ -422,15 +421,15 @@ fn default_time_panel(state: TimeState, parts: &PanelParts) -> Element {
             e.stop_propagation();
         })
     });
-    let mut footer = part(row(), &l.calendar_footer, &parts.footer, &States::new());
-    if parts.now_button {
-        footer = footer.child(part(button(texts.now.clone()).name(texts.now.clone()), &l.calendar_action, &parts.action, &States::new()).on_click(move |e: &ClickEvent| state.pick_now(e.source.into())));
+    let mut footer = part(row(), &parts::calendar::FOOTER.style(), &custom.footer, &States::new());
+    if custom.now_button {
+        footer = footer.child(part(button(texts.now.clone()).name(texts.now.clone()), &parts::calendar::ACTION.style(), &custom.action, &States::new()).on_click(move |e: &ClickEvent| state.pick_now(e.source.into())));
     }
     if state.clearable() {
-        footer = footer.child(part(button(texts.clear.clone()).name(texts.clear.clone()), &l.calendar_action, &parts.action, &States::new()).on_click(move |e: &ClickEvent| state.clear(e.source.into())));
+        footer = footer.child(part(button(texts.clear.clone()).name(texts.clear.clone()), &parts::calendar::ACTION.style(), &custom.action, &States::new()).on_click(move |e: &ClickEvent| state.clear(e.source.into())));
     }
-    footer = footer.child(part(button(texts.done.clone()).name(texts.done.clone()), &l.calendar_action, &parts.action, &States::new()).on_click(move || state.done()));
-    part(column(), &l.calendar, &parts.panel, &States::new()).name("time-picker-panel").child(line).child(footer)
+    footer = footer.child(part(button(texts.done.clone()).name(texts.done.clone()), &parts::calendar::ACTION.style(), &custom.action, &States::new()).on_click(move || state.done()));
+    part(column(), &parts::calendar::ROOT.style(), &custom.panel, &States::new()).name("time-picker-panel").child(line).child(footer)
 }
 
 element_methods!([V: PickerValue<Time>] TimePicker<V>);
@@ -684,7 +683,7 @@ impl<V: PickerValue<Time>> TimePicker<V> {
         };
         let popup: Rc<dyn Fn() -> Element> = {
             let (write, finish, texts) = (write.clone(), finish.clone(), texts.clone());
-            let parts = PanelParts { panel: Style::new().shadow(OVERLAY_SHADOW).extend(&panel), column: column_style, item: item_style, action, footer: footer_style, now_button };
+            let custom = PanelParts { panel: Style::new().shadow(aureole_core::theme::metrics().overlay_shadow).extend(&panel), column: column_style, item: item_style, action, footer: footer_style, now_button };
             Rc::new(move || {
                 opened_with.set(Some(value.get_untracked()));
                 let shared = TimeShared {
@@ -705,7 +704,7 @@ impl<V: PickerValue<Time>> TimePicker<V> {
                 let state = TimeState { fallback: clamp(local_date_time().1).with_second(0), shared: Stored::new(shared) };
                 match &view {
                     Some(view) => view(state),
-                    None => default_time_panel(state, &parts),
+                    None => default_time_panel(state, &custom),
                 }
             })
         };

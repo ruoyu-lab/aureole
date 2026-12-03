@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 /// 渲染器分配的显存，字节
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct GpuMemory {
     /// 字形图集、路径图集、图片图集
     pub atlases: u64,

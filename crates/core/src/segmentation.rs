@@ -81,8 +81,8 @@ mod dictionary {
     use icu_segmenter::WordSegmenter;
     use icu_segmenter::options::WordBreakOptions;
     use icu_segmenter::provider::{
-        Baked, SegmenterBreakGraphemeClusterV1, SegmenterBreakWordOverrideV1, SegmenterBreakWordV1, SegmenterDictionaryAutoV2,
-        SegmenterDictionaryExtendedV2,
+        Baked, SegmenterBreakGraphemeClusterV1, SegmenterBreakWordOverrideV1, SegmenterBreakWordV1, SegmenterDictionaryAutoV1,
+        SegmenterDictionaryExtendedV1,
     };
 
     /// 只给中日文词典的数据源：分词规则和中日文词典用 ICU4X 编译进来的数据，东南亚文字的词典说没有（不链接进来）
@@ -98,11 +98,11 @@ mod dictionary {
         };
     }
 
-    baked!(SegmenterBreakWordV1, SegmenterBreakWordOverrideV1, SegmenterDictionaryAutoV2, SegmenterBreakGraphemeClusterV1);
+    baked!(SegmenterBreakWordV1, SegmenterBreakWordOverrideV1, SegmenterDictionaryAutoV1, SegmenterBreakGraphemeClusterV1);
 
-    impl DataProvider<SegmenterDictionaryExtendedV2> for ChineseJapanese {
-        fn load(&self, req: DataRequest) -> Result<DataResponse<SegmenterDictionaryExtendedV2>, DataError> {
-            Err(DataErrorKind::IdentifierNotFound.with_req(SegmenterDictionaryExtendedV2::INFO, req))
+    impl DataProvider<SegmenterDictionaryExtendedV1> for ChineseJapanese {
+        fn load(&self, req: DataRequest) -> Result<DataResponse<SegmenterDictionaryExtendedV1>, DataError> {
+            Err(DataErrorKind::IdentifierNotFound.with_req(SegmenterDictionaryExtendedV1::INFO, req))
         }
     }
 

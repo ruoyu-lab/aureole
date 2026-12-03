@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use reactive::{Effect, Memo, Signal, memo, signal, untracked};
 
-use super::look::look;
+use super::parts;
 use super::picker::PickerValue;
 use super::button::button;
 use super::{Changes, Press, on_activate, part};
@@ -13,16 +13,19 @@ use aureole_core::{
     text, today,
 };
 
-/// 日历上的文字。[`CalendarTexts::chinese`] 是默认的，[`CalendarTexts::english`] 是英文的，也可以只改其中几项：
+/// 日历上的文字。[`CalendarTexts::chinese`] 是默认的，[`CalendarTexts::english`] 是英文的，也可以先取一套再改其中几项：
 ///
 /// ```no_run
 /// # use aureole::prelude::*;
 /// let day = signal(Date::new(2026, 11, 5));
-/// Calendar::new(day).texts(CalendarTexts { today: "回到今天".into(), ..CalendarTexts::chinese() });
+/// let mut texts = CalendarTexts::chinese();
+/// texts.today = "回到今天".into();
+/// Calendar::new(day).texts(texts);
 /// ```
 ///
 /// 模板里能写 `{year}`、`{month}`（数字）、`{month_name}`、`{day}`、`{weekday}`。
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CalendarTexts {
     /// 表头的星期，从星期一开始
     pub weekdays: [String; 7],
@@ -426,7 +429,6 @@ pub(crate) fn calendar_panel(options: Rc<CalendarOptions>, selected: impl Fn() -
 
 /// 默认的日历：只用 [`CalendarState`] 的公开方法。`focus_now`：一放上去就把焦点给光标所在的一天（弹出时）
 fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: bool) -> Element {
-    let l = look();
     let handles: Rc<[FocusHandle]> = (0..CalendarState::CELLS).map(|_| FocusHandle::new()).collect();
 
     let header = {
@@ -437,11 +439,11 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
             let el = on_activate(press.attach(row()).accessibility_role(Role::Button).accessibility_name(name.to_owned()).name(name.to_owned()).disabled(blocked), move |_| {
                 state.shift_months(months);
             });
-            part(el, &l.calendar_nav, &options.nav, &states).child(path(chevron(shape)).size(14, 14).stroke(Stroke::new(1.8).round()))
+            part(el, &parts::calendar::NAV.style(), &options.nav, &states).child(path(chevron(shape)).size(14, 14).stroke(Stroke::new(1.8).round()))
         };
         let texts = &options.texts;
         let title = text(move || state.title()).grow(1).text_align(aureole_core::TextAlign::Center).accessibility_live(Live::Polite).name("calendar-title");
-        part(row(), &l.calendar_header, &options.header, &States::new())
+        part(row(), &parts::calendar::HEADER.style(), &options.header, &States::new())
             .child(nav(PREVIOUS_FAR, &texts.previous_year, -12))
             .child(nav(PREVIOUS, &texts.previous_month, -1))
             .child(title)
@@ -452,7 +454,7 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
     let weekdays = state.weekdays().into_iter().fold(row().accessibility_role(Role::Row), |line, weekday| {
         let name = options.texts.weekday_names[usize::from(weekday.from_monday())].clone();
         let short = options.texts.weekdays[usize::from(weekday.from_monday())].clone();
-        line.child(part(row(), &l.calendar_weekday, &options.weekday, &States::new()).accessibility_role(Role::ColumnHeader).accessibility_name(name).child(text(short)))
+        line.child(part(row(), &parts::calendar::WEEKDAY.style(), &options.weekday, &States::new()).accessibility_role(Role::ColumnHeader).accessibility_name(name).child(text(short)))
     });
 
     let cell = |i: usize| {
@@ -485,7 +487,7 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
             Some(make) => make(memo(date)),
             None => text(move || date().day().to_string()).tabular_numbers(true),
         };
-        part(el, &l.calendar_day, &options.day, &states).child(content)
+        part(el, &parts::calendar::DAY.style(), &options.day, &states).child(content)
     };
     let grid = (0..CalendarState::CELLS / 7).fold(column().accessibility_role(Role::Grid), |grid, line| {
         let days = (0..7).fold(row().accessibility_role(Role::Row), |days, column| days.child(cell(line * 7 + column)));
@@ -511,11 +513,11 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
     });
     let grid = if focus_now { grid.on_mount(focus_cursor) } else { grid };
 
-    let mut footer = part(row(), &l.calendar_footer, &options.footer, &States::new());
+    let mut footer = part(row(), &parts::calendar::FOOTER.style(), &options.footer, &States::new());
     let mut has_footer = false;
     if options.today_button {
         footer = footer.child(
-            part(button(options.texts.today.clone()).name(options.texts.today.clone()), &l.calendar_action, &options.action, &States::new())
+            part(button(options.texts.today.clone()).name(options.texts.today.clone()), &parts::calendar::ACTION.style(), &options.action, &States::new())
                 .disabled(!options.allowed(today()))
                 .on_click(move |e: &ClickEvent| state.pick_today(e.source.into())),
         );
@@ -523,13 +525,13 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
     }
     if state.clearable() {
         footer = footer.child(
-            part(button(options.texts.clear.clone()).name(options.texts.clear.clone()), &l.calendar_action, &options.action, &States::new())
+            part(button(options.texts.clear.clone()).name(options.texts.clear.clone()), &parts::calendar::ACTION.style(), &options.action, &States::new())
                 .on_click(move |e: &ClickEvent| state.clear(e.source.into())),
         );
         has_footer = true;
     }
 
-    let panel = part(column(), &l.calendar, &options.panel, &States::new()).child(header).child(weekdays).child(grid);
+    let panel = part(column(), &parts::calendar::ROOT.style(), &options.panel, &States::new()).child(header).child(weekdays).child(grid);
     if has_footer { panel.child(footer) } else { panel }
 }
 

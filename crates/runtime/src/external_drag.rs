@@ -59,14 +59,15 @@ pub fn accept_drop_format(format: &str) {
 }
 
 fn data_from_platform(data: platform::ExternalDropData) -> ExternalDropData {
-    ExternalDropData {
-        text: data.text,
-        link: data.link,
-        image: data.image.map(|image| RgbaImage { width: image.width, height: image.height, pixels: image.rgba }),
-        files: Vec::new(),
-        rich_text: data.rich_text.map(|bytes| crate::clipboard::spans_from_rtf(&bytes)).unwrap_or_default(),
-        custom: data.custom,
-    }
+    // 文件走窗口库自己的文件事件，这里不带
+    let platform::ExternalDropData { text, link, image, files: _, rich_text, custom } = data;
+    let mut converted = ExternalDropData::new();
+    converted.text = text;
+    converted.link = link;
+    converted.image = image.map(|image| RgbaImage { width: image.width, height: image.height, pixels: image.rgba });
+    converted.rich_text = rich_text.map(|bytes| crate::clipboard::spans_from_rtf(&bytes)).unwrap_or_default();
+    converted.custom = custom;
+    converted
 }
 
 fn effect_to_platform(effect: aureole_core::ExternalDropEffect) -> ExternalDropEffect {

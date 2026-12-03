@@ -16,7 +16,11 @@ use scene::{FeatureRange, ShaderFeatures};
 
 use crate::cache::{CacheState, Decision, PxRect, Signature};
 use crate::pass::{QuadEffectPass, PassFeatures, PassSet, quad_effect_pass};
-use crate::{DisplayList, Group, LayerTransform, Quad, QuadEffect};
+use crate::{DisplayList, FilterChange, Group, GroupChange, LayerTransform, Quad, QuadEffect};
+
+/// 这一帧的颜色矩阵（[`RenderPlan::filters`]）的下标带着这一位：合成图元的 `gradient` 指向每帧上传的那块缓冲，
+/// 不是显示列表的渐变表（着色器里的 `FRAME_FILTERS`）。小于 2^24，在着色器里按浮点数传也是准的
+pub(crate) const FRAME_FILTERS: u32 = 1 << 22;
 
 /// 隔开两段带特性的图元的普通图元少于这么多个时，把它们并成一段带特性的绘制：少换一次管线、少一次绘制，
 /// 代价是这几个普通图元也走带特性的管线。一段绘制开头、结尾不足这么多个的普通图元同样并进来
@@ -34,7 +38,7 @@ pub(crate) enum Variants {
 }
 
 /// 一个分组用到的效果
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GroupInfo {
     /// 用到哪几种效果（`pass.rs` 里登记的）
     pub passes: PassSet,
@@ -184,11 +188,18 @@ pub(crate) struct FrameInfo<'a> {
     pub max_texture: u32,
     /// 管线变体怎么选
     pub variants: Variants,
+    /// 模糊、滤镜在渲染线程上动着的分组这一帧的样子
+    pub changes: &'a [GroupChange],
 }
 
 impl FrameInfo<'_> {
     fn layer(&self, index: u32) -> LayerTransform {
         self.layers.get(index as usize).copied().unwrap_or(LayerTransform::IDENTITY)
+    }
+
+    /// 合成器给这个分组的这一帧的样子
+    fn change(&self, group: &Group) -> Option<&GroupChange> {
+        self.changes.iter().find(|c| c.layer == group.layers.start)
     }
 }
 
@@ -224,6 +235,9 @@ pub(crate) struct GroupPlan {
     pub mask: Option<Steps>,
     /// 规划时用到了缓存里这个分组的记录：编码时记下它这一帧用过
     pub touch: bool,
+    /// 这一帧的分组和它用到的效果：模糊、滤镜在渲染线程上动时（`effective` 是 `Some`）和显示列表里的不一样
+    pub effective: Option<Box<Group>>,
+    pub info: GroupInfo,
 }
 
 /// 一帧的计划
@@ -248,6 +262,14 @@ pub(crate) struct RenderPlan {
     /// 直接用缓存的分组数，其中近似用的
     pub hits: u32,
     pub approximate: u32,
+    /// 这一帧的颜色矩阵（滤镜在渲染线程上动的分组，每个 5 行），下标带 [`FRAME_FILTERS`]
+    pub filters: Vec<[f32; 4]>,
+}
+
+/// 分组要不要先画进离屏纹理再合成：半透明、要求缓存成纹理，或者有要离屏的效果（模糊、滤镜、遮罩、混合模式）。
+/// 透明度（`opacity`，分组的层此刻的）为 1、没有效果的直接画在原处，和不分组一样
+pub(crate) fn goes_offscreen(group: &Group, features: PassFeatures, opacity: f32) -> bool {
+    opacity < 0.999 || group.offscreen || features.offscreen
 }
 
 /// 规划一帧（纯函数）
@@ -259,19 +281,53 @@ pub(crate) fn plan(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> Re
     let mut rects: Vec<Option<PxRect>> = Vec::with_capacity(n);
     let mut partial = Vec::with_capacity(n);
     let mut offscreen = Vec::with_capacity(n);
+    // 这一帧的分组、用到的效果：模糊、滤镜在渲染线程上动着的（和显示列表里的不一样）按这一帧的值重新算
+    let mut effective: Vec<Option<Box<Group>>> = Vec::with_capacity(n);
+    let mut infos = Vec::with_capacity(n);
+    let mut filters = Vec::new();
     for (i, group) in list.groups.iter().enumerate() {
-        let wanted = list.group_info[i].features;
+        let (now, info) = match frame.change(group) {
+            None => (None, list.group_info[i]),
+            Some(change) => {
+                let filter = match change.filter {
+                    FilterChange::Unchanged => group.filter,
+                    FilterChange::Cleared => 0,
+                    FilterChange::Matrix(matrix) => {
+                        let index = FRAME_FILTERS + filters.len() as u32;
+                        filters.extend(matrix.rows());
+                        index
+                    }
+                };
+                let now = Group { blur: change.blur, filter, ..group.clone() };
+                let (passes, features) = PassSet::of(&now);
+                (Some(Box::new(now)), GroupInfo { passes, features, ..list.group_info[i] })
+            }
+        };
+        let wanted = info.features;
+        effective.push(now);
+        infos.push(info);
+        let group = effective[i].as_deref().unwrap_or(group);
         let opacity = frame.layer(group.layers.start).group_opacity;
         let parent_visible = list.parents[i].is_none_or(|p| rects[p].is_some());
-        let full = (parent_visible && opacity > 0.0).then(|| group_rect(list, group, wanted.margin, frame)).flatten();
-        let rect = full.and_then(|r| r.intersect(screen.expand((wanted.margin * frame.scale_factor).ceil() as i32))).map(|r| r.limit(frame.max_texture));
+        let full = (parent_visible && opacity > 0.0).then(|| group_rect(list, group, wanted.margin, frame)).flatten().map(PxRect::even);
+        let rect = full.and_then(|r| r.intersect(screen.expand((wanted.margin * frame.scale_factor).ceil() as i32))).map(|r| r.even().limit(frame.max_texture));
         partial.push(rect != full);
         rects.push(rect);
-        // 半透明、要求缓存成纹理，或者有要离屏的效果（模糊、滤镜、遮罩、混合模式）；透明度为 1、没有效果的直接画在原处
-        offscreen.push(opacity < 0.999 || group.offscreen || wanted.offscreen);
+        offscreen.push(goes_offscreen(group, wanted, opacity));
     }
 
-    // 2. 每个离屏分组这一帧怎么画：用缓存、重画（全部或一部分）。用了缓存的分组里面的分组不用画
+    // 2. 每个离屏分组这一帧怎么画：用缓存、重画（全部或一部分）。用了缓存的分组里面的分组不用画。
+    // 里面有分组的模糊、滤镜被渲染线程改过的：内容签名里记的是显示列表里的，这一帧不用缓存
+    let mut stale = vec![false; n];
+    if !frame.changes.is_empty() {
+        for i in (0..n).filter(|&i| effective[i].is_some()) {
+            let mut parent = list.parents[i];
+            while let Some(p) = parent {
+                stale[p] = true;
+                parent = list.parents[p];
+            }
+        }
+    }
     let mut decisions: Vec<Decision> = Vec::with_capacity(n);
     let mut touches = Vec::with_capacity(n);
     for i in 0..n {
@@ -280,8 +336,9 @@ pub(crate) fn plan(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> Re
             _ if covered => (Decision::Covered, false),
             (Some(_), _) if !offscreen[i] => (Decision::Inline, false),
             (None, _) => (Decision::Inline, false),
-            (Some(rect), Some(signature)) if frame.budget > 0 => {
-                let decision = cache.decide(&list.groups[i], signature, frame.layers, rect, partial[i], frame.scale_factor);
+            (Some(rect), Some(signature)) if frame.budget > 0 && !stale[i] => {
+                let blur = effective[i].as_deref().unwrap_or(&list.groups[i]).blur;
+                let decision = cache.decide(&list.groups[i], &signature.with_blur(blur), frame.layers, rect, partial[i], frame.scale_factor);
                 (decision, cache.contains(signature.key))
             }
             (Some(_), _) => (Decision::Fresh, false),
@@ -314,6 +371,8 @@ pub(crate) fn plan(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> Re
             content: content.then(|| planner.steps(content_range, inner)),
             mask: mask.then(|| planner.steps(mask_range, masks)),
             touch: touches[i],
+            effective: effective[i].take(),
+            info: infos[i],
         });
     }
     plan.root = planner.steps(0..list.count, &list.roots);
@@ -328,6 +387,7 @@ pub(crate) fn plan(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> Re
     plan.targets = 1 + plan.groups.iter().flat_map(|g| g.content.iter().chain(&g.mask)).count() + usize::from(plan.root_copy);
     plan.extras = lists().flat_map(|s| &s.steps).filter(|step| !matches!(step, Step::Draw { .. })).count() + 1;
     plan.composites = lists().flat_map(|s| &s.steps).filter(|step| matches!(step, Step::Composite { .. })).count();
+    plan.filters = filters;
     plan
 }
 

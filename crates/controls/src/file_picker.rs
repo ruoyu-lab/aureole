@@ -6,7 +6,7 @@ use std::rc::Rc;
 use reactive::{Signal, signal};
 
 use super::button::button;
-use super::look::look;
+use super::parts;
 use super::{Changes, Flag, Press, Stored, on_activate, part};
 use aureole_core::{
     ChangeSource, Element, FieldValue, FileDialog, FileDialogKind, FileDropEvent, FileFilter, FocusHandle, IntoChangeHandler, IntoProp, Prop, Role, State, States, Stroke, Style, VectorPath, View, path,
@@ -49,6 +49,7 @@ impl FileValue for Vec<PathBuf> {
 
 /// 文件选择上的文字。[`FileTexts::chinese`] 是默认的，[`FileTexts::english`] 是英文的，也可以只改其中几项
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FileTexts {
     /// 按钮上的字：选文件
     pub choose_file: String,
@@ -504,27 +505,25 @@ impl<V: FileValue> FilePicker<V> {
         if let Some(view) = view {
             return view(state).field_handle(report);
         }
-        let l = look();
         let mut chooser = button(caption.clone()).name(caption);
         if let Some(handle) = focus {
             chooser = chooser.focus_handle(handle);
         }
-        let chooser = part(disabled.apply(chooser), &l.file_button, &button_style, &States::new()).on_click(move |e: &aureole_core::ClickEvent| state.choose(e.source.into()));
+        let chooser = part(disabled.apply(chooser), &parts::file::BUTTON.style(), &button_style, &States::new()).on_click(move |e: &aureole_core::ClickEvent| state.choose(e.source.into()));
         let has_value = move || state.has_value();
         let label_states = States::new().selected(has_value);
-        let name_label = part(text(move || state.label()).max_lines(1).grow(1).min_width(0).name("file-label"), &l.file_label, &label, &label_states).tooltip(move || state.full_paths());
+        let name_label = part(text(move || state.label()).max_lines(1).grow(1).min_width(0).name("file-label"), &parts::file::LABEL.style(), &label, &label_states).tooltip(move || state.full_paths());
         // 每次出现时新建：选了又清除、再选，它会卸载又挂上
         let clear_button = {
-            let l = l.clone();
             move || {
                 let press = Press::new();
                 let states = press.pointer_states();
                 let el = on_activate(press.attach_pointer(row()).accessibility_role(Role::Button).accessibility_name(clear_name.clone()).name(clear_name.clone()), move |source| state.clear(source));
-                part(disabled.apply(el), &l.file_clear, &clear, &states).child(path(cross()).size(12, 12).stroke(Stroke::new(2.0).round()))
+                part(disabled.apply(el), &parts::file::CLEAR.style(), &clear, &states).child(path(cross()).size(12, 12).stroke(Stroke::new(2.0).round()))
             }
         };
         let states = disabled.state(States::new().open(hovering), State::Disabled);
-        let mut el = part(disabled.apply(row()), &l.file, &style, &states).field_handle(report).child(chooser).child(name_label);
+        let mut el = part(disabled.apply(row()), &parts::file::ROOT.style(), &style, &states).field_handle(report).child(chooser).child(name_label);
         if clearable {
             el = el.child_when(has_value, clear_button);
         }

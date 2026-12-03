@@ -2,8 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::Storage::EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_AppUserModel_ToastActivatorCLSID};
+use windows::Win32::System::Com::StructuredStorage::{InitPropVariantFromCLSID, PROPVARIANT};
+use windows::Win32::System::Com::CLSIDFromString;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellLink};
@@ -13,7 +14,7 @@ use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_SET_VALU
 use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 
 use super::windows_plan::{RegistryPlan, RegistryValue, plan};
-use super::{Registered, safe_file_name};
+use super::{Registered, notification_activator_clsid, safe_file_name};
 use crate::Error;
 use crate::engine::InstallOptions;
 use crate::manifest::Manifest;
@@ -112,7 +113,8 @@ fn known_folder(id: &GUID) -> Result<PathBuf, Error> {
     }
 }
 
-/// 建快捷方式。带上应用标识：任务栏分组、系统通知都靠它（和框架读的是同一个属性）
+/// 建快捷方式。带上应用标识：任务栏分组、系统通知都靠它（和框架读的是同一个属性）；
+/// 带上通知激活器的 CLSID：点了通知中心里的通知时系统按它找应用（注册表里的 `LocalServer32` 见 `windows_plan`）
 fn create_shortcut(link: &Path, exe: &Path, directory: &Path, icon: &Path, manifest: &Manifest) -> Result<(), Error> {
     let failed = |e: windows::core::Error| Error::System(format!("建快捷方式 {} 失败：{e}", link.display()));
     // SAFETY: COM 在 `register` 里初始化好了；字符串在调用期间活着
@@ -125,6 +127,9 @@ fn create_shortcut(link: &Path, exe: &Path, directory: &Path, icon: &Path, manif
         let store: IPropertyStore = shell.cast().map_err(failed)?;
         let id = PROPVARIANT::from(manifest.identifier.as_str());
         store.SetValue(&PKEY_AppUserModel_ID, &id).map_err(failed)?;
+        let clsid = CLSIDFromString(&HSTRING::from(notification_activator_clsid(&manifest.identifier))).map_err(failed)?;
+        let activator = InitPropVariantFromCLSID(&clsid).map_err(failed)?;
+        store.SetValue(&PKEY_AppUserModel_ToastActivatorCLSID, &activator).map_err(failed)?;
         store.Commit().map_err(failed)?;
         let file: IPersistFile = shell.cast().map_err(failed)?;
         file.Save(&HSTRING::from(link.as_os_str()), true).map_err(failed)?;

@@ -97,7 +97,7 @@ pub(crate) fn before_popup(
     page.render().opened();
     *window_info = crate::engine::window_info();
     if let Some(settings) = settings {
-        *settings = crate::engine::browser_settings(0);
+        *settings = crate::engine::browser_settings(0, page.background());
     }
     *client = crate::client::build_for_page(&page);
     // 新窗口用打开它的页面的那一套数据（内核自己就这样）；用户脚本在建好时注册（`scripts`）

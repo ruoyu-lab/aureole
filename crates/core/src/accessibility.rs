@@ -94,6 +94,7 @@ impl Element {
 
     /// 辅助技术要求改数值（拖动滑块、"增大""减小"）：参数是新值，已经夹在范围里。
     /// 增大、减小按 [`RangeValue::step`] 算
+    #[track_caller]
     pub fn on_value_request<R>(self, handler: impl Fn(f64) -> R + 'static) -> Self {
         self.listen(EventType::ValueRequest, Handler::Number(owned(handler)))
     }

@@ -182,7 +182,7 @@ impl Tree {
         ElementTree { nodes }
     }
 
-    fn describe(&self, id: NodeId, depth: usize, groups: &HashSet<u64>, overlays: &[NodeId]) -> ElementNode {
+    pub(super) fn describe(&self, id: NodeId, depth: usize, groups: &HashSet<u64>, overlays: &[NodeId]) -> ElementNode {
         let node = &self.nodes[id];
         let content = self.nodes.element_kind(id);
         let kind = if overlays.contains(&id) {

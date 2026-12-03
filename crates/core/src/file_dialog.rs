@@ -29,6 +29,7 @@ pub struct FileFilter {
 
 /// 交给系统那一侧的请求
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FileDialogRequest {
     /// 种类
     pub kind: FileDialogKind,

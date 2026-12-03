@@ -78,13 +78,8 @@ impl SystemBackend for PlatformSystem {
                 let scale = monitor.scale_factor();
                 let position = monitor.position().to_logical::<f32>(scale);
                 let size = monitor.size().to_logical::<f32>(scale);
-                DisplayInfo {
-                    name: monitor.name().unwrap_or_default(),
-                    position: [position.x, position.y],
-                    size: [size.width, size.height],
-                    scale_factor: scale as f32,
-                    primary: primary.as_ref() == Some(&monitor),
-                }
+                DisplayInfo::new(monitor.name().unwrap_or_default(), [position.x, position.y], [size.width, size.height], scale as f32)
+                    .primary(primary.as_ref() == Some(&monitor))
             })
             .collect();
         displays.sort_by_key(|display| !display.primary);
@@ -136,26 +131,32 @@ fn conventions(platform: &platform::Conventions) -> Conventions {
         ModifierKey::Alt => Modifiers::ALT,
         ModifierKey::Command => Modifiers::SUPER,
     };
-    Conventions {
-        primary_modifier: modifier(platform.primary_modifier),
-        word_modifier: modifier(platform.word_modifier),
-        uses_arrows_for_line_edges: platform.line_edge == LineEdgeKeys::PrimaryArrows,
-        accepts_y_for_redo: platform.redo == RedoKeys::YOrShiftZ,
-        wheel_line_height: platform.wheel_line_height,
-        wheel_notch: platform.wheel_notch,
-        wheel_scrolls_pages: platform.wheel_scrolls_pages,
-        fractional_wheel_is_precise: platform.fractional_wheel_is_precise,
-        shift_wheel_scrolls_horizontally: platform.shift_wheel_scrolls_horizontally,
-        control_wheel_zooms: platform.control_wheel_zooms,
-        treats_control_click_as_secondary: platform.treats_control_click_as_secondary,
-        long_press_duration: platform.long_press_duration,
-        double_click_interval: platform.double_click_interval,
-        double_click_distance: platform.double_click_distance,
-        drag_threshold: platform.drag_threshold,
-        word_forward_skips_spaces: platform.word_forward_skips_spaces,
-        accepts_insert_for_clipboard: platform.accepts_insert_for_clipboard,
-        pads_ime_area: platform.pads_ime_area,
-    }
+    // 平台层的每一项都要换过来：它加了一项而这里没写时编译不过
+    let platform::Conventions {
+        primary_modifier, word_modifier, line_edge, redo, wheel_line_height, wheel_notch, wheel_scrolls_pages, fractional_wheel_is_precise,
+        shift_wheel_scrolls_horizontally, control_wheel_zooms, treats_control_click_as_secondary, long_press_duration, double_click_interval,
+        double_click_distance, drag_threshold, word_forward_skips_spaces, accepts_insert_for_clipboard, pads_ime_area,
+    } = *platform;
+    let mut conventions = Conventions::MACOS;
+    conventions.primary_modifier = modifier(primary_modifier);
+    conventions.word_modifier = modifier(word_modifier);
+    conventions.uses_arrows_for_line_edges = line_edge == LineEdgeKeys::PrimaryArrows;
+    conventions.accepts_y_for_redo = redo == RedoKeys::YOrShiftZ;
+    conventions.wheel_line_height = wheel_line_height;
+    conventions.wheel_notch = wheel_notch;
+    conventions.wheel_scrolls_pages = wheel_scrolls_pages;
+    conventions.fractional_wheel_is_precise = fractional_wheel_is_precise;
+    conventions.shift_wheel_scrolls_horizontally = shift_wheel_scrolls_horizontally;
+    conventions.control_wheel_zooms = control_wheel_zooms;
+    conventions.treats_control_click_as_secondary = treats_control_click_as_secondary;
+    conventions.long_press_duration = long_press_duration;
+    conventions.double_click_interval = double_click_interval;
+    conventions.double_click_distance = double_click_distance;
+    conventions.drag_threshold = drag_threshold;
+    conventions.word_forward_skips_spaces = word_forward_skips_spaces;
+    conventions.accepts_insert_for_clipboard = accepts_insert_for_clipboard;
+    conventions.pads_ime_area = pads_ime_area;
+    conventions
 }
 
 /// 装上平台的实现（整个进程一次）：`App` 创建时、应用第一次直接用系统设置和剪贴板时
@@ -210,7 +211,7 @@ pub fn system_appearance() -> Appearance {
 }
 
 /// 应用此刻生效的外观，响应式：固定成浅色、深色（[`aureole_core::set_appearance_mode`]）时是它，跟着系统时是 [`system_appearance`]。
-/// 框架自带的样子按它画；自己的颜色要跟着深浅变时在绑定里读它，或者读 `aureole::defaults::palette()`
+/// 框架自带的样子按它画；自己的颜色要跟着深浅变时在绑定里读它，或者读 `aureole::theme::palette()`
 pub fn appearance() -> Appearance {
     install();
     aureole_core::appearance()
@@ -238,6 +239,11 @@ pub fn is_low_power_mode() -> bool {
         Ok("0") => Some(false),
         _ => None,
     });
+    // 开发工具在模拟低电量
+    #[cfg(feature = "devtools")]
+    if devtools::perf::low_power() {
+        return true;
+    }
     forced.unwrap_or_else(|| backend().environment().is_low_power_mode())
 }
 

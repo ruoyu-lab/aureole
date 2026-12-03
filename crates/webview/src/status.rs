@@ -168,6 +168,8 @@ pub(crate) fn tooltip(page: &Page, browser: Option<&Browser>, text: String) {
 pub(crate) fn crashed(page: &Page, browser: Option<&Browser>, status: TerminationStatus, code: c_int) {
     let crash = Crash { reason: crash_reason(status), code };
     on_main(page, browser, move |shared| {
+        // 渲染进程没了：在它里面等的脚本结果等不到了
+        crate::script::abandon(shared);
         aureole::batch(|| {
             shared.loading.set_if_changed(false);
             shared.crash.set_if_changed(Some(crash));
@@ -272,7 +274,7 @@ wrap_download_image_callback! {
 }
 
 /// 内核解码好的图片，取最接近 `scale` 的那一张，换成框架的位图（RGBA，不预乘）
-fn bitmap(image: &Image, scale: f32) -> Option<aureole::RgbaImage> {
+pub(crate) fn bitmap(image: &Image, scale: f32) -> Option<aureole::RgbaImage> {
     let (mut width, mut height) = (0, 0);
     let data: BinaryValue = image.as_bitmap(scale, ColorType::RGBA_8888, AlphaType::POSTMULTIPLIED, Some(&mut width), Some(&mut height))?;
     let mut pixels = vec![0u8; data.size()];
@@ -328,7 +330,7 @@ pub(crate) fn go_to_history(shared: &Shared, index: usize) {
         return;
     }
     let delta = index as i64 - history.current as i64;
-    crate::client::eval(shared, &format!("history.go({delta})"));
+    crate::script::run(shared, None, &format!("history.go({delta})"));
 }
 
 // ---------- 静音 ----------

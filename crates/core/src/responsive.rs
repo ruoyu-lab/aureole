@@ -132,6 +132,7 @@ pub fn responsive<T: Clone + 'static>(compact: T, regular: T, wide: T) -> impl F
 
 /// 隐藏了的标题栏占了多少（[`title_bar_info`]）。都是窗口内容区里的逻辑像素
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct TitleBarInfo {
     /// 标题栏这一条有多高：自己画标题栏时用它当高度。系统的标题栏（内容不在标题栏下面）、全屏时是 0
     pub height: f32,

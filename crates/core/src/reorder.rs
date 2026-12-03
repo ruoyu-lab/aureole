@@ -175,7 +175,7 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Reorderable<T, K> {
             })
         };
 
-        let slide = crate::defaults::slide();
+        let slide = crate::theme::slide();
         let row = {
             let (key, keys, commit, grab) = (key.clone(), keys.clone(), commit.clone(), grab.clone());
             move |item: T| {

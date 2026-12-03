@@ -40,6 +40,7 @@ const OVERSCAN: f32 = 1.0;
 
 /// 多行输入框里哪个键提交（调用 `on_submit`），见 [`crate::Element::submit_key`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SubmitKey {
     /// 回车提交，Shift+回车换行（聊天输入框）
     Enter,
@@ -85,6 +86,13 @@ pub(crate) struct EditorBlock {
     /// 最近一次编辑或移动插入点的时间：插入点从这里开始闪烁，打字时常亮
     blink_epoch: f64,
     caret_on: bool,
+    /// 这一帧插入点刚从亮换成灭（交给系统闪烁的时机，见 [`Self::offer_caret`]）
+    blinked_off: bool,
+    /// 插入点交给系统闪烁了：自己不画、不为亮灭出帧，直到元素树收回来（[`Self::take_caret_back`]）
+    caret_given: bool,
+    /// 最近一次画的时候，插入点亮着该画的图元和它在显示列表里的位置（没画在列表里时也算）：交给系统、收回时用。
+    /// 层号、裁剪是这里设的（多行）；单行的由元素树按画的时候的位置补上
+    painted_caret: Option<(Quad, u32)>,
     focused: bool,
     /// 输入法的预编辑没给插入点位置：先不画插入点
     caret_hidden: bool,
@@ -113,6 +121,23 @@ pub(crate) struct EditorBlock {
     typing: bool,
     /// 上次画到文档的哪里：打字时排到这里
     view_bottom: f32,
+    /// 组字期间绑定的值从外部变了（[`Self::set_value`] 不打断组字）：组字结束时换上信号那时的值
+    stale: bool,
+    /// 组字结束时换上的外部的值规整过（换行、回车）：规整后的内容下一次交给元素树时写回信号
+    restored: Option<String>,
+    /// 拿到焦点时全选（[`crate::Element::select_on_focus`]）
+    select_on_focus: bool,
+    /// 单行、宽度是 auto：上次量出来的宽（跟着字）。字的宽变了要重新布局；定了宽的是 `None`
+    fit_width: Option<f32>,
+}
+
+/// 绑定的值流进输入框的结果（[`EditorBlock::set_value`]）
+#[derive(Default)]
+pub(crate) struct ValueSync {
+    /// 内容换了：要重画、重建无障碍节点
+    pub changed: bool,
+    /// 值里有输入框不收的换行、回车，规整过：规整后的内容要写回信号，输入框和信号始终一样
+    pub normalized: Option<String>,
 }
 
 /// 输入框排出来的一行（无障碍的文字片段，见 [`EditorBlock::accessible_lines`]）
@@ -154,6 +179,8 @@ pub(crate) struct EditReport {
     pub commit: Option<String>,
     /// 要交给应用插入的文字（字符网格的输入法提交，`on_text_insert`）
     pub inserted: Option<String>,
+    /// 组字结束时换上了外部给的值、规整过（换行、回车）：只写回信号，不算用户改的
+    pub restored: Option<String>,
 }
 
 pub(crate) enum PointerAction {
@@ -185,6 +212,9 @@ impl EditorBlock {
             scroll_handle: None,
             blink_epoch: 0.0,
             caret_on: true,
+            blinked_off: false,
+            caret_given: false,
+            painted_caret: None,
             focused: false,
             caret_hidden: false,
             // 继承文字样式时换成默认的选区颜色
@@ -201,6 +231,10 @@ impl EditorBlock {
             baseline: None,
             typing: false,
             view_bottom: f32::INFINITY,
+            stale: false,
+            restored: None,
+            select_on_focus: false,
+            fit_width: None,
         }
     }
 
@@ -447,6 +481,30 @@ impl EditorBlock {
         false
     }
 
+    /// 拿到焦点时全选
+    pub fn select_on_focus(&self) -> bool {
+        self.select_on_focus
+    }
+
+    /// 改拿到焦点时全不全选（只改行为）
+    pub fn set_select_on_focus(&mut self, on: bool) -> bool {
+        self.select_on_focus = on;
+        false
+    }
+
+    /// 单行、宽度是 auto 时的宽：里面的字（算上输入法正在组的字）加插入点，记下来（字的宽变了要重新布局）
+    pub fn fit_width(&mut self, text: &mut TextSystem) -> f32 {
+        self.sync(text);
+        let width = self.content_fit();
+        self.fit_width = Some(width);
+        width
+    }
+
+    /// 字加插入点的宽
+    fn content_fit(&self) -> f32 {
+        self.doc.width().ceil() + CARET_WIDTH
+    }
+
     /// 辅助技术设置选区（全文的字节偏移）；正在组字时不动
     pub fn select(&mut self, anchor: usize, focus: usize) {
         if self.doc.compose.is_some() {
@@ -469,31 +527,52 @@ impl EditorBlock {
         self.doc.shaped
     }
 
-    /// 绑定的值从外部变了：替换内容，插入点放到末尾，撤销记录清空；正在输入法预编辑时不打断
-    pub fn set_value(&mut self, value: &str) -> bool {
+    /// 绑定的值从外部变了：替换内容，插入点放到末尾，撤销记录清空。值里有输入框不收的换行、回车时规整
+    /// （单行的换成空格，多行的回车换成换行），规整后的内容交回去写进信号。
+    /// 正在输入法预编辑时不打断：记下来，组字结束时换上信号那时的值
+    pub fn set_value(&mut self, value: &str) -> ValueSync {
         // 最常见的是自己写回信号的值又流回来：内容一样，先比（逐段比字节），不用先找回车符
         if self.secret.is_none() && self.doc.equals(value) {
-            return false;
+            return ValueSync::default();
         }
-        let value = clean(value, self.multiline);
+        let cleaned = clean(value, self.multiline);
+        let normalized = matches!(cleaned, Cow::Owned(_)).then(|| cleaned.to_string());
         if let Some(secret) = &mut self.secret {
-            if *secret == value {
-                return false;
+            if *secret == cleaned {
+                return ValueSync { changed: false, normalized };
             }
-            *secret = value.into_owned();
+            *secret = cleaned.into_owned();
             self.doc.set_text(&masked(secret));
             self.resized = true;
             self.reveal = true;
-            return true;
+            return ValueSync { changed: true, normalized };
         }
-        if self.doc.compose.is_some() || self.doc.equals(&value) {
-            return false;
+        if self.doc.compose.is_some() {
+            self.stale = true;
+            return ValueSync::default();
         }
-        self.doc.set_text(&value);
+        if self.doc.equals(&cleaned) {
+            return ValueSync { changed: false, normalized };
+        }
+        self.doc.set_text(&cleaned);
         self.history.clear();
         self.resized = true;
         self.reveal = true;
-        true
+        ValueSync { changed: true, normalized }
+    }
+
+    /// 组字期间外部改了绑定的值：组字结束时换上信号此刻的值（信号已经释放时不换）
+    fn catch_up(&mut self) {
+        let value = self.value;
+        let Some(latest) = reactive::untracked(|| value.try_with(String::clone)) else { return };
+        if let Some(normalized) = self.set_value(&latest).normalized {
+            self.restored = Some(normalized);
+        }
+    }
+
+    /// 组字结束时换上的外部的值规整过：取走规整后的内容（写回信号）
+    pub fn take_restored(&mut self) -> Option<String> {
+        self.restored.take()
     }
 
     /// 失去焦点时保留选区（再次获得焦点时还在），画成不活跃的颜色
@@ -513,23 +592,62 @@ impl EditorBlock {
         self.caret_on = true;
     }
 
-    /// 插入点下一次换亮灭的时刻（统一时钟的秒，`now` 之后）：没有焦点、插入点藏着（输入法组字时）时不闪，是 `None`。
-    /// 窗口睡到这一刻再出一帧（[`crate::kinds::NextFrame::At`]），不用每帧推进
+    /// 插入点下一次换亮灭的时刻（统一时钟的秒，`now` 之后）：没有焦点、插入点藏着（输入法组字时）、交给系统闪烁了时不闪，
+    /// 是 `None`。窗口睡到这一刻再出一帧（[`crate::kinds::NextFrame::At`]），不用每帧推进
     pub fn next_blink(&self, now: f64) -> Option<f64> {
-        (self.focused && !self.caret_hidden).then(|| next_toggle(self.blink_epoch, now, BLINK))
+        (self.focused && !self.caret_hidden && !self.caret_given).then(|| next_toggle(self.blink_epoch, now, BLINK))
     }
 
-    /// 推进插入点闪烁，返回可见性是否变了
+    /// 推进插入点闪烁，返回可见性是否变了（交给系统闪烁时不变）
     pub fn blink(&mut self, now: f64) -> bool {
+        if self.caret_given {
+            return false;
+        }
         let on = self.focused && (((now - self.blink_epoch).max(0.0) / BLINK) as u64).is_multiple_of(2);
         let changed = on != self.caret_on;
         self.caret_on = on;
+        self.blinked_off |= changed && !on;
         changed
+    }
+
+    /// 这一帧插入点刚从亮换成灭、画好了没有它的一帧：亮着该画的图元、它在显示列表里本来的位置、闪烁的起点和周期。
+    /// 元素树拿它交给系统闪烁；不是这样的一帧时是 `None`
+    pub(crate) fn offer_caret(&mut self) -> Option<(Quad, u32, f64, f64)> {
+        let off = std::mem::take(&mut self.blinked_off);
+        if !off || self.caret_on || !self.focused || self.caret_hidden || self.caret_given {
+            return None;
+        }
+        self.painted_caret.map(|(quad, index)| (quad, index, self.blink_epoch, BLINK))
+    }
+
+    /// 交给系统闪烁了：自己不画插入点、不为亮灭出帧
+    pub(crate) fn give_caret(&mut self) {
+        self.caret_given = true;
+    }
+
+    /// 收回来，之后接着自己闪：亮着该画的图元和它的位置、闪烁的起点和周期（没有焦点、插入点藏着时是 `None`），
+    /// 和 `now` 这一刻该不该亮。交出去以后显示列表里一直没有插入点，该亮时调用方让它重画一次；该灭时不用，到点自己换亮
+    pub(crate) fn take_caret_back(&mut self, now: f64) -> (Option<(Quad, u32, f64, f64)>, bool) {
+        self.caret_given = false;
+        self.blinked_off = false;
+        let shown = self.focused && !self.caret_hidden;
+        self.caret_on = self.focused && (((now - self.blink_epoch).max(0.0) / BLINK) as u64).is_multiple_of(2);
+        (self.painted_caret.filter(|_| shown).map(|(quad, index)| (quad, index, self.blink_epoch, BLINK)), shown && self.caret_on)
+    }
+
+    /// 单行：插入点的层号、裁剪由元素树在画完以后统一设（和别的图元一样），这里补上
+    pub(crate) fn place_painted_caret(&mut self, layer: u32, clip: u32) {
+        if let Some((quad, _)) = &mut self.painted_caret {
+            quad.layer = layer;
+            quad.clip = clip;
+        }
     }
 
     /// 文档高度变了（布局要重新量）
     pub fn take_resized(&mut self) -> bool {
-        std::mem::take(&mut self.resized)
+        // 宽度跟着字的单行输入框：字的宽变了也要重新量
+        let wider = self.fit_width.is_some_and(|w| (self.content_fit() - w).abs() > 0.01);
+        std::mem::take(&mut self.resized) || wider
     }
 
     /// 插入点动过：返回它的纵向范围（相对内容区顶部），让视口把它滚进来
@@ -869,6 +987,9 @@ impl EditorBlock {
             self.doc.selection = Selection::caret(Caret::at(range.start));
             self.caret_hidden = false;
             self.after_edit(text);
+            if std::mem::take(&mut self.stale) {
+                self.catch_up();
+            }
         }
     }
 
@@ -1041,7 +1162,7 @@ impl EditorBlock {
         self.doc.selection.h_pos = Some(h_pos);
     }
 
-    fn select_all(&mut self) {
+    pub(crate) fn select_all(&mut self) {
         self.doc.selection = Selection::span(0, self.doc.len());
         self.history.close();
     }
@@ -1152,9 +1273,11 @@ impl EditorBlock {
                 quads.push(rect_quad(origin, underline, world, color, opacity));
             });
         }
-        if self.focused && self.caret_on && !self.caret_hidden {
-            let caret = self.doc.caret_rect(self.doc.selection.focus, CARET_WIDTH);
-            quads.push(rect_quad(origin, caret, world, color, opacity));
+        // 插入点亮着该画的图元（交给系统闪烁、收回时用）：灭着、交给系统了也算，只是不放进列表
+        let caret = (self.focused && !self.caret_hidden).then(|| rect_quad(origin, self.doc.caret_rect(self.doc.selection.focus, CARET_WIDTH), world, color, opacity));
+        let drawn = self.caret_on && !self.caret_given;
+        if drawn && let Some(caret) = caret {
+            quads.push(caret);
         }
         if place != [0, 0] {
             let (before, after) = quads[start..].split_at_mut(placed - start);
@@ -1165,16 +1288,30 @@ impl EditorBlock {
         }
 
         // 单行：只有平移时能精确裁剪（轴对齐矩形求交，字形同时裁 UV）
-        if !self.multiline && world.is_translation() {
-            let clip = Rect {
-                x: content.x + world.offset[0],
-                y: bounds.y + world.offset[1],
-                width: content.width,
-                height: bounds.height,
-            };
+        let clip = (!self.multiline && world.is_translation()).then(|| Rect {
+            x: content.x + world.offset[0],
+            y: bounds.y + world.offset[1],
+            width: content.width,
+            height: bounds.height,
+        });
+        if let Some(clip) = clip {
             let clipped: Vec<Quad> = quads.drain(start..).filter_map(|q| clip_quad(q, clip)).collect();
             quads.extend(clipped);
         }
+        // 插入点按画进列表的样子记下来：层号、裁剪（多行），单行的裁剪框；画在列表里时是最后一个，没画时就是接下来的位置
+        let caret = caret.map(|mut q| {
+            if place != [0, 0] {
+                q.layer = place[0];
+                q.clip = place[1];
+            }
+            q
+        });
+        let caret = match clip {
+            Some(clip) => caret.and_then(|q| clip_quad(q, clip)),
+            None => caret,
+        };
+        let index = quads.len() - usize::from(drawn && caret.is_some());
+        self.painted_caret = caret.map(|q| (q, index as u32));
     }
 }
 

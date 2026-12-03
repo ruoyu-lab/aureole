@@ -556,17 +556,17 @@ impl Tree {
         if is_compositor(property) && !node.layer {
             node.layer = true;
             node.refresh_flags();
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Layer);
         }
         // 绕 x、y 轴的旋转、透视：层表里要带 3D 设置，渲染线程才能按时间线的值画
         if property.is_depth() && !node.extra.as_deref().is_some_and(|e| e.animated) {
             node.extra.get_or_insert_with(Default::default).animated = true;
             node.refresh_flags();
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Layer);
         }
-        // 透明度在动的层要按分组画
-        if property == PropId::OPACITY {
-            self.paint.invalidate();
+        // 透明度、模糊在动的层要按分组画
+        if property == PropId::OPACITY || property == PropId::BLUR || property == PropId::FILTER {
+            self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Layer);
         }
         base
     }
@@ -613,7 +613,7 @@ impl Tree {
         let slot = node.animations.iter().position(|slot| slot.property == property);
         // 没声明过渡的合成层属性：渲染线程之后用层表里的值，层表要重新生成（里面还是接管那时的值）
         if target.layer && slot.is_none() {
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Layer);
         }
         if let Some(index) = slot {
             // 此刻从时间线的值和速度出发（目标先是这个值，下面改去绑定的值）；合成层上的整份交给渲染线程，
@@ -623,7 +623,7 @@ impl Tree {
             track.restart(now, &value[..len], &velocity[..len]);
             let moving = track.is_moving(now);
             if target.layer {
-                self.commit.track(LayerTrack { key: layer_key(id), property, track: track.clone() });
+                self.commit.track(LayerTrack::new(layer_key(id), property, track.clone()));
             }
             slot.track = Some(track);
             slot.mix = None;

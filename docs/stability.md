@@ -2,7 +2,7 @@
 
 用 Aureole 写应用的人能指望什么：升级时什么不会变，变了会怎么告诉你。
 
-**现在是测试版。** 版本是 `0.0.1-beta.3`：第一个正式版之前，任何一个版本都可能有破坏性改动，改了写在[更新记录](../CHANGELOG.md)里。下面的约定从第一个正式版开始生效。
+**现在是测试版。** 版本是 `0.0.1-beta.4`：第一个正式版之前，任何一个版本都可能有破坏性改动，改了写在[更新记录](../CHANGELOG.md)里。下面的约定从第一个正式版开始生效。
 
 ## 版本号
 
@@ -16,13 +16,13 @@
 
 所以写 `aureole = "0.3"` 时，`cargo update` 只会升到 `0.3.x`，不会破坏你的代码。各个 crate 的版本一起走。
 
-测试版要写全版本号（`aureole = "0.0.1-beta.3"`），`cargo add` 也要写上（`cargo add aureole@0.0.1-beta.3`）：Cargo 默认不选测试版。
+测试版要写全版本号（`aureole = "0.0.1-beta.4"`），`cargo add` 也要写上（`cargo add aureole@0.0.1-beta.4`）：Cargo 默认不选测试版。
 
 ## 约定管什么
 
 | 内容 | 范围 |
 |---|---|
-| `aureole` 这个 crate 公开的名字 | 顶层的、`prelude`、`kinds`（自定义元素）、`host`（自己的窗口宿主）、`controls`、`property`、`accessibility`、`font`、`defaults`、`performance` |
+| `aureole` 这个 crate 公开的名字 | 顶层的、`prelude`、`kinds`（自定义元素）、`host`（自己的窗口宿主）、`controls`、`property`、`accessibility`、`font`、`theme`、`parts`、`performance` |
 | 打开特性才有的名字 | `testing`、`devtools`、`tokio`、`svg`、`woff2`、`menus`、`char-grid`、`cjk-words` |
 | 特性的名字和默认开哪些 | 默认开的特性变少算破坏性改动 |
 | 打包 | `[package.metadata.bundle]` 的键、`cargo bundle` 的参数 |
@@ -61,6 +61,35 @@
 
 加新的公开枚举时要想这一条：发布之后再标，本身就是破坏性改动。
 
+## 结构体怎么定
+
+字段都公开的结构体加字段算破坏性改动：别人可能用字面量构造它、完整地解构它。所以按用途分三种：
+
+- **值**：字段就是它的全部，不会再加。比如 `Rect`、`Color`、`WideColor`、`Spring`、`RangeValue`、`RgbaImage`、`PointerId`。不标，照常用字面量写。
+- **框架交给你读的**：统计、信息、事件、测试快照、宿主拿到的请求。比如 `FrameStats`、`DisplayInfo`、`ScrollEvent`、`ElementInfo`、`ImeRequest`。标 `#[non_exhaustive]`：读字段不受影响，以后加字段不算破坏。
+- **你构造了交给框架的设置和输入，以后多半要加字段**：比如 `Tween`、`Shadow`、`Stroke`、`ClipboardContent`、控件的文字、`Conventions`、`KeyInput`。也标，同时给构造函数和同名的链式方法（`KeyInput::new(键, 修饰键).text("@")`），或者先取一套预设、默认值再改字段：
+
+```rust,ignore
+let mut texts = CalendarTexts::chinese();
+texts.today = "回到今天".into();
+```
+
+标了的结构体在别的 crate 里不能用字面量构造，`..Default::default()` 也不行。字段不公开、只有方法的结构体不受这一条管。
+
+## 公开接口里的第三方 crate
+
+下面这些 crate 的类型出现在公开接口里。它们出了不兼容的版本、Aureole 跟着升级时算破坏性改动（`y` 加一）：
+
+| crate | 出现在哪 |
+|---|---|
+| `accesskit` | `accessibility` 模块（整个重新导出）、`Role`、`Live`、`Toggled`，自定义元素的无障碍（`AccessibilityProvider`、`AccessibilityAction`），宿主的无障碍树 |
+| `smol_str` | `Key::Character`、`KeyInput::text`、`PhysicalKey::new` |
+| `bitflags` | `Modifiers`、`Buttons` 这些标志类型实现的 trait |
+| `bytemuck` | `Color` 实现的 `Pod`、`Zeroable` |
+| `tokio` | `tokio` 特性里的 `Handle` |
+
+别的依赖（渲染、布局、排版、窗口库）不出现在公开接口里，升级它们不影响你的代码。
+
 ## 废弃
 
 1. 先标 `#[deprecated(since = "版本", note = "用 …")]`，新写法同时能用，更新记录的"改变"里写升级方式。
@@ -70,10 +99,9 @@
 
 ## 最低 Rust 版本
 
-写在 `Cargo.toml` 的 `rust-version`（现在是 1.90），CI 用这个版本编译检查。提高它要加 `y`（`0.y` 和 1.0 之后都是），更新记录里写明，不算破坏性改动。
+写在 `Cargo.toml` 的 `rust-version`（现在是 1.92），CI 用这个版本编译检查。提高它要加 `y`（`0.y` 和 1.0 之后都是），更新记录里写明，不算破坏性改动。
 
-## 第一次发布之前还要做的
+## 第一个正式版之前还要做的
 
-- 决定第一个版本号和发布时机。
-- CI 接上 `cargo-semver-checks`：它要和 crates.io 上的版本比，第一次发布之后才接得上。
-- 发布到 crates.io 要账号。
+- CI 接上 `cargo-semver-checks`：测试版已经在 crates.io 上，可以拿它来比了。
+- 决定第一个正式版的版本号（`0.1.0`）和时机。

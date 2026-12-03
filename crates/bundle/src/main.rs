@@ -26,6 +26,7 @@
 //! 应用直接依赖 CEF 视图（`aureole-webview`）时，Windows 的安装包里多带它的子进程程序和 CEF 的运行文件（见 `webview.rs`）。
 
 mod associations;
+mod deb;
 mod exe_icon;
 mod installers;
 mod options;
@@ -73,7 +74,7 @@ const HELP: &str = "\
       --no-sign            不签名
       --icon-preview <png> 只把图标画成一张 1024x1024 的 PNG，不编译、不打包
       --emit <种类>        不编译、不打包，只生成安装程序要用的文件，放进输出目录：
-                           windows-reg（注册表：协议、文档类型）、linux-desktop（.desktop 文件）、
+                           windows-reg（注册表：协议、文档类型、通知的激活器）、linux-desktop（.desktop 文件）、
                            linux-mime（自定义文档类型的 MIME 声明）
       --exe <路径>         --emit 时命令行里的可执行文件（默认 Windows 是 C:\\Program Files\\<应用名>\\<可执行文件>.exe，
                            Linux 是 <可执行文件>）
@@ -247,6 +248,13 @@ fn run(args: Args) -> Result<(), String> {
         let exe = bootstrap_program(&dll, &options, &out_dir)?;
         let dir = dll.parent().map(Path::to_path_buf);
         (exe, dir, Some(dll))
+    } else if os == "linux" && options.webview.is_some() {
+        // CEF 的运行文件装在资源的目录里：主程序按 rpath 找到 libcef.so
+        let rpath = format!("-Wl,-rpath,{}", webview::linux_rpath(&options.bin));
+        let command = build_command_linking(package_name, &options.bin, args.release, args.target.as_deref(), args.features.as_deref(), &[rpath]);
+        let exe = run_build(command, &options.bin)?;
+        let dir = exe.parent().map(Path::to_path_buf);
+        (exe, dir, None)
     } else {
         let exe = build(package_name, &options.bin, args.release, args.target.as_deref(), args.features.as_deref())?;
         let dir = exe.parent().map(Path::to_path_buf);
@@ -255,6 +263,14 @@ fn run(args: Args) -> Result<(), String> {
     let exe = packaged_exe(&exe, &options, os, strip, &out_dir)?;
     if os == "windows" {
         exe_icon::embed_version(&exe, &version_info(&options, &exe))?;
+        // 控制台程序装好以后一启动就多一个黑窗口，只有装好运行时才看得出来：发布版打包时提醒
+        if args.release && std::fs::read(&exe).ok().and_then(|bytes| exe_icon::pe_subsystem(&bytes)) == Some(exe_icon::SUBSYSTEM_CONSOLE) {
+            eprintln!(
+                "提示：{} 是控制台程序，启动时会多一个控制台窗口；不想要的话在 main.rs 开头加上 \
+                 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = \"windows\")]",
+                options.bin
+            );
+        }
     }
     let webview_files = webview_runtime(&options, runtime_dir.as_deref(), library.as_deref(), &exe, os, args.release, args.target.as_deref(), strip, &out_dir)?;
     if formats.contains(&Format::App) {
@@ -281,6 +297,13 @@ fn run(args: Args) -> Result<(), String> {
         println!("打开：open {:?}", app.display().to_string());
     }
     installers::package(&options, &exe, webview_files.as_ref(), &formats, args.target.as_deref(), &out_dir)?;
+    if os == "linux" && webview_files.is_some() && formats.contains(&Format::Deb) {
+        // 装好以后把 chrome-sandbox 设成 setuid（cargo-packager 设不了）
+        for package in built_debs(&out_dir, &options)? {
+            deb::add_postinst(&package, &webview::linux_postinst(&options.bin))?;
+            println!("CEF 视图：{} 装好时把 chrome-sandbox 设成 setuid（子进程的沙箱）", package.display());
+        }
+    }
     if formats.contains(&Format::Installer) {
         let (stub_package, stub_bin) = options.installer.stub();
         let features = args.features.as_deref().filter(|_| stub_package == package_name);
@@ -362,8 +385,14 @@ const STATIC_CRT: &str = r#"target.'cfg(all(windows, target_env = "msvc"))'.rust
 
 /// 编译的命令
 fn build_command(package: &str, bin: &str, release: bool, target: Option<&str>, features: Option<&str>) -> Command {
+    build_command_linking(package, bin, release, target, features, &[])
+}
+
+/// 同 [`build_command`]，链接这个程序时多给链接器 `link_args`（只给它，依赖照常编：用 `cargo rustc`）
+fn build_command_linking(package: &str, bin: &str, release: bool, target: Option<&str>, features: Option<&str>, link_args: &[String]) -> Command {
     let mut command = Command::new(cargo());
-    command.args(["build", "-p", package, "--bin", bin, "--message-format=json-render-diagnostics", "--config", STATIC_CRT]);
+    let subcommand = if link_args.is_empty() { "build" } else { "rustc" };
+    command.args([subcommand, "-p", package, "--bin", bin, "--message-format=json-render-diagnostics", "--config", STATIC_CRT]);
     if release {
         command.arg("--release");
     }
@@ -372,6 +401,12 @@ fn build_command(package: &str, bin: &str, release: bool, target: Option<&str>, 
     }
     if let Some(features) = features {
         command.args(["--features", features]);
+    }
+    if !link_args.is_empty() {
+        command.arg("--");
+        for arg in link_args {
+            command.args(["-C", &format!("link-arg={arg}")]);
+        }
     }
     command
 }
@@ -460,7 +495,20 @@ fn webview_runtime(
         let framework = webview::MacFramework { path: framework, locales: settings.locales.clone() };
         return Ok(Some(webview::Runtime { helper: Some(helper), files: Vec::new(), framework: Some(framework) }));
     }
-    let mut files = webview::runtime_files(dir, &settings.locales)?;
+    let mut files = webview::runtime_files(dir, os, &settings.locales)?;
+    if os == "linux" {
+        // 发布版的内核去掉调试信息（几个 GB → 几百 MB）
+        if strip && let Some(entry) = files.iter_mut().find(|(name, _)| name == "libcef.so") {
+            entry.1 = stripped_library(&entry.1, out_dir)?;
+        }
+        // 子进程程序放在资源的目录里（和内核在一起，它的 rpath 是 `$ORIGIN`）
+        let helper = build(webview::PACKAGE, webview::HELPER, release, target, None)?;
+        let helper = packaged_exe(&helper, options, os, strip, out_dir)?;
+        files.push((webview::HELPER.to_owned(), helper));
+        let size: u64 = files.iter().filter_map(|(_, path)| std::fs::metadata(path).ok()).map(|m| m.len()).sum();
+        println!("CEF 视图：带上子进程程序和 CEF 的运行文件（{} 个，{}），装在 /usr/lib/{}/", files.len(), human_size(size), options.bin);
+        return Ok(Some(webview::Runtime { helper: None, files, framework: None }));
+    }
     let helper = match library {
         Some(library) => {
             files.push((format!("{}.dll", options.bin), library.to_path_buf()));
@@ -481,6 +529,30 @@ fn webview_runtime(
     let what = if library.is_some() { "开了沙箱：带上应用的动态库" } else { "带上子进程程序" };
     println!("CEF 视图：{what}和 CEF 的运行文件（{} 个，{}）", files.len(), human_size(size));
     Ok(Some(webview::Runtime { helper, files, framework: None }))
+}
+
+/// 去掉调试信息的动态库（一份拷贝）：`strip --strip-debug`，符号表留着（崩溃报告还能读）
+fn stripped_library(library: &Path, out_dir: &Path) -> Result<PathBuf, String> {
+    let directory = out_dir.join("stripped");
+    std::fs::create_dir_all(&directory).map_err(|e| format!("创建 {} 失败：{e}", directory.display()))?;
+    let name = library.file_name().ok_or_else(|| format!("动态库的路径 {} 不对", library.display()))?;
+    let copy = directory.join(name);
+    let status = Command::new("strip").arg("--strip-debug").arg("-o").arg(&copy).arg(library).status().map_err(|e| format!("运行 strip 失败：{e}"))?;
+    if !status.success() {
+        return Err(format!("去掉 {} 的调试信息失败", library.display()));
+    }
+    Ok(copy)
+}
+
+/// cargo-packager 在 `out_dir` 里打出来的 .deb
+fn built_debs(out_dir: &Path, options: &BundleOptions) -> Result<Vec<PathBuf>, String> {
+    let entries = std::fs::read_dir(out_dir).map_err(|e| format!("读不了 {}：{e}", out_dir.display()))?;
+    let prefix = format!("{}_{}", installers::deb_package_name(&options.package), options.version);
+    Ok(entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "deb") && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&prefix)))
+        .collect())
 }
 
 /// 程序的版本信息：应用名、版本、发布者、版权、文件名
@@ -599,7 +671,8 @@ fn assemble(options: &BundleOptions, exe: &Path, out_dir: &Path) -> Result<PathB
 fn emit(kind: Emit, options: &BundleOptions, exe: Option<&str>, out_dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| format!("创建 {} 失败：{e}", out_dir.display()))?;
     let (schemes, docs) = (&options.url_schemes, &options.document_types);
-    if schemes.is_empty() && docs.is_empty() && kind != Emit::LinuxDesktop {
+    // Windows 的注册表里总有通知的激活器，.desktop 总要有
+    if schemes.is_empty() && docs.is_empty() && kind == Emit::LinuxMime {
         return Err("没有声明 url-schemes 和 document-types，没什么要生成的".into());
     }
     let id = &options.identifier;

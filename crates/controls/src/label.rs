@@ -1,6 +1,6 @@
 //! 标签：一段文字，点它作用到对应的控件上；辅助技术按它念控件的名字。
 
-use super::look::look;
+use super::parts;
 use super::{on_activate, part};
 use aureole_core::{Element, FocusHandle, IntoProp, Prop, Role, States, Style, View, text};
 
@@ -55,7 +55,7 @@ impl Label {
 
     fn construct(self) -> Element {
         let Label { content, target, style, after: _ } = self;
-        let el = part(text(content).accessibility_role(Role::Label), &look().label, &style, &States::new());
+        let el = part(text(content).accessibility_role(Role::Label), &parts::label::ROOT.style(), &style, &States::new());
         match target {
             Some(handle) => on_activate(el.accessibility_label_target(handle), move |_| handle.activate()),
             None => el,

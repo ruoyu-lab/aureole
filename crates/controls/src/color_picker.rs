@@ -6,18 +6,19 @@ use std::rc::Rc;
 
 use reactive::{Effect, Signal, signal, untracked};
 
-use super::look::look;
+use super::parts;
 use super::picker::{Shell, field_with_popup};
 use super::select::Select;
 use super::slider::Slider;
 use super::{Changes, Flag, Press, part};
 use aureole_core::{
     Align, ChangeEvent, ChangeSource, ClickEvent, Color, ColorSpace, Direction, Dismiss, DragEvent, Element, FieldChangeEvent, FieldValue, FocusHandle, GesturePhase, Gradient, IntoChangeHandler,
-    IntoProp, KeyEvent, PointerEvent, Prop, PropagationPhase, RangeValue, Rect, Role, States, Style, View, canvas, column, deg, defaults::OVERLAY_SHADOW, pct, rect, row, text_field, without_animation,
+    IntoProp, KeyEvent, PointerEvent, Prop, PropagationPhase, RangeValue, Rect, Role, States, Style, View, canvas, column, deg, pct, rect, row, text_field, without_animation,
 };
 
 /// 颜色写成文字的编码类型
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ColorFormat {
     /// 十六进制：`#2563EB`，带透明度时 `#2563EB80`
     Hex,
@@ -160,6 +161,7 @@ fn unit(text: &str) -> Option<f32> {
 
 /// 颜色选择上的文字。[`ColorTexts::chinese`] 是默认的，[`ColorTexts::english`] 是英文的，也可以只改其中几项
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ColorTexts {
     /// 色板的名字（辅助技术念的）
     pub area: String,
@@ -528,10 +530,9 @@ impl ColorState {
 
 /// 一个滑块，轨道透明，下面垫着 `below`
 fn track_slider(options: &PanelOptions, slider: Slider, name: String, below: Element, shell: Element) -> Element {
-    let l = look();
     let clear = Style::new().background(Color::TRANSPARENT);
     let slider = slider.track_style(&clear).fill_style(&clear).thumb_style(&options.slider_thumb).build().accessibility_name(name.clone()).name(name).size(pct(100), pct(100));
-    let below = part(layer(below, 0.0), &l.color_slider_track, &options.slider_track, &States::new());
+    let below = part(layer(below, 0.0), &parts::color::SLIDER_TRACK.style(), &options.slider_track, &States::new());
     shell.child(below).child(slider)
 }
 
@@ -545,7 +546,6 @@ fn color_panel(options: &Rc<PanelOptions>, state: ColorState, focus_now: bool) -
 
 /// 默认的面板：只用 [`ColorState`] 的公开方法
 fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> Element {
-    let l = look();
     let area_focus = FocusHandle::new();
 
     // 色板：横着是饱和度，竖着是亮度
@@ -565,14 +565,14 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
     let white = layer(rect().background(Gradient::linear(deg(90.0), [(0.0, Color::WHITE), (1.0, Color::WHITE.with_alpha(0.0))]).color_space(ColorSpace::Srgb)), 4.0);
     let black = layer(rect().background(Gradient::linear(deg(180.0), [(0.0, Color::BLACK.with_alpha(0.0)), (1.0, Color::BLACK)]).color_space(ColorSpace::Srgb)), 4.0);
     let knob = signal(Rect::default());
-    let thumb = part(rect(), &l.color_thumb, &options.thumb, &states)
+    let thumb = part(rect(), &parts::color::THUMB.style(), &options.thumb, &states)
         .position(0, 0)
         .report_bounds(knob)
         .translation_x(move || state.saturation() * bounds.get().width - knob.get().width / 2.0)
         .translation_y(move || (1.0 - state.brightness()) * bounds.get().height - knob.get().height / 2.0);
     let started = Rc::new(Cell::new(Color::TRANSPARENT));
     let area_value = options.texts.area_value.clone();
-    let area = part(press.attach(column()), &l.color_area, &options.area, &states)
+    let area = part(press.attach(column()), &parts::color::AREA.style(), &options.area, &states)
         .name("color-area")
         .focus_handle(area_focus)
         .on_mount(move || {
@@ -653,7 +653,7 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
             .step(0.01)
             .on_change(move |e: &ChangeEvent<f32>| state.apply(e.source))
             .on_commit(move |e: &ChangeEvent<f32>| state.commit(e.source));
-        let shell = part(column(), &l.color_alpha, &options.alpha_shell, &States::new());
+        let shell = part(column(), &parts::color::ALPHA.style(), &options.alpha_shell, &States::new());
         top = top.child(track_slider(options, slider, options.texts.alpha.clone(), below, shell));
     }
 
@@ -664,10 +664,10 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
             .step(1.0)
             .on_change(move |e: &ChangeEvent<f32>| state.apply(e.source))
             .on_commit(move |e: &ChangeEvent<f32>| state.commit(e.source));
-        let shell = part(row(), &l.color_hue, &options.hue, &States::new());
+        let shell = part(row(), &parts::color::HUE.style(), &options.hue, &States::new());
         track_slider(options, slider, options.texts.hue.clone(), rect().background(hue_gradient()), shell)
     };
-    let mut body = part(column(), &l.color_panel, &options.panel, &States::new()).child(top).child(hue);
+    let mut body = part(column(), &parts::color::PANEL.style(), &options.panel, &States::new()).child(top).child(hue);
 
     // 预览、编码类型、输入框
     if options.value_field {
@@ -707,7 +707,7 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
         let formats = state.formats();
         if formats.len() > 1 {
             let select = formats.iter().fold(Select::new(state.format_signal()), |select, format| select.option(*format, format.label()));
-            let select = select.style(&l.color_format).style(&options.format_select).build().accessibility_name(options.texts.format.clone()).name("color-format");
+            let select = select.style(&parts::color::FORMAT.style()).style(&options.format_select).build().accessibility_name(options.texts.format.clone()).name("color-format");
             line = line.child(select);
         }
         body = body.child(line.child(field));
@@ -731,7 +731,7 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
                     })
                 })
                 .child(color_tile(swatch, tile_radius));
-            line.child(part(el, &l.color_swatch, &options.swatch, &states))
+            line.child(part(el, &parts::color::SWATCH.style(), &options.swatch, &states))
         });
         body = body.child(swatches);
     }
@@ -1042,7 +1042,7 @@ impl ColorPicker {
         let changes = Rc::new(changes);
         let icon_name = options.texts.open.clone();
         let tile_radius = options.tile_radius;
-        let options = Rc::new(PanelOptions { panel: Style::new().shadow(OVERLAY_SHADOW).extend(&options.panel), ..options });
+        let options = Rc::new(PanelOptions { panel: Style::new().shadow(aureole_core::theme::metrics().overlay_shadow).extend(&options.panel), ..options });
         // 状态放在外面：编码类型、色相在几次打开之间留着，外框的输入框也用它
         let state = {
             let (for_change, for_commit) = (changes.clone(), changes.clone());

@@ -8,19 +8,33 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
-description = "Aureole 的开发工具：监视文件热加载，文件保存后信号和图片跟着变"
+description = "Aureole 的开发工具：应用里的代理和协议（工具窗口查看、现场修改运行中的应用），监视文件热加载"
 
 [lints]
 workspace = true
 
 [dependencies]
-aureole-core.workspace = true
-reactive.workspace = true
+# 代理读、改元素树和信号要核心、响应式的记录层（`inspect` 特性）：开着 `devtools` 特性的应用才有
+aureole-core = { workspace = true, features = ["inspect"] }
+reactive = { workspace = true, features = ["inspect"] }
+animation.workspace = true
 # 监视文件：macOS 上用 FSEvents
 notify.workspace = true
+# 调用栈只抓地址、在后台解析（`symbols.rs`）
+backtrace.workspace = true
 tracing.workspace = true
+# 和工具窗口之间的协议：每行一个 JSON
+serde.workspace = true
+serde_json.workspace = true
+
+# 控制台把标准输出、标准错误换成管道
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes", "Win32_Security", "Win32_System_IO"] }
 
 [dev-dependencies]
 # 文档里的例子按应用的写法用门面（`use aureole::prelude::*`）
 # 只写路径不写版本：发布时 cargo 会去掉这条开发依赖，门面依赖这个 crate，写了版本就成了发布不了的循环
-aureole = { path = "../aureole", features = ["devtools"] }
+aureole = { path = "../aureole", features = ["devtools", "testing"] }

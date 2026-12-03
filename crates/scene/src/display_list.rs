@@ -64,6 +64,29 @@ pub struct Group {
     pub offscreen: bool,
 }
 
+/// 渲染线程这一帧改的分组效果：模糊、滤镜的过渡在渲染线程上推进时，显示列表不变，
+/// 合成器每帧给出这些分组此刻的模糊和颜色矩阵。按分组自己的层号（[`Group::layers`] 的第一个）对上分组
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupChange {
+    /// 分组自己的层号
+    pub layer: u32,
+    /// 这一帧分组的模糊（标准差，逻辑像素，含滤镜里的模糊）
+    pub blur: f32,
+    /// 这一帧分组的颜色矩阵
+    pub filter: FilterChange,
+}
+
+/// 分组这一帧的颜色矩阵（[`GroupChange::filter`]）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FilterChange {
+    /// 和显示列表里的一样
+    Unchanged,
+    /// 没有滤镜
+    Cleared,
+    /// 换成这个矩阵
+    Matrix(ColorMatrix),
+}
+
 /// 分组的遮罩：组内图元的最后一段（`quads`，从 `first_layer` 这一层起的合成层）只画进遮罩纹理，不当内容画
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GroupMask {
@@ -142,5 +165,20 @@ impl DisplayList {
         let index = self.gradients.len() as u32;
         self.gradients.extend(matrix.rows());
         index
+    }
+
+    /// 把渲染线程这一帧改的分组效果写进来（[`GroupChange`]）。截图、打印这些自己画一帧的用；窗口的渲染线程把它们交给渲染器，不复制显示列表
+    pub fn apply_group_changes(&mut self, changes: &[GroupChange]) {
+        for change in changes {
+            let Some(index) = self.groups.iter().position(|g| g.layers.start == change.layer) else { continue };
+            let filter = match change.filter {
+                FilterChange::Unchanged => self.groups[index].filter,
+                FilterChange::Cleared => 0,
+                FilterChange::Matrix(matrix) => self.push_filter(&matrix),
+            };
+            let group = &mut self.groups[index];
+            group.blur = change.blur;
+            group.filter = filter;
+        }
     }
 }

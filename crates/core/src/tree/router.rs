@@ -433,7 +433,7 @@ impl Router {
         &mut self.held
     }
 
-    /// 留到释放树的借用之后调用的焦点处理器
+    /// 留到释放树的借用之后调用的焦点处理器（放弃组字时要写回信号的规整后的值也借这里）
     pub(super) fn defer_callbacks(&mut self, callbacks: FocusCallbacks) {
         self.callbacks.extend(callbacks);
     }

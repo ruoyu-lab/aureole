@@ -11,6 +11,9 @@
 //! 手指在屏幕上和抬起后不久（[`TOUCH_MUTES_MOUSE`]）的鼠标移动、按下不交出去，不然一次点按会点两下
 //!
 //! 窗口得到焦点时窗口库（Windows、X11）把还按着的键补发成按下：不交出去（见 [`keyboard`]）
+//!
+//! 修饰键自己的按下、松开带上这一下之后的修饰键（按下 Shift 时有 Shift，松开时没有）：窗口库在 macOS、Linux 上先报
+//! 这个键、后报修饰键变了，Windows 上反过来，原样交出去时各平台不一样（见 [`TranslateState::own_modifier`]）
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -50,6 +53,8 @@ pub(crate) struct TranslateState {
     lifted_at: Option<Duration>,
     /// 最近一次交出去的、别的应用拖来的内容的经过（位置、种类）；一样时不再交
     external_hovered_at: Option<([f32; 2], ExternalDataKinds)>,
+    /// 按着的修饰键（物理键分左右）和它是哪个修饰键：松开左 Shift 时右 Shift 还按着，Shift 还算按着
+    held_modifiers: SmallVec<[(WinitPhysicalKey, Modifiers); 4]>,
 }
 
 impl TranslateState {
@@ -73,7 +78,27 @@ impl TranslateState {
             fingers: SmallVec::new(),
             lifted_at: None,
             external_hovered_at: None,
+            held_modifiers: SmallVec::new(),
         }
+    }
+
+    /// 修饰键自己按下、松开以后的修饰键：按着的修饰键里还有没有这一种。不是修饰键时就是现在的修饰键。
+    /// 之后窗口库报来的修饰键变化照样覆盖（[`WindowEvent::ModifiersChanged`]），这里只让这个键自己的事件各平台一样
+    fn own_modifier(&mut self, logical: &WinitKey, physical: WinitPhysicalKey, pressed: bool) -> Modifiers {
+        let own = match logical {
+            WinitKey::Named(WinitNamedKey::Shift) => Modifiers::SHIFT,
+            WinitKey::Named(WinitNamedKey::Control) => Modifiers::CONTROL,
+            WinitKey::Named(WinitNamedKey::Alt) => Modifiers::ALT,
+            WinitKey::Named(WinitNamedKey::Super | WinitNamedKey::Meta) => Modifiers::SUPER,
+            _ => return self.modifiers,
+        };
+        self.held_modifiers.retain(|(key, _)| *key != physical);
+        if pressed {
+            self.held_modifiers.push((physical, own));
+        }
+        let still = self.held_modifiers.iter().any(|(_, m)| *m == own);
+        self.modifiers.set(own, still);
+        self.modifiers
     }
 
     /// 交给系统拖动窗口了：系统的移动循环收走松开，这边再也等不到，按着的键都算松开了
@@ -134,13 +159,15 @@ impl TranslateState {
     }
 
     fn pointer(&self, button: Option<MouseButton>) -> PointerInput {
-        PointerInput { position: self.cursor, button, buttons: self.buttons, modifiers: self.modifiers, ..PointerInput::mouse(None) }
+        let mut pointer = PointerInput::mouse(self.cursor).buttons(self.buttons).modifiers(self.modifiers);
+        pointer.button = button;
+        pointer
     }
 
     /// 触摸屏上的一根手指
     fn touch(&mut self, touch: &winit::event::Touch) -> InputKind {
         let position = self.logical(touch.location.x, touch.location.y);
-        let finger = PointerInput { modifiers: self.modifiers, ..PointerInput::touch(PointerId(touch.id), position) };
+        let finger = PointerInput::touch(PointerId(touch.id), position).modifiers(self.modifiers);
         let lifted = |state: &mut Self| {
             state.fingers.retain(|id| *id != touch.id);
             state.lifted_at = Some(state.time);
@@ -150,16 +177,16 @@ impl TranslateState {
                 if !self.fingers.contains(&touch.id) {
                     self.fingers.push(touch.id);
                 }
-                InputKind::PointerDown(PointerInput { button: Some(MouseButton::Left), ..finger })
+                InputKind::PointerDown(finger.button(MouseButton::Left))
             }
             TouchPhase::Moved => InputKind::PointerMove(finger),
             TouchPhase::Ended => {
                 lifted(self);
-                InputKind::PointerUp(PointerInput { button: Some(MouseButton::Left), buttons: Buttons::empty(), ..finger })
+                InputKind::PointerUp(finger.button(MouseButton::Left).buttons(Buttons::empty()))
             }
             TouchPhase::Cancelled => {
                 lifted(self);
-                InputKind::PointerCancel(PointerInput { buttons: Buttons::empty(), ..finger })
+                InputKind::PointerCancel(finger.buttons(Buttons::empty()))
             }
         }
     }
@@ -195,6 +222,10 @@ pub(crate) fn translate(event: &WindowEvent, state: &mut TranslateState) -> Smal
                 state.fingers.clear();
                 state.lifted_at = Some(state.time);
             }
+            // 修饰键也可能收不到松开：回来时窗口库报的修饰键是准的
+            if !focused {
+                state.held_modifiers.clear();
+            }
             Some(InputKind::WindowFocus(*focused))
         }
         WindowEvent::CursorMoved { position, .. } => {
@@ -212,7 +243,7 @@ pub(crate) fn translate(event: &WindowEvent, state: &mut TranslateState) -> Smal
                 MouseScrollDelta::LineDelta(x, y) => WheelDelta::Lines([-x, -y]),
                 MouseScrollDelta::PixelDelta(p) => WheelDelta::Pixels(state.logical(-p.x, -p.y)),
             };
-            Some(InputKind::Wheel(WheelInput { delta, phase: gesture_phase(*phase), position: state.cursor, modifiers: state.modifiers }))
+            Some(InputKind::Wheel(WheelInput::new(delta, state.cursor).phase(gesture_phase(*phase)).modifiers(state.modifiers)))
         }
         WindowEvent::MouseInput { state: pressed, button, .. } => {
             let button = mouse_button(*button);
@@ -229,26 +260,23 @@ pub(crate) fn translate(event: &WindowEvent, state: &mut TranslateState) -> Smal
         WindowEvent::Touch(touch) => Some(state.touch(touch)),
         // 触控板手势：正值放大；旋转的正值是逆时针
         WindowEvent::PinchGesture { delta, phase, .. } => {
-            Some(InputKind::Pinch(GestureInput { delta: *delta as f32, phase: gesture_phase(*phase), position: state.cursor }))
+            Some(InputKind::Pinch(GestureInput::new(*delta as f32, gesture_phase(*phase), state.cursor)))
         }
         // 窗口库给的是角度，换成弧度
         WindowEvent::RotationGesture { delta, phase, .. } => {
-            Some(InputKind::Rotate(GestureInput { delta: delta.to_radians(), phase: gesture_phase(*phase), position: state.cursor }))
+            Some(InputKind::Rotate(GestureInput::new(delta.to_radians(), gesture_phase(*phase), state.cursor)))
         }
         WindowEvent::ModifiersChanged(modifiers) => {
             state.modifiers = from_winit_modifiers(modifiers.state());
             Some(InputKind::Modifiers(state.modifiers))
         }
         WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
-            let input = KeyInput {
-                key: key(&event.logical_key),
-                base: base_key(event).map(|k| key(&k)),
-                physical: Some(physical_key(event.physical_key)),
-                text: event.text.clone(),
-                modifiers: state.modifiers,
-                repeated: event.repeat,
-            };
-            keyboard(input, event.state == ElementState::Pressed, *is_synthetic)
+            let pressed = event.state == ElementState::Pressed;
+            let modifiers = state.own_modifier(&event.logical_key, event.physical_key, pressed);
+            let mut input = KeyInput::new(key(&event.logical_key), modifiers).physical(physical_key(event.physical_key)).repeated(event.repeat);
+            input.base = base_key(event).map(|k| key(&k));
+            input.text = event.text.clone();
+            keyboard(input, pressed, *is_synthetic)
         }
         WindowEvent::Ime(event) => Some(InputKind::Ime(ime(event))),
         // 拖进几个文件，系统就发几次：位置一样的只交一次

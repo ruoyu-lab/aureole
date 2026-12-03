@@ -21,7 +21,7 @@ scene.workspace = true
 taffy.workspace = true
 slotmap.workspace = true
 parley.workspace = true
-swash.workspace = true
+skrifa.workspace = true
 zeno.workspace = true
 bitflags.workspace = true
 smol_str.workspace = true
@@ -64,6 +64,9 @@ woff2 = ["dep:wuff", "wuff/brotli", "wuff/z"]
 svg = ["dep:usvg"]
 # `spawn_tokio`、`resource_tokio`：在 tokio 运行时上跑需要它的库（reqwest、sqlx、tonic……），结果照样交回主线程
 tokio = ["dep:tokio"]
+# 开发工具的记录层：元素和处理器的源码位置、挂载时设了哪些属性、事件的分发记录、放完的动画、每帧分段的耗时、
+# 高亮和点选。门面的 `devtools` 特性打开它，发布的应用不开
+inspect = ["reactive/inspect"]
 
 # Linux 上系统字体走 fontconfig：运行时动态加载，编译时不需要 pkg-config 和开发包（也能在别的系统上交叉检查）
 [target.'cfg(target_os = "linux")'.dependencies]

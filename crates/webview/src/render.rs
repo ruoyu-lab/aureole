@@ -61,6 +61,9 @@ pub(crate) struct RenderState {
     popup: Option<[i32; 4]>,
     /// CPU 的像素那条路上弹出层最近的一帧（BGRA、逐行紧密排列）和它的大小：页面每一帧都要叠回去
     popup_pixels: Option<(Vec<u8>, [u32; 2])>,
+    /// macOS：弹出层最近的一帧（包好的 IOSurface，记着在用）：页面每一帧都要叠回去
+    #[cfg(target_os = "macos")]
+    popup_frame: Option<(wgpu::Texture, Arc<iosurface::InUse>)>,
 }
 
 /// 排着队等换上的新画面最多几帧。内核出帧的节奏跟屏幕的刷新差不多齐，新画面常常正好在两次刷新的交界到：
@@ -133,7 +136,10 @@ impl RenderState {
         self.popup = None;
         self.popup_pixels = None;
         #[cfg(target_os = "macos")]
-        self.queue.clear();
+        {
+            self.queue.clear();
+            self.popup_frame = None;
+        }
         #[cfg(target_os = "windows")]
         {
             self.opened.clear();
@@ -166,6 +172,12 @@ impl RenderState {
             t.gpu.id() == gpu.id() && t.texture.width() == size[0] && t.texture.height() == size[1] && t.texture.format() == format
         });
         if !fits {
+            // macOS：还能当渲染目标、带不编码的视图格式，共用内存的设备上渲染线程把交来的 IOSurface 按原样画进来，
+            // 不用拷贝命令
+            #[cfg(target_os = "macos")]
+            let (usage, view_formats) = (wgpu::TextureUsages::RENDER_ATTACHMENT, [format.remove_srgb_suffix()]);
+            #[cfg(not(target_os = "macos"))]
+            let (usage, view_formats) = (wgpu::TextureUsages::empty(), []);
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("CEF 视图的一帧"),
                 size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
@@ -173,8 +185,8 @@ impl RenderState {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | usage,
+                view_formats: &view_formats,
             });
             self.target = Some(Target { texture, gpu: gpu.clone() });
         }
@@ -317,24 +329,48 @@ fn write_region(gpu: &Gpu, texture: &wgpu::Texture, pixels: &[u8], size: [u32; 2
 #[cfg(target_os = "windows")]
 const WAIT_LIMIT: Duration = Duration::from_millis(100);
 
-/// 交来的纹理（macOS 包好的 IOSurface、通用导入复制出来的）在 wgpu 的队列上复制进登记的纹理，不等。
+/// 交来的纹理（macOS 包好的 IOSurface、通用导入复制出来的）交给渲染线程复制进登记的纹理（和框架的下一帧一起提交，
+/// 见 [`ExternalTexture::copy_from`]：这里自己提交会撞上渲染线程重新配置窗口的表面）。弹出层开着的叠回去。
 /// `begin` 是回调开始的时刻（导入的时间也算进统计）；`done` 在复制做完时（GPU 上）丢掉：交来的 IOSurface 在那之前记着在用
 fn copy(page: &Page, gpu: &Arc<Gpu>, state: &mut RenderState, source: &wgpu::Texture, begin: Instant, done: Option<Box<dyn std::any::Any + Send>>) {
     let size = [source.width(), source.height()];
-    let (texture, fresh) = state.target(gpu, size, source.format());
-    let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("CEF 视图的一帧") });
-    encoder.copy_texture_to_texture(source.as_image_copy(), texture.as_image_copy(), source.size());
-    gpu.queue.submit([encoder.finish()]);
-    if let Some(done) = done {
-        gpu.queue.on_submitted_work_done(move || drop(done));
+    let (_, fresh) = state.target(gpu, size, source.format());
+    let id = state.finish(fresh);
+    if let Some(external) = &state.external {
+        external.copy_from(source.clone(), [0, 0], done);
+        #[cfg(target_os = "macos")]
+        if let (Some(at), Some((popup, surface))) = (state.popup_at(page.geometry().scale), &state.popup_frame) {
+            external.copy_from(popup.clone(), at, Some(Box::new(surface.clone())));
+        }
     }
-    page.set_texture(state.finish(fresh));
+    page.set_texture(id);
     page.note_arrival();
     state.stats.record(begin.elapsed(), Duration::ZERO);
 }
 
-/// 弹出层的 GPU 共享纹理（Windows）：复制进弹出层自己的纹理，叠到页面上。别的平台还没有
+/// 弹出层的 GPU 共享纹理：叠到页面上。macOS 上包好的 IOSurface 留着（页面每一帧都要叠回去），交给渲染线程复制到它的位置；
+/// Windows 上复制进弹出层自己的纹理
 fn accelerated_popup(page: &Page, info: &AcceleratedPaintInfo) {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(gpu) = page.gpu() else { return };
+        let scale = page.geometry().scale;
+        let mut state = page.render();
+        if !state.open {
+            return;
+        }
+        // SAFETY: 在 CEF 的离屏回调里，回调期间 IOSurface 有效；包好以后记着在用，内核不拿去画别的
+        match unsafe { iosurface::wrap(&gpu.device, info) } {
+            Ok(frame) => {
+                let surface = Arc::new(frame.surface);
+                if let (Some(at), Some(external)) = (state.popup_at(scale), state.external.as_ref()) {
+                    external.copy_from(frame.texture.clone(), at, Some(Box::new(surface.clone())));
+                }
+                state.popup_frame = Some((frame.texture, surface));
+            }
+            Err(reason) => tracing::debug!("弹出层的 IOSurface 包不成纹理（{reason}）"),
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         let begin = Instant::now();
@@ -357,7 +393,7 @@ fn accelerated_popup(page: &Page, info: &AcceleratedPaintInfo) {
             Err(reason) => tracing::debug!("弹出层的这一帧没复制（{reason}）"),
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = (page, info);
 }
 
@@ -368,6 +404,10 @@ fn popup_shown(page: &Page, show: bool) {
         if !show {
             state.popup = None;
             state.popup_pixels = None;
+            #[cfg(target_os = "macos")]
+            {
+                state.popup_frame = None;
+            }
             #[cfg(target_os = "windows")]
             if let Some(copier) = state.copier.as_mut() {
                 copier.hide_popup();

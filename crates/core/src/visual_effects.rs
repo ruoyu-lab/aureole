@@ -179,6 +179,62 @@ impl Filter {
         self.ops.is_none()
     }
 
+    /// 写成文字（写法见 `property/text.rs`）
+    pub(crate) fn write_text(&self, out: &mut String) {
+        use crate::property::text::number;
+        if self.ops().is_empty() {
+            out.push_str("none");
+            return;
+        }
+        let ops: Vec<String> = self
+            .ops()
+            .iter()
+            .map(|op| match *op {
+                Op::Brightness(v) => format!("brightness({})", number(v)),
+                Op::Contrast(v) => format!("contrast({})", number(v)),
+                Op::Grayscale(v) => format!("grayscale({})", number(v)),
+                Op::Saturation(v) => format!("saturation({})", number(v)),
+                Op::HueRotation(v) => format!("hue_rotation({}deg)", number(v.to_degrees())),
+                Op::Inversion(v) => format!("inversion({})", number(v)),
+                Op::Sepia(v) => format!("sepia({})", number(v)),
+                Op::Opacity(v) => format!("opacity({})", number(v)),
+                Op::Blur(v) => format!("blur({})", number(v)),
+                // 两个结构不同的滤镜过渡到一半：只有动画里才有
+                Op::Matrix(_) => "matrix(..)".to_owned(),
+            })
+            .collect();
+        out.push_str(&ops.join(" "));
+    }
+
+    /// 按文字读（写法见 `property/text.rs`）
+    pub(crate) fn read_text(text: &str) -> Result<Self, String> {
+        use crate::property::text::{call, parse_degrees, parse_number};
+        let text = text.trim();
+        if text == "none" || text.is_empty() {
+            return Ok(Self::NONE);
+        }
+        let mut ops = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let end = rest.find(')').ok_or_else(|| format!("“{rest}”少了右括号"))? + 1;
+            let (name, arg) = call(&rest[..end]).ok_or_else(|| format!("“{}”不是滤镜", &rest[..end]))?;
+            ops.push(match name {
+                "brightness" => Op::Brightness(parse_number(arg)?),
+                "contrast" => Op::Contrast(parse_number(arg)?),
+                "grayscale" => Op::Grayscale(parse_number(arg)?),
+                "saturation" => Op::Saturation(parse_number(arg)?),
+                "hue_rotation" => Op::HueRotation(parse_degrees(arg)?.to_radians()),
+                "inversion" => Op::Inversion(parse_number(arg)?),
+                "sepia" => Op::Sepia(parse_number(arg)?),
+                "opacity" => Op::Opacity(parse_number(arg)?),
+                "blur" => Op::Blur(parse_number(arg)?),
+                _ => return Err(format!("没有 {name} 这种滤镜：brightness、contrast、grayscale、saturation、hue_rotation、inversion、sepia、opacity、blur")),
+            });
+            rest = rest[end..].trim_start();
+        }
+        Ok(Self::from_ops(ops))
+    }
+
     fn push(self, op: Op) -> Self {
         let mut ops = self.ops().to_vec();
         ops.push(op);
@@ -294,6 +350,12 @@ impl IntoProp<BlendMode> for BlendMode {
     }
 }
 
+/// 元素自己的模糊 `sigma` 加上滤镜里的模糊 `extra`（标准差按平方和开方）。分组的模糊就是它：
+/// 主线程生成显示列表、渲染线程推进模糊和滤镜的过渡用同一个函数，两边逐位相同
+pub(crate) fn combined_blur(sigma: f32, extra: f32) -> f32 {
+    if extra == 0.0 { sigma } else { (sigma * sigma + extra * extra).sqrt() }
+}
+
 /// 滤镜之间的过渡：动画是 0 -> 1 的进度，值是两端的混合（[`Filter::mix`]）
 #[derive(Clone, Debug)]
 pub(crate) struct FilterMix {
@@ -326,6 +388,11 @@ pub struct Mask {
 }
 
 impl Mask {
+    /// 开发工具里显示的一句话
+    pub(crate) fn summary(&self) -> &'static str {
+        if self.luminance { "‹遮罩，按明度›" } else { "‹遮罩›" }
+    }
+
     /// 渐变的透明度当遮罩（可以绑定；[`Mask::transition`] 让换渐变时过渡）
     pub fn gradient(gradient: impl IntoProp<Gradient>) -> Self {
         Self::fill(rect().background(gradient))
@@ -434,7 +501,6 @@ impl PaintEffects {
 
     /// 加上滤镜里的模糊之后的模糊标准差
     pub fn blur(&self, sigma: f32) -> f32 {
-        let extra = self.filter.blur_sigma();
-        if extra == 0.0 { sigma } else { (sigma * sigma + extra * extra).sqrt() }
+        combined_blur(sigma, self.filter.blur_sigma())
     }
 }

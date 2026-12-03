@@ -120,7 +120,7 @@ fn handlers() -> MutexGuard<'static, Handlers> {
 fn listen() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        muda::MenuEvent::set_event_handler(Some(|event: muda::MenuEvent| {
+        muda::MenuEvent::set_event_handler(Some(std::sync::Arc::new(|event: muda::MenuEvent| {
             let Some((owner, id)) = parse(&event.id.0) else { return };
             let handler = {
                 let handlers = handlers();
@@ -129,7 +129,7 @@ fn listen() {
             if let Some(handler) = handler {
                 handler(id);
             }
-        }));
+        })));
         tray_icon::TrayIconEvent::set_event_handler(Some(|event: tray_icon::TrayIconEvent| {
             if let tray_icon::TrayIconEvent::Click {
                 button: tray_icon::MouseButton::Left,

@@ -6,9 +6,10 @@
 //!
 //! 没有分组和特效时，整帧就是一次实例化 draw call。分组（分组透明度、模糊、滤镜、遮罩、混合模式）先由内向外
 //! 画进离屏纹理，再作为一个图元合成；内容没变的分组直接用上一次画好的纹理（见 `cache.rs`）。
-//! 背景模糊、混合模式要读取已经画好的内容，在那里断开渲染通道，拷出背后的区域再接着画。
+//! 背景模糊、混合模式要读取已经画好的内容，在那里断开渲染通道，拷出背后的区域再接着画（共用内存的设备上画一遍，`copy_pass.rs`）。
 //! 离屏纹理来自纹理池，跨帧复用。
 //! 小图片在图片图集里，和其他图元同一次 draw call；大图片各有纹理，画到它时换一次绑定。
+//! 字形、路径的图集和图片经队列上传；共用内存的设备上改成直接写、再用渲染通道画进去（`texture_writer.rs`）。
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -18,14 +19,16 @@ use std::time::{Duration, Instant};
 
 use bytemuck::Zeroable;
 
+use crate::texture_writer::TextureWriter;
 use crate::cache::{Cache, DEFAULT_CACHE_BUDGET};
-use crate::encoder::{BlurParams, Encoder, Frame, Globals, MAX_BLUR_PASSES, UNIFORM_STRIDE};
+use crate::encoder::{BlurParams, Encoder, Frame, Globals};
 use crate::image::Images;
 use crate::memory::{self, GpuMemory, Kind, Ledger, Tracked};
+use crate::uploads::{BindInputs, Current, FrameData, FrameSizes, Uploads};
 use crate::pipeline::{self, Pipelines, QUAD_SHADER, Sources};
 use crate::plan::{FrameInfo, ListInfo, RenderPlan, Variants};
 use crate::pool::{Pool, PoolLayouts, Target};
-use crate::{AtlasKind, AtlasUpdate, Clip, Color, DisplayList, Gpu, GpuTimer, LayerTransform, Quad, Viewport};
+use crate::{AtlasKind, AtlasUpdate, Clip, Color, DisplayList, Gpu, GpuTimer, GroupChange, LayerTransform, Quad, Viewport};
 
 /// 一帧的绘制统计（[`Renderer::stats`]）：测试和性能分析用
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -50,6 +53,7 @@ pub struct RenderStats {
 
 /// 所有渲染器的分组缓存加在一起的统计（[`cache_stats`]）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CacheStats {
     /// 累计：直接用缓存合成的次数
     pub hits: u64,
@@ -94,27 +98,20 @@ pub(crate) struct Resources {
     /// 带滤镜、遮罩、混合模式的分组合成：内容和遮罩两张纹理
     composite_layout: wgpu::BindGroupLayout,
     placeholder: wgpu::TextureView,
-    pub bind_group: wgpu::BindGroup,
     pub no_effect: wgpu::BindGroup,
     sampler: wgpu::Sampler,
     mask_atlas: Tracked<wgpu::Texture>,
     color_atlas: Tracked<wgpu::Texture>,
     path_atlas: Tracked<wgpu::Texture>,
-    globals: Tracked<wgpu::Buffer>,
-    globals_capacity: usize,
-    layers: Tracked<wgpu::Buffer>,
-    layer_capacity: usize,
-    clips: Tracked<wgpu::Buffer>,
-    clip_capacity: usize,
-    /// 渐变的编码，单位是 vec4
-    gradients: Tracked<wgpu::Buffer>,
-    gradient_capacity: usize,
-    pub instances: Tracked<wgpu::Buffer>,
-    capacity: usize,
-    pub extras: Tracked<wgpu::Buffer>,
-    extras_capacity: usize,
+    /// 显示列表、每帧的数据怎么交给 GPU：经队列，或者共用内存的设备上直接写（`uploads.rs`）
+    uploads: Uploads,
+    /// 这一帧编码时用的绑定组、图元、额外的图元（每帧开始时由 `uploads` 给）
+    current: Option<Current>,
+    /// 共用内存的设备上字形、路径、图片的像素直接写、经渲染通道画进纹理（`texture_writer.rs`）；经队列时没有
+    texture_writer: Option<TextureWriter>,
+    /// 共用内存的设备上拷出背后的内容用的渲染通道（`copy_pass.rs`），第一次用到时建
+    copy_pass: Option<crate::copy_pass::CopyPass>,
     blur_layout: wgpu::BindGroupLayout,
-    blur_params: Tracked<wgpu::Buffer>,
     /// 显存的账：分配的纹理和缓冲区
     ledger: Arc<Ledger>,
     pub pool: Pool,
@@ -131,7 +128,7 @@ impl Resources {
         self.transparent.get_or_insert_with(|| crate::transparent::TransparentOutput::new(device, format))
     }
 
-    fn new(device: &wgpu::Device, disk: Option<std::sync::Arc<crate::disk_cache::DiskCache>>) -> Self {
+    fn new(device: &wgpu::Device, disk: Option<std::sync::Arc<crate::disk_cache::DiskCache>>, direct: bool) -> Self {
         let module = pipeline::shader_module(device, "quad", wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()));
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -181,6 +178,7 @@ impl Resources {
                 storage_entry(5, wgpu::ShaderStages::FRAGMENT),
                 texture_entry(6),
                 storage_entry(7, vertex_fragment),
+                storage_entry(8, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let effect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -188,7 +186,7 @@ impl Resources {
             entries: &[texture_entry(0)],
         });
         let ledger = memory::ledger();
-        let images = Images::new(device, &ledger);
+        let images = Images::new(device, &ledger, direct);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("quad"),
             bind_group_layouts: &[Some(&layout), Some(&effect_layout), Some(images.layout())],
@@ -226,72 +224,34 @@ impl Resources {
             }),
             disk,
         };
-        let blur_params = memory::buffer(
-            device,
-            &ledger,
-            &wgpu::BufferDescriptor {
-                label: Some("blur params"),
-                size: (MAX_BLUR_PASSES * UNIFORM_STRIDE) as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            },
-        );
 
         // 收到图集的 Reset 之前先用 1x1 的占位纹理
-        let mask_atlas = create_texture(device, &ledger, "mask atlas", wgpu::TextureFormat::R8Unorm, 1);
-        let color_atlas = create_texture(device, &ledger, "color atlas", wgpu::TextureFormat::Rgba8UnormSrgb, 1);
-        let path_atlas = create_texture(device, &ledger, "path atlas", wgpu::TextureFormat::R8Unorm, 1);
-        let placeholder = create_texture(device, &ledger, "no effect", wgpu::TextureFormat::Rgba8Unorm, 1).create_view(&Default::default());
+        let mask_atlas = atlas_texture(device, &ledger, AtlasKind::Mask, 1, direct);
+        let color_atlas = atlas_texture(device, &ledger, AtlasKind::Color, 1, direct);
+        let path_atlas = atlas_texture(device, &ledger, AtlasKind::Path, 1, direct);
+        let placeholder = create_texture(device, &ledger, "no effect", wgpu::TextureFormat::Rgba8Unorm, 1, direct).create_view(&Default::default());
         let no_effect = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("no effect"),
             layout: &effect_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&placeholder) }],
         });
-        let globals_capacity = 4;
-        let globals = create_buffer(device, &ledger, "globals", globals_capacity * UNIFORM_STRIDE, wgpu::BufferUsages::UNIFORM);
-        let layer_capacity = 64;
-        let layers = create_buffer(device, &ledger, "layers", layer_capacity * size_of::<LayerTransform>(), wgpu::BufferUsages::STORAGE);
-        let clip_capacity = 16;
-        let clips = create_buffer(device, &ledger, "clips", clip_capacity * size_of::<Clip>(), wgpu::BufferUsages::STORAGE);
-        let gradient_capacity = 16;
-        let gradients = create_buffer(device, &ledger, "gradients", gradient_capacity * 16, wgpu::BufferUsages::STORAGE);
-        let bind_group = create_bind_group(
-            device,
-            &layout,
-            &globals,
-            [&mask_atlas, &color_atlas, &path_atlas],
-            &sampler,
-            [&layers, &clips, &gradients],
-        );
         let pipelines = Pipelines::new(sources);
-        let capacity = 1024;
-        let extras_capacity = 16;
         Self {
             pipelines,
             layout,
             effect_layout,
             composite_layout,
             placeholder,
-            bind_group,
             no_effect,
             sampler,
             mask_atlas,
             color_atlas,
             path_atlas,
-            globals,
-            globals_capacity,
-            layers,
-            layer_capacity,
-            clips,
-            clip_capacity,
-            gradients,
-            gradient_capacity,
-            instances: create_buffer(device, &ledger, "quad instances", capacity * size_of::<Quad>(), wgpu::BufferUsages::VERTEX),
-            capacity,
-            extras: create_buffer(device, &ledger, "extra quads", extras_capacity * size_of::<Quad>(), wgpu::BufferUsages::VERTEX),
-            extras_capacity,
+            uploads: Uploads::new(device, &ledger, direct),
+            current: None,
+            texture_writer: direct.then(|| TextureWriter::new(device, &ledger)),
+            copy_pass: None,
             blur_layout,
-            blur_params,
             pool: Pool::new(ledger.clone()),
             images,
             transparent: None,
@@ -299,44 +259,42 @@ impl Resources {
         }
     }
 
-    fn rebind(&mut self, device: &wgpu::Device) {
-        self.bind_group = create_bind_group(
-            device,
-            &self.layout,
-            &self.globals,
-            [&self.mask_atlas, &self.color_atlas, &self.path_atlas],
-            &self.sampler,
-            [&self.layers, &self.clips, &self.gradients],
-        );
+    /// 图集换了：绑定组下一帧重建
+    fn rebind(&mut self) {
+        self.uploads.invalidate_binds();
     }
 
-    fn upload_quads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Quad]) {
-        if quads.len() > self.capacity {
-            self.capacity = quads.len().next_power_of_two();
-            self.instances =
-                create_buffer(device, &self.ledger, "quad instances", self.capacity * size_of::<Quad>(), wgpu::BufferUsages::VERTEX);
+    /// 这一帧编码时用的绑定组、图元、额外的图元（每帧开始时给，编码时用）
+    pub fn current(&self) -> &Current {
+        self.current.as_ref().expect("一帧开始前就要编码")
+    }
+
+    /// 模糊着色器采样 `source` 用的绑定组：经队列时是纹理池里那一块自己的，直接写时按这一帧的模糊参数现建
+    pub fn blur_bind(&self, device: &wgpu::Device, source: &Target) -> wgpu::BindGroup {
+        if let Some(bind) = &source.blur {
+            return bind.clone();
         }
-        if !quads.is_empty() {
-            queue.write_buffer(&self.instances, 0, bytemuck::cast_slice(quads));
+        let params = self.current().blur.as_ref().expect("直接写时每帧有自己的模糊参数");
+        crate::pool::blur_bind_group(device, &self.blur_layout, &self.sampler, &source.view, params)
+    }
+
+    /// 字形、路径的图集
+    fn atlas(&self, kind: AtlasKind) -> &wgpu::Texture {
+        match kind {
+            AtlasKind::Mask => &self.mask_atlas,
+            AtlasKind::Color => &self.color_atlas,
+            AtlasKind::Path => &self.path_atlas,
         }
     }
 
-    /// 每帧数据的缓冲不够大时扩容（`layers` 含合成分组时加的层）
-    fn reserve(&mut self, device: &wgpu::Device, targets: usize, extras: usize, layers: usize) {
-        if layers > self.layer_capacity {
-            self.layer_capacity = layers.next_power_of_two();
-            self.layers = create_buffer(device, &self.ledger, "layers", self.layer_capacity * size_of::<LayerTransform>(), wgpu::BufferUsages::STORAGE);
-            self.rebind(device);
-        }
-        if targets > self.globals_capacity {
-            self.globals_capacity = targets.next_power_of_two();
-            self.globals = create_buffer(device, &self.ledger, "globals", self.globals_capacity * UNIFORM_STRIDE, wgpu::BufferUsages::UNIFORM);
-            self.rebind(device);
-        }
-        if extras > self.extras_capacity {
-            self.extras_capacity = extras.next_power_of_two();
-            self.extras = create_buffer(device, &self.ledger, "extra quads", self.extras_capacity * size_of::<Quad>(), wgpu::BufferUsages::VERTEX);
-        }
+    /// 拷出背后内容用的渲染通道：只有共用内存的设备上有（经队列时用拷贝命令）
+    pub fn copy_pass(&mut self, device: &wgpu::Device) -> Option<&mut crate::copy_pass::CopyPass> {
+        self.copy_pass_slot().map(|slot| slot.get_or_insert_with(|| crate::copy_pass::CopyPass::new(device)))
+    }
+
+    /// 同上，还没建时不建：用不用得上由调用的地方决定（外部纹理没有要搬的内容时不建）
+    pub fn copy_pass_slot(&mut self) -> Option<&mut Option<crate::copy_pass::CopyPass>> {
+        self.uploads.is_direct().then_some(&mut self.copy_pass)
     }
 
     /// 从纹理池借一块至少 `width` x `height` 的纹理
@@ -345,7 +303,8 @@ impl Resources {
             effect: &self.effect_layout,
             blur: &self.blur_layout,
             sampler: &self.sampler,
-            blur_params: &self.blur_params,
+            blur_params: self.uploads.pool_blur_params(),
+            raw_views: self.uploads.is_direct(),
         };
         self.pool.acquire(device, &layouts, format, width, height)
     }
@@ -366,8 +325,10 @@ impl Resources {
     }
 }
 
-/// 原地修补的图元超过这么多段时合成一段上传（每次上传有固定的开销）
-const PATCH_UPLOADS: usize = 16;
+/// 显示列表的裁剪区域：下标 0 表示"不裁剪"，放一个占位
+fn clips_of(list: &DisplayList) -> Vec<Clip> {
+    std::iter::once(Clip::zeroed()).chain(list.clips.iter().copied()).collect()
+}
 
 /// 把 [`DisplayList`] 画到目标纹理上
 pub struct Renderer {
@@ -394,24 +355,43 @@ pub struct Renderer {
     transparent: bool,
     /// 外部纹理的登记表上次对到哪（`external.rs`）
     external: crate::external::Seen,
+    /// 上传了还没随一帧提交的数据（显示列表、图集、图片），见 [`Renderer::submit_uploads`]
+    unsubmitted: bool,
+    /// 下一帧画完根以后在最终目标上叠画的图元（见 [`Renderer::set_overlay`]）
+    overlay: Option<(Quad, scene::ShaderFeatures)>,
+    /// 模糊、滤镜在渲染线程上动着的分组（[`Renderer::set_group_changes`]）
+    changes: Vec<GroupChange>,
 }
 
 impl Renderer {
     /// `format` 是最终渲染目标（窗口表面）的格式。只编译着色器模块、建绑定和缓冲区，一条管线都不编译：
     /// 第一帧用到哪条编哪条
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        Self::build(device, format, None)
+        Self::build(device, format, None, crate::uploads::direct_writes(device))
+    }
+
+    /// 和 [`Renderer::new`] 一样，但显示列表、每帧的数据总是经队列上传（`queue.write_buffer`），共用内存的设备上也不直接写。
+    /// 测试、对照用
+    #[doc(hidden)]
+    pub fn queued(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        Self::build(device, format, None, false)
+    }
+
+    /// 显示列表、每帧的数据是直接写进 GPU 读的缓冲区的（共用内存的设备，见 `uploads.rs`）
+    #[doc(hidden)]
+    pub fn writes_directly(&self) -> bool {
+        self.res.uploads.is_direct()
     }
 
     /// 和 [`Renderer::new`] 一样，编译管线时用这个设备的管线缓存（设了目录、后端支持时，见
     /// [`crate::set_pipeline_cache_dir`]）。窗口的渲染器用它：下次启动不用从头编译
     pub fn from_gpu(gpu: &crate::Gpu, format: wgpu::TextureFormat) -> Self {
-        Self::build(&gpu.device, format, gpu.disk.clone())
+        Self::build(&gpu.device, format, gpu.disk.clone(), crate::uploads::direct_writes(&gpu.device))
     }
 
-    fn build(device: &wgpu::Device, format: wgpu::TextureFormat, disk: Option<std::sync::Arc<crate::disk_cache::DiskCache>>) -> Self {
+    fn build(device: &wgpu::Device, format: wgpu::TextureFormat, disk: Option<std::sync::Arc<crate::disk_cache::DiskCache>>, direct: bool) -> Self {
         Self {
-            res: Resources::new(device, disk),
+            res: Resources::new(device, disk, direct),
             list: ListInfo::default(),
             cache: Cache::default(),
             budget: None,
@@ -424,6 +404,9 @@ impl Renderer {
             precompile: false,
             transparent: false,
             external: crate::external::Seen::default(),
+            unsubmitted: false,
+            overlay: None,
+            changes: Vec::new(),
         }
     }
 
@@ -479,26 +462,55 @@ impl Renderer {
         self.headroom = if headroom.is_finite() { headroom.max(1.0) } else { 1.0 };
     }
 
+    /// 上传了、还没提交的数据（显示列表、图集、图片）提交给 GPU，不画；返回提交了没有（没有要提交的时什么都不做）。
+    ///
+    /// 上传先放进队列里攒着，跟着下一次提交（[`Renderer::render`]）一起交给 GPU：每次写入 wgpu 都新建一块暂存缓冲区，
+    /// 提交了、GPU 做完才回收。上传了却一直不画（窗口看不见，表面给不出纹理）时，暂存区和记下的复制命令就一直攒着，
+    /// 显存和内存都跟着涨；这时调用它。只交复制，GPU 上几乎没有活
+    pub fn submit_uploads(&mut self, queue: &wgpu::Queue) -> bool {
+        if !std::mem::take(&mut self.unsubmitted) {
+            return false;
+        }
+        match &mut self.res.texture_writer {
+            Some(writer) if writer.has_pending() => writer.submit(queue),
+            _ => {
+                queue.submit([]);
+            }
+        }
+        true
+    }
+
+    /// 有上传了、还没提交的数据（见 [`Renderer::submit_uploads`]）
+    pub fn has_unsubmitted_uploads(&self) -> bool {
+        self.unsubmitted
+    }
+
     /// 按顺序应用字形图集的更新：重建纹理或上传新字形
     pub fn apply_atlas(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, updates: &[AtlasUpdate]) {
+        self.unsubmitted |= !updates.is_empty();
         let mut rebind = false;
         for update in updates {
             match update {
                 &AtlasUpdate::Reset { kind, size } => {
                     let res = &mut self.res;
-                    match kind {
-                        AtlasKind::Mask => res.mask_atlas = create_texture(device, &res.ledger, "mask atlas", wgpu::TextureFormat::R8Unorm, size),
-                        AtlasKind::Color => {
-                            res.color_atlas = create_texture(device, &res.ledger, "color atlas", wgpu::TextureFormat::Rgba8UnormSrgb, size)
-                        }
-                        AtlasKind::Path => res.path_atlas = create_texture(device, &res.ledger, "path atlas", wgpu::TextureFormat::R8Unorm, size),
+                    let texture = atlas_texture(device, &res.ledger, kind, size, res.texture_writer.is_some());
+                    let old = match kind {
+                        AtlasKind::Mask => std::mem::replace(&mut res.mask_atlas, texture),
+                        AtlasKind::Color => std::mem::replace(&mut res.color_atlas, texture),
+                        AtlasKind::Path => std::mem::replace(&mut res.path_atlas, texture),
+                    };
+                    let new = res.atlas(kind).clone();
+                    if let Some(writer) = &mut res.texture_writer {
+                        // 写给旧纹理还没画进去的不要了；新的那张第一次写时整张清掉
+                        writer.discard(&old);
+                        writer.created(&new);
                     }
                     rebind = true;
                     // 图集重建：缓存的分组里可能有旧位置上的字形、路径
                     self.clear_cache();
                 }
                 AtlasUpdate::Image(update) => {
-                    self.res.images.apply(device, queue, update);
+                    self.res.images.apply(device, queue, update, self.res.texture_writer.as_mut());
                     // 图片的内容（动图换帧）、位置可能变了：有图片的分组不能再用缓存
                     self.cache.state.images += 1;
                 }
@@ -507,14 +519,14 @@ impl Renderer {
                     if *kind == AtlasKind::Path {
                         self.cache.state.images += 1;
                     }
-                    let texture = match kind {
-                        AtlasKind::Mask => &self.res.mask_atlas,
-                        AtlasKind::Color => &self.res.color_atlas,
-                        AtlasKind::Path => &self.res.path_atlas,
-                    };
+                    let texture = self.res.atlas(*kind).clone();
+                    if let Some(writer) = &mut self.res.texture_writer {
+                        writer.push(&texture, 0, [*x, *y], [*width, *height], pixels);
+                        continue;
+                    }
                     queue.write_texture(
                         wgpu::TexelCopyTextureInfo {
-                            texture,
+                            texture: &texture,
                             mip_level: 0,
                             origin: wgpu::Origin3d { x: *x, y: *y, z: 0 },
                             aspect: wgpu::TextureAspect::All,
@@ -531,39 +543,19 @@ impl Renderer {
             }
         }
         if rebind {
-            self.res.rebind(device);
+            self.res.rebind();
         }
     }
 
     /// 只有普通图元（没有裁剪、分组、特效）时的快捷方式
     pub fn set_quads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Quad]) {
-        self.res.upload_quads(device, queue, quads);
+        self.unsubmitted |= self.res.uploads.list(device, queue, quads, &[Clip::zeroed()], &[], None);
         self.list = ListInfo::plain(quads.len() as u32);
     }
 
     /// 新的显示列表：上传图元、裁剪区域和渐变，整理出每帧规划要用的部分（分组的父子关系、内容签名、着色器特性的区间）
     pub fn set_display_list(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, list: &DisplayList) {
-        let res = &mut self.res;
-        res.upload_quads(device, queue, &list.quads);
-
-        // 裁剪下标 0 表示"不裁剪"，放一个占位
-        let clips: Vec<Clip> = std::iter::once(Clip::zeroed()).chain(list.clips.iter().copied()).collect();
-        if clips.len() > res.clip_capacity {
-            res.clip_capacity = clips.len().next_power_of_two();
-            res.clips = create_buffer(device, &res.ledger, "clips", res.clip_capacity * size_of::<Clip>(), wgpu::BufferUsages::STORAGE);
-            res.rebind(device);
-        }
-        queue.write_buffer(&res.clips, 0, bytemuck::cast_slice(&clips));
-        // 没有渐变时不用上传：没有图元引用缓冲区里的内容
-        if !list.gradients.is_empty() {
-            if list.gradients.len() > res.gradient_capacity {
-                res.gradient_capacity = list.gradients.len().next_power_of_two();
-                res.gradients = create_buffer(device, &res.ledger, "gradients", res.gradient_capacity * 16, wgpu::BufferUsages::STORAGE);
-                res.rebind(device);
-            }
-            queue.write_buffer(&res.gradients, 0, bytemuck::cast_slice(&list.gradients));
-        }
-
+        self.unsubmitted |= self.res.uploads.list(device, queue, &list.quads, &clips_of(list), &list.gradients, None);
         self.list = ListInfo::new(list);
         // 新的显示列表里没有的分组不用再缓存
         if self.cache.state.len() > 0 {
@@ -581,15 +573,12 @@ impl Renderer {
             self.set_display_list(device, queue, list);
             return;
         }
-        let (Some(first), Some(last)) = (quads.first(), quads.last()) else { return };
-        let size = size_of::<Quad>() as u64;
-        // 段很多时（一次改了很多元素）合成一次上传：每次 write_buffer 都有固定的开销
-        let merged = first.start..last.end;
-        let spans: &[Range<u32>] = if quads.len() > PATCH_UPLOADS { std::slice::from_ref(&merged) } else { quads };
-        for r in spans {
-            let bytes: &[u8] = bytemuck::cast_slice(&list.quads[r.start as usize..r.end as usize]);
-            queue.write_buffer(&self.res.instances, u64::from(r.start) * size, bytes);
+        if quads.is_empty() {
+            return;
         }
+        // 直接写时轮到的那一份可能要整份补上：带上裁剪和渐变
+        let clips = if self.res.uploads.is_direct() { clips_of(list) } else { Vec::new() };
+        self.unsubmitted |= self.res.uploads.list(device, queue, &list.quads, &clips, &list.gradients, Some(quads));
         if !self.list.groups.is_empty() {
             self.list.layer_bounds.clone_from(&list.layer_bounds);
             // 改过的图元在要缓存的分组里：内容签名重算（内容变了，缓存的纹理作废）
@@ -617,6 +606,38 @@ impl Renderer {
         self.cache.release_idle(now, &mut self.res.pool);
         self.res.pool.end_frame(now);
         self.report(self.cache.state.len() as u64, self.cache.state.bytes());
+    }
+
+    /// 把 `source` 里从 `from` 开始的 `size` 一块按原样（字节不变）写到 `target` 的左上角，提交。共用内存的设备上用渲染通道
+    /// （`copy_pass.rs`：两张纹理不编码的格式一样，sRGB 的带着不编码的视图格式）；别的设备上 `source` 要能拷贝，用拷贝命令。
+    /// 插入点交给系统闪烁时，渲染线程把画好的那一小块放进系统的图层用
+    #[doc(hidden)]
+    pub fn copy_region(&mut self, gpu: &Gpu, source: &wgpu::Texture, from: [u32; 2], target: &wgpu::Texture, size: [u32; 2]) -> wgpu::SubmissionIndex {
+        let mut commands = gpu.device.create_command_encoder(&Default::default());
+        match self.res.copy_pass(&gpu.device) {
+            Some(pass) => pass.encode(&gpu.device, &mut commands, source, from, target, [0, 0], size, true),
+            None => commands.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo { texture: source, mip_level: 0, origin: wgpu::Origin3d { x: from[0], y: from[1], z: 0 }, aspect: wgpu::TextureAspect::All },
+                target.as_image_copy(),
+                wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            ),
+        }
+        gpu.queue.submit([commands.finish()])
+    }
+
+    /// 下一次 [`Renderer::render`] 画完根以后，在最终目标上叠画 `quad`（`features` 是画它要的着色器特性），只用这一次。
+    /// 插入点交给系统闪烁时渲染线程补画光标用：图元不在离屏分组里、后面没有别的盖到它时，和它画在显示列表里
+    /// 最后一样（见 [`crate::caret_overlay_fits`]）
+    #[doc(hidden)]
+    pub fn set_overlay(&mut self, overlay: Option<(Quad, scene::ShaderFeatures)>) {
+        self.overlay = overlay;
+    }
+
+    /// 之后各帧模糊、滤镜在渲染线程上动着的分组的样子：分组这一帧的模糊、颜色矩阵，按分组自己的层号对上。
+    /// 窗口的渲染线程每帧从合成器取（`Compositor::group_changes`）；空的时候照显示列表画
+    #[doc(hidden)]
+    pub fn set_group_changes(&mut self, changes: Vec<GroupChange>) {
+        self.changes = changes;
     }
 
     /// 画一帧并提交。`layers` 是合成层此刻的变换（空表示只有根层），`time` 给自定义着色器
@@ -666,14 +687,25 @@ impl Renderer {
             transparent: self.transparent && target.format().is_srgb(),
             max_texture: crate::max_texture_size(),
             variants: self.variants,
+            changes: &self.changes,
         };
         let plan = crate::plan::plan(&self.list, &frame, &self.cache.state);
         self.refine = plan.approximate > 0;
 
-        // 2. 编码：照着计划写命令
+        // 2. 编码：照着计划写命令。外部纹理要复制进来的新内容先复制（见 `external`）
         let mut commands = device.create_command_encoder(&Default::default());
+        // 直接写时攒下的字形、路径、图片先画进纹理：这一帧的通道要用
+        if let Some(writer) = &mut self.res.texture_writer {
+            writer.encode(&mut commands);
+        }
+        let copied = crate::external::encode_copies(gpu, &mut commands, self.res.copy_pass_slot());
         let timestamps = timer.as_deref_mut().and_then(|timer| timer.begin_frame(&mut commands));
-        self.res.reserve(device, plan.targets, plan.extras, layers.len() + plan.composites);
+        // 这一帧用哪一份缓冲区、绑定组（够大，图集换了时重建）。`layers` 含合成分组时加的层
+        let res = &mut self.res;
+        let inputs = BindInputs { layout: &res.layout, sampler: &res.sampler, atlases: [&res.mask_atlas, &res.color_atlas, &res.path_atlas] };
+        let sizes = FrameSizes { targets: plan.targets, extras: plan.extras, layers: layers.len() + plan.composites, filters: plan.filters.len() };
+        let current = res.uploads.begin_frame(device, sizes, &inputs);
+        res.current = Some(current);
         let extended = target.format() == crate::EXTENDED_FORMAT;
         let frame = Frame {
             stats: RenderStats::default(),
@@ -693,20 +725,21 @@ impl Renderer {
         let mut encoder = Encoder::new(device, commands, &mut self.res, &self.list, frame);
         let results = encoder.groups(&plan, &mut self.cache, budget, now);
         encoder.root(&plan, target, [viewport.width, viewport.height], clear, &results);
+        if let Some((quad, features)) = self.overlay.take() {
+            encoder.overlay(target, [viewport.width, viewport.height], quad, features);
+        }
         drop(results);
         let (commands, frame) = encoder.finish();
 
         // 3. 写入这一帧攒下的数据，提交
-        let res = &self.res;
-        gpu.queue.write_buffer(&res.layers, 0, bytemuck::cast_slice(&frame.layers));
-        gpu.queue.write_buffer(&res.globals, 0, &frame.globals);
-        if !frame.extras.is_empty() {
-            gpu.queue.write_buffer(&res.extras, 0, bytemuck::cast_slice(&frame.extras));
-        }
-        if !frame.blur.is_empty() {
-            gpu.queue.write_buffer(&res.blur_params, 0, &frame.blur);
-        }
+        let data = FrameData { layers: &frame.layers, globals: &frame.globals, extras: &frame.extras, blur: &frame.blur, filters: &plan.filters };
+        self.res.uploads.write_frame(&gpu.queue, &data);
+        // 之前上传的跟着这一帧一起交给 GPU
         let index = gpu.queue.submit([commands.finish()]);
+        self.res.uploads.submitted(&index);
+        self.res.current = None;
+        self.unsubmitted = false;
+        crate::external::release_after(gpu, copied);
         if let Some(timer) = timer {
             timer.after_submit();
         }
@@ -748,15 +781,25 @@ impl Drop for Renderer {
     }
 }
 
-fn create_buffer(device: &wgpu::Device, ledger: &Arc<Ledger>, label: &str, size: usize, usage: wgpu::BufferUsages) -> Tracked<wgpu::Buffer> {
-    memory::buffer(
-        device,
-        ledger,
-        &wgpu::BufferDescriptor { label: Some(label), size: size as u64, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false },
-    )
+/// 字形、路径的图集（`direct`：经渲染通道写入，见 `texture_writer.rs`）
+fn atlas_texture(device: &wgpu::Device, ledger: &Arc<Ledger>, kind: AtlasKind, size: u32, direct: bool) -> Tracked<wgpu::Texture> {
+    let (label, format) = match kind {
+        AtlasKind::Mask => ("mask atlas", wgpu::TextureFormat::R8Unorm),
+        AtlasKind::Color => ("color atlas", wgpu::TextureFormat::Rgba8UnormSrgb),
+        AtlasKind::Path => ("path atlas", wgpu::TextureFormat::R8Unorm),
+    };
+    create_texture(device, ledger, label, format, size, direct)
 }
 
-fn create_texture(device: &wgpu::Device, ledger: &Arc<Ledger>, label: &str, format: wgpu::TextureFormat, size: u32) -> Tracked<wgpu::Texture> {
+/// 采样用的纹理。`direct`（共用内存的设备）时能当渲染目标、不能当拷贝的目标：内容经渲染通道写入，wgpu 清空新纹理时
+/// 也用渲染通道，都不用拷贝命令；sRGB 的还能按不编码的格式写（字节原样不变）
+fn create_texture(device: &wgpu::Device, ledger: &Arc<Ledger>, label: &str, format: wgpu::TextureFormat, size: u32, direct: bool) -> Tracked<wgpu::Texture> {
+    let plain = [format.remove_srgb_suffix()];
+    let (usage, view_formats): (_, &[wgpu::TextureFormat]) = if direct {
+        (wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, if format.is_srgb() { &plain } else { &[] })
+    } else {
+        (wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, &[])
+    };
     memory::texture(
         device,
         ledger,
@@ -768,41 +811,8 @@ fn create_texture(device: &wgpu::Device, ledger: &Arc<Ledger>, label: &str, form
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            usage,
+            view_formats,
         },
     )
-}
-
-/// `atlases`：单色字形、彩色字形、路径；`storage`：合成层、裁剪、渐变
-fn create_bind_group(
-    device: &wgpu::Device,
-    layout: &wgpu::BindGroupLayout,
-    globals: &wgpu::Buffer,
-    atlases: [&wgpu::Texture; 3],
-    sampler: &wgpu::Sampler,
-    [layers, clips, gradients]: [&wgpu::Buffer; 3],
-) -> wgpu::BindGroup {
-    let [mask_view, color_view, path_view] = atlases.map(|atlas| atlas.create_view(&Default::default()));
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("quad"),
-        layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: globals,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(size_of::<Globals>() as u64),
-                }),
-            },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&mask_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&color_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(sampler) },
-            wgpu::BindGroupEntry { binding: 4, resource: layers.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 5, resource: clips.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&path_view) },
-            wgpu::BindGroupEntry { binding: 7, resource: gradients.as_entire_binding() },
-        ],
-    })
 }

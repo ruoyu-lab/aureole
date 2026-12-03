@@ -230,6 +230,9 @@ pub(crate) struct Entry {
     /// 内置处理器（[`crate::Element::builtin_handlers`]）：排在用户的处理器之后
     pub builtin: bool,
     pub handler: Handler,
+    /// 在源码哪一行登记的（开发工具用，只在 `inspect` 特性下存）
+    #[cfg_attr(not(feature = "inspect"), allow(dead_code))]
+    pub origin: crate::element::Origin,
 }
 
 /// 一个元素的处理器表：位掩码加上按登记顺序的列表（没有处理器时不分配）
@@ -241,19 +244,22 @@ pub(crate) struct HandlerList {
 
 impl HandlerList {
     /// 登记一个冒泡（和目标）阶段的处理器
+    #[track_caller]
     pub fn push(&mut self, kind: EventType, handler: Handler) {
         self.add(kind, false, handler);
     }
 
     /// 登记一个捕获阶段的处理器
+    #[track_caller]
     pub fn push_capture(&mut self, kind: EventType, handler: Handler) {
         self.add(kind, true, handler);
     }
 
+    #[track_caller]
     fn add(&mut self, kind: EventType, capture: bool, handler: Handler) {
         self.listens |= if capture { kind.capture_bit() } else { kind.bit() };
         let builtin = BUILTIN.with(std::cell::Cell::get);
-        self.entries.push(Entry { kind, capture, builtin, handler });
+        self.entries.push(Entry { kind, capture, builtin, handler, origin: crate::element::Origin::here() });
     }
 
     /// 登记了的事件种类的位掩码（每种事件一位，捕获阶段另有一位）
@@ -293,21 +299,26 @@ impl HandlerList {
         if !self.listens_in(kind, phase) {
             return;
         }
-        let stages: &[bool] = match phase {
+        out.extend(self.phase_entries(kind, phase).filter_map(|e| pick(&e.handler).cloned()));
+    }
+
+    /// 传到这个元素时要调用的那些项，顺序同 [`Self::in_phase`]（开发工具记分发时按它对上每个处理器的位置）
+    pub fn phase_entries(&self, kind: EventType, phase: PropagationPhase) -> impl Iterator<Item = &Entry> + '_ {
+        let stages: &'static [bool] = match phase {
             PropagationPhase::Capture => &[true],
             PropagationPhase::Target => &[true, false],
             PropagationPhase::Bubble => &[false],
         };
-        for &capture in stages {
-            for builtin in [false, true] {
-                out.extend(
-                    self.entries
-                        .iter()
-                        .filter(|e| e.kind == kind && e.capture == capture && e.builtin == builtin)
-                        .filter_map(|e| pick(&e.handler).cloned()),
-                );
-            }
-        }
+        let listens = self.listens_in(kind, phase);
+        stages.iter().filter(move |_| listens).flat_map(move |&capture| {
+            [false, true].into_iter().flat_map(move |builtin| self.entries.iter().filter(move |e| e.kind == kind && e.capture == capture && e.builtin == builtin))
+        })
+    }
+
+    /// 登记了的全部项，按登记的顺序（开发工具列出元素上的处理器）
+    #[cfg(feature = "inspect")]
+    pub fn all(&self) -> impl Iterator<Item = &Entry> + '_ {
+        self.entries.iter()
     }
 
     /// 这种事件的全部项（冒泡和目标阶段）

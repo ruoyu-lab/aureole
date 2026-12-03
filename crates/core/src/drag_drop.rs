@@ -238,6 +238,7 @@ impl Element {
 
     /// 放置目标：接收类型是 `T` 的数据（[`Element::draggable`] 给的），放下时调用，参数是数据和位置。
     /// 可以有几个不同类型的；放在子元素上时交给最内层接收它的元素。放下之后接着调用 [`Element::on_drag_leave`]
+    #[track_caller]
     pub fn on_drop<T: Clone + 'static, R>(mut self, handler: impl Fn(T, &DropEvent) -> R + 'static) -> Self {
         let handler = owned_ref(move |e: &DropEvent| {
             if let Some(value) = e.data::<T>().cloned() {
@@ -267,17 +268,20 @@ impl Element {
     }
 
     /// 拖着它接收的数据进入这个元素（含子元素）：用来高亮放置区域。紧接着有一次 [`Element::on_drag_over`]
+    #[track_caller]
     pub fn on_drag_enter<M>(self, handler: impl IntoHandler<DropEvent, M>) -> Self {
         self.listen(EventType::DragEnter, Handler::DropEvent(handler.into_handler()))
     }
 
     /// 拖着它接收的数据在元素上移动（滚动视口自动滚动、内容在指针下移过去时也算）：
     /// 位置是元素自己的坐标，列表用它算插在第几项
+    #[track_caller]
     pub fn on_drag_over<M>(self, handler: impl IntoHandler<DropEvent, M>) -> Self {
         self.listen(EventType::DragOver, Handler::DropEvent(handler.into_handler()))
     }
 
     /// 拖着的数据离开、放下、取消（Esc、窗口失去焦点）：去掉高亮
+    #[track_caller]
     pub fn on_drag_leave<M>(self, handler: impl IntoHandler<DropEvent, M>) -> Self {
         self.listen(EventType::DragLeave, Handler::DropEvent(handler.into_handler()))
     }
@@ -300,6 +304,7 @@ impl Element {
     }
 
     /// 拖到应用外面结束：`true` 是被别的应用接住了（比如访达拷贝了文件），`false` 是取消或者这个平台不支持
+    #[track_caller]
     pub fn on_drag_out_end<R>(self, handler: impl Fn(bool) -> R + 'static) -> Self {
         self.listen(EventType::DragOutEnd, Handler::Flag(owned(handler)))
     }

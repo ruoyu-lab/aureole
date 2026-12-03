@@ -66,6 +66,7 @@ const BAR_FADE: Tween = Tween::new(std::time::Duration::from_millis(180)).ease_o
 
 /// 只在 x 方向滚动的视口（横向轮播）。高度跟着内容；宽度不跟着内容，同 [`scroll_y`] 的高度
 /// （竖排里默认拉伸到竖排的宽度，一般不用管）
+#[track_caller]
 pub fn scroll_x(content: impl View) -> Element {
     viewport(content, [true, false])
 }
@@ -84,6 +85,7 @@ pub fn scroll_x(content: impl View) -> Element {
 ///     .child(text("标题"))
 ///     .child(scroll_y(column().gap(8).children((0..100).map(|i| text(format!("第 {i} 行"))))).grow(1)); // 占满剩下的高度
 /// ```
+#[track_caller]
 pub fn scroll_y(content: impl View) -> Element {
     viewport(content, [false, true])
 }
@@ -100,6 +102,7 @@ pub fn scroll_y(content: impl View) -> Element {
 /// let results = (1..=30).map(|i| text(format!("结果 {i}")));
 /// scroll_y_fit(column().gap(4).children(results)).max_height(240); // 不到 240 时和内容一样高
 /// ```
+#[track_caller]
 pub fn scroll_y_fit(content: impl View) -> Element {
     let holder = Element::default().direction(Direction::Column);
     let mut element = Element::default().direction(Direction::Column).clip(true);
@@ -108,6 +111,7 @@ pub fn scroll_y_fit(content: impl View) -> Element {
 }
 
 /// 两个方向都能滚的视口（画布、表格）。内容的宽度不跟视口走，通常要给内容指定大小
+#[track_caller]
 pub fn scroll(content: impl View) -> Element {
     viewport(content, [true, true])
 }

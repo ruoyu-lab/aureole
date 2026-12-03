@@ -1,6 +1,6 @@
 //! 应用能打开的协议和文档类型：从 `url-schemes`、`document-types` 读出来，生成
 //! macOS 的 Info.plist 键（`CFBundleURLTypes`、`CFBundleDocumentTypes`、`UTExportedTypeDeclarations`），
-//! 以及 Windows 安装程序要写的注册表项（.reg）、Linux 的 `.desktop` 文件和自定义类型的 MIME 声明。
+//! 以及 Windows 安装程序要写的注册表项（.reg，还有通知的激活器）、Linux 的 `.desktop` 文件和自定义类型的 MIME 声明。
 //!
 //! ```toml
 //! [package.metadata.bundle]
@@ -225,11 +225,19 @@ fn reg_string(text: &str) -> String {
 /// - 协议：`Software\Classes\<协议>`，`URL Protocol` 标记，`shell\open\command`。
 /// - 文档：每种类型一个 ProgID（`包标识符.扩展名`），扩展名的 `OpenWithProgids` 里登记它（进"打开方式"）；
 ///   只有 `rank = owner`（自定义类型的默认）时才把扩展名的默认值设成它，系统已有的类型不改用户的默认应用。
+/// - 通知的激活器：`Software\Classes\CLSID\{…}\LocalServer32` 是 `"程序.exe" -ToastActivated`，CLSID 由包标识符算出来
+///   （[`aureole_installer::notification_activator_clsid`]）。应用没在运行时点了通知中心里的通知，系统按它启动应用。
+///   开始菜单快捷方式上还要写 `System.AppUserModel.ID`（包标识符）和 `System.AppUserModel.ToastActivatorCLSID`（这个 CLSID），
+///   .reg 写不了快捷方式，开头的注释里写着这两个值。
 pub fn windows_registry(name: &str, identifier: &str, exe: &str, schemes: &[String], documents: &[DocumentType]) -> String {
     let classes = "HKEY_CURRENT_USER\\Software\\Classes";
     let command = reg_string(&format!("\"{exe}\" \"%1\""));
     let icon = reg_string(&format!("\"{exe}\",0"));
+    let clsid = aureole_installer::notification_activator_clsid(identifier);
     let mut out = String::from("Windows Registry Editor Version 5.00\r\n");
+    out.push_str(&format!(
+        "\r\n; 开始菜单快捷方式的属性：System.AppUserModel.ID = {identifier}，System.AppUserModel.ToastActivatorCLSID = {clsid}\r\n"
+    ));
     let mut key = |path: String, values: &[(&str, String)]| {
         out.push_str(&format!("\r\n[{classes}\\{path}]\r\n"));
         for (name, value) in values {
@@ -255,6 +263,8 @@ pub fn windows_registry(name: &str, identifier: &str, exe: &str, schemes: &[Stri
             key(format!(".{ext}\\OpenWithProgids"), &[(prog_id.as_str(), reg_string(""))]);
         }
     }
+    key(format!("CLSID\\{clsid}"), &[("", reg_string(&format!("{name} 的通知")))]);
+    key(format!("CLSID\\{clsid}\\LocalServer32"), &[("", reg_string(&format!("\"{exe}\" -ToastActivated")))]);
     let supported: Vec<(String, String)> = documents.iter().flat_map(|d| &d.extensions).map(|e| (format!(".{e}"), reg_string(""))).collect();
     if !supported.is_empty() {
         let values: Vec<(&str, String)> = supported.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
@@ -275,12 +285,15 @@ fn desktop_quote(arg: &str) -> String {
 }
 
 /// Linux 的 `.desktop` 文件（装到 `~/.local/share/applications/<包标识符>.desktop`）：
-/// `Exec=程序 %U` 把网址和文件（`file://` 网址）作为参数传进来，`MimeType` 列出协议（`x-scheme-handler/…`）和文档类型
+/// `Exec=程序 %U` 把网址和文件（`file://` 网址）作为参数传进来，`MimeType` 列出协议（`x-scheme-handler/…`）和文档类型。
+/// 运行时用可执行文件名当窗口的应用标识（Wayland 的 app_id、X11 的 `WM_CLASS`），和文件名（包标识符）不一样，
+/// 所以写上 `StartupWMClass`：桌面靠它把窗口归到这个应用（任务栏的图标、分组），和 Aureole 的安装程序写的一样
 pub fn linux_desktop_entry(name: &str, identifier: &str, exec: &str, schemes: &[String], documents: &[DocumentType]) -> String {
     let mut mime: Vec<String> = schemes.iter().map(|s| format!("x-scheme-handler/{s}")).collect();
     mime.extend(documents.iter().filter_map(DocumentType::linux_mime));
+    let class = std::path::Path::new(exec).file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
     let mut out = format!(
-        "[Desktop Entry]\nType=Application\nName={name}\nExec={} %U\nIcon={identifier}\nTerminal=false\n",
+        "[Desktop Entry]\nType=Application\nName={name}\nExec={} %U\nIcon={identifier}\nTerminal=false\nStartupWMClass={class}\n",
         desktop_quote(exec)
     );
     if !mime.is_empty() {

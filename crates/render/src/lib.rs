@@ -40,6 +40,7 @@
 
 mod cache;
 mod context;
+mod copy_pass;
 mod disk_cache;
 mod encoder;
 mod external;
@@ -53,20 +54,24 @@ mod plan;
 mod pool;
 mod presentation;
 mod renderer;
+mod system_caret;
+mod texture_writer;
 mod timer;
 mod transparent;
+mod uploads;
 
 // 要画什么的数据在 scene 里，照原来的路径转出：`renderer::Quad`、`renderer::Color` 等照旧能用
 pub use scene::{
-    AtlasKind, AtlasUpdate, BT2020_TO_SRGB, BlendMode, Clip, Color, ColorMatrix, ColorSpace, DisplayList, EMPTY_BOUNDS, GlyphAtlas,
-    GradientPaint, GradientShape, Group, GroupMask, IMAGE_ATLAS_ALIGN, IMAGE_ATLAS_LEVELS, ImageData, ImageEncoding, ImageLevel, ImageUpdate,
+    AtlasKind, AtlasUpdate, BT2020_TO_SRGB, BlendMode, Clip, Color, ColorMatrix, ColorSpace, DisplayList, EMPTY_BOUNDS, FilterChange, GlyphAtlas,
+    GradientPaint, GradientShape, Group, GroupChange, GroupMask, IMAGE_ATLAS_ALIGN, IMAGE_ATLAS_LEVELS, ImageData, ImageEncoding, ImageLevel, ImageUpdate,
     LayerTransform, MAX_ATLAS_SIZE, P3_TO_SRGB, Quad, QuadEffect, SRGB_TO_P3, Viewport, WideColor, decode_srgb, display_peak, encode_srgb,
     max_atlas_size, max_texture_size, multiply_matrix3, tone_map,
 };
 
 pub use cache::DEFAULT_CACHE_BUDGET;
 pub use context::{
-    DisplayGpu, Gpu, GpuError, GpuInfo, GpuKind, GpuPreference, active_adapter, instance, instance_with_all_backends, instance_with_display, only_native_backend,
+    DisplayGpu, Gpu, GpuBackend, GpuError, GpuInfo, GpuKind, GpuPreference, active_adapter, gpu_warmup_allowed, instance, instance_with_all_backends, instance_with_display,
+    only_native_backend, release_in_background,
 };
 pub use disk_cache::set_pipeline_cache_dir;
 pub use external::{ExternalTexture, external_revision};
@@ -76,4 +81,7 @@ pub use offscreen::{Offscreen, render_to_extended_image, render_to_image};
 pub use presentation::{flush_surface_transaction, keep_surface_contents_unscaled, set_surface_present_in_transaction};
 pub use output::{EXTENDED_FORMAT, SurfaceOutput, supports_extended, surface_format, transparent_alpha_mode};
 pub use renderer::{CacheStats, IDLE_RELEASE, RenderStats, Renderer, cache_stats, set_cache_budget};
+pub use system_caret::{caret_overlay_fits, caret_patch_rect, caret_visible};
+#[cfg(target_os = "macos")]
+pub use system_caret::{CaretLayer, begin_transaction, commit_transaction};
 pub use timer::GpuTimer;

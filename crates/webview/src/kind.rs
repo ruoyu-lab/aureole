@@ -33,6 +33,8 @@ pub(crate) struct WebViewKind {
     cadence: Cadence,
     /// 内核降了帧率以后（画好的帧没人取）：连着几次换上的帧在队里只等了一小会儿
     prompt: u32,
+    /// 框架出帧比屏幕慢时，内核跟着框架的帧率
+    follow: Follow,
 }
 
 /// 换上的帧在队里等得不到这么久算框架跟得上；连着 [`PROMPT_FRAMES`] 次就把内核的帧率升回去
@@ -45,6 +47,76 @@ const RATE_CHECK: Duration = Duration::from_secs(1);
 const LOW_POWER_RATE: i32 = 60;
 /// 多久记一次到帧的统计
 const CADENCE_EVERY: Duration = Duration::from_secs(2);
+
+/// 每隔多久看一次框架跟不跟得上
+const FOLLOW_EVERY: Duration = Duration::from_secs(1);
+/// 内核跟着框架时最低每秒几帧
+const FOLLOW_MIN: i32 = 24;
+/// 跟着框架时连着几次没有顶掉的帧，就往上试一档
+const FOLLOW_RAISE_AFTER: u32 = 3;
+
+/// 框架出帧比屏幕慢的时候（应用自己很重、跟不上）内核还按屏幕的刷新率画，多画的帧在队里被顶掉，白画。
+/// 每 [`FOLLOW_EVERY`] 看一次：顶掉的超过两成时内核降到框架实际的帧率；跟着的时候连着几次一帧都没顶掉，
+/// 就往上试一档（四分之一），回到屏幕的刷新率为止。窗口看不见时（内核已经降到很低）不管
+#[derive(Default)]
+struct Follow {
+    since: Option<Instant>,
+    /// 这一段里框架出了几帧、换上了几帧、顶掉了几帧
+    ticks: u32,
+    arrived: u32,
+    dropped: u32,
+    /// 跟着的帧率；`None` 是按屏幕的刷新率
+    rate: Option<i32>,
+    /// 跟着的时候连着几段没有顶掉的帧
+    clean: u32,
+}
+
+impl Follow {
+    /// 框架出了一帧：换上了 `arrived` 帧、顶掉了 `dropped` 帧。`display` 是屏幕的刷新率。
+    /// 要换帧率时返回新的（`Some(None)` 是回到屏幕的刷新率）
+    fn record(&mut self, now: Instant, arrived: u32, dropped: u32, display: i32) -> Option<Option<i32>> {
+        let since = *self.since.get_or_insert(now);
+        if arrived + dropped > 0 {
+            self.ticks += 1;
+        }
+        self.arrived += arrived;
+        self.dropped += dropped;
+        let span = now.duration_since(since);
+        if span < FOLLOW_EVERY {
+            return None;
+        }
+        let (ticks, arrived, dropped) = (self.ticks, self.arrived, self.dropped);
+        (self.ticks, self.arrived, self.dropped, self.since) = (0, 0, 0, Some(now));
+        // 页面差不多是静止的：不知道跟不跟得上
+        if arrived + dropped < 10 {
+            return None;
+        }
+        let current = self.rate.unwrap_or(display);
+        if dropped * 5 > arrived + dropped {
+            let framework = (f64::from(ticks) / span.as_secs_f64()).round() as i32;
+            let target = framework.clamp(FOLLOW_MIN, display);
+            self.clean = 0;
+            if target < current {
+                self.rate = Some(target);
+                return Some(self.rate);
+            }
+            return None;
+        }
+        let rate = self.rate?;
+        if dropped > 0 {
+            self.clean = 0;
+            return None;
+        }
+        self.clean += 1;
+        if self.clean < FOLLOW_RAISE_AFTER {
+            return None;
+        }
+        self.clean = 0;
+        let raised = (rate + rate / 4).max(rate + 1);
+        self.rate = (raised < display).then_some(raised);
+        Some(self.rate)
+    }
+}
 
 /// 框架每出一帧（屏幕的一次刷新）时换上了几帧新画面：正好一帧是跟上了；没有是这次刷新还显示上一帧；
 /// 两帧以上是有一帧没来得及显示就被换掉了（框架发信号时才会有）。`dropped` 是排着队来不及显示、被顶掉的
@@ -90,6 +162,7 @@ pub(crate) fn element(controller: &WebController) -> Element {
         rate_checked: None,
         cadence: Cadence::default(),
         prompt: 0,
+        follow: Follow::default(),
     }), &controller.shared)
 }
 
@@ -124,6 +197,16 @@ impl ElementKind for WebViewKind {
         }
         let (arrived, dropped) = self.shared.page.take_arrivals();
         self.cadence.record(arrived, dropped);
+        if crate::engine::pacing() == Pacing::Kernel && !self.shared.throttled.get() {
+            let screen = self.shared.frame_rate.get();
+            if screen > 0
+                && let Some(rate) = self.follow.record(Instant::now(), arrived, dropped, screen)
+            {
+                let rate = rate.unwrap_or(screen);
+                tracing::debug!("CEF 视图：框架每秒出 {rate} 帧上下，内核跟着（屏幕是 {screen}）");
+                self.set_kernel_rate(rate);
+            }
+        }
         Dirty::empty()
     }
 
@@ -157,6 +240,11 @@ impl ElementKind for WebViewKind {
         if ax != self.ax_seen {
             self.ax_seen = ax;
             cx.request_accessibility();
+        }
+        // 页面的拖动拖出了视图：交给系统（结束时 `input::page_drag_out_ended`）
+        let drag_out = self.shared.drag_out.borrow_mut().take();
+        if let Some(out) = drag_out {
+            cx.begin_drag_out(out);
         }
         // 页面自己关了（`window.close()`）：不按地址重新打开，应用 `load` 时才开
         let closed = self.shared.closed.get();
@@ -250,13 +338,19 @@ impl WebViewKind {
         if cfg!(target_os = "macos") && aureole::is_low_power_mode() {
             rate = rate.min(LOW_POWER_RATE);
         }
-        // 降着帧率的时候只记下，升回去时用
+        // 降着帧率的时候只记下，升回去时用；跟着框架的时候不超过跟着的帧率
         if rate != self.shared.frame_rate.replace(rate) && !self.shared.throttled.get() {
+            let rate = self.follow.rate.map_or(rate, |follow| follow.min(rate));
             tracing::debug!("CEF 视图：内核按每秒 {rate} 帧出帧（屏幕的刷新率，低电量模式下最多 {LOW_POWER_RATE}）");
-            let host = self.shared.browser.borrow().as_ref().and_then(cef::ImplBrowser::host);
-            if let Some(host) = host {
-                cef::ImplBrowserHost::set_windowless_frame_rate(&host, rate);
-            }
+            self.set_kernel_rate(rate);
+        }
+    }
+
+    /// 告诉内核每秒出几帧（网页打开着时）
+    fn set_kernel_rate(&self, rate: i32) {
+        let host = self.shared.browser.borrow().as_ref().and_then(cef::ImplBrowser::host);
+        if let Some(host) = host {
+            cef::ImplBrowserHost::set_windowless_frame_rate(&host, rate);
         }
     }
 
@@ -278,13 +372,10 @@ impl WebViewKind {
         self.shared.throttled.set(false);
         let rate = match self.shared.frame_rate.get() {
             0 => crate::engine::DEFAULT_FRAME_RATE,
-            rate => rate,
+            rate => self.follow.rate.map_or(rate, |follow| follow.min(rate)),
         };
-        let host = self.shared.browser.borrow().as_ref().and_then(cef::ImplBrowser::host);
-        if let Some(host) = host {
-            tracing::debug!("CEF 视图：框架又在出帧了，内核回到每秒 {rate} 帧");
-            cef::ImplBrowserHost::set_windowless_frame_rate(&host, rate);
-        }
+        tracing::debug!("CEF 视图：框架又在出帧了，内核回到每秒 {rate} 帧");
+        self.set_kernel_rate(rate);
     }
 
     /// 页面可能在动：有动静以后的一段时间里，或者正在加载

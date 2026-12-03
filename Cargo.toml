@@ -2,12 +2,13 @@
 resolver = "3"
 members = ["crates/*"]
 # crates/webview 带着 CEF 内核：编译时下载内核、编 C++ 的包装层，是单独的工作区，不跟着框架一起编、一起导出
-exclude = ["crates/webview"]
+# packages 是官方库（组件包、外观包、图标包），单独的工作区，只用门面的公开接口
+exclude = ["crates/webview", "packages"]
 
 [workspace.package]
-version = "0.0.1-beta.3"
+version = "0.0.1-beta.4"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.92"
 license = "Apache-2.0"
 repository = "https://github.com/ruoyu-lab/aureole"
 keywords = ["gui", "ui", "desktop", "framework", "reactive"]
@@ -36,20 +37,20 @@ broken_intra_doc_links = "deny"
 
 [workspace.dependencies]
 # 发布到 crates.io 时路径依赖要换成版本号，所以两样都写
-scene = { path = "crates/scene", package = "aureole-scene", version = "0.0.1-beta.3" }
-render = { path = "crates/render", package = "aureole-render", version = "0.0.1-beta.3" }
+scene = { path = "crates/scene", package = "aureole-scene", version = "0.0.1-beta.4" }
+render = { path = "crates/render", package = "aureole-render", version = "0.0.1-beta.4" }
 # 不开默认特性：菜单栏和托盘的库由门面 aureole 的 `menus` 特性决定（测试工具、演示的公共库都不替应用打开）
-platform = { path = "crates/platform", package = "aureole-platform", version = "0.0.1-beta.3", default-features = false }
-animation = { path = "crates/animation", package = "aureole-animation", version = "0.0.1-beta.3" }
-reactive = { path = "crates/reactive", package = "aureole-reactive", version = "0.0.1-beta.3" }
+platform = { path = "crates/platform", package = "aureole-platform", version = "0.0.1-beta.4", default-features = false }
+animation = { path = "crates/animation", package = "aureole-animation", version = "0.0.1-beta.4" }
+reactive = { path = "crates/reactive", package = "aureole-reactive", version = "0.0.1-beta.4" }
 # 核心的包名是 aureole-core，不设短名（短名 core 会遮住 Rust 自带的 core），框架内部写全名 aureole_core。
 # 不开默认特性：分词词典、WOFF2 由门面 aureole 的特性决定（运行时、控件、测试工具都不替应用打开）
-aureole-core = { path = "crates/core", version = "0.0.1-beta.3", default-features = false }
-runtime = { path = "crates/runtime", package = "aureole-runtime", version = "0.0.1-beta.3", default-features = false }
-controls = { path = "crates/controls", package = "aureole-controls", version = "0.0.1-beta.3" }
-testing = { path = "crates/testing", package = "aureole-testing", version = "0.0.1-beta.3" }
-devtools = { path = "crates/devtools", package = "aureole-devtools", version = "0.0.1-beta.3" }
-aureole = { path = "crates/aureole", version = "0.0.1-beta.3" }
+aureole-core = { path = "crates/core", version = "0.0.1-beta.4", default-features = false }
+runtime = { path = "crates/runtime", package = "aureole-runtime", version = "0.0.1-beta.4", default-features = false }
+controls = { path = "crates/controls", package = "aureole-controls", version = "0.0.1-beta.4" }
+testing = { path = "crates/testing", package = "aureole-testing", version = "0.0.1-beta.4" }
+devtools = { path = "crates/devtools", package = "aureole-devtools", version = "0.0.1-beta.4" }
+aureole = { path = "crates/aureole", version = "0.0.1-beta.4" }
 # 演示的公共库（不发布）：演示里统一用短名 support
 wgpu = "30"
 # 着色器解析（render 的测试用）：和 wgpu 用的是同一版
@@ -66,6 +67,8 @@ smallvec = "1"
 pastey = "0.2"
 # 录下的输入（每行一个 JSON）：只用它的 Value，不用派生宏；打包工具已经用了同一版
 serde_json = "1"
+# 开发工具的协议：只有 `aureole-devtools` 和工具窗口用派生宏，发布的应用不带
+serde = { version = "1", features = ["derive"] }
 # 安装包的压缩：纯 Rust 的后端，不用 C 编译器（`aureole-installer`）
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # 运行中发现的情况（功能失败、用法和环境问题、生命周期提示）：框架只记录；调试构建里应用没装订阅者时，
@@ -74,26 +77,29 @@ tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false }
 pollster = "1"
 slotmap = "1"
-parley = "0.12"
-# 中日文分词：和 parley 用的是同一版 ICU4X
-icu_segmenter = { version = "2", default-features = false }
+parley = "0.13"
+# 中日文分词：和 parley 用的是同一版 ICU4X（parley 钉在 2.3 的小版本上，数据标记的名字跟着小版本变）
+icu_segmenter = { version = "~2.3", default-features = false }
 icu_provider = { version = "2", default-features = false }
 # Linux 的系统字体：parley 已经用了同一版
-fontique = { version = "0.12", default-features = false }
+fontique = { version = "0.13", default-features = false }
 # 字符网格里一个字占几格（汉字、emoji 两格）；wgpu 的着色器编译已经用到同一版
 unicode-width = "0.2"
 # WOFF2、WOFF 字体解压成 SFNT 再登记：纯 Rust，Brotli 解压器和 WOFF 用的 zlib 解压
 wuff = { version = "0.2", default-features = false }
-swash = "0.2"
+# 字形的轮廓、彩色图层和位图（栅格化用 zeno）：parley 已经用了同一版
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
 zeno = "0.3"
-muda = { version = "0.21", default-features = false }
-tray-icon = { version = "0.26", default-features = false }
+muda = { version = "0.22", default-features = false }
+tray-icon = { version = "0.27", default-features = false }
 arboard = { version = "3", default-features = false }
 # Linux 的托盘：纯 Rust，用的是 accesskit 已经带进来的同一版 zbus
 ksni = { version = "0.3", default-features = false }
 # 监视文件（开发工具的热加载）：macOS 上用 FSEvents
-notify = "8"
-taffy = { version = "0.15", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "content_size"] }
+notify = "9"
+# 开发工具的代理记调用栈：只抓地址、在后台线程解析，闲了能把解析出来的表扔掉（标准库的 `Backtrace` 一直留着）
+backtrace = "0.3"
+taffy = { version = "0.16", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "content_size"] }
 bytemuck = { version = "1", features = ["derive"] }
 png = "0.18"
 # 图片解码：只开 PNG、JPEG、WebP、GIF
@@ -102,7 +108,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 moxcms = "0.8"
 # 解析 SVG 文件（门面的 `svg` 特性）：只用它解析和把文字转成路径，渲染走框架自己的矢量路径。
 # `text` 排文字，`system-fonts`、`memmap-fonts` 找系统字体，`svgz` 读压缩的 SVG
-usvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "svgz"] }
+usvg = { version = "0.50", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "svgz"] }
 # 半精度浮点：广色域、HDR 图片的纹理，离屏读回浮点像素。naga 已经用了同一版（同样不开默认特性）
 half = { version = "2", default-features = false }
 raw-window-handle = "0.6"
@@ -114,6 +120,10 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std"] }
+# 插入点交给系统闪烁（渲染器，macOS）：画好的那一小块放进 IOSurface，挂在窗口的 Metal 图层上。wgpu 已经用了同一版
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
+objc2-io-surface = { version = "0.3", default-features = false, features = ["std"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std"] }
 block2 = "0.6"
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std"] }

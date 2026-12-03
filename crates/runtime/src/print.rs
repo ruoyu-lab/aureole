@@ -43,6 +43,7 @@ pub fn shared_gpu() -> Option<Arc<Gpu>> {
 
 /// 一页纸，尺寸都是逻辑像素（1/96 英寸，和屏幕上的逻辑像素一样大）
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct PageSetup {
     /// 每页能印到的范围：每页的元素按这个大小排版，印的时候铺满它
     pub size: [f32; 2],
@@ -228,9 +229,12 @@ impl PageWindow {
     fn render(&self, gpu: &Gpu, tree: &WindowTree, size: [f32; 2]) -> platform::RgbaImage {
         let [width, height] = size.map(|v| ((v * self.scale).round() as u32).max(1));
         let viewport = render::Viewport { width, height, scale_factor: self.scale };
-        let layers = self.compositor.borrow().transforms();
+        let (layers, list) = {
+            let compositor = self.compositor.borrow();
+            (compositor.transforms(), compositor.with_group_changes(tree.display_list()))
+        };
         let time = Duration::from_secs_f64(self.time.get().max(0.0));
-        let pixels = render::render_to_image(gpu, &tree.display_list(), &layers, &tree.atlas_snapshot(), viewport, render::Color::WHITE, time);
+        let pixels = render::render_to_image(gpu, &list, &layers, &tree.atlas_snapshot(), viewport, render::Color::WHITE, time);
         platform::RgbaImage { width, height, rgba: Arc::from(pixels) }
     }
 }
@@ -244,7 +248,7 @@ impl HostWindow for PageWindow {
         self.time.set(now);
         let mut compositor = self.compositor.borrow_mut();
         match frame {
-            Some(RenderFrame { scene, layers, atlas: _ }) => {
+            Some(RenderFrame { scene, layers, .. }) => {
                 compositor.advance_scrolls(layers.time);
                 if let Some(scene) = scene.filter(|s| s.patch.is_none()) {
                     compositor.set_layers(scene.layers);

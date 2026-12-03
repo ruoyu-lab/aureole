@@ -7,6 +7,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   check:
@@ -20,6 +21,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: 工具链
         run: rustup toolchain install 1.98.0 --profile minimal --component clippy && rustup default 1.98.0
+      - name: 释放磁盘空间
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - name: Linux 的系统库
         if: runner.os == 'Linux'
         run: |
@@ -29,5 +35,9 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: 官方库（单独的工作区）
+        run: cargo clippy --manifest-path packages/Cargo.toml --all-targets -- -D warnings
       - name: 文档里的例子
-        run: cargo test --workspace --doc
+        run: |
+          cargo test --workspace --doc
+          cargo test --manifest-path packages/Cargo.toml --doc

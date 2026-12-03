@@ -374,7 +374,7 @@ pub struct KeyEvent {
     pub physical: Option<PhysicalKey>,
     /// 这个键输入的文字
     pub text: Option<String>,
-    /// 按下时按住的修饰键
+    /// 按着的修饰键。修饰键自己按下、松开时是这一下之后的（按下 Shift 时有 Shift，松开时没有），各平台一样
     pub modifiers: Modifiers,
     /// 按住不放时系统发的重复
     pub repeated: bool,
@@ -459,6 +459,7 @@ impl WheelEvent {
 
 /// 滚动视口的偏移变了，见 [`crate::Element::on_scroll`]：一帧最多一次，合并了这一帧里所有的变化
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ScrollEvent {
     /// 现在的偏移（内容往上、往左滚过的距离），逻辑像素
     pub offset: [f32; 2],
@@ -540,6 +541,7 @@ impl RotateEvent {
 
 /// 从系统拖进来的文件放下，见 [`crate::Element::on_file_drop`]
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct FileDropEvent {
     /// 放下的文件
     pub paths: Vec<PathBuf>,
@@ -617,6 +619,7 @@ impl ExternalDragEvent {
 
 /// 别的应用拖来、放下的内容，从哪里来都一样：系统的拖放（见 [`crate::Element::on_external_drop`]），测试工具也用它模拟
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ExternalDropData {
     /// 文字
     pub text: Option<String>,
@@ -633,6 +636,41 @@ pub struct ExternalDropData {
 }
 
 impl ExternalDropData {
+    /// 空的，再用 [`text`](Self::text)、[`link`](Self::link) 这些放进内容（测试工具模拟拖放时用）
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 文字
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    /// 链接（网址）
+    pub fn link(mut self, link: impl Into<String>) -> Self {
+        self.link = Some(link.into());
+        self
+    }
+
+    /// 图片
+    pub fn image(mut self, image: RgbaImage) -> Self {
+        self.image = Some(image);
+        self
+    }
+
+    /// 文件
+    pub fn files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.files = files.into_iter().collect();
+        self
+    }
+
+    /// 带格式的文字
+    pub fn rich_text(mut self, spans: impl IntoIterator<Item = SpanInfo>) -> Self {
+        self.rich_text = spans.into_iter().collect();
+        self
+    }
+
     /// 里面有哪几种内容
     pub fn kinds(&self) -> ExternalDataKinds {
         let mut kinds = ExternalDataKinds::empty();
@@ -657,6 +695,7 @@ fn custom_of<'a>(custom: &'a [(String, Vec<u8>)], format: &str) -> Option<&'a [u
 
 /// 别的应用拖来的内容放下了，见 [`crate::Element::on_external_drop`]
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ExternalDropEvent {
     /// 文字
     pub text: Option<String>,
@@ -714,11 +753,19 @@ impl From<ClickSource> for ChangeSource {
 /// 改值事件：输入框和有值的基础控件的 `on_change`（用户每改一次）、`on_commit`（改完了）。只发给控件自己，不冒泡。
 /// 处理器可以只收值（`|v| ..`），也可以收整个事件（`|e: &ChangeEvent<bool>| ..`，带着是怎么改的），见 [`IntoChangeHandler`]
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ChangeEvent<T> {
     /// 新的值
     pub value: T,
     /// 怎么改的
     pub source: ChangeSource,
+}
+
+impl<T> ChangeEvent<T> {
+    /// 一次改值：自己写的控件交给 [`IntoChangeHandler`] 做出来的处理器时用
+    pub fn new(value: T, source: ChangeSource) -> Self {
+        Self { value, source }
+    }
 }
 
 /// 表单级的改值事件里新值的描述（[`FieldChangeEvent::value`]）：各种控件的值的类型不一样，这里统一成几种。

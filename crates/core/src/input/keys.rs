@@ -370,6 +370,7 @@ macro_rules! define_named_key {
     ($($(#[$doc:meta])* $name:ident,)*) => {
         /// 有名字的键。清单外的键（平台少见的专用键）是 [`Key::Unidentified`]
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
         pub enum NamedKey {
             $($(#[$doc])* $name,)*
         }

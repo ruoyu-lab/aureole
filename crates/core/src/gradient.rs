@@ -129,6 +129,98 @@ impl Gradient {
         self
     }
 
+    /// 写成文字（写法见 `property/text.rs`）
+    pub(crate) fn write_text(&self, out: &mut String) {
+        use crate::property::text::{color, number};
+        let d = &*self.0;
+        let mut parts = Vec::new();
+        let at = |parts: &mut Vec<String>| {
+            if d.center != [0.5, 0.5] {
+                parts.push(format!("at {} {}", number(d.center[0]), number(d.center[1])));
+            }
+        };
+        let name = match d.shape {
+            GradientShape::Radial => {
+                at(&mut parts);
+                if d.radius != 1.0 {
+                    parts.push(format!("radius {}", number(d.radius)));
+                }
+                "radial"
+            }
+            GradientShape::Conic => {
+                parts.push(format!("{}deg", number(d.angle)));
+                at(&mut parts);
+                "conic"
+            }
+            _ => {
+                parts.push(format!("{}deg", number(d.angle)));
+                "linear"
+            }
+        };
+        match d.color_space {
+            ColorSpace::Srgb => parts.push("in srgb".to_owned()),
+            ColorSpace::LinearRgb => parts.push("in linear".to_owned()),
+            _ => {}
+        }
+        for (position, value) in &d.stops {
+            parts.push(format!("{} {}%", color(d.color_space.to_color(*value)), number(position * 100.0)));
+        }
+        out.push_str(name);
+        out.push('(');
+        out.push_str(&parts.join(", "));
+        out.push(')');
+    }
+
+    /// 按文字读（写法见 `property/text.rs`）
+    pub(crate) fn read_text(text: &str) -> Result<Self, String> {
+        use crate::property::text::{call, find_color, parse_color, parse_degrees, parse_number, split_top};
+        let (name, inner) = call(text).ok_or_else(|| format!("“{text}”不是渐变：写成 linear(..)、radial(..)、conic(..)"))?;
+        let shape = match name {
+            "linear" => GradientShape::Linear,
+            "radial" => GradientShape::Radial,
+            "conic" => GradientShape::Conic,
+            _ => return Err(format!("没有 {name} 这种渐变：linear、radial、conic")),
+        };
+        let (mut angle, mut center, mut radius, mut space) = (if shape == GradientShape::Linear { 180.0 } else { 0.0 }, [0.5, 0.5], 1.0, ColorSpace::Oklab);
+        let mut stops = Vec::new();
+        for part in split_top(inner) {
+            if let Some(rest) = part.strip_prefix("at ") {
+                let xy: Vec<&str> = rest.split_whitespace().collect();
+                let [x, y] = xy[..] else { return Err(format!("“{part}”：中心写成 at x y")) };
+                center = [parse_number(x)?, parse_number(y)?];
+            } else if let Some(rest) = part.strip_prefix("radius ") {
+                radius = parse_number(rest)?;
+            } else if let Some(rest) = part.strip_prefix("in ") {
+                space = match rest.trim() {
+                    "srgb" => ColorSpace::Srgb,
+                    "linear" => ColorSpace::LinearRgb,
+                    "oklab" => ColorSpace::Oklab,
+                    other => return Err(format!("没有 {other} 这个色彩空间：oklab、srgb、linear")),
+                };
+            } else if let Some((color, "", after)) = find_color(part).map(|(c, before, after)| (c, before.trim(), after)) {
+                let c = parse_color(color)?;
+                let position = match after.split_whitespace().next() {
+                    Some(p) => p.strip_suffix('%').map_or_else(|| parse_number(p), |v| parse_number(v).map(|v| v / 100.0))?,
+                    None => f32::NAN,
+                };
+                stops.push((position, c));
+            } else {
+                angle = parse_degrees(part)?;
+            }
+        }
+        if stops.is_empty() {
+            return Err("渐变至少要一个色标：#rrggbb 位置".to_owned());
+        }
+        // 没写位置的色标平均分开
+        let last = (stops.len() - 1).max(1) as f32;
+        let stops: Vec<(f32, Color)> = stops.iter().enumerate().map(|(i, (p, c))| (if p.is_nan() { i as f32 / last } else { *p }, *c)).collect();
+        let mut gradient = Self::new(shape, angle, stops).color_space(space);
+        let def = gradient.def_mut();
+        def.center = center;
+        def.radius = radius;
+        Ok(gradient)
+    }
+
     /// 有不透明的色标
     pub(crate) fn is_visible(&self) -> bool {
         self.0.stops.iter().any(|(_, c)| c[3] > 0.0)

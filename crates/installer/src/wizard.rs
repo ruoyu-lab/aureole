@@ -3,7 +3,7 @@
 //! 只用 [`Session`] 的公开接口。要换颜色、图片、文字、加页时用这里的设置；要完全不一样时自己写一个 `fn(Session) -> Element`。
 
 use aureole::prelude::*;
-use aureole::defaults::palette;
+use aureole::theme::palette;
 use aureole::{ImageFit, ImageSource, image};
 
 use crate::engine::Activity;

@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use engine::{Activity, InstallOptions, Installer, Progress, Receipt, Step, StepContext, Uninstaller, RECEIPT_FILE, UNINSTALLER_NAME};
 pub use manifest::{DocumentType, FileEntry, Manifest};
 pub use package::{Builder, Package};
-pub use system::default_directory;
+pub use system::{default_directory, notification_activator_clsid};
 
 #[cfg(feature = "ui")]
 pub use session::{Mode, Session, State};

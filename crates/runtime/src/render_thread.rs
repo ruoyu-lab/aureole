@@ -4,8 +4,10 @@
 //! 合成层有动画在动（或者有视口在滑、在弹）、而主线程超过约 1.5 帧没来消息（卡在同步 IO、大量计算上）时，
 //! 渲染线程不再等它，按垂直同步自己出帧，每帧只上传层的变换，这些动画和滚动照样流畅；
 //! 滚动推进到的状态交回主线程（恢复后命中测试、虚拟列表用它）。主线程恢复后回到它的节奏。
-//! 窗口被完全挡住时系统会给主线程降频，这时不自己出帧。表面给不出纹理（窗口最小化、被挡住，显示器睡着、锁着屏）时
+//! 窗口被完全挡住时主线程自己放慢（每秒最多一帧，见运行时的 `pacing`），这时不自己出帧。表面给不出纹理（窗口最小化、被挡住，显示器睡着、锁着屏）时
 //! 这一帧跳过，不按刷新间隔重试：等下一条消息（主线程的帧、遮挡变化、改大小）来了再画，画面静止时渲染线程照样睡着。
+//! 这样没画出来的一轮里上传过东西（被挡着的窗口在动画，主线程还在出帧）时，上传的单独提交给 GPU：wgpu 的上传跟着提交才交出去、
+//! 做完才回收暂存区，一直不提交就一直攒，显存和内存跟着涨。
 //!
 //! 改窗口大小时不用旧布局抢着画（旧布局画在新尺寸上位置是错的，下一帧又弹回来）：[`RenderMsg::Resize`] 之后等
 //! [`RenderMsg::ResizeFrameDone`]，主线程在这之间按新大小出一帧。macOS 上这一帧画好后交回主线程呈现（[`DrawnFrame`]），
@@ -28,9 +30,6 @@
 //! 同一个窗口 10 秒内第三次出错时不再重建，按没有可用的 GPU 处理（说明原因后退出）。
 
 use aureole_core::MainThreadSender;
-use std::any::Any;
-use std::cell::RefCell;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
@@ -42,6 +41,13 @@ use render::{Gpu, Renderer};
 use scene::{AtlasUpdate, Color, DisplayList, Viewport};
 
 use aureole_core::host::{Compositor, Handback, LayerUpdates, Scene};
+
+mod caret;
+mod crash;
+
+use caret::{CaretState, CaretWork};
+use crash::{CrashHistory, SimulatedPanic, guarded};
+pub(crate) use crash::{Crashed, take_crashed};
 
 use crate::window::WindowHandle;
 
@@ -89,7 +95,8 @@ pub(crate) enum RenderMsg {
     /// 主线程推进了一帧。`scene` 为 `None` 表示显示列表没变；
     /// `layers` 是合成层的变化（动画的新状态、卸载的层、改过的滚动状态、这一帧的时间；放在堆上，消息本身小）；
     /// `atlas` 是这一帧新放进字形图集的内容，必须在绘制前上传
-    Frame { scene: Option<Scene>, layers: Box<LayerUpdates>, atlas: Vec<AtlasUpdate> },
+    /// `caret` 是插入点交给系统闪烁、收回来
+    Frame { scene: Option<Scene>, layers: Box<LayerUpdates>, atlas: Vec<AtlasUpdate>, caret: Option<aureole_core::host::CaretHandoff> },
     Resize(Viewport),
     /// 改大小之后这一帧的消息发完了（[`RenderMsg::Resize`] 之后到这条之前不画：新布局还没到，旧布局画在新尺寸上位置是错的）。
     /// 带着 [`ResizeSync`] 时，这一帧按它和窗口的新大小对上
@@ -160,10 +167,6 @@ const RESIZE_GPU_WAIT: Duration = Duration::from_millis(20);
 /// 主线程两帧之间的间隔，开始时按 60Hz 估计，之后按实际测量
 const INITIAL_INTERVAL: Duration = Duration::from_micros(16_667);
 
-/// 同一个窗口的渲染线程在这段时间里出错到 [`MAX_CRASHES`] 次就不再重建
-const CRASH_WINDOW: Duration = Duration::from_secs(10);
-const MAX_CRASHES: usize = 3;
-
 pub(crate) struct RenderThread {
     surface: wgpu::Surface<'static>,
     /// 表面支持的格式和色彩空间：换输出方式时从里面选
@@ -180,7 +183,7 @@ pub(crate) struct RenderThread {
     compositor: Compositor,
     /// 主线程每帧消息的平均间隔（约等于刷新间隔）
     tick_interval: Duration,
-    /// 窗口被完全挡住：只跟着主线程（系统已经把它降频），不自己出帧
+    /// 窗口被完全挡住：只跟着主线程（它看不见时每秒最多一帧，隔得久不是卡住），不自己出帧
     occluded: bool,
     needs_redraw: bool,
     /// 只有合成层的滚动偏移（或者纹理的内容：动图换帧）变了：重画一次，不用重新上传图元
@@ -217,6 +220,31 @@ pub(crate) struct RenderThread {
     feedback: Option<PresentFeedback>,
     /// 投递到主线程：换了新设备时叫醒它，换不了时让它说明原因后退出
     main: MainThreadSender,
+    /// 交回主线程的东西：交给系统闪烁的插入点做不了、自己停下了时退回（滚动的状态由合成器经它交回）
+    handback: Arc<Handback>,
+    /// 插入点交给系统闪烁
+    caret: CaretState,
+    /// 这一轮最后收到的显示列表（交出插入点时看它是不是叠画在最后也一样）
+    caret_list: Option<Arc<DisplayList>>,
+    /// 这一帧要对插入点做的（`render` 里做）
+    caret_work: Option<CaretWork>,
+    /// 开发工具的时间线开着时量的这一轮的分段（`devtools` 特性）
+    #[cfg(feature = "devtools")]
+    timing: Timing,
+}
+
+/// 开发工具的时间线开着时，渲染线程这一轮各段用的时间；性能页、模拟慢的机器要的
+#[cfg(feature = "devtools")]
+#[derive(Default)]
+struct Timing {
+    /// 窗口的编号（开发工具认窗口用）
+    window: u64,
+    upload: Duration,
+    composite: Duration,
+    /// 量每帧的 GPU 时间：性能页开着、在模拟慢的 GPU 时才建（设备不支持时间戳查询时建不出来）
+    gpu_timer: Option<render::GpuTimer>,
+    /// 模拟着显存紧，渲染器不留分组缓存
+    tight_vram: bool,
 }
 
 impl RenderThread {
@@ -261,7 +289,11 @@ impl RenderThread {
             background,
             transparent,
             animated_shaders: false,
-            compositor: Compositor::new(Some(handback)),
+            compositor: Compositor::new(Some(handback.clone())),
+            handback,
+            caret: CaretState::default(),
+            caret_list: None,
+            caret_work: None,
             tick_interval: INITIAL_INTERVAL,
             occluded: false,
             needs_redraw: true,
@@ -282,12 +314,18 @@ impl RenderThread {
             crashes: CrashHistory::default(),
             feedback,
             main,
+            #[cfg(feature = "devtools")]
+            timing: Timing::default(),
         }
     }
 
     /// 在新的线程上运行。`rebuild`：出错后重建的，先重建 GPU 那一侧（[`Self::rebuild`]）。
     /// 线程里出错（panic）时接住：记一条错误，把渲染线程连同收消息的一端交回主线程（[`take_crashed`]），线程结束
     pub(crate) fn spawn(mut self, window: WindowHandle, receiver: Receiver<RenderMsg>, rebuild: bool) -> JoinHandle<()> {
+        #[cfg(feature = "devtools")]
+        {
+            self.timing.window = window.raw();
+        }
         std::thread::Builder::new()
             .name(format!("render: {}", self.label))
             .spawn(move || {
@@ -305,7 +343,7 @@ impl RenderThread {
                     let main = self.main.clone();
                     let crashed = Crashed { window, render: self, receiver, message };
                     // 主线程已经不在（应用在退出）时没人接，直接丢掉
-                    main.send(move || CRASHED.with(|c| c.borrow_mut().push(crashed)));
+                    main.send(move || crash::keep(crashed));
                 }
             })
             .expect("启动渲染线程失败")
@@ -361,6 +399,9 @@ impl RenderThread {
             };
             // 这一轮的工作从这里开始（之前是在等主线程）
             let work = Instant::now();
+            // 开发工具在模拟慢的 CPU：这一轮干完按用的 CPU 时间多等几倍
+            #[cfg(feature = "devtools")]
+            let throttle = devtools::perf::begin(devtools::perf::Lane::Render);
             if first.is_some() {
                 let now = Instant::now();
                 let interval = now - last_message;
@@ -376,9 +417,16 @@ impl RenderThread {
             // 一次取完积压的消息，只画最新的一帧：积压的几份显示列表只上传最后一份（只修补过的合起来上传改过的几段）
             let mut upload: Option<Upload> = None;
             let mut resized: Option<Viewport> = None;
+            // 这一轮收到了主线程的帧（没有时要画的是渲染线程自己要画的：交给系统的插入点要收回来）
+            let mut from_main = false;
             for msg in first.into_iter().chain(receiver.try_iter()) {
                 match msg {
-                    RenderMsg::Frame { scene, layers, atlas } => {
+                    RenderMsg::Frame { scene, layers, atlas, caret } => {
+                        from_main = true;
+                        self.caret.receive(caret);
+                        if let Some(scene) = &scene {
+                            self.caret_list = Some(scene.list.clone());
+                        }
                         // 合并帧时也要按顺序应用每一帧的图集更新。只有纹理变了（动图换帧）时显示列表不变，重画一次。
                         // 换了新设备、还没收到完整内容时，增量更新作废（完整内容里都有）
                         if !self.awaiting_refill {
@@ -431,8 +479,14 @@ impl RenderThread {
             if let Some(viewport) = resized {
                 self.resize(viewport);
             }
+            #[cfg(feature = "devtools")]
+            let uploading = Instant::now();
             if let Some(upload) = upload {
                 self.upload(upload);
+            }
+            #[cfg(feature = "devtools")]
+            {
+                self.timing.upload = uploading.elapsed();
             }
             // 宿主时刻：跟着主线程时是它最近一帧的时刻（和主线程对同一个时刻采样，值一样）；主线程卡住时按收到那一帧之后
             // 过去的时间往后推。卡完以后主线程的帧可能比推出来的早一点：不往回走
@@ -464,12 +518,25 @@ impl RenderThread {
             if animating {
                 self.compositor.advance(self.host);
             }
+            #[cfg(feature = "devtools")]
+            {
+                self.timing.composite = start.elapsed();
+            }
             // 刚停下的动画也要把终值画出来，之后回到等主线程的节奏。滚动变了的帧由 `needs_composite` 标出来
-            if (animating || self.needs_redraw || self.needs_composite) && !self.awaiting_refill && !self.awaiting_resize_frame {
+            let drawing = (animating || self.needs_redraw || self.needs_composite) && !self.awaiting_refill && !self.awaiting_resize_frame;
+            // 插入点的交接：这一帧做（交出、收回）；不画时交出的退回、收回的马上藏起来。渲染线程自己要画的一帧收回交给系统的
+            self.caret_work = self.caret.take_work(self.host, drawing && !from_main);
+            if drawing {
                 self.render(work);
             }
+            self.settle_caret(!from_main);
+            self.caret_list = None;
+            // 上传了却没画出来（窗口看不见、表面给不出纹理、在等新布局或完整内容）：上传的单独提交，不然一直攒着
+            self.submit_uploads();
             // 这一轮没有画（在等完整内容）：放开等着的主线程
             self.handoff = None;
+            #[cfg(feature = "devtools")]
+            throttle.end();
             // 自己出帧时不超过刷新率：呈现通常已按垂直同步阻塞，窗口被遮住时不一定，防止空转
             if !main_alive {
                 let min_frame = self.tick_interval.mul_f32(0.9);
@@ -556,6 +623,12 @@ impl RenderThread {
         self.renderer = window_renderer(&self.gpu, format, self.transparent);
         self.renderer.set_headroom(self.headroom);
         self.awaiting_refill = true;
+        // 计时器的查询属于旧设备；新渲染器用全局的缓存预算
+        #[cfg(feature = "devtools")]
+        {
+            self.timing.gpu_timer = None;
+            self.timing.tight_vram = false;
+        }
     }
 
     /// 上传积压的消息里最后一份显示列表：整份的全部上传，只修补过的只传改过的几段。上传完就放手
@@ -570,6 +643,17 @@ impl RenderThread {
         }
         self.animated_shaders = list.animated;
         self.needs_redraw = true;
+    }
+
+    /// 这一轮上传了（显示列表、图集、图片）却没有画出一帧时，把上传的单独提交给 GPU。
+    /// wgpu 的每次上传都先放进一块新的暂存缓冲区，跟着下一次提交交给 GPU、做完才回收；窗口被挡住时主线程还在出帧（macOS、X11 上每秒一帧，
+    /// Windows、Wayland 上照样跟着显示器）、渲染线程照样上传，表面却一直给不出纹理、一直不提交，暂存区就一直攒（显存和内存一起涨）。
+    /// 显示列表照样上传完就放手（主线程原地修补要它放手，见模块说明），不留到露出来再传
+    fn submit_uploads(&mut self) {
+        if self.renderer.has_unsubmitted_uploads() {
+            let _submitting = DEVICE_GATE.read().unwrap_or_else(|e| e.into_inner());
+            self.renderer.submit_uploads(&self.gpu.queue);
+        }
     }
 
     /// 设备丢失后换新设备（见模块说明）：重建渲染器和计时器、重新配置表面，请主线程交来图集和显示列表的完整内容。
@@ -597,7 +681,17 @@ impl RenderThread {
     /// `work`：这一轮的工作开始的时刻（记录每帧耗时用）
     fn render(&mut self, work: Instant) {
         let handoff = self.handoff.take();
-        let in_transaction = matches!(handoff, Some(ResizeSync::Handoff(_)));
+        let viewport = Viewport { width: self.config.width, height: self.config.height, scale_factor: self.scale };
+        let layers = self.compositor.transforms();
+        // 模糊、滤镜在渲染线程上动着的分组：按合成器此刻的值画。在准备插入点之前给：那一步离屏画一遍这一帧
+        self.renderer.set_group_changes(self.compositor.group_changes());
+        let time = Duration::from_secs_f64(self.compositor.animation_time().max(0.0));
+        // 插入点：交给系统的先画好那一小块（做不了时退回）；收回的这一帧叠画它。改大小时不同步（见 `settle_caret`）。
+        // 先定下来这一帧有没有要和呈现一起生效的交接，再决定呈现进不进系统事务：交接做不了时这一帧照常呈现，
+        // 要是已经设成了进事务、又没有人提交，这一帧就丢了、画布也不还，几次以后交换链给不出画布，画面停住
+        let caret = if cfg!(target_os = "macos") && handoff.is_none() { self.caret_work.take() } else { None };
+        let caret = caret.and_then(|work| self.prepare_caret(work, viewport, &layers, time));
+        let in_transaction = matches!(handoff, Some(ResizeSync::Handoff(_))) || caret.is_some();
         if in_transaction != self.present_in_transaction {
             self.present_in_transaction = in_transaction;
             render::set_surface_present_in_transaction(&self.surface, self.present_in_transaction);
@@ -613,28 +707,39 @@ impl RenderThread {
             wgpu::CurrentSurfaceTexture::Success(texture) | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface_blocked = true;
+                self.abandon_caret(caret);
                 return;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 // 设备失效了（丢失、被销毁）：轮询一次，让 wgpu 调用丢失的回调，下一轮换新设备
                 let _ = self.gpu.device.poll(wgpu::PollType::Poll);
+                self.abandon_caret(caret);
                 return;
             }
             // 超时、窗口看不见：这一帧跳过，等下一条消息再试（不然要画的标记一直在，会按刷新间隔空转）
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 self.surface_blocked = true;
+                self.abandon_caret(caret);
                 return;
             }
         };
         // 等交换链给出纹理的时间不算这一帧的工作
         let waited = acquire.elapsed();
-        let viewport = Viewport { width: self.config.width, height: self.config.height, scale_factor: self.scale };
-        let layers = self.compositor.transforms();
-        let time = Duration::from_secs_f64(self.compositor.animation_time().max(0.0));
+        // 开发工具：模拟显存紧时不留分组缓存；要量 GPU 时间时带上计时器
+        #[cfg(feature = "devtools")]
+        let measuring = self.devtools_frame();
+        #[cfg(feature = "devtools")]
+        let encoding = Instant::now();
         {
             let _submitting = DEVICE_GATE.read().unwrap_or_else(|e| e.into_inner());
-            self.renderer.render(&self.gpu, &surface_texture.texture, viewport, &layers, time, self.background, None);
+            #[cfg(feature = "devtools")]
+            let timer = if measuring { self.timing.gpu_timer.as_mut() } else { None };
+            #[cfg(not(feature = "devtools"))]
+            let timer = None;
+            self.renderer.render(&self.gpu, &surface_texture.texture, viewport, &layers, time, self.background, timer);
         }
+        #[cfg(feature = "devtools")]
+        let (encode, presenting) = (encoding.elapsed(), Instant::now());
         match handoff {
             Some(ResizeSync::Handoff(main)) => hand_over(&main, surface_texture, self.gpu.queue.clone()),
             Some(ResizeSync::Presented(done)) => {
@@ -643,16 +748,61 @@ impl RenderThread {
                 let _ = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(RESIZE_GPU_WAIT) });
                 let _ = done.try_send(());
             }
-            None => self.gpu.queue.present(surface_texture),
+            None => match caret {
+                Some(caret) => self.present_with_caret(surface_texture, caret),
+                None => self.gpu.queue.present(surface_texture),
+            },
         }
         if let Some(feedback) = &self.feedback {
             feedback.record_present(Instant::now());
         }
         crate::performance::presented();
         aureole_core::host::record_render(work.elapsed().saturating_sub(waited));
+        // 性能页：这一帧渲染线程用的时间，量到的 GPU 时间（晚一两帧）；模拟慢的 GPU 时按它多等
+        #[cfg(feature = "devtools")]
+        {
+            devtools::perf::render_frame(self.timing.window, work.elapsed().saturating_sub(waited));
+            if measuring && let Some(took) = self.timing.gpu_timer.as_ref().and_then(|timer| timer.collect(&self.gpu.device)) {
+                devtools::perf::gpu_frame(self.timing.window, took);
+                devtools::perf::wait(devtools::perf::Lane::Gpu, took);
+            }
+        }
+        // 开发工具在看这个窗口的帧：各段交给它，按宿主时刻和主线程的那一帧对上
+        #[cfg(feature = "devtools")]
+        if devtools::render::watched(self.timing.window) {
+            let ms = |d: Duration| d.as_secs_f32() * 1000.0;
+            let phases = devtools::protocol::RenderPhases {
+                total: ms(work.elapsed().saturating_sub(waited)),
+                upload: ms(self.timing.upload),
+                composite: ms(self.timing.composite),
+                encode: ms(encode),
+                present: ms(presenting.elapsed()),
+                groups_drawn: self.renderer.stats().groups_drawn,
+                cache_hits: self.renderer.stats().cache_hits,
+            };
+            // 跟着主线程时是主线程那一帧的时刻；主线程卡住时是往后推的时刻（这一帧只有渲染线程画了）
+            devtools::render::record(self.timing.window, self.host, phases);
+        }
         self.needs_redraw = false;
         // 有分组在动、近似地用了缓存的纹理：停下以后再画一帧，按此刻的变换重画它们
         self.needs_composite = self.renderer.needs_refine();
+    }
+}
+
+#[cfg(feature = "devtools")]
+impl RenderThread {
+    /// 每帧开始画之前：模拟显存紧时不留分组缓存（换了才设）；返回这一帧要不要量 GPU 时间（要时没有计时器就建一个）
+    fn devtools_frame(&mut self) -> bool {
+        let tight = devtools::perf::tight_vram();
+        if tight != self.timing.tight_vram {
+            self.timing.tight_vram = tight;
+            self.renderer.set_cache_budget(tight.then_some(0));
+        }
+        let measuring = devtools::perf::measures_gpu();
+        if measuring && self.timing.gpu_timer.is_none() {
+            self.timing.gpu_timer = render::GpuTimer::new(&self.gpu.device, &self.gpu.queue);
+        }
+        measuring
     }
 }
 
@@ -667,115 +817,5 @@ fn hand_over(main: &PresentHandoff, texture: wgpu::SurfaceTexture, queue: wgpu::
             unwanted.0.present();
             render::flush_surface_transaction();
         }
-    }
-}
-
-/// 运行 `f`，接住 panic，返回 panic 的信息（状态留在调用方手里，交给主线程重建）
-fn guarded(f: impl FnOnce()) -> Result<(), String> {
-    catch_unwind(AssertUnwindSafe(f)).map_err(|panic| panic_message(&*panic))
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    match (payload.downcast_ref::<&str>(), payload.downcast_ref::<String>()) {
-        (Some(message), _) => (*message).to_owned(),
-        (_, Some(message)) => message.clone(),
-        _ => "（panic 的值不是文字）".to_owned(),
-    }
-}
-
-thread_local! {
-    /// 主线程：渲染线程出错后交回来、还没处理的
-    static CRASHED: RefCell<Vec<Crashed>> = const { RefCell::new(Vec::new()) };
-}
-
-/// 主线程：取走渲染线程出错后交回来的（投递过来的工作执行之后调用）
-pub(crate) fn take_crashed() -> Vec<Crashed> {
-    CRASHED.with(|c| std::mem::take(&mut *c.borrow_mut()))
-}
-
-/// 出错（panic）的渲染线程交回主线程的东西：表面、设备、合成层都还在，渲染器作废；
-/// 收消息的一端也在，窗口那一半照常往里发消息
-pub(crate) struct Crashed {
-    window: WindowHandle,
-    render: RenderThread,
-    receiver: Receiver<RenderMsg>,
-    message: String,
-}
-
-impl Crashed {
-    /// 出错的是哪个窗口的渲染线程
-    pub(crate) fn window(&self) -> WindowHandle {
-        self.window
-    }
-
-    /// 在新的线程上重建这个窗口的渲染线程：置位补交图集的标志，新线程先重建 GPU 那一侧再照常运行；
-    /// 主线程要恢复这个窗口的帧时钟，下一帧把图集和图片的完整内容交过去。
-    /// 同一个窗口 [`CRASH_WINDOW`] 之内第 [`MAX_CRASHES`] 次出错时不再重建，返回原因（按没有可用的 GPU 处理）
-    pub(crate) fn restart(self) -> Result<JoinHandle<()>, String> {
-        let Self { window, mut render, receiver, message } = self;
-        if !render.crashes.record(Instant::now()) {
-            return Err(format!(
-                "窗口「{}」的渲染线程 {} 秒内出错 {} 次，不再重建（最后一次：{message}）",
-                render.label,
-                CRASH_WINDOW.as_secs(),
-                MAX_CRASHES
-            ));
-        }
-        render.refill.store(true, Ordering::Release);
-        Ok(render.spawn(window, receiver, true))
-    }
-}
-
-/// 一个窗口的渲染线程出错的时刻
-#[derive(Default)]
-struct CrashHistory(Vec<Instant>);
-
-impl CrashHistory {
-    /// 记下 `at` 这一次，返回还该不该重建：[`CRASH_WINDOW`] 之内这是第 [`MAX_CRASHES`] 次时不该
-    fn record(&mut self, at: Instant) -> bool {
-        self.0.retain(|&t| at.saturating_duration_since(t) < CRASH_WINDOW);
-        self.0.push(at);
-        self.0.len() < MAX_CRASHES
-    }
-}
-
-/// 测试开关 `AUREOLE_SIMULATE_RENDER_PANIC=秒[,次数]`：渲染线程每次（重新）开始后过这么多秒主动 panic，
-/// 一共这么多次（默认 1 次）。`1` 测一次出错后的重建，`1,3` 测 10 秒内第三次出错时放弃
-#[derive(Debug, PartialEq)]
-struct SimulatedPanic {
-    after: Duration,
-    remaining: u32,
-    /// 这一次到时的时刻；还没开始计时、次数用完时是 `None`
-    at: Option<Instant>,
-}
-
-impl SimulatedPanic {
-    fn parse(value: &str) -> Option<Self> {
-        let (seconds, times) = match value.split_once(',') {
-            Some((seconds, times)) => (seconds, times.trim().parse().ok()?),
-            None => (value, 1),
-        };
-        let seconds: f64 = seconds.trim().parse().ok()?;
-        (seconds.is_finite() && seconds >= 0.0 && times > 0).then(|| Self { after: Duration::from_secs_f64(seconds), remaining: times, at: None })
-    }
-
-    /// 渲染线程（重新）开始了：还有次数时从 `now` 起计时
-    fn arm(&mut self, now: Instant) {
-        self.at = (self.remaining > 0).then(|| now + self.after);
-    }
-
-    /// 离到时还有多久（渲染线程空闲时按它醒来）
-    fn wait(&self, now: Instant) -> Option<Duration> {
-        self.at.map(|at| at.saturating_duration_since(now))
-    }
-
-    /// 到时了：用掉一次，返回 `true`
-    fn due(&mut self, now: Instant) -> bool {
-        if self.at.is_none_or(|at| now < at) {
-            return false;
-        }
-        self.at = None;
-        self.remaining -= 1;
-        true
     }
 }

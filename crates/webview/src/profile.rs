@@ -16,10 +16,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use cef::rc::Rc as _;
-use cef::{CefString, ImplBrowser, ImplDictionaryValue, ImplPreferenceManager, ImplTask, ImplValue, Task, ThreadId, WrapTask, wrap_task};
+use cef::{CefString, ImplDictionaryValue, ImplPreferenceManager, ImplValue};
 
-use crate::intercept::Interceptor;
+use crate::network::intercept::{Interceptor, ResponseHook};
 use crate::state::Shared;
 
 /// 用户脚本什么时候跑
@@ -120,6 +119,7 @@ struct Inner {
     proxy: Mutex<Option<Proxy>>,
     user_agent: Mutex<Option<String>>,
     interceptor: Mutex<Option<Arc<Interceptor>>>,
+    response_hook: Mutex<Option<Arc<ResponseHook>>>,
     scripts: Mutex<Vec<UserScript>>,
 }
 
@@ -167,6 +167,7 @@ impl WebProfile {
                 proxy: Mutex::new(None),
                 user_agent: Mutex::new(None),
                 interceptor: Mutex::new(None),
+                response_hook: Mutex::new(None),
                 scripts: Mutex::new(Vec::new()),
             }),
         }
@@ -220,7 +221,7 @@ impl WebProfile {
             };
             if let Some(context) = &context {
                 if self.inner.kind != Kind::Default {
-                    crate::scheme::install_for(context);
+                    crate::network::scheme::install_for(context);
                 }
                 if let Some(proxy) = lock(&self.inner.proxy).clone() {
                     apply_proxy(context, proxy);
@@ -267,13 +268,13 @@ impl WebProfile {
         lock(&self.inner.user_agent).clone()
     }
 
-    /// 每个请求发出之前（页面、图片、脚本、`fetch`……）交给 `intercept`：能拦掉、改地址、改请求头
+    /// 每个请求发出之前（页面、图片、脚本、`fetch`……）交给 `intercept`：能拦掉、改地址、改请求头、直接答复
     /// （[`crate::InterceptedRequest`]）。在内核的网络线程上同步地调用，要快、要能跨线程，不能读写信号。用这一套的页面都算
     pub fn set_interceptor(&self, intercept: impl Fn(&mut crate::InterceptedRequest) + Send + Sync + 'static) {
         *lock(&self.inner.interceptor) = Some(Arc::new(intercept));
     }
 
-    /// 不再拦截
+    /// 不再拦截请求
     pub fn clear_interceptor(&self) {
         *lock(&self.inner.interceptor) = None;
     }
@@ -282,9 +283,27 @@ impl WebProfile {
         lock(&self.inner.interceptor).clone()
     }
 
-    /// 要不要在请求发出之前过一遍（有拦截、改了 User-Agent 或者语言）
+    /// 每个响应回来以后（内容到页面之前）交给 `hook`：看状态码、类型、响应头，要改内容的给一个函数
+    /// （[`crate::InterceptedResponse`]）。在内核的网络线程上同步地调用，要能跨线程，不能读写信号。用这一套的页面都算
+    pub fn set_response_hook(&self, hook: impl Fn(&mut crate::InterceptedResponse) + Send + Sync + 'static) {
+        *lock(&self.inner.response_hook) = Some(Arc::new(hook));
+    }
+
+    /// 不再看响应
+    pub fn clear_response_hook(&self) {
+        *lock(&self.inner.response_hook) = None;
+    }
+
+    pub(crate) fn response_hook(&self) -> Option<Arc<ResponseHook>> {
+        lock(&self.inner.response_hook).clone()
+    }
+
+    /// 要不要在请求发出之前、响应回来以后过一遍（有拦截、看响应、改了 User-Agent 或者语言）
     pub(crate) fn watches_requests(&self) -> bool {
-        lock(&self.inner.interceptor).is_some() || lock(&self.inner.user_agent).is_some() || !lock(&self.inner.languages).is_empty()
+        lock(&self.inner.interceptor).is_some()
+            || lock(&self.inner.response_hook).is_some()
+            || lock(&self.inner.user_agent).is_some()
+            || !lock(&self.inner.languages).is_empty()
     }
 
     /// 加一段用户脚本（同名的换掉），用这一套的页面都注入（[`UserScript`]）。打开着的页面下次加载时生效
@@ -317,28 +336,25 @@ impl WebProfile {
 
     /// 清掉缓存（HTTP 缓存）
     pub fn clear_cache(&self) -> crate::Reply<()> {
+        let Some(context) = self.started_context() else { return crate::Reply::ready(Err(crate::WebError::NotOpen)) };
         let (reply, responder) = crate::reply::reply();
-        if let Some(context) = self.started_context() {
-            cef::ImplRequestContext::clear_http_cache(&context, Some(&mut crate::cookies::done(responder)));
-        }
+        cef::ImplRequestContext::clear_http_cache(&context, Some(&mut crate::cookies::done(responder)));
         reply
     }
 
     /// 清掉"证书有问题也继续打开"的记录（之后再遇到时重新问，见 [`crate::WebController::on_certificate_error`]）
     pub fn clear_certificate_exceptions(&self) -> crate::Reply<()> {
+        let Some(context) = self.started_context() else { return crate::Reply::ready(Err(crate::WebError::NotOpen)) };
         let (reply, responder) = crate::reply::reply();
-        if let Some(context) = self.started_context() {
-            cef::ImplRequestContext::clear_certificate_exceptions(&context, Some(&mut crate::cookies::done(responder)));
-        }
+        cef::ImplRequestContext::clear_certificate_exceptions(&context, Some(&mut crate::cookies::done(responder)));
         reply
     }
 
     /// 清掉记着的 HTTP 认证（之后网站要认证时重新问）
     pub fn clear_auth_credentials(&self) -> crate::Reply<()> {
+        let Some(context) = self.started_context() else { return crate::Reply::ready(Err(crate::WebError::NotOpen)) };
         let (reply, responder) = crate::reply::reply();
-        if let Some(context) = self.started_context() {
-            cef::ImplRequestContext::clear_http_auth_credentials(&context, Some(&mut crate::cookies::done(responder)));
-        }
+        cef::ImplRequestContext::clear_http_auth_credentials(&context, Some(&mut crate::cookies::done(responder)));
         reply
     }
 
@@ -390,7 +406,7 @@ fn create(dir: Option<&std::path::Path>, languages: &[String]) -> Option<cef::Re
 /// 在内核的界面线程上设代理
 fn apply_proxy(context: &cef::RequestContext, proxy: Proxy) {
     let context = context.clone();
-    on_ui(move || {
+    crate::engine::on_ui(move || {
         if let Some(value) = proxy_value(&proxy) {
             set_preference(&context, "proxy", value);
         }
@@ -433,36 +449,6 @@ fn proxy_value(proxy: &Proxy) -> Option<cef::Value> {
     Some(value)
 }
 
-/// 在内核的界面线程上做 `f`：已经在上面时直接做（macOS 上就是主线程），否则投递过去
-fn on_ui(f: impl FnOnce() + Send + 'static) {
-    if cef::currently_on(ThreadId::UI) != 0 {
-        f();
-        return;
-    }
-    let f: Box<dyn FnOnce() + Send> = Box::new(f);
-    let mut task = UiTask::new(Arc::new(Mutex::new(Some(f))));
-    if cef::post_task(ThreadId::UI, Some(&mut task)) == 0 {
-        tracing::warn!("投递不到内核的界面线程");
-    }
-}
-
-type Work = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
-
-wrap_task! {
-    struct UiTask {
-        work: Work,
-    }
-
-    impl Task {
-        fn execute(&self) {
-            let work = lock(&self.work).take();
-            if let Some(work) = work {
-                work();
-            }
-        }
-    }
-}
-
 // ---------- User-Agent、语言交给打开着的页面 ----------
 
 /// 打开着的页面：页面里的 `navigator.userAgent`、`navigator.language` 换成这一套的（经 DevTools 协议；
@@ -473,14 +459,12 @@ pub(crate) fn apply_overrides(shared: &Shared) {
     if user_agent.is_none() && languages.is_none() {
         return;
     }
-    let Some(host) = shared.browser.borrow().as_ref().and_then(ImplBrowser::host) else { return };
-    use crate::scripts::Param;
     // 空的 User-Agent 是不改它
-    let mut params = vec![("userAgent", Param::Text(user_agent.unwrap_or_default()))];
+    let mut params = serde_json::json!({ "userAgent": user_agent.unwrap_or_default() });
     if let Some(languages) = languages {
-        params.push(("acceptLanguage", Param::Text(languages)));
+        params["acceptLanguage"] = languages.into();
     }
-    crate::scripts::send(&host, "Emulation.setUserAgentOverride", &params);
+    crate::devtools::command(shared, "Emulation.setUserAgentOverride", params);
 }
 
 /// 页面要注入的用户脚本：这一套的，加上页面自己的

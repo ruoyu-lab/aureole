@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use reactive::Signal;
 
-use super::look::look;
+use super::parts;
 use super::{Changes, Flag, Press, Stored, caption, on_activate, part, reader, share};
 use aureole_core::{ChangeSource, Element, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, VectorPath, Prop, Role, State, Stroke, Style, Toggled, View, path, rect, row};
 
@@ -220,24 +220,23 @@ impl Checkbox {
         if let Some(view) = view {
             return view(state).field_handle(field);
         }
-        let l = look();
         let press = Press::new();
         let base = disabled.state(press.states(), State::Disabled);
         let on = move || checked.get() || mixed.get();
 
-        let tick = part(mark_path(check()), &l.mark, &mark, &base.clone().checked(move || checked.get() && !mixed.get()));
+        let tick = part(mark_path(check()), &parts::checkbox::MARK.style(), &mark, &base.clone().checked(move || checked.get() && !mixed.get()));
         let mut marks = rect().size(12, 12).child(tick);
         if !matches!(mixed, Flag::Off) {
-            marks = marks.child(part(mark_path(dash()), &l.mark, &mark, &base.clone().checked(move || mixed.get())));
+            marks = marks.child(part(mark_path(dash()), &parts::checkbox::MARK.style(), &mark, &base.clone().checked(move || mixed.get())));
         }
-        let square = part(row(), &l.checkbox_box, &indicator, &base.clone().checked(on)).child(marks);
+        let square = part(row(), &parts::checkbox::BOX.style(), &indicator, &base.clone().checked(on)).child(marks);
 
         let mut el = press.attach(row()).accessibility_role(Role::CheckBox).field_handle(field);
         el = disabled.apply(el);
         if let Some(handle) = focus {
             el = el.focus_handle(handle);
         }
-        el = part(el, &l.toggle_root, &style, &base.clone().checked(on)).child(square);
+        el = part(el, &parts::checkbox::ROOT.style(), &style, &base.clone().checked(on)).child(square);
         if let Some(label) = label {
             let (shown, name) = share(label);
             el = el.accessibility_name(name).child(caption(shown));

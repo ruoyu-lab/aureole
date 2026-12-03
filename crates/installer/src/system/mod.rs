@@ -1,4 +1,4 @@
-//! 在系统里登记：快捷方式、卸载项、协议、文档类型。
+//! 在系统里登记：快捷方式、卸载项、协议、文档类型、通知的激活器。
 //!
 //! 只做"装给当前用户"这一种，不要管理员权限：注册表只写 `HKEY_CURRENT_USER`，文件只写用户自己的目录。
 //! 要写到系统级别的（所有用户、服务）用 [`Step`](crate::Step) 自己做，提权也由它决定。
@@ -13,6 +13,9 @@ use crate::engine::InstallOptions;
 use crate::manifest::Manifest;
 use crate::Error;
 
+pub use clsid::notification_activator_clsid;
+
+mod clsid;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]

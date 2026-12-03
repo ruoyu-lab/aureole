@@ -2,7 +2,7 @@
 //! 真实窗口设了 `AUREOLE_RECORD=文件` 时录下窗口宿主收到的每一次输入（见 `app.rs`），测试工具用 [`Recording`] 读回来回放。
 //!
 //! ```text
-//! {"format":"aureole-input","version":1,"size":[960,640],"scale":2,"platform":"macos"}
+//! {"format":"aureole-input","version":3,"size":[960,640],"scale":2,"platform":"macos"}
 //! {"t":0.512,"type":"pointer_move","pos":[120,48]}
 //! {"t":0.6,"type":"pointer_down","pos":[120,48],"button":"left","buttons":["left"]}
 //! {"t":1.25,"type":"key_down","key":{"char":"a"},"code":"KeyA","text":"a"}

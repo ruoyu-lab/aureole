@@ -1,6 +1,6 @@
 //! 按钮：里面可以放任何东西（文字、图标、几样排在一起），点击、回车、空格触发。
 
-use super::look::look;
+use super::parts;
 use super::on_activate;
 use aureole_core::{Element, Role, View, row};
 
@@ -31,9 +31,10 @@ use aureole_core::{Element, Role, View, row};
 ///
 /// 键盘：Tab 走到，回车或空格触发 `on_click`。禁用时不响应点击，Tab 跳过。[`super::Label::target`] 用同一个焦点句柄时点标签就是点按钮。
 /// 对辅助技术是按钮，名字默认是里面的文字；只有图标的按钮用 `.accessibility_name(..)` 起名字，或者加提示。
+#[track_caller]
 pub fn button(content: impl View) -> Element {
     // 没有部位：悬停、焦点、按下、禁用由样式对象让元素自己记（禁用是元素的 `.disabled(..)`，后面再设也算）
-    let el = row().focusable(true).accessibility_role(Role::Button).style(&look().button);
+    let el = row().focusable(true).accessibility_role(Role::Button).style(&parts::button::ROOT.style());
     // 按钮的点击交给使用的人加的 on_click，之后停止传播（外面的可点击元素不再收到）
     on_activate(el.child(content), |_| {})
 }

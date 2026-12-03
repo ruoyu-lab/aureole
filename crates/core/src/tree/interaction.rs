@@ -191,8 +191,12 @@ impl Tree {
     }
 
     /// 元素上这种事件的处理器（复制一份，释放树的借用之后调用）
+    /// 取出来就是要调用了：开发工具的时间线开着时记一条（`inspect` 特性）
     pub(super) fn handlers_of<T: ?Sized>(&self, id: NodeId, kind: EventType, pick: impl Fn(&Handler) -> Option<&Rc<T>>) -> Vec<Rc<T>> {
-        self.handlers(id).map(|h| h.of(kind, pick)).unwrap_or_default()
+        let Some(handlers) = self.handlers(id) else { return Vec::new() };
+        #[cfg(feature = "inspect")]
+        self.trace_direct(id, kind, handlers);
+        handlers.of(kind, pick)
     }
 
     /// 指针下（从内到外）第一个有这种事件的处理器、没被禁用的元素
@@ -377,6 +381,15 @@ impl Tree {
         }
         let mut callbacks = self.set_focus(target);
         self.router.keyboard_focus_changed(&self.nodes, ring, &mut callbacks);
+        #[cfg(feature = "inspect")]
+        if ring != self.router.keyboard_focus() {
+            for (id, gained) in [(ring, false), (self.router.keyboard_focus(), true)].into_iter().filter_map(|(id, g)| Some((id?, g))) {
+                if let Some(handlers) = self.handlers(id) {
+                    self.trace_direct(id, EventType::KeyboardFocus, handlers);
+                    self.trace_fields(id, EventType::KeyboardFocus, || vec![("状态", if gained { "用键盘得到焦点" } else { "失去焦点" }.to_owned())]);
+                }
+            }
+        }
         callbacks
     }
 
@@ -540,9 +553,11 @@ impl Tree {
             let callbacks = self.focus_to(Some(id), self.router.keyboard());
             self.enter_links(id, true, None);
             // 指针正指着的元素（菜单项在悬停时拿焦点）已经看得见，不滚：滚了它会从指针下面跑开，
-            // 停在半露出来的那一项上时会一项接一项地一直滚下去
+            // 停在半露出来的那一项上时会一项接一项地一直滚下去。
+            // 等这一帧定位之后再滚：刚挂上就拿焦点的元素（点了值换成的输入框）这时还没有位置，
+            // 按 (0, 0) 算会把视口滚到最顶上
             if !self.router.hovered().contains(&id) {
-                self.scroll_into_view(id, true);
+                self.request_reveal(id, true);
             }
             callbacks
         } else if self.router.focused() == Some(id) {

@@ -240,7 +240,7 @@ impl Tree {
     fn set_anchor_point(&mut self, id: NodeId, point: [f32; 2]) {
         if let Some(host) = self.overlays.list.iter_mut().find(|h| h.id == id) {
             host.anchor = Anchor::Point(point);
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Overlay);
         }
     }
 
@@ -349,7 +349,7 @@ impl Tree {
             }
         }
         self.overlays.list[index].exiting = exiting;
-        self.paint.invalidate();
+        self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Overlay);
         self.accessibility.touch_root();
         callbacks
     }
@@ -383,7 +383,7 @@ impl Tree {
         let host = self.overlays.list.remove(index);
         self.with_input(host.owner, |i| i.overlays.retain(|&h| h != id));
         self.unmount(id);
-        self.paint.invalidate();
+        self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Overlay);
         self.accessibility.touch_root();
     }
 

@@ -21,6 +21,8 @@ pub(super) struct InUse(CFRetained<IOSurfaceRef>);
 
 // SAFETY: IOSurface 的使用计数、引用计数可以在任何线程上改（复制做完的回调在 GPU 设备轮询的线程上）
 unsafe impl Send for InUse {}
+// SAFETY: 拿着它的几处（页面每一帧叠回去的弹出层）只是一起拖着它不放，不经它读写 IOSurface；丢掉在哪个线程上都行（见上）
+unsafe impl Sync for InUse {}
 
 impl Drop for InUse {
     fn drop(&mut self) {
@@ -85,10 +87,11 @@ pub(super) unsafe fn wrap(device: &wgpu::Device, info: &AcceleratedPaintInfo) ->
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::COPY_SRC,
+        // 能采样（底层纹理是 ShaderRead）：共用内存的设备上渲染线程按原样画进登记的纹理，不用拷贝命令
+        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     };
-    // SAFETY: 底层纹理建在这个设备上，描述和它一致，只当复制的来源
+    // SAFETY: 底层纹理建在这个设备上，描述和它一致，只当复制（或画一遍）的来源
     let texture = unsafe { device.create_texture_from_hal::<wgpu::wgc::api::Metal>(hal_texture, &desc, wgpu::TextureUses::RESOURCE) };
     surface.increment_use_count();
     Ok(Frame { texture, surface: InUse(surface) })

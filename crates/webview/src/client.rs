@@ -1,4 +1,4 @@
-//! 一个网页的回调：加载状态、标题、地址、前进后退、弹出窗口、执行脚本；控制器的方法落到这里。
+//! 一个网页的回调：加载状态、标题、地址、前进后退、弹出窗口；控制器的方法落到这里。
 //!
 //! 回调写 `Shared` 里的信号（见 `handlers`）；控制器的方法在网页打开着时调 CEF，没打开时 `load` 只记下地址，
 //! 引擎打开网页时按它打开，别的方法什么都不做。
@@ -64,12 +64,6 @@ pub(crate) fn back(shared: &Shared) {
 pub(crate) fn forward(shared: &Shared) {
     if let Some(browser) = browser(shared) {
         browser.go_forward();
-    }
-}
-
-pub(crate) fn eval(shared: &Shared, script: &str) {
-    if let Some(frame) = browser(shared).and_then(|browser| browser.main_frame()) {
-        frame.execute_java_script(Some(&CefString::from(script)), None, 0);
     }
 }
 

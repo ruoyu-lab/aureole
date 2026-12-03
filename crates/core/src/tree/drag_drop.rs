@@ -194,7 +194,7 @@ enum GhostPhase {
 
 impl Ghost {
     fn identity(&self) -> LayerValues {
-        LayerValues { translate: [0.0; 2], scale: 1.0, rotation: 0.0, opacity: 1.0, offset: [0.0; 2] }
+        LayerValues { translate: [0.0; 2], scale: 1.0, rotation: 0.0, opacity: 1.0, offset: [0.0; 2], blur: 0.0 }
     }
 
     fn values(&self) -> LayerValues {
@@ -332,7 +332,12 @@ fn hover(tree: &TreeRef, point: [f32; 2], data: &Rc<dyn Any>, source: Option<Nod
         hover.target = target;
         hover.over = local;
         let event = local.map(|position| DropEvent { position, window_position: point, modifiers, data: data.clone() });
-        let handlers = target.map(|id| (t.handlers_of(id, EventType::DragEnter, Handler::drop_event), t.handlers_of(id, EventType::DragOver, Handler::drop_event)));
+        // 只取要调用的（开发工具按取出来的记事件）
+        let handlers = target.map(|id| {
+            let enter = if entered { t.handlers_of(id, EventType::DragEnter, Handler::drop_event) } else { Vec::new() };
+            let over = if entered || moved { t.handlers_of(id, EventType::DragOver, Handler::drop_event) } else { Vec::new() };
+            (enter, over)
+        });
         (leave, entered, moved, event, handlers)
     };
     let (leave, entered, moved, event, handlers) = calls;
@@ -405,6 +410,19 @@ pub(super) fn begin_out(tree: &TreeRef, node: NodeId, at: [f32; 2], data: Option
         return;
     }
     tree.borrow_mut().drag_drop.out = Some(DragOutRequest { node, out, at, result: Rc::default(), data });
+}
+
+/// 元素种类要把它自己的拖动交给系统（[`crate::UpdateContext::begin_drag_out`]）：从指针此刻的位置开始。
+/// 内容是空的时直接以 `false` 结束
+pub(super) fn begin_kind_out(tree: &TreeRef, node: NodeId, out: DragOut) {
+    let out = out.existing();
+    if out.is_empty() {
+        let handlers = tree.borrow().handlers_of(node, EventType::DragOutEnd, Handler::flag);
+        batch(|| handlers.iter().for_each(|h| h(false)));
+        return;
+    }
+    let at = tree.borrow().router.pointer().unwrap_or_default();
+    tree.borrow_mut().drag_drop.out = Some(DragOutRequest { node, out, at, result: Rc::default(), data: None });
 }
 
 /// 来访的元素之间拖放（同一个应用的窗口交给系统的，见模块说明）经过 `point`（窗口坐标）：
@@ -611,7 +629,7 @@ impl Tree {
             && lift.settle.is_none()
         {
             let shift = self.nodes.get(lift.node).map_or([0.0; 2], |n| n.shift);
-            let mut spring = CurveTrack::new(crate::defaults::slide(), &shift, 0.25);
+            let mut spring = CurveTrack::new(crate::theme::slide(), &shift, 0.25);
             spring.retarget(self.anim.now(), &[0.0, 0.0]);
             lift.settle = Some(spring);
         }
@@ -805,7 +823,7 @@ impl Tree {
         }
         let source = ghost.source;
         let alive = self.nodes.get(source).is_some_and(|n| !n.exiting);
-        let slide = crate::defaults::slide();
+        let slide = crate::theme::slide();
         let now = self.anim.now();
         let target = alive.then(|| self.screen_origin(source, true)).flatten();
         let key = ghost_key(source);
@@ -823,7 +841,7 @@ impl Tree {
                 let properties = [PropId::TRANSLATION_X, PropId::TRANSLATION_Y, PropId::OPACITY, PropId::OPACITY];
                 for (i, (track, property)) in tracks.iter().zip(properties).enumerate() {
                     let key = if i == 3 { shadow_key(source) } else { key };
-                    updates.push(LayerTrack { key, property, track: track.clone() });
+                    updates.push(LayerTrack::new(key, property, track.clone()));
                 }
                 let mut settle = Settle { tracks, values: [0.0; 4] };
                 settle.sample(now);
@@ -852,13 +870,13 @@ impl Tree {
         let values = ghost.values();
         let shadow_opacity = ghost.shadow();
         let center = [painted[0] + b.width * 0.5, painted[1] + b.height * 0.5];
-        let base = |key, parent, values| LayerInfo { key, parent, base: Affine::IDENTITY, base_opacity: 1.0, center, values, group: false, depth: None };
+        let base = |key, parent, values| LayerInfo { key, parent, base: Affine::IDENTITY, base_opacity: 1.0, center, values, group: false, filter: crate::visual_effects::Filter::NONE, depth: None };
         layers.push(base(ghost_key(id), 0, values));
         let layer = layers.len() as u32;
-        let identity = LayerValues { translate: [0.0; 2], scale: 1.0, rotation: 0.0, opacity: shadow_opacity, offset: [0.0; 2] };
+        let identity = LayerValues { translate: [0.0; 2], scale: 1.0, rotation: 0.0, opacity: shadow_opacity, offset: [0.0; 2], blur: 0.0 };
         layers.push(base(shadow_key(id), layer, identity));
         // 投影：和浮层一样很淡的一层，形状是源元素的圆角矩形
-        let shadow = crate::defaults::OVERLAY_SHADOW;
+        let shadow = crate::theme::metrics().overlay_shadow;
         let mut quad = Quad::new(painted[0], painted[1], b.width, b.height)
             .radius(radius)
             .fill(scene::Color::TRANSPARENT)

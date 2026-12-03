@@ -580,10 +580,15 @@ impl Pool {
         loop {
             if let Some(job) = state.jobs.pop_front() {
                 drop(state);
+                // 开发工具在模拟慢的 CPU：干完按用的 CPU 时间多等几倍（没开时只读一个原子量）
+                #[cfg(feature = "inspect")]
+                let work = crate::simulate::begin(crate::simulate::Lane::Worker);
                 // 交来的活（任务、解码）一般自己接住了 panic；没接住的在这里接住，线程不会因此退出
                 if let Err(panic) = catch_unwind(AssertUnwindSafe(job)) {
                     tracing::error!(pool = self.name, "后台线程上的工作 panic 了：{}", panic_message(&*panic));
                 }
+                #[cfg(feature = "inspect")]
+                work.end();
                 state = lock(&self.state);
                 continue;
             }

@@ -11,39 +11,31 @@
 //! 只在主框架里跑的脚本外面包一层判断；文档解析完时跑的包在一个函数里，等 `DOMContentLoaded`。
 //! 和页面同一个渲染进程的框架都跑得到，不同进程的（跨站的 iframe）跑不到。
 
-use std::os::raw::c_int;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use cef::rc::Rc as _;
-use cef::{
-    Browser, CefString, DevToolsMessageObserver, ImplBrowser, ImplBrowserHost, ImplDevToolsMessageObserver, ImplDictionaryValue,
-    WrapDevToolsMessageObserver, wrap_dev_tools_message_observer,
-};
+use cef::{CefString, ImplBrowser};
+use serde_json::json;
 
 use crate::profile::{ScriptTime, UserScript};
-use crate::state::{Page, Shared};
+use crate::state::Shared;
 
 /// 注册过的一段脚本
 pub(crate) struct Registered {
     script: UserScript,
-    /// 注册命令的编号（等结果用）
-    message: c_int,
+    /// 注册的编号（等结果用）
+    ticket: u64,
     /// 内核给的编号（结果回来以前没有）
     identifier: Option<String>,
     /// 结果回来以前就不要了：回来时撤掉
     dropped: bool,
 }
 
-/// DevTools 命令的编号：自己分配，从很大的数起，不和内核自动分配的撞（内核在别的线程上被调用时不返回编号）
-static NEXT_MESSAGE: AtomicI32 = AtomicI32::new(1 << 24);
+static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
 
 /// 先建成空页面的，最多等注册的结果这么久就加载
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
-
-fn host(shared: &Shared) -> Option<cef::BrowserHost> {
-    shared.browser.borrow().as_ref().and_then(ImplBrowser::host)
-}
 
 /// 页面要的用户脚本：配置的，加上页面自己的（同名时用页面的）
 pub(crate) fn wanted(shared: &Shared) -> Vec<UserScript> {
@@ -62,37 +54,10 @@ fn wrapped(script: &UserScript) -> String {
     if script.all_frames() { source } else { format!("if (window === window.top) {{\n{source}\n}}") }
 }
 
-/// 发一条 DevTools 命令（不打开开发者工具），返回命令的编号。所有的命令都经过这里，编号才不会撞
-pub(crate) fn send(host: &cef::BrowserHost, method: &str, params: &[(&str, Param)]) -> Option<c_int> {
-    let dict = cef::dictionary_value_create()?;
-    for (key, value) in params {
-        let key = CefString::from(*key);
-        match value {
-            Param::Text(text) => dict.set_string(Some(&key), Some(&CefString::from(text.as_str()))),
-            Param::Bool(flag) => dict.set_bool(Some(&key), c_int::from(*flag)),
-        };
-    }
-    let message = NEXT_MESSAGE.fetch_add(1, Ordering::Relaxed);
-    let mut dict = dict;
-    // 不在内核的界面线程上调用时内核投递过去、返回 0：照样会执行，结果按这个编号回来
-    host.execute_dev_tools_method(message, Some(&CefString::from(method)), Some(&mut dict));
-    Some(message)
-}
-
-/// DevTools 命令的参数
-pub(crate) enum Param {
-    Text(String),
-    Bool(bool),
-}
-
-/// 页面建好了（`engine::created`）：装上 DevTools 结果的观察者，注册脚本。`immediately` 时让脚本在已经有的文档里也跑一次
+/// 页面建好了（`engine::created`，DevTools 的观察者已经装好）：注册脚本。`immediately` 时让脚本在已经有的文档里也跑一次
 /// （内核替页面开的新窗口：一建好就在加载）
-pub(crate) fn attach(shared: &Shared, host: &cef::BrowserHost, immediately: bool) {
+pub(crate) fn attach(shared: &Rc<Shared>, immediately: bool) {
     shared.scripts_registered.borrow_mut().clear();
-    let mut observer = ResultObserver::new(shared.page.clone());
-    *shared.devtools_observer.borrow_mut() = host.add_dev_tools_message_observer(Some(&mut observer));
-    // 注册的脚本要页面的 DevTools 代理开着才往新文档里注入
-    send(host, "Page.enable", &[]);
     sync_with(shared, immediately);
     if shared.initial_load.borrow().is_some() {
         load_when_ready(shared);
@@ -131,38 +96,58 @@ fn load(shared: &Shared, url: &str) {
 }
 
 /// 用户脚本改了（主线程上）：撤掉不要的、注册新的
-pub(crate) fn sync(shared: &Shared) {
+pub(crate) fn sync(shared: &Rc<Shared>) {
     sync_with(shared, false);
 }
 
-fn sync_with(shared: &Shared, immediately: bool) {
-    let Some(host) = host(shared) else { return };
+fn sync_with(shared: &Rc<Shared>, immediately: bool) {
+    if shared.browser.borrow().is_none() {
+        return;
+    }
     let wanted = wanted(shared);
-    let mut registered = shared.scripts_registered.borrow_mut();
-    // 不要了的、改了的撤掉（结果还没回来的，回来时撤）
-    for entry in registered.iter_mut().filter(|r| !r.dropped && !wanted.contains(&r.script)) {
-        entry.dropped = true;
-        if let Some(identifier) = &entry.identifier {
-            send(&host, "Page.removeScriptToEvaluateOnNewDocument", &[("identifier", Param::Text(identifier.clone()))]);
+    let mut removals = Vec::new();
+    let mut additions = Vec::new();
+    {
+        let mut registered = shared.scripts_registered.borrow_mut();
+        // 不要了的、改了的撤掉（结果还没回来的，回来时撤）
+        for entry in registered.iter_mut().filter(|r| !r.dropped && !wanted.contains(&r.script)) {
+            entry.dropped = true;
+            if let Some(identifier) = &entry.identifier {
+                removals.push(identifier.clone());
+            }
+        }
+        registered.retain(|r| !(r.dropped && r.identifier.is_some()));
+        for script in wanted {
+            if registered.iter().any(|r| !r.dropped && r.script == script) {
+                continue;
+            }
+            let ticket = NEXT_TICKET.fetch_add(1, Ordering::Relaxed);
+            additions.push((ticket, wrapped(&script)));
+            registered.push(Registered { script, ticket, identifier: None, dropped: false });
         }
     }
-    registered.retain(|r| !(r.dropped && r.identifier.is_some()));
-    for script in wanted {
-        if registered.iter().any(|r| !r.dropped && r.script == script) {
-            continue;
-        }
-        let params = [("source", Param::Text(wrapped(&script))), ("runImmediately", Param::Bool(immediately))];
-        if let Some(message) = send(&host, "Page.addScriptToEvaluateOnNewDocument", &params) {
-            registered.push(Registered { script, message, identifier: None, dropped: false });
-        }
+    // 发命令放在借用外面：网页没打开时结果马上回来
+    for identifier in removals {
+        crate::devtools::command(shared, "Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": identifier }));
+    }
+    for (ticket, source) in additions {
+        crate::devtools::call(shared, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": source, "runImmediately": immediately }), move |shared, result| {
+            let identifier = match result {
+                Ok(value) => value.get("identifier").and_then(serde_json::Value::as_str).map(str::to_owned),
+                Err(error) => {
+                    tracing::debug!("{error}");
+                    None
+                }
+            };
+            registered(shared, ticket, identifier);
+        });
     }
 }
 
 /// 注册命令的结果回来了（主线程上）：记下内核给的编号；已经不要了的撤掉
-fn registered(shared: &Shared, message: c_int, identifier: Option<String>) {
-    let Some(host) = host(shared) else { return };
+fn registered(shared: &Rc<Shared>, ticket: u64, identifier: Option<String>) {
     let mut registered = shared.scripts_registered.borrow_mut();
-    let Some(index) = registered.iter().position(|r| r.message == message) else { return };
+    let Some(index) = registered.iter().position(|r| r.ticket == ticket) else { return };
     let Some(identifier) = identifier else {
         tracing::warn!(name = registered[index].script.name(), "内核没收下用户脚本");
         registered.remove(index);
@@ -171,35 +156,12 @@ fn registered(shared: &Shared, message: c_int, identifier: Option<String>) {
         return;
     };
     if registered[index].dropped {
-        send(&host, "Page.removeScriptToEvaluateOnNewDocument", &[("identifier", Param::Text(identifier))]);
         registered.remove(index);
+        drop(registered);
+        crate::devtools::command(shared, "Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": identifier }));
     } else {
         registered[index].identifier = Some(identifier);
+        drop(registered);
     }
-    drop(registered);
     load_when_ready(shared);
-}
-
-/// 结果里的 `"identifier":"…"`
-fn identifier(result: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(result).ok()?;
-    let rest = &text[text.find("\"identifier\"")? + "\"identifier\"".len()..];
-    let rest = &rest[rest.find('"')? + 1..];
-    Some(rest[..rest.find('"')?].to_owned())
-}
-
-wrap_dev_tools_message_observer! {
-    struct ResultObserver {
-        page: Arc<Page>,
-    }
-
-    impl DevToolsMessageObserver {
-        fn on_dev_tools_method_result(&self, _browser: Option<&mut Browser>, message_id: c_int, success: c_int, result: Option<&[u8]>) {
-            let identifier = if success != 0 { result.and_then(identifier) } else { None };
-            if success == 0 {
-                tracing::debug!(message_id, result = %String::from_utf8_lossy(result.unwrap_or_default()), "DevTools 命令失败");
-            }
-            self.page.on_main(move |shared| registered(shared, message_id, identifier));
-        }
-    }
 }

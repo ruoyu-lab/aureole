@@ -5,6 +5,11 @@
 //! - 覆盖层：被覆盖的属性立刻写成覆盖的值（不做动画）。之后绑定、样式对象的状态再给新值时不写进节点，
 //!   记下来；撤掉覆盖时写回记下的值：覆盖前读出来的，或者覆盖期间绑定给的最新值。
 //!   读不回来（网格轨道、图片来源）又没有新值的，撤掉时回到默认值。
+//! - 某个状态下的值（开发工具，`inspect` 特性）：样式对象按状态选出的值写进节点之前，此刻的状态正好落在改过的那一层
+//!   （样式对象和改过的值里对得上此刻状态、优先级最高的那一层）时换成改过的值；平时那一层（掩码 0）也能改。
+//!   元素上的覆盖照样盖过它。撤掉时写回样式对象最后给的值。样式对象没按状态绑定的属性（链式方法设的、默认的）
+//!   也能改：开发工具给元素补上记状态的处理器，状态一变按此刻的状态重新选（`tree/inspect` 的 `refresh_state_edits`）。
+//! - 删掉属性（开发工具）：覆盖层上换成元素没写它时的值，撤掉覆盖就回来。
 //! - 遮罩（要挂一个元素）、布局位置（布局算出来的）不能覆盖。时间线开始播放时会接管被覆盖的属性，
 //!   播放期间按时间线走，停下以后回到覆盖的值。
 
@@ -35,6 +40,12 @@ impl Sources {
         sources
     }
 
+    /// 元素在代码里设了这个属性（链式方法、绑定、样式对象平时的值都算在 `set` 里；开发工具分它和样式对象的另看）
+    #[cfg(feature = "inspect")]
+    pub(super) fn contains(&self, prop: PropId) -> bool {
+        self.set.contains(prop) && !self.span.contains(prop)
+    }
+
     /// 设在了不适用的元素上，没有绑定
     pub(super) fn forget(&mut self, prop: PropId) {
         self.set.remove(prop);
@@ -46,7 +57,49 @@ impl Sources {
 /// 被覆盖着的属性：撤掉覆盖时回到的值（`None` 是读不回来，回到默认值）
 pub(super) type Overrides = HashMap<(NodeId, PropId), Option<AnyValue>>;
 
+/// 节点上一个属性在各状态下改过的值
+#[cfg(feature = "inspect")]
+pub(super) type StateOverrides = HashMap<(NodeId, PropId), StateEdits>;
+
+/// 一个属性在各状态下改过的值
+#[cfg(feature = "inspect")]
+pub(super) struct StateEdits {
+    /// 样式对象给这个属性写了值的状态，按优先级从高到低，最后是平时（0）
+    pub(super) layers: Vec<u16>,
+    /// 改过的：状态的掩码和值
+    pub(super) values: Vec<(u16, AnyValue)>,
+    /// 样式对象最后给的值（撤掉时写回）
+    pub(super) latest: Option<AnyValue>,
+    /// 此刻用着改过的哪一层（`None` 是没用改过的）：状态变了、换了层才重新写
+    pub(super) shown: Option<u16>,
+}
+
+#[cfg(feature = "inspect")]
+impl StateEdits {
+    /// 此刻（状态位 `bits`）该用的那一层：对得上的、优先级最高的
+    pub(super) fn top(&self, bits: u16) -> Option<u16> {
+        self.layers.iter().copied().find(|m| m & !bits == 0)
+    }
+
+    /// 此刻那一层改过时是改过的值
+    pub(super) fn pick(&self, bits: u16) -> Option<(u16, &AnyValue)> {
+        let top = self.top(bits)?;
+        self.values.iter().find(|(m, _)| *m == top).map(|(m, v)| (*m, v))
+    }
+}
+
 impl Tree {
+    /// 开发工具给这个属性的某个状态下的值此刻正用着（不开 `inspect` 时没有）
+    fn tool_state_value(&self, id: NodeId, prop: PropId) -> bool {
+        #[cfg(feature = "inspect")]
+        return self.state_value_shown(id, prop);
+        #[cfg(not(feature = "inspect"))]
+        {
+            let _ = (id, prop);
+            false
+        }
+    }
+
     /// 节点上一个属性此刻的值从哪来。节点不在时是 `None`。
     /// 先后：覆盖着、正在动画、样式对象设的、绑定、静态值、从祖先继承、默认值
     #[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
@@ -66,6 +119,9 @@ impl Tree {
             ValueSource::Bound
         } else if sources.set.contains(prop) {
             ValueSource::Static
+        } else if self.tool_state_value(id, prop) {
+            // 元素自己没设、开发工具给的某个状态下的值正用着：是元素自己的（和样式对象按状态选的值一样），不算继承
+            ValueSource::Style
         } else if prop.metadata().inherited && self.ancestors(id).any(|a| self.nodes.cold(a).is_some_and(|c| c.sources.set.contains(prop))) {
             ValueSource::Inherited
         } else {
@@ -100,6 +156,8 @@ impl Tree {
                 super::anim::instantly(|| (meta.write)(self, id, &value))
             }
             None => {
+                #[cfg(feature = "inspect")]
+                self.removed_props.remove(&(id, prop));
                 let Some(base) = self.overrides.remove(&(id, prop)) else { return false };
                 super::anim::instantly(|| match base {
                     Some(base) => {
@@ -112,6 +170,21 @@ impl Tree {
         }
     }
 
+    /// 覆盖层上去掉元素自己设的值（开发工具删掉属性）：能继承的跟着祖先，别的回到默认值。撤掉同 [`Self::override_prop`]
+    #[cfg(feature = "inspect")]
+    pub(crate) fn unset_prop(&mut self, id: NodeId, prop: PropId) -> bool {
+        if !self.nodes.contains_key(id) || matches!(prop, PropId::MASK | PropId::LAYOUT_POSITION) {
+            return false;
+        }
+        let meta = prop.metadata();
+        if !self.overrides.contains_key(&(id, prop)) {
+            let base = (meta.read)(self, id);
+            self.overrides.insert((id, prop), base);
+        }
+        super::anim::instantly(|| (meta.reset)(self, id));
+        true
+    }
+
     /// 被覆盖着的属性
     #[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
     pub(crate) fn is_overridden(&self, id: NodeId, prop: PropId) -> bool {
@@ -121,6 +194,13 @@ impl Tree {
     /// 绑定要写新值时先过这里：属性被覆盖着就把新值记成撤掉覆盖后回到的值，返回 `None`（不写）；否则原样还回去
     #[inline]
     pub(crate) fn hold_back<T: PropType>(&mut self, id: NodeId, prop: PropId, value: T) -> Option<T> {
+        #[cfg(feature = "inspect")]
+        let value = if self.state_overrides.is_empty() { value } else { self.state_edit(id, prop, value) };
+        // 开发工具记着属性为什么变了：这一次是谁引起的
+        #[cfg(feature = "inspect")]
+        if self.inspector.changes.on {
+            self.note_change(id, prop, &value);
+        }
         if self.overrides.is_empty() {
             return Some(value);
         }
@@ -138,6 +218,16 @@ impl Tree {
         if !self.overrides.is_empty() {
             let nodes = &self.nodes;
             self.overrides.retain(|(id, _), _| nodes.contains_key(*id));
+        }
+        #[cfg(feature = "inspect")]
+        if !self.state_overrides.is_empty() {
+            let nodes = &self.nodes;
+            self.state_overrides.retain(|(id, _), _| nodes.contains_key(*id));
+        }
+        #[cfg(feature = "inspect")]
+        if !self.removed_props.is_empty() {
+            let nodes = &self.nodes;
+            self.removed_props.retain(|(id, _)| nodes.contains_key(*id));
         }
     }
 

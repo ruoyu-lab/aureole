@@ -15,7 +15,10 @@
 //!
 //! 平台在调用里同步送回的输入法事件（重置输入法时马上送来"输入法关闭"）由窗口宿主排队，等这次输入处理完再处理。
 
+use std::rc::Rc;
+
 use super::super::{Edited, NodeId, Tree, TreeRef};
+use crate::editor::EditReport;
 use crate::geometry::Rect;
 use crate::input::{Ime, ImePurpose, ImeRequest};
 use crate::kinds::{TargetContext, TextInputClient};
@@ -30,13 +33,22 @@ impl Tree {
     }
 
     /// 放弃正在组的字：交给正在组字的元素的文字输入客户端；`reset` 时请平台的输入法也重置。
-    /// 只改元素自己（预编辑的字不算内容，不写回信号、不调用处理器），借着树就能做
+    /// 只改元素自己（预编辑的字不算内容，不写回信号、不调用处理器），借着树就能做。组字期间程序给的值
+    /// 这时换上、规整过的（换行、回车），规整后的内容留到释放树的借用以后写回信号
     pub(in crate::tree) fn cancel_composition(&mut self, reset: bool) {
         let Some(id) = self.router.take_composing() else { return };
         if reset {
             self.router.request_ime_reset();
         }
-        self.with_client(id, |client, cx| client.cancel_composition(cx));
+        let edited = self.with_client(id, |client, cx| client.cancel_composition(cx));
+        if let Some(Edited { edit: EditReport { restored: Some(restored), value: Some(value), .. }, .. }) = edited {
+            self.router.defer_callbacks(vec![(
+                Rc::new(move |_| {
+                    value.set_if_changed(restored.clone());
+                }),
+                false,
+            )]);
+        }
     }
 
     /// 窗口要重置平台的输入法（放弃了组字），取走标记

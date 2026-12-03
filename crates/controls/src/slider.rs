@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use reactive::{Signal, signal};
 
-use super::look::look;
+use super::parts;
 use super::{Changes, Flag, Press, Stored, part};
 use aureole_core::{
     PointerKind,
@@ -308,7 +308,6 @@ impl Slider {
         // 用坐标的哪一维：横着是 x，竖着是 y
         let axis = usize::from(vertical);
         let length = move |r: Rect| if vertical { r.height } else { r.width };
-        let l = look();
         let ratio = move || state.ratio();
         let bounds = signal(Rect::default());
         let knob = signal(Rect::default());
@@ -330,16 +329,16 @@ impl Slider {
             along * (length(bounds.get()) - length(knob.get()))
         };
 
-        let fill_el = part(rect().width(pct(100)).height(pct(100)), &l.slider_fill, &fill, &states);
+        let fill_el = part(rect().width(pct(100)).height(pct(100)), &parts::slider::FILL.style(), &fill, &states);
         // 和轨道一样长，平移到圆钮的中心（只改平移，拖动时不重新布局，只重画）。竖着时从下面长上来
         let fill_part = if vertical {
             fill_el.translation_y(move || thumb_at() + length(knob.get()) / 2.0)
         } else {
             fill_el.translation_x(move || thumb_at() + length(knob.get()) / 2.0 - length(bounds.get()))
         };
-        let track_look = if vertical { &l.slider_track_vertical } else { &l.slider_track };
-        let track_part = part(row().grow(1), track_look, &track, &states).clip(true).child(fill_part);
-        let thumb_el = part(rect(), &l.slider_thumb, &thumb, &states).report_bounds(knob);
+        let track_look = if vertical { parts::slider::TRACK_VERTICAL.style() } else { parts::slider::TRACK.style() };
+        let track_part = part(row().grow(1), &track_look, &track, &states).clip(true).child(fill_part);
+        let thumb_el = part(rect(), &parts::slider::THUMB.style(), &thumb, &states).report_bounds(knob);
         let thumb_part = if vertical { thumb_el.translation_y(thumb_at) } else { thumb_el.translation_x(thumb_at) };
         // 圆钮放在铺满外壳的一层里居中，不占位置
         let thumb_shell = if vertical { column() } else { row() };
@@ -354,8 +353,8 @@ impl Slider {
         if let Some(handle) = focus {
             el = el.focus_handle(handle);
         }
-        let slider_look = if vertical { &l.slider_vertical } else { &l.slider };
-        let mut el = part(el, slider_look, &style, &states)
+        let slider_look = if vertical { parts::slider::ROOT_VERTICAL.style() } else { parts::slider::ROOT.style() };
+        let mut el = part(el, &slider_look, &style, &states)
             .align(Align::Center)
             .report_bounds(bounds)
             .accessibility_value(move || RangeValue::new(value.get() as f64, min as f64, max as f64).step(unit as f64))

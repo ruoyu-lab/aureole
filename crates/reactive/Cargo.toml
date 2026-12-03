@@ -17,3 +17,8 @@ workspace = true
 slotmap.workspace = true
 # 副作用循环、同一轮里多个 panic 时报错误（只记录，不替应用装订阅者）
 tracing.workspace = true
+
+[features]
+# 开发工具的记录：每个节点的种类、创建的位置、值的类型、最近几次写的位置；能显示、能改值的类型的登记表。
+# 核心的 `inspect` 特性打开它，发布的应用不开
+inspect = []

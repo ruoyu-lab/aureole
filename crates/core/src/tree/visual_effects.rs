@@ -10,7 +10,7 @@ use scene::{DisplayList, Group, GroupMask, Quad};
 
 use super::{Mix, NodeId, Paint, Step, Tree, Walk, animations_disabled, layer_key};
 use crate::property::{PropId, PropertyValue};
-use crate::compositor::LayerInfo;
+use crate::compositor::{LayerInfo, LayerTrack};
 use crate::visual_effects::{Filter, FilterMix, PaintEffects};
 
 /// 离开一个有效果（滤镜、混合模式、遮罩、缓存成纹理）的元素。`mask`：遮罩从哪个图元、哪个合成层开始
@@ -93,7 +93,8 @@ impl Tree {
         let blur = effects.blur(paint.blur);
         let mask = mask.filter(|_| effects.mask.is_some()).map(|[quads, layers]| GroupMask { quads: quads..end, first_layer: layers, luminance: effects.luminance });
         let filter = effects.filter.color_matrix();
-        let forced = effects.forces_group();
+        // 模糊、滤镜在渲染线程上动着：一定记成分组（此刻是 0、没有滤镜也要，滤镜不折进图元），渲染器才能改它们
+        let forced = effects.forces_group() || (self.nodes[id].layer && self.effects_on_render_thread(id));
         // 只有一个图元、只要滤镜：直接在这个图元上算，不离屏
         if !forced && blur == 0.0 && end - first == 1 && filter.is_some_and(|m| fold_filter(list, first as usize, &m)) {
             // 这个图元生成之后改过颜色：不能再按"节点 → 图元"的表原地修补
@@ -124,8 +125,14 @@ impl Tree {
         let slot = &mut self.nodes[id].animations[index];
         let tolerance = PropId::FILTER.tolerance();
         if slot.track.is_none() || animations_disabled() {
-            slot.track = Some(CurveTrack::new(slot.curve, &[1.0], tolerance));
-            slot.mix = Some(Box::new(Mix::Filter(FilterMix { from: target.clone(), to: target.clone() })));
+            let track = CurveTrack::new(slot.curve, &[1.0], tolerance);
+            let mix = FilterMix { from: target.clone(), to: target.clone() };
+            slot.track = Some(track.clone());
+            slot.mix = Some(Box::new(Mix::Filter(mix.clone())));
+            // 滤镜在渲染线程上动：它那边也直接到位，不留着之前的过渡
+            if self.nodes[id].layer {
+                self.commit.track(LayerTrack::filter(layer_key(id), track, mix));
+            }
             self.write(id, PropId::FILTER, PropertyValue::Filter(target));
             return;
         }
@@ -134,12 +141,24 @@ impl Tree {
         }
         let mut track = CurveTrack::new(slot.curve, &[0.0], tolerance);
         track.retarget(now, &[1.0]);
+        #[cfg(feature = "inspect")]
+        let noted = (track.clone(), PropertyValue::Filter(current.clone()), PropertyValue::Filter(target.clone()));
+        let mix = FilterMix { from: current, to: target };
+        // 滤镜在渲染线程上动：进度的轨道和两端整份交给它，两边按同一个时刻采样。
+        // 重画一次：过渡时元素一定是分组（停着时只有一个图元的把滤镜折进了图元，渲染线程改不了）
+        if self.nodes[id].layer {
+            self.commit.track(LayerTrack::filter(layer_key(id), track.clone(), mix.clone()));
+            self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Property(PropId::FILTER));
+        }
+        let slot = &mut self.nodes[id].animations[index];
         slot.track = Some(track);
-        slot.mix = Some(Box::new(Mix::Filter(FilterMix { from: current, to: target })));
+        slot.mix = Some(Box::new(Mix::Filter(mix)));
         if !slot.queued {
             slot.queued = true;
             self.anim.queue(id, index);
         }
+        #[cfg(feature = "inspect")]
+        self.note_mix(id, PropId::FILTER, &noted.0, now, &noted.1, &noted.2);
     }
 
     /// 改元素的效果（混合模式、缓存成纹理）

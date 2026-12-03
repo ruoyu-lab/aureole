@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use reactive::Signal;
 
-use super::look::look;
+use super::parts;
 use super::{Changes, Flag, Press, Stored, caption, on_activate, part, reader, share};
 use aureole_core::{ChangeSource, Element, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, Prop, Role, State, Style, View, rect, row};
 
@@ -185,19 +185,18 @@ impl Switch {
         if let Some(view) = view {
             return view(state).field_handle(field);
         }
-        let l = look();
         let press = Press::new();
         let base = disabled.state(press.states(), State::Disabled);
         let states = base.clone().checked(on);
-        let knob = part(rect(), &l.switch_thumb, &thumb, &states);
-        let rail = part(row(), &l.switch_track, &track, &states).child(knob);
+        let knob = part(rect(), &parts::switch::THUMB.style(), &thumb, &states);
+        let rail = part(row(), &parts::switch::TRACK.style(), &track, &states).child(knob);
 
         let mut el = press.attach(row()).accessibility_role(Role::Switch).field_handle(field);
         el = disabled.apply(el);
         if let Some(handle) = focus {
             el = el.focus_handle(handle);
         }
-        el = part(el, &l.toggle_root, &style, &states).child(rail);
+        el = part(el, &parts::switch::ROOT.style(), &style, &states).child(rail);
         if let Some(label) = label {
             let (shown, name) = share(label);
             el = el.accessibility_name(name).child(caption(shown));

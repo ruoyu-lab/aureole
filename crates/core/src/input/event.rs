@@ -95,6 +95,7 @@ pub enum InputKind {
 
 /// 指针输入的内容
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct PointerInput {
     /// 指针的位置；离开窗口、不知道时为 `None`
     pub position: Option<[f32; 2]>,
@@ -119,6 +120,24 @@ impl PointerInput {
     /// 触摸屏上的一根手指在 `position`：按着（`buttons` 是左键，手指当主键算），没有修饰键
     pub fn touch(pointer_id: PointerId, position: [f32; 2]) -> Self {
         Self { position: Some(position), button: None, buttons: Buttons::LEFT, modifiers: Modifiers::empty(), device: PointerKind::Touch, pointer_id }
+    }
+
+    /// 按下、松开的键
+    pub fn button(mut self, button: MouseButton) -> Self {
+        self.button = Some(button);
+        self
+    }
+
+    /// 此刻按着的键
+    pub fn buttons(mut self, buttons: Buttons) -> Self {
+        self.buttons = buttons;
+        self
+    }
+
+    /// 此刻按着的修饰键
+    pub fn modifiers(mut self, modifiers: Modifiers) -> Self {
+        self.modifiers = modifiers;
+        self
     }
 }
 
@@ -202,6 +221,7 @@ pub enum GesturePhase {
 
 /// 滚轮、触控板滚动
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct WheelInput {
     /// 位移
     pub delta: WheelDelta,
@@ -213,8 +233,28 @@ pub struct WheelInput {
     pub modifiers: Modifiers,
 }
 
+impl WheelInput {
+    /// 滚了 `delta`，指针在 `position`：进行中（鼠标滚轮就是这样），没有修饰键
+    pub fn new(delta: WheelDelta, position: Option<[f32; 2]>) -> Self {
+        Self { delta, phase: GesturePhase::Move, position, modifiers: Modifiers::empty() }
+    }
+
+    /// 手势进行到哪一步（触控板）
+    pub fn phase(mut self, phase: GesturePhase) -> Self {
+        self.phase = phase;
+        self
+    }
+
+    /// 此刻按着的修饰键
+    pub fn modifiers(mut self, modifiers: Modifiers) -> Self {
+        self.modifiers = modifiers;
+        self
+    }
+}
+
 /// 触控板捏合、旋转
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct GestureInput {
     /// 这一次的变化：捏合是放大的比例（0.02 是放大 2%），旋转是弧度（正值逆时针，和触控板报告的方向一样）
     pub delta: f32,
@@ -224,8 +264,16 @@ pub struct GestureInput {
     pub position: Option<[f32; 2]>,
 }
 
+impl GestureInput {
+    /// 变化了 `delta`，进行到 `phase`，指针在 `position`
+    pub fn new(delta: f32, phase: GesturePhase, position: Option<[f32; 2]>) -> Self {
+        Self { delta, phase, position }
+    }
+}
+
 /// 按下、松开一个键
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct KeyInput {
     /// 逻辑按键
     pub key: Key,
@@ -246,10 +294,35 @@ impl KeyInput {
     pub fn new(key: Key, modifiers: Modifiers) -> Self {
         Self { key, base: None, physical: None, text: None, modifiers, repeated: false }
     }
+
+    /// 不算修饰键时的按键
+    pub fn base(mut self, base: Key) -> Self {
+        self.base = Some(base);
+        self
+    }
+
+    /// 物理键
+    pub fn physical(mut self, physical: PhysicalKey) -> Self {
+        self.physical = Some(physical);
+        self
+    }
+
+    /// 这个键输入的文字
+    pub fn text(mut self, text: impl Into<SmolStr>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    /// 是不是按住不放时系统发的重复
+    pub fn repeated(mut self, repeated: bool) -> Self {
+        self.repeated = repeated;
+        self
+    }
 }
 
 /// 输入法事件。组字时先来预编辑（可能多次），确定时先来一个空的预编辑再来提交
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Ime {
     /// 输入法打开了
     Enabled,
@@ -278,6 +351,7 @@ pub enum ImePurpose {
 
 /// 窗口要怎么设系统的文字输入（有输入目标要文字输入、有焦点时）：输入法候选框要避开的区域、用途
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ImeRequest {
     /// 插入点（组字时是预编辑文字）的区域，窗口坐标，逻辑像素
     pub area: crate::geometry::Rect,

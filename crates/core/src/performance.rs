@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 /// 记录下来的每帧耗时
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct FrameTimes {
     /// 主线程每帧：推进滚动和动画、布局、生成图元、交给渲染线程
     pub main: Vec<Duration>,

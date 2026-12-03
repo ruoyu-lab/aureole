@@ -115,6 +115,13 @@ impl Tree {
             let point = self.router.pointer().unwrap_or_default();
             let event_kind = if inside { PointerEventKind::Enter } else { PointerEventKind::Leave };
             let event = self.pointer_event(id, event_kind, point, None, 0);
+            #[cfg(feature = "inspect")]
+            {
+                let state = || vec![("状态", if inside { "进入" } else { "离开" }.to_owned())];
+                self.trace_direct(id, kind, handlers);
+                self.trace_direct(id, EventType::Hover, handlers);
+                self.trace_fields(id, EventType::Hover, state);
+            }
             out.push(Crossing { pointer: handlers.of(kind, Handler::pointer), hover: handlers.of(EventType::Hover, Handler::flag), event, inside });
         }
         out
@@ -144,8 +151,13 @@ fn move_event(tree: &TreeRef) {
         let t = tree.borrow();
         let (Some(target), Some(point)) = (t.pointer_target(), t.router.pointer()) else { return };
         let path = t.route_path(target);
-        // 路径上没人听（指针移动最常见的情况）：只读一遍位掩码，不造事件（造事件要读时钟）
-        if !path.iter().any(|&id| t.handlers(id).is_some_and(|h| h.listens_in(EventType::PointerMove, PropagationPhase::Target))) {
+        // 路径上没人听（指针移动最常见的情况）：只读一遍位掩码，不造事件（造事件要读时钟）。
+        // 开发工具的时间线开着时照样分发，记下指针经过了谁
+        #[cfg(feature = "inspect")]
+        let watched = t.tracing_events();
+        #[cfg(not(feature = "inspect"))]
+        let watched = false;
+        if !watched && !path.iter().any(|&id| t.handlers(id).is_some_and(|h| h.listens_in(EventType::PointerMove, PropagationPhase::Target))) {
             return;
         }
         let event = t.primary_event(PointerEventKind::Move, point, None, 0);
@@ -187,6 +199,10 @@ pub(super) fn press_targets(tree: &TreeRef, path: &[NodeId], reached: usize) -> 
 pub(super) fn press_feedback(tree: &TreeRef, path: &[NodeId], reached: usize) {
     let feedback = press_targets(tree, path, reached);
     let handlers: Vec<_> = feedback.iter().flat_map(|&id| tree.borrow().handlers_of(id, EventType::Press, Handler::flag)).collect();
+    #[cfg(feature = "inspect")]
+    for &id in &feedback {
+        tree.borrow().trace_fields(id, EventType::Press, || vec![("状态", "按下".to_owned())]);
+    }
     tree.borrow_mut().router.set_press_feedback(feedback);
     if !handlers.is_empty() {
         batch(|| handlers.iter().for_each(|h| h(true)));
@@ -195,7 +211,16 @@ pub(super) fn press_feedback(tree: &TreeRef, path: &[NodeId], reached: usize) {
 
 /// 通知这些元素按下、松开（`on_press`）
 pub(super) fn notify_press(tree: &TreeRef, ids: &[NodeId], down: bool) {
-    let handlers: Vec<_> = ids.iter().flat_map(|&id| tree.borrow().handlers_of(id, EventType::Press, Handler::flag)).collect();
+    let handlers: Vec<_> = ids
+        .iter()
+        .flat_map(|&id| {
+            let t = tree.borrow();
+            let handlers = t.handlers_of(id, EventType::Press, Handler::flag);
+            #[cfg(feature = "inspect")]
+            t.trace_fields(id, EventType::Press, || vec![("状态", if down { "按下" } else { "松开" }.to_owned())]);
+            handlers
+        })
+        .collect();
     if !handlers.is_empty() {
         batch(|| handlers.iter().for_each(|h| h(down)));
     }

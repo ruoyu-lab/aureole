@@ -268,6 +268,9 @@ pub(crate) struct Runtime {
     running_effects: Cell<bool>,
     /// 作用域上提供的值（[`crate::provide_context`]）：(作用域, 值)。很少（每个窗口一两个），线性查找
     contexts: RefCell<Vec<(NodeId, Rc<dyn Any>)>>,
+    /// 开发工具的记录（`inspect` 特性，见 `inspect.rs`）
+    #[cfg(feature = "inspect")]
+    records: crate::inspect::Records,
 }
 
 thread_local! {
@@ -291,7 +294,35 @@ impl Runtime {
             mark_stack: RefCell::new(Vec::new()),
             running_effects: Cell::new(false),
             contexts: RefCell::new(Vec::new()),
+            #[cfg(feature = "inspect")]
+            records: crate::inspect::Records::default(),
         }
+    }
+
+    #[cfg(feature = "inspect")]
+    pub(crate) fn records(&self) -> &crate::inspect::Records {
+        &self.records
+    }
+
+    /// 开发工具读一个节点：读它的、它读的、它的值（一份 `Rc`）
+    #[cfg(feature = "inspect")]
+    pub(crate) fn links(&self, id: NodeId) -> Option<(Vec<NodeId>, Vec<NodeId>, Option<Value>)> {
+        let nodes = self.nodes.borrow();
+        let node = nodes.get(id)?;
+        let observers = node.observers.iter().copied().filter(|&o| nodes.contains_key(o)).collect();
+        Some((observers, node.sources.clone(), node.value.clone()))
+    }
+
+    /// 开发工具改信号的值：换成 `value`（类型已经对过）。信号释放了、正在它自己的 `update` 里时返回 `false`
+    #[cfg(feature = "inspect")]
+    pub(crate) fn replace_value(&self, id: NodeId, value: Value) -> bool {
+        let old = {
+            let mut nodes = self.nodes.borrow_mut();
+            let Some(slot) = nodes.get_mut(id).and_then(|node| node.value.as_mut()) else { return false };
+            mem::replace(slot, value)
+        };
+        drop(old);
+        true
     }
 
     pub(crate) fn create(&self, kind: Kind, value: Option<Value>, compute: Option<Rc<dyn Compute>>) -> NodeId {
@@ -522,6 +553,8 @@ impl Runtime {
                     _ => continue,
                 };
                 node.state = next;
+                #[cfg(feature = "inspect")]
+                self.note_marked(id, parent);
                 if node.kind == Kind::Effect {
                     pending.push(id);
                 }
@@ -643,15 +676,19 @@ impl Runtime {
     fn mark_observers_dirty(&self, id: NodeId) {
         let mut nodes = self.nodes.borrow_mut();
         let mut pending = self.pending.borrow_mut();
-        let Some(node) = nodes.get(id) else { return };
-        let observers = node.observers.clone();
-        for o in observers {
+        let Some(node) = nodes.get_mut(id) else { return };
+        // 先拿出来、改完放回去：不复制一份（每次派生值变了都走这里）
+        let observers = mem::take(&mut node.observers);
+        for &o in &observers {
             let Some(observer) = nodes.get_mut(o) else { continue };
             // 通常它已经是 Check 并且排过队；从 Clean（或上次没算完）直接变 Dirty 的副作用要补排
             if matches!(observer.state, State::Clean | State::Interrupted) && observer.kind == Kind::Effect {
                 pending.push(o);
             }
             observer.state = State::Dirty;
+        }
+        if let Some(node) = nodes.get_mut(id) {
+            node.observers = observers;
         }
     }
 
@@ -695,6 +732,8 @@ impl Runtime {
                 self.finish_tracking(tracker);
             }
         });
+        #[cfg(feature = "inspect")]
+        self.note_run(id);
         compute.compute(self, id)
     }
 
@@ -824,6 +863,8 @@ impl Runtime {
         for &id in order {
             // 清理函数里已经释放了的
             let Some(node) = nodes.remove(id) else { continue };
+            #[cfg(feature = "inspect")]
+            self.note_disposed(id);
             if node.kind == Kind::Scope && !contexts.is_empty() {
                 contexts.retain(|(owner, _)| *owner != id);
             }

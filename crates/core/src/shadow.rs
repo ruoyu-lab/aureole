@@ -13,6 +13,7 @@ use crate::gradient::Gradient;
 /// 投影：偏移、模糊半径（高斯模糊标准差的 2 倍）、扩展和颜色。默认画在形状外面；
 /// [`Shadow::inner`] 是内阴影，画在形状里面（边框以内）。几层叠在一起用 [`crate::Element::shadow`]
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Shadow {
     /// 水平偏移，逻辑像素，正值向右
     pub x: f32,
@@ -51,6 +52,57 @@ impl Shadow {
     #[inline]
     pub(crate) fn is_visible(&self) -> bool {
         !self.color.is_transparent()
+    }
+}
+
+impl Shadows {
+    /// 写成文字（写法见 `property/text.rs`）
+    pub(crate) fn write_text(&self, out: &mut String) {
+        use crate::property::text::{color, number};
+        if self.0.is_empty() {
+            out.push_str("none");
+            return;
+        }
+        let layers: Vec<String> = self
+            .0
+            .iter()
+            .map(|s| {
+                let inset = if s.inner { "inset " } else { "" };
+                let spread = if s.spread != 0.0 { format!(" {}", number(s.spread)) } else { String::new() };
+                format!("{inset}{} {} {}{spread} {}", number(s.x), number(s.y), number(s.blur), color(s.color))
+            })
+            .collect();
+        out.push_str(&layers.join(", "));
+    }
+
+    /// 按文字读（写法见 `property/text.rs`）
+    pub(crate) fn read_text(text: &str) -> Result<Self, String> {
+        use crate::property::text::{find_color, parse_color, parse_number, split_top};
+        if text.trim() == "none" {
+            return Ok(Self::default());
+        }
+        let layers = split_top(text)
+            .into_iter()
+            .map(|layer| {
+                // 颜色在最后（`rgba(…)` 里可以有空格）
+                let (color, before, _) = find_color(layer).ok_or("投影要有颜色")?;
+                let color = parse_color(color)?;
+                let mut words: Vec<&str> = before.split_whitespace().collect();
+                let inner = words.first() == Some(&"inset");
+                if inner {
+                    words.remove(0);
+                }
+                let n: Vec<f32> = words.iter().map(|w| parse_number(w)).collect::<Result<_, _>>()?;
+                let (x, y, blur, spread) = match n[..] {
+                    [x, y] => (x, y, 0.0, 0.0),
+                    [x, y, blur] => (x, y, blur, 0.0),
+                    [x, y, blur, spread] => (x, y, blur, spread),
+                    _ => return Err(format!("“{layer}”：投影写成 x y 模糊 [扩展] 颜色")),
+                };
+                Ok(Shadow { x, y, blur, spread, color, inner })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self::new(layers))
     }
 }
 

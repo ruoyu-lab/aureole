@@ -95,7 +95,7 @@ struct Collected {
 impl Drop for Collected {
     fn drop(&mut self) {
         if let Some(responder) = lock(&self.responder).take() {
-            responder.respond(std::mem::take(&mut *lock(&self.cookies)));
+            responder.ok(std::mem::take(&mut *lock(&self.cookies)));
         }
     }
 }
@@ -117,13 +117,13 @@ wrap_cookie_visitor! {
 
 wrap_set_cookie_callback! {
     struct SetDone {
-        responder: Arc<Mutex<Option<Responder<bool>>>>,
+        responder: Arc<Mutex<Option<Responder<()>>>>,
     }
 
     impl SetCookieCallback {
         fn on_complete(&self, success: std::os::raw::c_int) {
             if let Some(responder) = lock(&self.responder).take() {
-                responder.respond(success != 0);
+                responder.respond(if success != 0 { Ok(()) } else { Err(crate::WebError::Refused("内核没收下这个 Cookie".into())) });
             }
         }
     }
@@ -137,7 +137,7 @@ wrap_delete_cookies_callback! {
     impl DeleteCookiesCallback {
         fn on_complete(&self, num_deleted: std::os::raw::c_int) {
             if let Some(responder) = lock(&self.responder).take() {
-                responder.respond(u32::try_from(num_deleted).unwrap_or(0));
+                responder.ok(u32::try_from(num_deleted).unwrap_or(0));
             }
         }
     }
@@ -151,7 +151,7 @@ wrap_completion_callback! {
     impl CompletionCallback {
         fn on_complete(&self) {
             if let Some(responder) = lock(&self.responder).take() {
-                responder.respond(());
+                responder.ok(());
             }
         }
     }
@@ -163,11 +163,16 @@ pub(crate) fn done(responder: Responder<()>) -> CompletionCallback {
 }
 
 impl crate::WebProfile {
-    /// 这一套的 Cookie：`url` 给了时只要发给这个地址的（包括页面脚本读不到的），没给时全部。内核没启动时先启动
+    /// 这一套的 Cookie 管理器（内核没启动时先启动）
+    fn cookie_manager(&self) -> Option<cef::CookieManager> {
+        self.started_context().and_then(|context| context.cookie_manager(None))
+    }
+
+    /// 这一套的 Cookie：`url` 给了时只要发给这个地址的（包括页面脚本读不到的），没给时全部。内核没启动时先启动，
+    /// 启动不了时是 [`crate::WebError::NotOpen`]
     pub fn cookies(&self, url: Option<&str>) -> Reply<Vec<Cookie>> {
+        let Some(manager) = self.cookie_manager() else { return Reply::ready(Err(crate::WebError::NotOpen)) };
         let (reply, responder) = reply();
-        let manager = self.started_context().and_then(|context| context.cookie_manager(None));
-        let Some(manager) = manager else { return reply };
         let collected = Arc::new(Collected { cookies: Mutex::new(Vec::new()), responder: Mutex::new(Some(responder)) });
         let mut visitor = Visitor::new(collected);
         match url {
@@ -177,11 +182,10 @@ impl crate::WebProfile {
         reply
     }
 
-    /// 给 `url` 设一个 Cookie（域名、路径没写时按 `url` 的）；地址不对、Cookie 不合法时答复 `false`
-    pub fn set_cookie(&self, url: &str, cookie: &Cookie) -> Reply<bool> {
+    /// 给 `url` 设一个 Cookie（域名、路径没写时按 `url` 的）；地址不对、Cookie 不合法时是 [`crate::WebError::Refused`]
+    pub fn set_cookie(&self, url: &str, cookie: &Cookie) -> Reply<()> {
+        let Some(manager) = self.cookie_manager() else { return Reply::ready(Err(crate::WebError::NotOpen)) };
         let (reply, responder) = reply();
-        let manager = self.started_context().and_then(|context| context.cookie_manager(None));
-        let Some(manager) = manager else { return reply };
         let mut done = SetDone::new(Arc::new(Mutex::new(Some(responder))));
         manager.set_cookie(Some(&CefString::from(url)), Some(&write(cookie)), Some(&mut done));
         reply
@@ -189,9 +193,8 @@ impl crate::WebProfile {
 
     /// 删 Cookie：`url`、`name` 都没给时全删，只给 `url` 时删发给这个地址的，都给时只删这一个。答复删了几个
     pub fn delete_cookies(&self, url: Option<&str>, name: Option<&str>) -> Reply<u32> {
+        let Some(manager) = self.cookie_manager() else { return Reply::ready(Err(crate::WebError::NotOpen)) };
         let (reply, responder) = reply();
-        let manager = self.started_context().and_then(|context| context.cookie_manager(None));
-        let Some(manager) = manager else { return reply };
         let mut done = DeleteDone::new(Arc::new(Mutex::new(Some(responder))));
         let (url, name) = (url.map(CefString::from), name.map(CefString::from));
         manager.delete_cookies(url.as_ref(), name.as_ref(), Some(&mut done));

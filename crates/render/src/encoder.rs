@@ -13,7 +13,7 @@ use scene::ShaderFeatures;
 use crate::cache::{Cache, Decision, PxRect};
 use crate::pass::CompositeInput;
 use crate::pipeline::Entry;
-use crate::plan::{self, ListInfo, RenderPlan, Step, Steps};
+use crate::plan::{self, GroupInfo, ListInfo, RenderPlan, Step, Steps};
 use crate::pool::Target;
 use crate::renderer::Resources;
 use crate::{Color, LayerTransform, Quad, RenderStats};
@@ -46,7 +46,9 @@ pub(crate) struct Globals {
     pub headroom: f32,
     /// 1：这一帧最终的目标是扩展范围的（可以有负的分量，广色域）；0：8 位 sRGB，负的分量截掉
     pub extended: f32,
-    pub _pad: [f32; 3],
+    /// 裁剪链走到这个裁剪为止（不含它，见 [`Surface::clip_stop`]）；0 表示走到底
+    pub clip_stop: u32,
+    pub _pad: [f32; 2],
 }
 
 #[repr(C)]
@@ -68,11 +70,17 @@ pub(crate) struct Surface {
     /// 左上角在屏幕上的位置，物理像素
     pub origin: [f32; 2],
     pub size: [u32; 2],
+    /// 画进这个目标的图元，裁剪链走到这个裁剪为止（下标 + 1，0 表示走到底）。离屏分组是它合成时的裁剪（[`crate::Group::clip`]）：
+    /// 那层裁剪合成上屏时才用，纹理里是没被它截掉的内容。否则滚动以后贴过去的缓存纹理还缺着画的那一帧被视口截掉的部分，
+    /// 而缓存的签名本来就不算这层裁剪
+    pub clip_stop: u32,
+    /// 纹理池里的纹理（能采样、有不编码的视图）；调用方给的目标不是
+    pub pooled: bool,
 }
 
 impl Target {
     fn surface(&self) -> Surface {
-        Surface { texture: self.texture.clone(), view: self.view.clone(), format: self.format, origin: self.origin, size: self.used }
+        Surface { texture: self.texture.clone(), view: self.view.clone(), format: self.format, origin: self.origin, size: self.used, clip_stop: 0, pooled: true }
     }
 }
 
@@ -86,6 +94,9 @@ pub(crate) struct Rendered {
     pub warp: Option<LayerTransform>,
     /// 滤镜、遮罩、混合模式合成用的绑定（内容 + 遮罩）
     pub bind: Option<wgpu::BindGroup>,
+    /// 这一帧的分组（模糊、滤镜在渲染线程上动时和显示列表里的不一样）和它用到的效果，合成时用
+    pub effective: Option<Box<crate::Group>>,
+    pub info: GroupInfo,
 }
 
 /// 这一帧攒下的、提交前统一写入的数据
@@ -118,7 +129,8 @@ impl Frame {
             dither: if surface.format.is_srgb() { 1.0 } else { 0.0 },
             headroom: self.headroom,
             extended: if self.extended { 1.0 } else { 0.0 },
-            _pad: [0.0; 3],
+            clip_stop: surface.clip_stop,
+            _pad: [0.0; 2],
         };
         self.globals.extend_from_slice(bytemuck::bytes_of(&globals));
         self.globals.resize(offset + UNIFORM_STRIDE, 0);
@@ -209,17 +221,18 @@ impl<'a> Encoder<'a> {
                     let Some(key) = list.signatures[i].map(|s| s.key) else { continue };
                     let (Some(textures), Some(rect)) = (cache.get(key), cache.state.rect(key)) else { continue };
                     let Some(content) = textures.content.clone() else { continue };
-                    results[i] = Some(Rendered { content, mask: textures.mask.clone(), rect, warp, bind: textures.bind.clone() });
+                    results[i] = Some(Rendered { content, mask: textures.mask.clone(), rect, warp, bind: textures.bind.clone(), effective: planned.effective.clone(), info: planned.info });
                 }
                 Decision::Fresh | Decision::Render { .. } => {
                     let Some(rect) = planned.rect else { continue };
-                    let (group, info) = (&list.groups[i], list.group_info[i]);
+                    // 模糊、滤镜在渲染线程上动着：按这一帧的分组（规划时算好的）
+                    let (group, info) = (planned.effective.as_deref().unwrap_or(&list.groups[i]), planned.info);
                     // 内容画好以后交给分组用到的效果加工（模糊）
                     let content = planned.content.as_ref().map(|steps| {
-                        let target = self.draw_offscreen(rect, steps, &results);
+                        let target = self.draw_offscreen(rect, group.clip, steps, &results);
                         info.passes.iter().fold(target, |target, pass| pass.encode(self, group, target))
                     });
-                    let mask = planned.mask.as_ref().map(|steps| self.draw_offscreen(rect, steps, &results));
+                    let mask = planned.mask.as_ref().map(|steps| self.draw_offscreen(rect, group.clip, steps, &results));
                     self.frame.stats.groups_drawn += 1;
                     // 没重画的那部分沿用缓存
                     let signature = list.signatures[i];
@@ -229,9 +242,9 @@ impl<'a> Encoder<'a> {
                     let bind = info.features.composite.then(|| self.res.composite_bind(self.device, &content_target, mask_target.as_ref()));
                     if let (Some(signature), Decision::Render { .. }) = (signature, planned.decision) {
                         let layers = &self.frame.layers;
-                        cache.store(group, &signature, layers, rect, planned.partial, scale, content, mask, bind.clone(), budget, now, &mut self.res.pool);
+                        cache.store(group, &signature.with_blur(group.blur), layers, rect, planned.partial, scale, content, mask, bind.clone(), budget, now, &mut self.res.pool);
                     }
-                    results[i] = Some(Rendered { content: content_target, mask: mask_target, rect, warp: None, bind });
+                    results[i] = Some(Rendered { content: content_target, mask: mask_target, rect, warp: None, bind, effective: planned.effective.clone(), info });
                 }
                 Decision::Inline | Decision::Covered => {}
             }
@@ -241,7 +254,8 @@ impl<'a> Encoder<'a> {
 
     /// 画根。目标不能拷贝、又要读后面的内容时，先画进一张中间纹理再贴上去
     pub fn root(&mut self, plan: &RenderPlan, target: &wgpu::Texture, size: [u32; 2], clear: Color, results: &[Option<Rendered>]) {
-        let surface = Surface { texture: target.clone(), view: target.create_view(&Default::default()), format: target.format(), origin: [0.0; 2], size };
+        let surface =
+            Surface { texture: target.clone(), view: target.create_view(&Default::default()), format: target.format(), origin: [0.0; 2], size, clip_stop: 0, pooled: false };
         if !plan.root_copy {
             self.draw(surface, Some(clear), &plan.root, results, true);
             return;
@@ -257,6 +271,17 @@ impl<'a> Encoder<'a> {
         let blit = composite_quad(&whole, screen, 0, 0, self.frame.scale_factor);
         self.begin(surface, Some(clear), 0, true);
         self.draw_extra(blit, &whole.effect, plan.blit);
+        self.open = None;
+    }
+
+    /// 画完根以后在最终目标上再叠画一个图元（接着原来的内容画）：插入点交给系统闪烁时，渲染线程补画光标用
+    /// （`system_caret.rs`）。图元在显示列表里本来是最后画的、不在离屏分组里、后面没有别的盖到它时，和它画在列表里一样
+    pub fn overlay(&mut self, target: &wgpu::Texture, size: [u32; 2], quad: Quad, features: ShaderFeatures) {
+        let surface =
+            Surface { texture: target.clone(), view: target.create_view(&Default::default()), format: target.format(), origin: [0.0; 2], size, clip_stop: 0, pooled: false };
+        self.begin(surface, None, 0, false);
+        let no_effect = self.res.no_effect.clone();
+        self.draw_extra(quad, &no_effect, features);
         self.open = None;
     }
 
@@ -283,11 +308,11 @@ impl<'a> Encoder<'a> {
         self.frame.stats.draws += 1;
     }
 
-    /// 按步骤画进一张离屏纹理（清成透明），范围是 `rect`
-    fn draw_offscreen(&mut self, rect: PxRect, steps: &Steps, results: &[Option<Rendered>]) -> Target {
+    /// 按步骤画进一张离屏纹理（清成透明），范围是 `rect`；`clip` 是分组合成时的裁剪，画进纹理时不用（见 [`Surface::clip_stop`]）
+    fn draw_offscreen(&mut self, rect: PxRect, clip: u32, steps: &Steps, results: &[Option<Rendered>]) -> Target {
         let mut target = self.acquire(OFFSCREEN, rect.w, rect.h);
         target.origin = [rect.x as f32, rect.y as f32];
-        self.draw(target.surface(), Some(Color::TRANSPARENT), steps, results, false);
+        self.draw(Surface { clip_stop: clip, ..target.surface() }, Some(Color::TRANSPARENT), steps, results, false);
         target
     }
 
@@ -345,10 +370,10 @@ impl<'a> Encoder<'a> {
             })
             .forget_lifetime();
         pass.set_viewport(0.0, 0.0, open.surface.size[0] as f32, open.surface.size[1] as f32, 0.0, 1.0);
-        pass.set_bind_group(0, &self.res.bind_group, &[open.globals]);
+        pass.set_bind_group(0, &self.res.current().bind_group, &[open.globals]);
         pass.set_bind_group(1, &self.res.no_effect, &[]);
         pass.set_bind_group(2, self.res.images.default_group(), &[]);
-        pass.set_vertex_buffer(0, self.res.instances.slice(..));
+        pass.set_vertex_buffer(0, self.res.current().instances.slice(..));
         open.pass = Some(pass);
         open.pipeline = None;
     }
@@ -400,11 +425,11 @@ impl<'a> Encoder<'a> {
         self.use_pipeline(Entry::Quad, features);
         let Some((pass, res, frame)) = self.pass() else { return };
         pass.set_bind_group(1, texture, &[]);
-        pass.set_vertex_buffer(0, res.extras.slice(..));
+        pass.set_vertex_buffer(0, res.current().extras.slice(..));
         pass.draw(0..4, index..index + 1);
         frame.stats.draws += 1;
         pass.set_bind_group(1, &res.no_effect, &[]);
-        pass.set_vertex_buffer(0, res.instances.slice(..));
+        pass.set_vertex_buffer(0, res.current().instances.slice(..));
     }
 
     /// 带滤镜、遮罩、混合模式的分组合成：合成管线画额外缓冲里的一个图元，再恢复默认状态
@@ -414,18 +439,18 @@ impl<'a> Encoder<'a> {
         let Some((pass, res, frame)) = self.pass() else { return };
         pass.set_bind_group(1, bind, &[]);
         pass.set_bind_group(3, backdrop.unwrap_or(&res.no_effect), &[]);
-        pass.set_vertex_buffer(0, res.extras.slice(..));
+        pass.set_vertex_buffer(0, res.current().extras.slice(..));
         pass.draw(0..4, index..index + 1);
         frame.stats.draws += 1;
         pass.set_bind_group(1, &res.no_effect, &[]);
-        pass.set_vertex_buffer(0, res.instances.slice(..));
+        pass.set_vertex_buffer(0, res.current().instances.slice(..));
     }
 
     /// 合成一个离屏分组。没有效果的分组按透明度直接贴上去；有效果的换成合成管线，参数由分组用到的各个效果写进合成图元
     fn composite(&mut self, g: usize, features: ShaderFeatures, results: &[Option<Rendered>]) {
         let Some(result) = &results[g] else { return };
         let list = self.list;
-        let (group, info) = (&list.groups[g], list.group_info[g]);
+        let (group, info) = (result.effective.as_deref().unwrap_or(&list.groups[g]), result.info);
         let opacity = self.frame.layer(group.layers.start).group_opacity;
         let layer = self.frame.push_layer(result.warp, opacity);
         let mut quad = composite_quad(&result.content, result.rect, layer, group.clip, self.frame.scale_factor);
@@ -511,20 +536,21 @@ impl<'a> Encoder<'a> {
         PxRect::from_bounds([b[0] - margin, b[1] - margin, b[2] + margin, b[3] + margin], self.frame.scale_factor)?.intersect(self.target_rect()?)
     }
 
-    /// 从正在画的目标里拷出 `region`（屏幕上的物理像素）到一张新纹理。先断开渲染通道；没有在画的目标时是 `None`
+    /// 从正在画的目标里拷出 `region`（屏幕上的物理像素）到一张新纹理。先断开渲染通道；没有在画的目标时是 `None`。
+    /// 共用内存的设备上、目标在纹理池里时画一遍（`copy_pass.rs`），不然用拷贝命令
     pub fn copy_behind(&mut self, region: PxRect) -> Option<Target> {
         self.end_pass();
         let surface = &self.open.as_ref()?.surface;
-        let (texture, format, origin) = (surface.texture.clone(), surface.format, surface.origin);
+        let (texture, format, origin, pooled) = (surface.texture.clone(), surface.format, surface.origin, surface.pooled);
         let mut behind = self.acquire(format, region.w, region.h);
         behind.origin = [region.x as f32, region.y as f32];
+        let from = [(region.x as f32 - origin[0]) as u32, (region.y as f32 - origin[1]) as u32];
+        if pooled && let Some(copy) = self.res.copy_pass(self.device) {
+            copy.encode(self.device, &mut self.commands, &texture, from, &behind.texture, [0, 0], [region.w, region.h], true);
+            return Some(behind);
+        }
         self.commands.copy_texture_to_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: (region.x as f32 - origin[0]) as u32, y: (region.y as f32 - origin[1]) as u32, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d { x: from[0], y: from[1], z: 0 }, aspect: wgpu::TextureAspect::All },
             behind.texture.as_image_copy(),
             wgpu::Extent3d { width: region.w, height: region.h, depth_or_array_layers: 1 },
         );
@@ -594,7 +620,8 @@ impl<'a> Encoder<'a> {
         });
         pass.set_viewport(0.0, 0.0, target.extent[0], target.extent[1], 0.0, 1.0);
         pass.set_pipeline(self.res.pipelines.get(self.device, Entry::Blur, OFFSCREEN, ShaderFeatures::NONE));
-        pass.set_bind_group(0, &source.blur, &[offset as u32]);
+        let bind = self.res.blur_bind(self.device, source);
+        pass.set_bind_group(0, &bind, &[offset as u32]);
         pass.draw(0..3, 0..1);
         self.frame.stats.draws += 1;
     }

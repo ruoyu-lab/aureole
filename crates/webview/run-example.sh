@@ -1,5 +1,5 @@
 #!/bin/bash
-# 编译、打包、运行网页视图的例子（macOS）：
+# 编译、打包、运行网页视图的例子（macOS、Linux）：
 #
 #     CEF_PATH=…/target/cef crates/webview/run-example.sh browser
 #     CEF_PATH=…/target/cef crates/webview/run-example.sh browser -- https://example.org --quit-after 10
@@ -10,15 +10,20 @@
 # 这个脚本编好例子和 aureole-webview-helper，在目标目录里拼出 examples/<例子>.app（内核框架从 CEF_PATH 同步过去，
 # 只有第一次要拷几百 MB，语言包只留英文和中文），然后在前台运行它，日志打在终端里，关窗口或 Ctrl+C 退出。
 #
+# Linux 上不用打包：CEF 的运行文件、子进程程序编译时就在目标目录里，例子的 rpath 指着那里，编好直接运行。
+#
 # 选项：--release 编发布版；--no-run 只打包不运行；-- 后面的参数交给例子。
 # CEF_PATH 是 CEF 内核下载到的目录（和编译时用的同一个），没设时用仓库根目录下的 target/cef。
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-if [[ "$(uname)" != "Darwin" ]]; then
-    echo "这个脚本只管 macOS。Windows 上用 crates/webview/run-example.ps1；Linux 上把 aureole-webview-helper 和 CEF 的运行文件放在例子的可执行文件旁边再运行" >&2
-    exit 1
-fi
+case "$(uname)" in
+    Darwin | Linux) ;;
+    *)
+        echo "这个脚本管 macOS 和 Linux。Windows 上用 crates/webview/run-example.ps1" >&2
+        exit 1
+        ;;
+esac
 
 name=""
 profile="debug"
@@ -41,6 +46,16 @@ if [[ -z "$name" ]]; then
 fi
 
 export CEF_PATH="${CEF_PATH:-$here/../../target/cef}"
+if [[ "$(uname)" == "Linux" ]]; then
+    cd "$here"
+    cargo build ${cargo_profile[@]+"${cargo_profile[@]}"} --example "$name" --bin aureole-webview-helper
+    example="${CARGO_TARGET_DIR:-$here/target}/$profile/examples/$name"
+    echo "编好了：$example"
+    if [[ "$run" == 1 ]]; then
+        exec "$example" ${args[@]+"${args[@]}"}
+    fi
+    exit 0
+fi
 if [[ ! -d "$CEF_PATH" ]]; then
     echo "找不到 CEF 内核的目录 $CEF_PATH（设 CEF_PATH）" >&2
     exit 1

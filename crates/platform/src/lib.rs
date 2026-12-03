@@ -29,6 +29,8 @@ mod drag;
 pub mod external_drag;
 pub mod print;
 pub mod frame;
+pub mod gpu_usage;
+pub mod gpu_warmup;
 pub mod headless;
 pub mod single_instance;
 #[cfg(target_os = "macos")]
@@ -42,6 +44,7 @@ mod native;
 pub mod open;
 pub mod process;
 pub mod system;
+pub mod threads;
 pub mod title_bar;
 
 use std::path::PathBuf;
@@ -52,7 +55,7 @@ pub use title_bar::{OnTitleBarChange, ResizeEdge, TitleBar, TitleBarAction, Titl
 pub use backend::{
     AppearanceService, Capabilities, ClipboardService, CompositionTarget, Conventions, DialogService, EnvironmentService,
     SingleInstanceService, LineEdgeKeys, MenuEntry, MenuItemId, MenuItemModel, MenuItemUpdate, MenuModel, MenuService, ModifierKey,
-    NotificationRequest, NotificationResponse, NotificationService, OnLiveResize, OnMenuItem, OnNotificationResponse, OnTrayClick, PlatformBackend, PlatformError, PlatformWindow, RedoKeys, ShellService,
+    NotificationActivation, NotificationRequest, NotificationResponse, NotificationService, OnLiveResize, OnMenuItem, OnNotificationActivation, OnNotificationResponse, OnTrayClick, PlatformBackend, PlatformError, PlatformWindow, RedoKeys, ShellService,
     SubmenuModel, TrayIconFormat, TrayImage, TrayModel, TrayService, WindowService,
 };
 pub use frame::{FrameClock, FrameClockKind, FrameClockOptions, FrameRateRange, FrameTime, PresentFeedback, monotonic_time};
@@ -61,6 +64,7 @@ pub use external_drag::accept_custom_format;
 pub use print::{PrintDialogDone, PrintDone, PrintSetup};
 pub use external_drag::{ExternalDataKinds, ExternalDrag, ExternalDropData, ExternalDropEffect, OnExternalDrag};
 pub use native::{NativeBackend, native, set_thread_backend, with_backend};
+pub use gpu_warmup::{GpuWarmup, warm_up_gpu_devices};
 
 /// 窗口所在显示器的颜色能力
 #[derive(Clone, Copy, Debug, PartialEq)]

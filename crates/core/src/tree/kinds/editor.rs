@@ -1,4 +1,4 @@
-//! 输入框（[`crate::text_field`]、[`crate::text_area`]）是一种元素种类：单行的宽度由样式决定、高度是一行，
+//! 输入框（[`crate::text_field`]、[`crate::text_area`]）是一种元素种类：单行的宽度由样式决定（宽度是 auto 时跟着里面的字）、高度是一行，
 //! 多行的按内容区宽度断行、高度是全部内容（样式的最大高度限制它，超出时自己滚动）；有焦点时插入点闪烁、一直要帧；
 //! 多行的只画看得见的那几段，画在自己的内容层里（渲染线程按滚动偏移平移这一层）。它是输入目标（[`InputTarget`]）：拿焦点、放插入点和选字、编辑键都在这里接进来；
 //! 也是文字输入客户端（[`TextInputClient`]）：输入法、听写、辅助技术改文字都按编辑记进撤销。
@@ -44,8 +44,15 @@ impl ElementKind for EditorBlock {
             };
             EditorBlock::measure(self, cx.text, width)
         } else {
-            // 宽度由样式决定（不随内容变），高度是一行
-            [known[0].unwrap_or(0.0), known[1].unwrap_or(self.line_height())]
+            // 宽度由样式决定，高度是一行。宽度是 auto 时跟着里面的字（算上输入法正在组的字）：最小内容宽是 0（能被挤窄，
+            // 字多时在里面横着滚），最大内容宽是字的宽
+            let width = match (known[0], available[0]) {
+                (Some(width), _) => width,
+                (None, AvailableSpace::MinContent) => 0.0,
+                (None, AvailableSpace::MaxContent) => self.fit_width(cx.text),
+                (None, AvailableSpace::Definite(room)) => self.fit_width(cx.text).min(room.max(0.0)),
+            };
+            [width, known[1].unwrap_or(self.line_height())]
         }
     }
 
@@ -82,6 +89,8 @@ impl ElementKind for EditorBlock {
         let (area, ink) = (*cx.area, cx.ink);
         let Some(viewport) = cx.tree.editor_viewport(cx.id) else {
             EditorBlock::paint(self, &mut cx.tree.text, area.bounds, area.content, &area.local, ink, None, [0, 0], &mut cx.list.quads);
+            // 单行的图元由元素树在画完以后设层号和裁剪：记下的插入点也按这个设
+            self.place_painted_caret(area.layer, area.inner);
             return;
         };
         // 多行：只画看得见的那几段，画在自己的内容层里（层里从布局坐标重新开始，透明度由层带着），
@@ -92,8 +101,9 @@ impl ElementKind for EditorBlock {
             base: area.local,
             base_opacity: area.opacity,
             center: area.bounds.center(),
-            values: LayerValues { translate: [0.0; 2], scale: 1.0, rotation: 0.0, opacity: 1.0, offset: [0.0; 2] },
+            values: LayerValues { translate: [0.0; 2], scale: 1.0, rotation: 0.0, opacity: 1.0, offset: [0.0; 2], blur: 0.0 },
             group: false,
+                filter: crate::visual_effects::Filter::NONE,
             depth: None,
         });
         let layer = cx.layers.len() as u32;
@@ -186,6 +196,11 @@ impl InputTarget for EditorBlock {
             cx.dirty |= Dirty::LAYOUT;
         }
         self.set_focused(focused, cx.seconds);
+        // 拿到焦点时全选（按下拿到的随后由按下放插入点）
+        if focused && self.select_on_focus() {
+            self.select_all();
+            cx.dirty |= Dirty::PAINT | Dirty::ACCESSIBILITY;
+        }
         if !focused {
             cx.edit.commit = self.take_commit();
         }
@@ -340,6 +355,10 @@ impl EditorBlock {
         cx.edit.changed |= outcome.changed;
         cx.edit.submit |= outcome.submit;
         cx.edit.value = Some(self.value);
+        // 组字结束时换上的外部的值规整过：内容变了时写回的全文里已经有它
+        if let Some(restored) = self.take_restored().filter(|_| !outcome.changed) {
+            cx.edit.restored = Some(restored);
+        }
         if outcome.submit {
             cx.edit.commit = self.take_commit();
         }

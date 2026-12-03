@@ -44,6 +44,7 @@ pub struct Span {
 /// 一段富文本此刻的内容和样式：[`Span::info`] 读出来，也能再变回一段（`rich_text().span(info)`）。
 /// 剪贴板里带格式的文字就是一串这个。文字、字号这些绑定了信号的，读到的是此刻的值
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct SpanInfo {
     /// 文字
     pub text: String,
@@ -285,6 +286,7 @@ impl Span {
 ///     .font_size(15)
 ///     .selectable(true);
 /// ```
+#[track_caller]
 pub fn rich_text() -> Element {
     let mut el = Element::from_kind(crate::text::TextBlock::default());
     el.rich = Some(Box::new(crate::element::RichProps { rich: true, ..Default::default() }));
@@ -329,6 +331,7 @@ impl Element {
     }
 
     /// 点击富文本里带网址的链接时调用（参数是网址），代替用系统打开：应用里的跳转、先确认再打开
+    #[track_caller]
     pub fn on_link_click<R>(self, handler: impl Fn(String) -> R + 'static) -> Self {
         self.listen(EventType::LinkClick, Handler::Text(owned(handler)))
     }

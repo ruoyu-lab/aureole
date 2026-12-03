@@ -291,7 +291,7 @@ impl Tree {
     /// 被接替、还挂着的旧元素：藏起来；减少动态效果时先淡出
     fn retire(&mut self, id: NodeId) {
         let reduced = is_motion_reduced();
-        let fade = crate::defaults::FADE;
+        let fade = crate::theme::FADE;
         let now = self.anim.now();
         self.accessibility_touch_parent(id);
         let Some(shared) = self.nodes.get_mut(id).and_then(|n| n.extra.as_deref_mut()).and_then(|e| e.shared.as_mut()) else { return };
@@ -346,7 +346,7 @@ impl Tree {
         let start = if reduced { now } else { departure.time.min(now) };
         let (value, rate, curve) = if reduced {
             // 不飞：在自己的位置淡入
-            ([0.0, 0.0, 1.0, 1.0, 0.0], [0.0; 5], crate::defaults::FADE.into())
+            ([0.0, 0.0, 1.0, 1.0, 0.0], [0.0; 5], crate::theme::FADE.into())
         } else {
             // 屏幕上绕框的中心（投影后）缩放，再平移：缩放后外接矩形的中心正好落在旧元素的中心上
             let middle = target.apply(bounds.center());

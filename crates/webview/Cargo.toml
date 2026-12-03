@@ -1,8 +1,8 @@
 [package]
 name = "aureole-webview"
-version = "0.0.1-beta.3"
+version = "0.0.1-beta.4"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.92"
 license = "Apache-2.0"
 description = "Aureole 的网页视图：内嵌 CEF 内核，网页画进纹理，当成普通元素合成（试验性）"
 repository = "https://github.com/ruoyu-lab/aureole"
@@ -22,11 +22,16 @@ targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-lin
 [dependencies]
 # 读屏：页面的无障碍节点交给框架（和 aureole-core 用的同一版）
 accesskit = "0.25"
-aureole = { path = "../aureole", version = "0.0.1-beta.3" }
-aureole-core = { path = "../core", version = "0.0.1-beta.3" }
-aureole-render = { path = "../render", version = "0.0.1-beta.3" }
-aureole-runtime = { path = "../runtime", version = "0.0.1-beta.3" }
-cef = { version = "156.4", default-features = false, features = ["accelerated_osr"] }
+aureole = { path = "../aureole", version = "0.0.1-beta.4" }
+aureole-core = { path = "../core", version = "0.0.1-beta.4" }
+aureole-render = { path = "../render", version = "0.0.1-beta.4" }
+aureole-runtime = { path = "../runtime", version = "0.0.1-beta.4" }
+# DevTools 协议返回的截图是 base64
+base64 = "0.23"
+cef = { version = "158.0", default-features = false, features = ["accelerated_osr"] }
+# 页面和应用之间来往的数据、脚本的结果、DevTools 协议都是 JSON
+serde = "1"
+serde_json = "1"
 wgpu = "30"
 tracing = "0.1"
 
@@ -48,6 +53,10 @@ objc2-metal = { version = "0.3", default-features = false, features = ["std", "M
 windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Globalization", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
+# 接口检查解开截图看像素
+png = "0.18"
+# 测试里把页面发来的值转成结构
+serde = { version = "1", features = ["derive"] }
 # 例子把日志打到标准错误
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "ansi"] }
 

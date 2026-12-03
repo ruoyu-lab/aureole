@@ -29,6 +29,7 @@ pub enum GradientShape {
 
 /// 色标之间在哪个色彩空间插值
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ColorSpace {
     /// 感知均匀：亮度和色相匀速变化，互补色之间不发灰（默认）
     #[default]

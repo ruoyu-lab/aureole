@@ -50,6 +50,7 @@ fn logged<T>(what: &str, result: Result<T, platform::PlatformError>) -> Option<T
 /// 一次放进剪贴板的内容：同一份内容的几种表示（比如同一张图的图片和文字说明），接收的程序挑自己认的。
 /// [`read`] 读出来的也是它
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ClipboardContent {
     /// 纯文字
     pub text: Option<String>,
@@ -122,19 +123,19 @@ fn to_run(info: &SpanInfo) -> RtfRun {
 }
 
 fn from_run(run: RtfRun) -> SpanInfo {
-    SpanInfo {
-        text: run.text,
-        font_size: run.font_size,
-        font_weight: run.bold.then_some(700.0),
-        color: run.color.map(|[r, g, b]| Color::rgb(r, g, b)),
-        italic: run.italic,
-        underline: run.underline,
-        strikethrough: run.strikethrough,
-        code: run.monospaced,
-        font_family: run.font_family,
-        letter_spacing: None,
-        link: run.link,
-    }
+    let RtfRun { text, font_size, bold, color, italic, underline, strikethrough, monospaced, font_family, link } = run;
+    let mut span = SpanInfo::default();
+    span.text = text;
+    span.font_size = font_size;
+    span.font_weight = bold.then_some(700.0);
+    span.color = color.map(|[r, g, b]| Color::rgb(r, g, b));
+    span.italic = italic;
+    span.underline = underline;
+    span.strikethrough = strikethrough;
+    span.code = monospaced;
+    span.font_family = font_family;
+    span.link = link;
+    span
 }
 
 fn to_platform(image: &RgbaImage) -> platform::RgbaImage {

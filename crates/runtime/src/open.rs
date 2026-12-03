@@ -1,7 +1,8 @@
 //! 打开网址和文件、单实例：见 [`crate::App::on_open`]、[`crate::App::single_instance`]。
 //!
 //! 所有来源走同一个队列：命令行参数（启动时）、macOS 的打开事件（启动时和运行中）、单实例里后启动的进程转来的
-//! （后台线程）。主窗口建好之前到的先排着，建好后在主线程按顺序交给处理器；之后到的唤醒事件循环，下一轮交出去。
+//! （后台线程）、以前的运行发的通知被点了（Windows 的激活器，系统的线程）。主窗口建好之前到的先排着，
+//! 建好后在主线程按顺序交给处理器；之后到的唤醒事件循环，下一轮交出去。
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -12,12 +13,14 @@ use std::time::Duration;
 
 use aureole_core::MainThreadSender;
 use platform::single_instance::{InstanceRole, Listening, Message};
+use platform::{NotificationActivation, NotificationResponse};
 use platform::open::Opened;
 
 use crate::window;
 
 /// 应用被要求打开的网址和文件，交给 [`crate::App::on_open`]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OpenRequest {
     /// 网址，比如自定义协议的 `myapp://note/42`（原样，没有解码）
     pub urls: Vec<String>,
@@ -28,6 +31,23 @@ pub struct OpenRequest {
 }
 
 impl OpenRequest {
+    /// 从 `source` 来、还没有网址和文件的请求，再用 [`urls`](Self::urls)、[`files`](Self::files) 放进去（测试里模拟时用）
+    pub fn new(source: OpenSource) -> Self {
+        Self { urls: Vec::new(), files: Vec::new(), source }
+    }
+
+    /// 网址
+    pub fn urls(mut self, urls: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.urls = urls.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// 文件和文件夹
+    pub fn files(mut self, files: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
+        self.files = files.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// 没有网址也没有文件
     pub fn is_empty(&self) -> bool {
         self.urls.is_empty() && self.files.is_empty()
@@ -46,6 +66,35 @@ pub enum OpenSource {
     /// 开了单实例（[`crate::App::single_instance`]）时再次启动转来的，带着那次的命令行参数（不含程序名）。
     /// 交给处理器之前，框架已经把最近用过的窗口带到了最前面
     SecondInstance(Vec<String>),
+    /// 用户点了这个应用以前（上一次运行时）发的通知（[`crate::Notification`]），那次的处理器已经不在了。
+    /// 网址和文件是空的；交给处理器之前，框架已经把最近用过的窗口带到了最前面。
+    ///
+    /// 只有 Windows 有：应用没在运行时系统为此启动它（命令行带着 `-ToastActivated` 和 `-Embedding`，
+    /// 框架不当成网址或文件；自己解析参数的应用要放过这两个），这次点击在主窗口建好之后交来；
+    /// 还在运行时（应用重启过）直接交来。要 Aureole 的安装程序（或者照 `cargo bundle --emit windows-reg` 自己登记）装过
+    Notification {
+        /// 发通知时 [`crate::Notification::data`] 给的
+        data: String,
+        /// 点了第几个动作按钮（从 0 数，和 [`crate::Notification::action`] 加的顺序一样）；点的是通知本身时是 `None`
+        action: Option<usize>,
+    },
+}
+
+impl OpenSource {
+    /// 交给处理器之前先把最近用过的窗口带到前面：再次启动、点了以前的通知，用户想看到这个应用
+    fn brings_window_forward(&self) -> bool {
+        matches!(self, OpenSource::SecondInstance(_) | OpenSource::Notification { .. })
+    }
+}
+
+/// 以前的运行发的通知被点了：换成打开请求。不认识的回答（以后的平台加的）不要
+pub(crate) fn notification_request(activation: NotificationActivation) -> Option<OpenRequest> {
+    let action = match activation.response {
+        NotificationResponse::Click => None,
+        NotificationResponse::Action(action) => Some(action),
+        _ => return None,
+    };
+    Some(OpenRequest { urls: Vec::new(), files: Vec::new(), source: OpenSource::Notification { data: activation.data, action } })
 }
 
 /// 单实例的设置，见 [`crate::App::single_instance`]。`true` 是 [`SingleInstance::Auto`]，字符串是 [`SingleInstance::Id`]
@@ -96,9 +145,9 @@ impl Queue {
     }
 
     /// 排进队列，返回投递用的句柄（排队时不投递：投递要拿收件箱的锁）。
-    /// 空的请求只有再次启动转来的才留着（要把窗口带到前面）
+    /// 空的请求只有再次启动转来的、点了以前的通知的才留着（要把窗口带到前面）
     pub(crate) fn push(&mut self, request: OpenRequest) -> Option<MainThreadSender> {
-        if request.is_empty() && !matches!(request.source, OpenSource::SecondInstance(_)) {
+        if request.is_empty() && !request.source.brings_window_forward() {
             return None;
         }
         self.pending.push(request);
@@ -159,13 +208,14 @@ pub(crate) fn startup(single: &SingleInstance, handlers: Vec<Handler>) -> Option
     listening
 }
 
-/// 事件循环创建之后在主线程调用：以后到的请求投递到主线程交出去；macOS 上开始接收系统的打开事件
+/// 事件循环创建之后在主线程调用：以后到的请求投递到主线程交出去；macOS 上开始接收系统的打开事件。
+/// 没有处理器、没开单实例时也投递：点了以前的通知要把窗口带到前面
 pub(crate) fn attach() {
+    let sender = aureole_core::main_thread_sender();
+    queue(|q| q.set_sender(sender));
     if !ENABLED.with(Cell::get) {
         return;
     }
-    let sender = aureole_core::main_thread_sender();
-    queue(|q| q.set_sender(sender));
     crate::system::backend().single_instance().listen_open_events(Box::new(|opened: Opened| {
         // 主窗口建好之前到的是启动时的事件（为了打开它们而启动了应用）
         let source = if queue(|q| q.is_ready()) { OpenSource::System } else { OpenSource::Launch };
@@ -179,7 +229,7 @@ pub(crate) fn set_ready() {
     dispatch();
 }
 
-/// 在主线程把就绪的请求交给处理器（在批量更新里）；再次启动转来的先把最近用过的窗口带到最前面
+/// 在主线程把就绪的请求交给处理器（在批量更新里）；再次启动转来的、点了以前的通知的先把最近用过的窗口带到最前面
 pub(crate) fn dispatch() {
     let requests = queue(Queue::take);
     if requests.is_empty() {
@@ -187,7 +237,7 @@ pub(crate) fn dispatch() {
     }
     let handlers = HANDLERS.with(|h| h.borrow().clone());
     for request in requests {
-        if matches!(request.source, OpenSource::SecondInstance(_))
+        if request.source.brings_window_forward()
             && let Some(window) = window::front_window()
         {
             window.focus();

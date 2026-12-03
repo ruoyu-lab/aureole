@@ -119,6 +119,7 @@ impl IntoStackOrder for Memo<i32> {
 /// 焦点环：元素用键盘（Tab）得到焦点时画在它外面的一圈，用指针点的不画。
 /// 默认是 1.5 像素的强调色细线，离元素 2 像素，圆角是元素的圆角加上间距，所以紧贴形状；不发光
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct FocusRing {
     /// 颜色
     pub color: Color,
@@ -162,10 +163,10 @@ impl FocusRing {
     }
 }
 
-/// 默认的焦点环：强调色（浅色、深色两套调色板一样），宽 1.5，离元素 2
+/// 默认的焦点环：外观此刻的强调色（[`crate::theme::palette`]），宽 1.5，离元素 2
 impl Default for FocusRing {
     fn default() -> Self {
-        Self::new(crate::defaults::Palette::LIGHT.accent)
+        Self::new(reactive::untracked(crate::theme::palette).accent)
     }
 }
 
@@ -273,16 +274,19 @@ impl Element {
     /// let menu_at = signal(None::<[f32; 2]>);
     /// rect().size(200, 120).on_secondary_click(move |e: &ClickEvent| menu_at.set(Some(e.window_position)));
     /// ```
+    #[track_caller]
     pub fn on_secondary_click<M>(self, handler: impl IntoHandler<ClickEvent, M>) -> Self {
         self.listen(EventType::SecondaryClick, Handler::Click(handler.into_handler()))
     }
 
     /// 双击：第二次按下时调用（两次按下间隔 0.4 秒、距离 4 像素以内）。两次点击各自照常触发 `on_click`
+    #[track_caller]
     pub fn on_double_click<M>(self, handler: impl IntoHandler<ClickEvent, M>) -> Self {
         self.listen(EventType::DoubleClick, Handler::Click(handler.into_handler()))
     }
 
     /// 中键点击（按下和松开在同一个元素上）
+    #[track_caller]
     pub fn on_middle_click<M>(self, handler: impl IntoHandler<ClickEvent, M>) -> Self {
         self.listen(EventType::MiddleClick, Handler::Click(handler.into_handler()))
     }
@@ -300,36 +304,43 @@ impl Element {
     ///     e.prevent_builtin(Builtin::FOCUS);
     /// });
     /// ```
+    #[track_caller]
     pub fn on_pointer_down<M>(self, handler: impl IntoHandler<PointerEvent, M>) -> Self {
         self.listen(EventType::PointerDown, Handler::Pointer(handler.into_handler()))
     }
 
     /// 指针按下的捕获阶段：从外往里，在里面的元素之前收到，见 [`Element::on_pointer_down`]
+    #[track_caller]
     pub fn on_pointer_down_capture<M>(self, handler: impl IntoHandler<PointerEvent, M>) -> Self {
         self.listen_capture(EventType::PointerDown, Handler::Pointer(handler.into_handler()))
     }
 
     /// 指针松开：交给指针下最内层的元素（指针被捕获时是捕获它的元素），往外冒泡
+    #[track_caller]
     pub fn on_pointer_up<M>(self, handler: impl IntoHandler<PointerEvent, M>) -> Self {
         self.listen(EventType::PointerUp, Handler::Pointer(handler.into_handler()))
     }
 
     /// 指针松开的捕获阶段，见 [`Element::on_pointer_up`]
+    #[track_caller]
     pub fn on_pointer_up_capture<M>(self, handler: impl IntoHandler<PointerEvent, M>) -> Self {
         self.listen_capture(EventType::PointerUp, Handler::Pointer(handler.into_handler()))
     }
 
     /// 指针在元素上移动：交给指针下最内层的元素（指针被捕获时是捕获它的元素），往外冒泡；拖动时不调用
+    #[track_caller]
     pub fn on_pointer_move<M>(self, handler: impl IntoHandler<PointerEvent, M>) -> Self {
         self.listen(EventType::PointerMove, Handler::Pointer(handler.into_handler()))
     }
 
     /// 指针移动的捕获阶段，见 [`Element::on_pointer_move`]
+    #[track_caller]
     pub fn on_pointer_move_capture<M>(self, handler: impl IntoHandler<PointerEvent, M>) -> Self {
         self.listen_capture(EventType::PointerMove, Handler::Pointer(handler.into_handler()))
     }
 
     /// 进行中的按下被打断（窗口失去焦点）：交给捕获了指针的元素或者按下处最内层的元素，往外冒泡
+    #[track_caller]
     pub fn on_pointer_cancel<M>(self, handler: impl IntoHandler<PointerEvent, M>) -> Self {
         self.listen(EventType::PointerCancel, Handler::Pointer(handler.into_handler()))
     }
@@ -349,27 +360,32 @@ impl Element {
     ///     }
     /// });
     /// ```
+    #[track_caller]
     pub fn on_wheel<M>(self, handler: impl IntoHandler<WheelEvent, M>) -> Self {
         self.listen(EventType::Wheel, Handler::Wheel(handler.into_handler()))
     }
 
     /// 滚轮的捕获阶段，见 [`Element::on_wheel`]
+    #[track_caller]
     pub fn on_wheel_capture<M>(self, handler: impl IntoHandler<WheelEvent, M>) -> Self {
         self.listen_capture(EventType::Wheel, Handler::Wheel(handler.into_handler()))
     }
 
     /// 滚动视口（[`crate::scroll_y`] 这些返回的元素）的偏移变了：一帧最多一次，合并了这一帧里的所有变化
     /// （滚轮、拖滚动条、惯性、程序化滚动、渲染线程推进的都算）。只发给视口自己
+    #[track_caller]
     pub fn on_scroll<M>(self, handler: impl IntoHandler<ScrollEvent, M>) -> Self {
         self.listen(EventType::Scroll, Handler::Scroll(handler.into_handler()))
     }
 
     /// 指针进入元素（子元素上方也算在元素里）：每个进入的元素各收到一次，不传播。只要知道进没进用 [`Element::on_hover`]
+    #[track_caller]
     pub fn on_pointer_enter<M>(self, handler: impl IntoHandler<PointerEvent, M>) -> Self {
         self.listen(EventType::PointerEnter, Handler::Pointer(handler.into_handler()))
     }
 
     /// 指针离开元素：每个离开的元素各收到一次，不传播
+    #[track_caller]
     pub fn on_pointer_leave<M>(self, handler: impl IntoHandler<PointerEvent, M>) -> Self {
         self.listen(EventType::PointerLeave, Handler::Pointer(handler.into_handler()))
     }
@@ -400,6 +416,7 @@ impl Element {
     ///     offset.update(|x| *x += e.delta[0]);
     /// });
     /// ```
+    #[track_caller]
     pub fn on_drag<M>(self, handler: impl IntoHandler<DragEvent, M>) -> Self {
         self.listen(EventType::Drag, Handler::Drag(handler.into_handler()))
     }
@@ -420,27 +437,32 @@ impl Element {
     ///     _ => {}
     /// });
     /// ```
+    #[track_caller]
     pub fn on_drag_capture<M>(self, handler: impl IntoHandler<DragEvent, M>) -> Self {
         self.listen_capture(EventType::Drag, Handler::Drag(handler.into_handler()))
     }
 
     /// 捏合：触控板双指，触摸屏上两根手指（距离变了 8 逻辑像素开始）。谁拿到同 [`Element::on_drag`]：`Start` 沿指针处的路径传播，默认是最内层有这个处理器的元素，
     /// 一次手势锁定同一个元素
+    #[track_caller]
     pub fn on_pinch<M>(self, handler: impl IntoHandler<PinchEvent, M>) -> Self {
         self.listen(EventType::Pinch, Handler::Pinch(handler.into_handler()))
     }
 
     /// 捏合的捕获阶段，见 [`Element::on_drag_capture`]
+    #[track_caller]
     pub fn on_pinch_capture<M>(self, handler: impl IntoHandler<PinchEvent, M>) -> Self {
         self.listen_capture(EventType::Pinch, Handler::Pinch(handler.into_handler()))
     }
 
     /// 旋转：触控板双指，触摸屏上两根手指（转过的弧长到 8 逻辑像素开始）。规则同 [`Element::on_pinch`]
+    #[track_caller]
     pub fn on_rotate<M>(self, handler: impl IntoHandler<RotateEvent, M>) -> Self {
         self.listen(EventType::Rotate, Handler::Rotate(handler.into_handler()))
     }
 
     /// 旋转的捕获阶段，见 [`Element::on_drag_capture`]
+    #[track_caller]
     pub fn on_rotate_capture<M>(self, handler: impl IntoHandler<RotateEvent, M>) -> Self {
         self.listen_capture(EventType::Rotate, Handler::Rotate(handler.into_handler()))
     }
@@ -449,6 +471,7 @@ impl Element {
 
     /// 用键盘得到焦点（Tab、方向键，键盘操作之后用程序给的焦点，也就是画焦点环的时候）时 `true`，
     /// 失去焦点或者改用指针（焦点环消失）时 `false`。用指针点得到的焦点不算，见 [`Element::on_focus`]
+    #[track_caller]
     pub fn on_keyboard_focus<R>(mut self, handler: impl Fn(bool) -> R + 'static) -> Self {
         self.events.handlers.push(EventType::KeyboardFocus, Handler::Flag(owned(handler)));
         self
@@ -477,6 +500,7 @@ impl Element {
     ///     }
     /// });
     /// ```
+    #[track_caller]
     pub fn on_key_down(self, handler: impl Fn(&KeyEvent) + 'static) -> Self {
         self.listen(EventType::KeyDown, Handler::Key(key_handler(handler)))
     }
@@ -507,6 +531,7 @@ impl Element {
     ///         }
     ///     });
     /// ```
+    #[track_caller]
     pub fn on_key_up(self, handler: impl Fn(&KeyEvent) + 'static) -> Self {
         self.listen(EventType::KeyUp, Handler::Key(key_handler(handler)))
     }
@@ -526,11 +551,13 @@ impl Element {
     ///     })
     ///     .child(text_field(query));
     /// ```
+    #[track_caller]
     pub fn on_key_down_capture(self, handler: impl Fn(&KeyEvent) + 'static) -> Self {
         self.listen_capture(EventType::KeyDown, Handler::Key(key_handler(handler)))
     }
 
     /// 按键松开的捕获阶段，见 [`Element::on_key_up`]
+    #[track_caller]
     pub fn on_key_up_capture(self, handler: impl Fn(&KeyEvent) + 'static) -> Self {
         self.listen_capture(EventType::KeyUp, Handler::Key(key_handler(handler)))
     }

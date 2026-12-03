@@ -8,7 +8,11 @@
 //! macOS 上内核是 `Contents/Frameworks` 里的一个框架（[`MAC_FRAMEWORK`]），旁边是 5 个辅助程序的包
 //! （`<程序名> Helper.app`，还有 GPU、Renderer、Plugin、Alerts 四种），可执行文件都是子进程程序，CEF 按主程序的名字
 //! 找它们。内核框架从编译时用的地方找（`CEF_PATH`，或者 cef-dll-sys 下载到的目标目录），语言包按设置挑。
-//! Linux 上 .deb 把可执行文件和资源分开放，还没做，打包时直接报错，不打出打不开页面的包
+//!
+//! Linux 上（.deb、AppImage）程序在 `/usr/bin`，资源在 `/usr/lib/<程序名>/`：CEF 的运行文件、子进程程序（编的时候
+//! rpath 是 `$ORIGIN`）、`chrome-sandbox` 都放在资源的目录里，主程序编的时候 rpath 指过去（[`linux_rpath`]），CEF 视图
+//! 按 `libcef.so` 实际在哪找别的文件。.deb 装好时把 `chrome-sandbox` 设成属于 root、带 setuid 位（[`linux_postinst`]）：
+//! Ubuntu 24.04 起普通程序用不了用户命名空间，子进程的沙箱靠它；AppImage 设不了，那里不开沙箱
 
 use std::path::{Path, PathBuf};
 
@@ -36,6 +40,54 @@ const WINDOWS_FILES: [&str; 12] = [
     "vk_swiftshader_icd.json",
     "vulkan-1.dll",
 ];
+/// Linux 上资源目录里要有的 CEF 文件（CEF 156 验证过）：内核、ICU 数据、V8 快照、资源包、没有显卡加速时用的软件 Vulkan、
+/// 子进程的 setuid 沙箱程序
+const LINUX_FILES: [&str; 10] = [
+    "libcef.so",
+    "icudtl.dat",
+    "v8_context_snapshot.bin",
+    "resources.pak",
+    "chrome_100_percent.pak",
+    "chrome_200_percent.pak",
+    "libvk_swiftshader.so",
+    "vk_swiftshader_icd.json",
+    "libvulkan.so.1",
+    "chrome-sandbox",
+];
+
+/// Linux 上 CEF 要的系统库（.deb 的依赖；`|` 后面是 Ubuntu 24.04 以前的名字）
+pub const LINUX_DEPENDS: [&str; 15] = [
+    "libnss3",
+    "libatk1.0-0t64 | libatk1.0-0",
+    "libatk-bridge2.0-0t64 | libatk-bridge2.0-0",
+    "libcups2t64 | libcups2",
+    "libdrm2",
+    "libgbm1",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxfixes3",
+    "libxrandr2",
+    "libasound2t64 | libasound2",
+    "libpango-1.0-0",
+    "libcairo2",
+    "libdbus-1-3",
+    "libglib2.0-0t64 | libglib2.0-0",
+];
+
+/// Linux 上主程序的 rpath：.deb 里运行文件在资源的目录（cargo-packager 把资源放在 `usr/lib/<程序名>`，程序在 `usr/bin`），
+/// AppImage 里直接在 `usr/lib`（见 `installers`）
+pub fn linux_rpath(bin: &str) -> String {
+    format!("$ORIGIN/../lib/{bin}:$ORIGIN/../lib")
+}
+
+/// .deb 装好以后跑的脚本：`chrome-sandbox` 设成属于 root、带 setuid 位
+pub fn linux_postinst(bin: &str) -> String {
+    format!(
+        "#!/bin/sh\nset -e\n# CEF 视图的子进程沙箱：Ubuntu 24.04 起普通程序用不了用户命名空间，要靠 setuid 的 chrome-sandbox\n\
+         chown root:root '/usr/lib/{bin}/chrome-sandbox'\nchmod 4755 '/usr/lib/{bin}/chrome-sandbox'\n"
+    )
+}
+
 /// 语言包的目录；找不到界面语言的语言包时 CEF 用这一个
 const LOCALES: &str = "locales";
 const FALLBACK_LOCALE: &str = "en-US";
@@ -125,20 +177,21 @@ pub fn used_by(package: &Value) -> bool {
 /// 在 `os` 上能不能把 CEF 视图打进 `formats` 里的包。编译之前查，不白编
 pub fn check(os: &str, formats: &[Format]) -> Result<(), String> {
     match os {
-        "windows" if formats.contains(&Format::App) => Err("用到 CEF 视图的应用的 .app 要在 macOS 上打".into()),
-        "windows" => Ok(()),
+        "windows" | "linux" if formats.contains(&Format::App) => Err("用到 CEF 视图的应用的 .app 要在 macOS 上打".into()),
+        "windows" | "linux" => Ok(()),
         // macOS：Contents/Frameworks 里放内核框架，旁边 5 个辅助程序的包（见 `install_macos`）
         "macos" if formats.iter().all(|f| *f == Format::App) => Ok(()),
         "macos" => Err("用到 CEF 视图的应用在 macOS 上只能打 .app（可以再加 --dmg）".into()),
-        other => Err(format!("用到 CEF 视图的应用在 {other} 上还不能打包（现在只有 Windows、macOS 可以）")),
+        other => Err(format!("用到 CEF 视图的应用在 {other} 上还不能打包（现在有 Windows、macOS、Linux）")),
     }
 }
 
-/// 挑出 CEF 的运行文件：`dir` 是编好的可执行文件所在的目录。`locales` 不空时只带这些语言包（加上找不到时用的英文），
-/// 一种语言的几个变体（`_FEMININE` 之类）一起带上
-pub fn runtime_files(dir: &Path, locales: &[String]) -> Result<Vec<(String, PathBuf)>, String> {
+/// 挑出 `os` 上 CEF 的运行文件：`dir` 是编好的可执行文件所在的目录（cef-dll-sys 拷过去的）。`locales` 不空时只带这些
+/// 语言包（加上找不到时用的英文），一种语言的几个变体（`_FEMININE` 之类）一起带上
+pub fn runtime_files(dir: &Path, os: &str, locales: &[String]) -> Result<Vec<(String, PathBuf)>, String> {
     let mut files = Vec::new();
-    for name in WINDOWS_FILES {
+    let names: &[&str] = if os == "linux" { &LINUX_FILES } else { &WINDOWS_FILES };
+    for &name in names {
         let path = dir.join(name);
         if !path.is_file() {
             return Err(format!("找不到 CEF 的运行文件 {}（编译 CEF 视图时 cef-dll-sys 会拷过去）", path.display()));

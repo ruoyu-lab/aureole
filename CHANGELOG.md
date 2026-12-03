@@ -1,5 +1,39 @@
 # 更新记录
 
+## 0.0.1-beta.4
+
+第四个测试版：官方库 `aureole-kit`、`aureole-theme`、`aureole-icons` 和独立开发工具窗口 `aureole-devtools-app`（`cargo devtools`）一起发布；外观体系拆成调色板、尺寸、部位三层；模糊与滤镜的过渡交给渲染线程，Apple 芯片上共用内存优化和系统光标大幅降低动画与输入静置的内存占用；补齐 CEF 视图的完整能力与 Linux 支持，新增 Windows 通知激活、`style_when`、`child_keyed`、`segmented` 等能力并完成发布前接口审查。
+
+### 新增
+
+- **官方库**（单独的工作区，版本跟着框架走，只用门面公开接口）：
+  - `aureole-kit`：组件包——应用外壳 `shell`（侧栏能藏起来、窄窗口盖在内容上面，顶上可单独设 `top_bar`）、页面 `page`、设置分组 `group` / `setting`、底部动作 `actions`、按钮变体 `.primary()` / `.danger()` / `.danger_primary()`、列表 `list` / `list_row` / `empty`、标签页 `tabs`、对话框 `confirm` / `prompt`、轻提示 `toast`、文字角色、工具栏 `toolbar`、`icon_button`、`search_field`、头像/徽标/标签、折叠面板 `collapsible`、分页 `pagination`、加载中、菜单与右键菜单（`MenuExt`）、提示横幅 `banner`、表单 `form` / `field`、侧边抽屉 `drawer`、多选列表 `check_list` 与批量动作 `selection_bar`、拖动排序 `sortable`、懒加载树 `tree`、命令面板 `commands`（⌘K）。
+  - `aureole-theme`：外观包——`Look` 提供 `clear`（通透）、`floating`（浮起）、`tinted`（淡彩）三种现成样式，侧栏、内容区、分组、控件、圆角、强调色可自由组合；应用外壳可用 `shell_window` 去掉系统标题栏并透出系统材质。
+  - `aureole-icons`：两千多个线条图标（`icons::bell()` 等），颜色跟着文字，按需链接。
+- **外观体系**（`aureole::theme`、`aureole::parts`）：`Theme` 分调色板（`Palette`，含危险色、成功/警告色、`accent_text`、`on_accent`）、尺寸（`Metrics`）、部位（`Part`）三层；运行中换外观颜色立即跟随，`defaults::tone` / `theme::tone` 可绑定调色板颜色。
+- **独立开发工具窗口**（`aureole-devtools-app`，`cargo install aureole-devtools-app --version 0.0.1-beta.4` 后运行 `cargo devtools`）：应用装上 `DevtoolsPlugin`（`devtools` 特性）后即可连上，查看和现场修改元素树、源码位置、样式来源与覆盖层、过渡曲线、信号读写关系、帧/输入/动画/写信号时间线、重画闪烁与重画原因、合成层分布；内置控制台（接管标准输出/错误、`tracing`、panic 与 `aureole::console` 的 `log!` / `trace!` / `watch` / `stopwatch`）和性能页（帧率、分线程 CPU、内存、GPU、显存与慢机模拟）。
+- **CEF 视图补齐与 Linux 支持**（`aureole-webview`，试验性）：新增 `page.bridge()` 双向类型化通信（`handle` / `handle_async` / `post` / `emit` / `BridgePolicy`）、`evaluate` / `evaluate_in` / `run_script`、`register_scheme` 与 `serve_directory`、请求拦截与响应钩子（`set_interceptor` / `set_response_hook`）、截图 `capture`、PDF 导出 `print_to_pdf`、DevTools 协议访问和透明底色；支持 Linux（Wayland / X11）运行与 `cargo bundle` 打 `.deb` / AppImage 包。
+- **按条件开关样式对象**：`.style_when(条件, &样式)`，按信号、派生值或闭包切换整组样式而不重建元素，支持过渡动画。
+- **按 key 换内容与分段控件**：`child_keyed(key, 视图)` 先退场再挂载新内容；`segmented` / `Segmented` 支持滑动底块过渡。
+- **Windows 通知中心激活**：登记 COM 激活器后，用户从通知中心点击历史通知可唤醒应用并经 `App::on_open` 收到 `OpenSource::Notification { data, action }`。
+- **单行输入框与无障碍增强**：单行输入框支持 `width(auto())` 随输入及输入法组字自适应宽度和 `.select_on_focus(true)`；新增 `accessibility_control_name` 为容器内的无名控件统一命名；`Harness::simulate_platform` 支持在测试中模拟不同平台的能力和惯例；`ExternalTexture::copy_from` 与 `UpdateContext::begin_drag_out` 等扩展接口。
+
+### 改变
+
+- **发布前接口审查**：16 个公开枚举（`Property`、`PropertyValue`、`State`、`NamedKey`、`Ime`、`SubmitKey`、`ColorFormat`、`ColorSpace`、`ColorOutput` 等）和 55 个公开结构体标 `#[non_exhaustive]`，配置/输入类型提供链式构造函数（如 `KeyInput::new`、`OpenRequest::new`、`ExternalDropData::new`）。
+- **外观接口整理**：`aureole::defaults` 改名为 `aureole::theme`，尺寸常量收归 `theme::metrics()`，调色板读取改为 `palette()` 按值返回，控件部位公开在 `aureole::parts`。
+- **内边距与间距收长度**：`padding*`、`gap*` 支持 `Length` 与百分比。
+- **样式覆盖规则调整**：只改平时的底色时，悬停和按下色按新底色自动推导，不再失去反馈。
+- **CEF 视图接口整理**：`eval` 改名 `run_script`，消息收发迁至 `page.bridge()`，DevTools 操作迁至 `page.dev_tools()`，请求协议改用 `register_scheme` / `serve_directory`，操作结果统一返回 `Reply<T>`。
+- **依赖升级与最低 Rust 版本**：最低 Rust 版本提到 **1.92**；升级 CEF 至 158、parley 至 0.13、taffy 至 0.16、usvg 至 0.50；字形栅格化改用 skrifa + zeno（去除重复字体库，最小发布二进制缩小约 1.4 MB）；`GpuInfo.backend` 改用框架自己的 `GpuBackend`。
+
+### 修正与优化
+
+- **渲染线程推进模糊与滤镜过渡**：`.transition(Property::Blur / Filter, ..)` 由渲染线程独立推进，主线程不再每帧重建显示列表。
+- **Apple 芯片统一内存与系统光标优化**：共用内存设备上显示列表、图集、图片、动图、背景拷贝及 CEF 纹理直接写并通过渲染通道绘制，避免拷贝命令导致的驱动额外常驻占用（持续动画少占 ~80–96 MB）；macOS 上聚焦输入框静置时光标闪烁交给系统图层，不再每 0.53 秒出帧（单输入框静置内存从约 152 MB 降至 32 MB）；后台扫描系统字体并在窗口显示后立即提交合成，缩短首帧时间。
+- **Windows 稳定性与显存优化**：后台预热 D3D12 设备加快启动；缩小 DX12 描述符堆与 wgpu 显存块上限降低显存和内存占用；修复设备销毁与后台释放适配器互锁卡死、开发工具套接字超时断连以及标题栏缺少窗口按钮的问题。
+- **绘制、窗口与编辑修正**：窗口被完全遮挡时限制每秒最多一帧并及时提交上传避免内存持续增长；离屏分组对齐偶数像素消除直角边界差异；修复模糊过渡因内容签名遗漏模糊半径而不动的 bug；自算选区矩形修复两端对齐选区与万段全选卡顿；修复输入法组字期间信号改写丢失与换行未规整写回问题；修复滚动视口内元素挂载即聚焦及半透明元素滚动裁剪错误。
+
 ## 0.0.1-beta.3
 
 第三个测试版：多了试验性的 CEF 视图（新的 crate `aureole-webview`），框架这边补上了外部纹理、打印、表格、跨窗口拖放、

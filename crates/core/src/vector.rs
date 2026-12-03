@@ -5,6 +5,8 @@
 //! 并对齐到物理像素，所以图标清晰；结果按路径、大小、样式缓存，静止的路径只栅格化一次。
 //! 两条路径之间变形（`morph.rs`）时每帧重新栅格化，写进图集里预留的同一块（[`Slot`]），不每帧占新地方。
 
+mod path_data;
+
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -12,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use scene::{AtlasKind, GlyphAtlas, Quad, max_atlas_size};
-use zeno::{Command, Fill, Mask, PathData, Point, Transform};
+use zeno::{Command, Fill, Mask, Point, Transform};
 
 use crate::geometry::Affine;
 use crate::morph::{Morph, MorphPair, Shape};
@@ -62,6 +64,11 @@ impl std::fmt::Debug for VectorPath {
 }
 
 impl VectorPath {
+    /// 开发工具里显示的一句话：几段
+    pub(crate) fn summary(&self) -> String {
+        format!("‹路径，{} 段›", self.0.commands.len())
+    }
+
     fn from_commands(commands: impl Into<Arc<[Command]>>, view_box: Option<[f32; 4]>, even_odd: bool) -> Self {
         let commands: Arc<[Command]> = commands.into();
         let b = zeno::bounds(&commands[..], Fill::NonZero, None);
@@ -91,9 +98,14 @@ impl VectorPath {
         self.0.even_odd
     }
 
-    /// 解析 SVG 的路径数据（`<path d="...">`），支持全部命令，包括圆弧。出错时保留出错之前的部分
+    /// 解析 SVG 的路径数据（`<path d="...">`），支持全部命令和紧凑的写法（省略重复的命令、数字之间不留空）。
+    /// 写错了时保留出错之前的部分，记一条警告（`tracing`）
     pub fn svg(data: &str) -> Self {
-        Self::from_commands(data.commands().collect::<Vec<_>>(), None, false)
+        let (commands, error) = path_data::parse(data);
+        if let Some(at) = error {
+            tracing::warn!(at, rest = data.get(at..).unwrap_or_default(), "路径数据写错了，只画前面的部分");
+        }
+        Self::from_commands(commands, None, false)
     }
 
     /// 逐段构造路径，见 [`VectorPathBuilder`]
@@ -249,6 +261,7 @@ pub enum LineJoin {
 
 /// 描边：画路径的轮廓线而不是填充。宽度是路径坐标里的（和 SVG 的 `stroke-width` 一样随画布缩放）
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Stroke {
     /// 线宽，路径坐标
     pub width: f32,

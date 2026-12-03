@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use reactive::signal;
 
-use super::look::look;
+use super::parts;
 use super::part;
 use aureole_core::{Element, IntoProp, Prop, RangeValue, Rect, Role, States, Style, View, pct, rect};
 
@@ -70,10 +70,9 @@ impl ProgressBar {
 
     fn construct(self) -> Element {
         let ProgressBar { value, style, fill, after: _ } = self;
-        let l = look();
         let none = States::new();
-        let bar = part(rect().accessibility_role(Role::ProgressIndicator), &l.progress, &style, &none).clip(true);
-        let filler = part(rect().height(pct(100)), &l.progress_fill, &fill, &none);
+        let bar = part(rect().accessibility_role(Role::ProgressIndicator), &parts::progress::ROOT.style(), &style, &none).clip(true);
+        let filler = part(rect().height(pct(100)), &parts::progress::FILL.style(), &fill, &none);
         match value {
             Some(value) => {
                 let read: Rc<dyn Fn() -> f32> = match value {

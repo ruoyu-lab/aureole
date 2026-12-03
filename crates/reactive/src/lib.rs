@@ -39,6 +39,8 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 mod effect;
+#[cfg(feature = "inspect")]
+pub mod inspect;
 mod memo;
 mod runtime;
 mod scope;

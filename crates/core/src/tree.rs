@@ -35,6 +35,7 @@ mod accessibility;
 mod anim;
 mod animated;
 mod canvas;
+mod caret;
 mod depth;
 mod drag_drop;
 mod flow;
@@ -58,6 +59,14 @@ mod place;
 mod walk;
 mod probe;
 pub use probe::TreeProbe;
+#[cfg(feature = "inspect")]
+mod inspect;
+#[cfg(feature = "inspect")]
+pub use inspect::{
+    AnimationCurve, EventCategory, FramePhases, GroupInfo, HighlightBox, HighlightStyle, HighlightTag, Highlights, LayoutPart, Sides, InspectedAnimation, InspectedElement, InspectedHandler,
+    InspectedNode, InspectedDeclaration, InspectedProp, InspectedState, InspectedStateEdit, InspectedStyle, InspectedStyleTransition, InspectedTransition, LayoutCause, LayoutReason, NodeFlags, PaintCause, PaintReason, SourceLine, TraceStop, CauseStep, CauseWrite, ChangeCause, InspectedChange, TracedEvent, TracedHandler, TracedNode, TracedStep, TreeInspector,
+    in_framework, register_value_formats,
+};
 pub(crate) mod property_table;
 pub use property_table::ElementProps;
 mod route;
@@ -80,10 +89,12 @@ pub(crate) use route::{
     touch_cancel, touch_down, touch_move, touch_up,
 };
 pub(crate) use mount::{attach_metrics, mount_root};
-pub use mount::take_misapplied;
+pub use mount::{take_ignored_children, take_misapplied};
 pub(crate) use mount::{bind, mount};
 use route::run_focus_callbacks;
 pub(crate) use frame::advance;
+#[cfg(feature = "inspect")]
+pub(crate) use inspect::{FrameTimes, raw as inspect_id};
 pub(crate) use walk::{ContentArea, may_project};
 pub use patch::ScenePatch;
 pub(crate) use scrolling::adopt_scrolls;
@@ -150,7 +161,7 @@ struct Inherited {
 }
 
 impl Inherited {
-    /// 根元素继承的：默认的文字样式，文字和选区的颜色是默认的（见 `defaults.rs`）
+    /// 根元素继承的：默认的文字样式，文字和选区的颜色是默认的（见 `theme.rs`）
     fn root(color: scene::Color, selection: scene::Color) -> Self {
         let style = TextStyle::default();
         Self {
@@ -168,7 +179,7 @@ impl Inherited {
     }
 }
 
-/// 元素没有指定时用的颜色（见 `defaults.rs`）：文字、选区、滚动条、占位文字、富文本
+/// 元素没有指定时用的颜色（见 `theme.rs`）：文字、选区、滚动条、占位文字、富文本
 #[derive(Clone, Copy, PartialEq)]
 struct DefaultColors {
     text: scene::Color,
@@ -188,7 +199,7 @@ struct TextTheme {
 }
 
 impl DefaultColors {
-    fn new(p: &crate::defaults::Palette) -> Self {
+    fn new(p: &crate::theme::Palette) -> Self {
         let [normal, hover, pressed] = p.link();
         let links = LinkColors { normal, hover, pressed };
         let rich = TextTheme { inactive: p.selection_inactive, links, code: p.code, background: p.background };
@@ -198,6 +209,7 @@ impl DefaultColors {
 
 /// 一帧做了哪些工作
 #[derive(Clone, Copy, Debug, Default)]
+#[non_exhaustive]
 pub struct FrameStats {
     /// 这一帧重新布局了
     pub laid_out: bool,
@@ -262,8 +274,19 @@ pub(crate) struct Tree {
     motion: timeline::Host,
     /// 共享元素的标签和飞行
     shared: Shared,
+    /// 插入点交给系统闪烁的那个输入框
+    caret_given: Option<NodeId>,
     /// 覆盖层：被覆盖着的属性和撤掉时回到的值（见 `tree/sources.rs`）
     overrides: sources::Overrides,
+    /// 开发工具在某个状态下改的值（见 `tree/sources.rs`）
+    #[cfg(feature = "inspect")]
+    state_overrides: sources::StateOverrides,
+    /// 开发工具删掉的属性（覆盖层里盖着的是元素回到没写它时的样子）
+    #[cfg(feature = "inspect")]
+    removed_props: std::collections::HashSet<(NodeId, crate::property::registry::PropId)>,
+    /// 开发工具的记录（`inspect` 特性，见 `tree/inspect`）
+    #[cfg(feature = "inspect")]
+    inspector: inspect::Inspector,
 }
 
 impl Tree {
@@ -290,7 +313,14 @@ impl Tree {
             accessibility: accessibility::Accessibility::default(),
             motion: timeline::Host::default(),
             shared: Shared::default(),
+            caret_given: None,
             overrides: sources::Overrides::default(),
+            #[cfg(feature = "inspect")]
+            state_overrides: sources::StateOverrides::default(),
+            #[cfg(feature = "inspect")]
+            removed_props: std::collections::HashSet::new(),
+            #[cfg(feature = "inspect")]
+            inspector: inspect::Inspector::default(),
         }
     }
 
@@ -408,7 +438,17 @@ impl Tree {
             || self.paint.is_dirty()
             || self.paint.has_patches()
             || self.images.playing();
-        if busy { NextFrame::Continuous } else { self.kinds_next_frame() }
+        let next = if busy { NextFrame::Continuous } else { self.kinds_next_frame() };
+        // 开发工具让重画的地方闪一下：新闪的马上画，闪完的到点拿掉
+        #[cfg(feature = "inspect")]
+        if let Some(flash) = self.flash_frame() {
+            return match (next, flash) {
+                (NextFrame::Continuous, _) | (_, NextFrame::Continuous) => NextFrame::Continuous,
+                (NextFrame::At(a), NextFrame::At(b)) => NextFrame::At(a.min(b)),
+                (NextFrame::Idle, flash) | (flash, NextFrame::Idle) => flash,
+            };
+        }
+        next
     }
 
     /// 渲染线程交回滚动状态的地方（创建渲染线程时交给它）
@@ -431,6 +471,7 @@ impl Tree {
                     rotation: node.paint.rotation,
                     opacity: node.paint.opacity,
                     offset: node.offset(),
+                    blur: node.paint.blur,
                 },
                 None => layer.values,
             }
@@ -530,6 +571,9 @@ impl Tree {
             handlers: mem::take(&mut element.events.handlers),
         };
         let id = self.nodes.insert(node, cold);
+        // 刚挂上的元素的属性不算重画的原因（挂上本身引起的布局记着"子元素变了"）
+        #[cfg(feature = "inspect")]
+        self.paint.mounted(id);
         if let Some(kind) = kind {
             self.nodes.set_kind(id, kind);
             self.layout.set_measured(layout, id);
@@ -686,7 +730,7 @@ impl Tree {
             let (underline, strikethrough) = (own.underline, own.strikethrough);
             if node.paint.color != inherited.color {
                 node.paint.color = inherited.color.clone();
-                self.paint.invalidate();
+                self.paint.invalidate_by(Some(id), paint::PaintWhy::Property(PropId::COLOR));
             }
             let style = TextStyle {
                 size: inherited.size,
@@ -735,7 +779,7 @@ impl Tree {
                 let Some(node) = self.nodes.get_mut(id) else { return };
                 node.text.color = value.clone().into_fill();
                 if node.paint.set(PropId::COLOR, value) {
-                    self.paint.invalidate();
+                    self.paint.invalidate_by(Some(id), paint::PaintWhy::Property(PropId::COLOR));
                 }
                 // 有子元素时它们继承这个颜色
                 if !node.children.is_empty() {
@@ -775,12 +819,12 @@ impl Tree {
                     if faded {
                         self.paint.patch_opacity(id);
                     } else if patch::patches(property) && !(property == PropId::RADIUS && node.flags.contains(paint::PaintFlags::CLIP)) {
-                        self.paint.patch(id);
+                        self.paint.patch(id, property);
                     } else {
-                        self.paint.invalidate();
+                        self.paint.invalidate_by(Some(id), paint::PaintWhy::Property(property));
                     }
                     // 变换变了：无障碍树里的位置跟着变；这棵子树到屏幕的变换在绘制之前重算
-                    if is_compositor(property) {
+                    if is_compositor(property) && property != PropId::BLUR && property != PropId::FILTER {
                         self.accessibility.touch(id);
                         if property != PropId::OPACITY {
                             self.paint.moved(id);
@@ -838,7 +882,7 @@ impl Tree {
             let layout = self.nodes[id].layout;
             self.layout.mark_dirty(layout);
         }
-        self.paint.invalidate();
+        self.paint.invalidate_by(Some(id), paint::PaintWhy::Content);
     }
 
     /// 路径元素绑定的路径换了：声明了 [`Property::Path`] 动画时从此刻的形状变过去
@@ -913,7 +957,7 @@ impl Tree {
         let Some(block) = self.nodes.kind_mut::<ImageBlock>(id) else { return false };
         let before = block.intrinsic();
         if self.images.system_mut().update(block, image) {
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(id), paint::PaintWhy::Content);
             // 换了图：动图从第一帧开始播，句柄上的"播完了"清掉
             if block.player.is_some() {
                 if let Some(handle) = block.handle {
@@ -934,31 +978,33 @@ impl Tree {
     pub(crate) fn update_image(&mut self, id: NodeId, f: impl FnOnce(&mut ImageBlock)) {
         let Some(block) = self.nodes.kind_mut::<ImageBlock>(id) else { return };
         f(block);
-        self.paint.invalidate();
+        self.paint.invalidate_by(Some(id), paint::PaintWhy::Content);
     }
 
-    /// 输入框绑定的值从外部变了
     /// 密码模式开关（`Element::password` 的绑定）
     fn set_password(&mut self, id: NodeId, on: bool) {
         if let Some(editor) = self.nodes.kind_mut::<EditorBlock>(id)
             && editor.set_password(on)
         {
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(id), paint::PaintWhy::Content);
             self.accessibility.touch(id);
         }
     }
 
-    fn update_editor_value(&mut self, id: NodeId, value: &str) {
-        let Some(layout) = self.nodes.get(id).map(|node| node.layout) else { return };
-        if let Some(editor) = self.nodes.kind_mut::<EditorBlock>(id)
-            && editor.set_value(value)
-        {
-            self.paint.invalidate();
+    /// 输入框绑定的值从外部变了。返回规整过的值（有输入框不收的换行、回车）：释放树的借用以后写回信号
+    fn update_editor_value(&mut self, id: NodeId, value: &str) -> Option<String> {
+        let layout = self.nodes.get(id)?.layout;
+        let editor = self.nodes.kind_mut::<EditorBlock>(id)?;
+        let sync = editor.set_value(value);
+        if sync.changed {
+            let resized = editor.take_resized();
+            self.paint.invalidate_by(Some(id), paint::PaintWhy::Content);
             self.accessibility.touch(id);
-            if editor.take_resized() {
+            if resized {
                 self.layout.mark_dirty(layout);
             }
         }
+        sync.normalized
     }
 
     /// 切换焦点，返回需要调用的 on_focus 处理器。输入目标得到、失去焦点（[`crate::kinds::InputTarget::on_focus`]）；
@@ -974,14 +1020,16 @@ impl Tree {
         let mut callbacks = Vec::new();
         for (id, focused) in [(self.router.focused(), false), (target, true)].into_iter().filter_map(|(id, f)| Some((id?, f))) {
             if let Some(text) = self.target_focus_changed(id, focused) {
-                let handlers = self.nodes.cold(id).map(|c| c.handlers.of(EventType::Commit, Handler::text_change)).unwrap_or_default();
+                let handlers = self.handlers_of(id, EventType::Commit, Handler::text_change);
                 let event = crate::event::ChangeEvent { value: text, source: self.change_source() };
                 callbacks.push((Rc::new(move |_| handlers.iter().for_each(|h| h(&event))) as Rc<dyn Fn(bool)>, false));
             }
             callbacks.extend(self.handlers_of(id, EventType::Focus, Handler::flag).into_iter().map(|handler| (handler, focused)));
+            #[cfg(feature = "inspect")]
+            self.trace_fields(id, EventType::Focus, || vec![("状态", if focused { "得到焦点" } else { "失去焦点" }.to_owned())]);
         }
         self.router.set_focused(target);
-        self.paint.invalidate();
+        self.paint.invalidate_by(target, paint::PaintWhy::Focus);
         callbacks
     }
 
@@ -1025,7 +1073,7 @@ impl Tree {
         if let Some(editor) = self.nodes.kind_mut::<EditorBlock>(id)
             && f(editor)
         {
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(id), paint::PaintWhy::Content);
             self.layout.mark_dirty(layout);
         }
     }
@@ -1056,7 +1104,7 @@ impl Tree {
         f(&mut node.paint);
         if node.paint != before {
             node.refresh_flags();
-            self.paint.invalidate();
+            self.paint.invalidate_by(Some(id), paint::PaintWhy::Effects);
         }
     }
 }

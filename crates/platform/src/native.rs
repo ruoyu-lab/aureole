@@ -452,6 +452,12 @@ impl WindowService for NativeBackend {
         }
     }
 
+    fn window_shown(&self, window: &dyn HasWindowHandle) {
+        let _ = window;
+        #[cfg(target_os = "macos")]
+        imp::commit_layer_changes();
+    }
+
     /// Windows：投递给没有窗口的计时器，由外层的消息循环在窗口库的回调外面执行（拖到应用外面的模态循环要这样开始）
     fn run_outside_event_callback(&self, f: Box<dyn FnOnce()>) {
         #[cfg(target_os = "macos")]
@@ -764,6 +770,11 @@ impl NotificationService for NativeBackend {
 
     fn show(&self, request: NotificationRequest, on_response: OnNotificationResponse) -> Result<(), PlatformError> {
         system::imp::show_notification(request, on_response)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn listen_activations(&self, on_activation: crate::OnNotificationActivation) {
+        system::imp::listen_notification_activations(on_activation);
     }
 
     fn set_app_name(&self, name: &str) {

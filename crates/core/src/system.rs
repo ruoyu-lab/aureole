@@ -64,6 +64,7 @@ pub enum AppearanceMode {
 /// 运行时从平台层读（[`SystemBackend::conventions`]）；测试工具固定成 macOS 的一套（测试按 Command 写快捷键，
 /// 在哪个系统上跑结果都一样），也可以换成别的平台的。没有装实现时是编译目标的系统的（[`Conventions::current`]）
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Conventions {
     /// 快捷键的主修饰键（快捷键写法里的 `CmdOrCtrl`）：macOS 是 Command（[`Modifiers::SUPER`]），其他平台是 Control
     pub primary_modifier: Modifiers,
@@ -191,6 +192,7 @@ impl Conventions {
 /// 一个显示器（[`crate::displays`]）。位置和大小是逻辑像素：显示器的物理像素按它自己的缩放比例换算，
 /// 窗口在这个显示器上时和 `WindowHandle::position`、`set_position` 是同一套坐标（macOS 上就是系统的点坐标）
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct DisplayInfo {
     /// 系统给的名字；没有时是空的
     pub name: String,
@@ -205,6 +207,17 @@ pub struct DisplayInfo {
 }
 
 impl DisplayInfo {
+    /// 叫 `name`、左上角在 `position`、大小是 `size`、一个逻辑像素是 `scale_factor` 个物理像素的显示器，不是主显示器
+    pub fn new(name: impl Into<String>, position: [f32; 2], size: [f32; 2], scale_factor: f32) -> Self {
+        Self { name: name.into(), position, size, scale_factor, primary: false }
+    }
+
+    /// 是不是主显示器
+    pub fn primary(mut self, primary: bool) -> Self {
+        self.primary = primary;
+        self
+    }
+
     /// 桌面上的点 `[x, y]`（逻辑像素）在不在这个显示器上
     pub fn contains(&self, point: [f32; 2]) -> bool {
         let [x, y] = point;
@@ -282,6 +295,8 @@ thread_local! {
     static THEME: Cell<Option<Signal<Appearance>>> = const { Cell::new(None) };
     static MODE: Cell<Option<Signal<AppearanceMode>>> = const { Cell::new(None) };
     static REDUCE_MOTION: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    /// 开发工具在模拟"减少动态效果"时：系统报告的值先记在这里
+    static SYSTEM_MOTION: Cell<Option<bool>> = const { Cell::new(None) };
     static ACCENT: Cell<Option<Signal<Option<Color>>>> = const { Cell::new(None) };
     /// [`with_appearance`] 期间固定的外观
     static FIXED: Cell<Option<Appearance>> = const { Cell::new(None) };
@@ -333,7 +348,7 @@ pub fn system_appearance() -> Appearance {
 }
 
 /// 应用此刻生效的外观，响应式：设成浅色、深色（[`set_appearance_mode`]）时是它，跟着系统时是 [`system_appearance`]。
-/// 框架自带的样子按它画；自己的颜色要跟着深浅变时也在绑定里读它（或者读 [`crate::defaults::palette`]）
+/// 框架自带的样子按它画；自己的颜色要跟着深浅变时也在绑定里读它（或者读 [`crate::theme::palette`]）
 pub fn appearance() -> Appearance {
     let mode = appearance_mode();
     if let Some(fixed) = FIXED.with(Cell::get) {
@@ -346,7 +361,7 @@ pub fn appearance() -> Appearance {
     }
 }
 
-/// 在 `f` 期间 [`appearance`]（和按它选的 [`crate::defaults::palette`]）固定读到 `appearance`，不管应用的外观设置。
+/// 在 `f` 期间 [`appearance`]（和按它选的 [`crate::theme::palette`]）固定读到 `appearance`，不管应用的外观设置。
 /// 宿主画不在窗口里的东西时用：打印的页按浅色画（纸是白的）。只影响 `f` 里新建、重新求值的绑定和绘制，
 /// 不通知已经建好的绑定；`f` panic 了也恢复
 pub fn with_appearance<R>(appearance: Appearance, f: impl FnOnce() -> R) -> R {
@@ -399,7 +414,30 @@ pub fn set_system_appearance(appearance: Appearance) {
 
 /// 宿主报告"减少动态效果"
 pub fn set_motion_reduced(reduced: bool) {
+    if SYSTEM_MOTION.with(Cell::get).is_some() {
+        SYSTEM_MOTION.with(|m| m.set(Some(reduced)));
+        return;
+    }
     report(&REDUCE_MOTION, reduced);
+}
+
+/// 开发工具模拟"减少动态效果"（`inspect` 特性）：`Some` 时应用读到这个值，系统报告的先记着；`None` 时回到系统的
+#[cfg(feature = "inspect")]
+pub fn simulate_motion_reduced(value: Option<bool>) {
+    match value {
+        Some(reduced) => {
+            if SYSTEM_MOTION.with(Cell::get).is_none() {
+                let system = reduce_signal().get_untracked();
+                SYSTEM_MOTION.with(|m| m.set(Some(system)));
+            }
+            reduce_signal().set_if_changed(reduced);
+        }
+        None => {
+            if let Some(system) = SYSTEM_MOTION.with(Cell::take) {
+                reduce_signal().set_if_changed(system);
+            }
+        }
+    }
 }
 
 /// 宿主报告系统的强调色

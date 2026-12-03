@@ -9,6 +9,7 @@ use crate::geometry::Rect;
 
 /// 元素的几个标记
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ElementFlags {
     /// 是合成层：变换、透明度动画由渲染线程推进
     pub composited: bool,
@@ -28,6 +29,7 @@ pub struct ElementFlags {
 
 /// 快照里的一个元素
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ElementNode {
     /// 在树里的深度，根元素是 0
     pub depth: usize,
@@ -50,6 +52,7 @@ pub struct ElementNode {
 
 /// 元素树的快照，按树的顺序（父元素在前，子元素紧跟其后）。根元素之后是开着的浮层
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct ElementTree {
     /// 所有元素
     pub nodes: Vec<ElementNode>,
@@ -107,6 +110,7 @@ pub struct Edges {
 
 /// 元素此刻的绘制属性（动画中的属性是此刻的值）
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct PaintInfo {
     /// 背景
     pub background: crate::Fill,
@@ -142,6 +146,7 @@ pub struct PaintInfo {
 
 /// 元素上声明的一个属性动画
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct AnimationInfo {
     /// 哪个属性
     pub property: Property,
@@ -157,6 +162,7 @@ pub struct AnimationInfo {
 
 /// 一个元素的详细信息，见 测试工具的 `element_info`
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ElementInfo {
     /// 树里的这一项（种类、名字、布局位置、标记）
     pub node: ElementNode,

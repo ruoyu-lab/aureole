@@ -5,7 +5,7 @@
 use std::ops::{Range, RangeFrom, RangeFull};
 
 use taffy::{
-    Dimension, GridPlacement, GridTemplateComponent, LengthPercentageAuto, Line, MaxTrackSizingFunction, MinTrackSizingFunction,
+    Dimension, GridPlacement, GridTemplateComponent, LengthPercentage, LengthPercentageAuto, Line, MaxTrackSizingFunction, MinTrackSizingFunction,
     RepetitionCount, Style, TrackSizingFunction,
 };
 
@@ -93,6 +93,15 @@ impl Length {
             Length::Auto | Length::Fr(_) => Dimension::auto(),
             Length::MinContent => Dimension::min_content(),
             Length::MaxContent => Dimension::max_content(),
+        }
+    }
+
+    /// 内边距、间距：像素或百分比；auto 这些对它们没有意义，当作 0
+    pub(crate) fn lp(self) -> LengthPercentage {
+        match self {
+            Length::Px(v) => LengthPercentage::length(v),
+            Length::Pct(v) => LengthPercentage::percent(v / 100.0),
+            _ => LengthPercentage::length(0.0),
         }
     }
 
@@ -361,6 +370,7 @@ impl Place {
 
 /// 网格容器：用 [`Element::columns`] / [`Element::rows`] 定义轨道，子元素按行自动排进格子，
 /// 或者用 [`Element::grid_column`] / [`Element::grid_row`] 指定位置
+#[track_caller]
 pub fn grid() -> Element {
     Element { grid_layout: true, ..Default::default() }
 }
@@ -495,5 +505,131 @@ pub(crate) fn flex_direction(direction: Direction) -> taffy::FlexDirection {
     match direction {
         Direction::Row => taffy::FlexDirection::Row,
         Direction::Column => taffy::FlexDirection::Column,
+    }
+}
+
+// ---- 网格的位置、轨道按文字写（开发工具现场改、按名字设属性） ----
+
+impl Edge {
+    fn write(self, out: &mut String) {
+        use std::fmt::Write as _;
+        let _ = match self {
+            Edge::Auto => write!(out, "auto"),
+            Edge::Line(n) => write!(out, "{n}"),
+            Edge::Span(n) => write!(out, "span {n}"),
+        };
+    }
+
+    fn read(text: &str) -> Result<Self, String> {
+        let t = text.trim();
+        if t == "auto" {
+            return Ok(Edge::Auto);
+        }
+        if let Some(n) = t.strip_prefix("span") {
+            return n.trim().parse::<u16>().ok().filter(|n| *n > 0).map(Edge::Span).ok_or_else(|| format!("“{text}”：span 后面是正整数"));
+        }
+        t.parse::<i16>().ok().filter(|n| *n != 0).map(Edge::Line).ok_or_else(|| format!("“{text}”不是网格线（1、-1、span 2、auto）"))
+    }
+}
+
+impl Place {
+    /// `2`（从第 2 条线起）、`span 2`（跨两条，位置自动）、`1 / 3`、`2 / span 3`；都自动是 `auto`
+    pub(crate) fn write_text(&self, out: &mut String) {
+        match (self.start, self.end) {
+            (Edge::Auto, Edge::Auto) => out.push_str("auto"),
+            (start, Edge::Auto) => start.write(out),
+            (Edge::Auto, end @ Edge::Span(_)) => end.write(out),
+            (start, end) => {
+                start.write(out);
+                out.push_str(" / ");
+                end.write(out);
+            }
+        }
+    }
+
+    pub(crate) fn read_text(text: &str) -> Result<Self, String> {
+        match text.split_once('/') {
+            Some((start, end)) => Ok(Place { start: Edge::read(start)?, end: Edge::read(end)? }),
+            None => match Edge::read(text)? {
+                span @ Edge::Span(_) => Ok(Place { start: Edge::Auto, end: span }),
+                start => Ok(Place { start, end: Edge::Auto }),
+            },
+        }
+    }
+}
+
+impl Track {
+    fn write(self, out: &mut String) {
+        use crate::property::registry::length_text;
+        // 单个长度当的轨道（`fr(1)` 的下限是 auto）写成那个长度，不然写成 min_max(..)
+        let single = Track::from(self.max);
+        let inner = if single.min == self.min { length_text(self.max) } else { format!("min_max({}, {})", length_text(self.min), length_text(self.max)) };
+        match self.repeat {
+            Repeat::Once => out.push_str(&inner),
+            Repeat::Count(n) => out.push_str(&format!("repeat({n}, {inner})")),
+            Repeat::AutoFill => out.push_str(&format!("auto_fill({inner})")),
+            Repeat::AutoFit => out.push_str(&format!("auto_fit({inner})")),
+        }
+    }
+
+    fn read(text: &str) -> Result<Self, String> {
+        use crate::property::registry::parse_length;
+        use crate::property::text::{call, split_top};
+        let t = text.trim();
+        let Some((name, inner)) = call(t) else { return parse_length(t).map(Track::from) };
+        let args = split_top(inner);
+        match (name, &args[..]) {
+            ("min_max", [min, max]) => Ok(Track::min_max(parse_length(min)?, parse_length(max)?)),
+            ("repeat", [n, track]) => {
+                let n = n.trim().parse::<u16>().ok().filter(|n| *n > 0).ok_or_else(|| format!("“{text}”：repeat 的次数是正整数"))?;
+                Ok(Track { repeat: Repeat::Count(n), ..Track::read(track)? })
+            }
+            ("auto_fill", [track]) => Ok(auto_fill(Track::read(track)?)),
+            ("auto_fit", [track]) => Ok(auto_fit(Track::read(track)?)),
+            _ => Err(format!("“{text}”不是轨道（220、1fr、min_max(0, 1fr)、repeat(3, 1fr)、auto_fill(..)）")),
+        }
+    }
+}
+
+impl Tracks {
+    /// 空格隔开的轨道：`220 1fr 1fr`、`repeat(3, 1fr)`；没有是 `none`
+    pub(crate) fn write_text(&self, out: &mut String) {
+        if self.0.is_empty() {
+            out.push_str("none");
+            return;
+        }
+        for (i, track) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            track.write(out);
+        }
+    }
+
+    pub(crate) fn read_text(text: &str) -> Result<Self, String> {
+        let t = text.trim();
+        if t == "none" {
+            return Ok(Tracks(Vec::new()));
+        }
+        // 按最外层的空格分开（括号里的不算）
+        let mut tracks = Vec::new();
+        let (mut depth, mut start) = (0i32, 0);
+        for (i, c) in t.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                c if c.is_whitespace() && depth == 0 => {
+                    if !t[start..i].trim().is_empty() {
+                        tracks.push(Track::read(&t[start..i])?);
+                    }
+                    start = i + c.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        if !t[start..].trim().is_empty() {
+            tracks.push(Track::read(&t[start..])?);
+        }
+        Ok(Tracks(tracks))
     }
 }

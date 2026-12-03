@@ -15,6 +15,7 @@ pub struct Effect {
 }
 
 /// 创建副作用，等同于 [`Effect::new`]
+#[track_caller]
 pub fn effect(f: impl FnMut() + 'static) -> Effect {
     Effect::new(f)
 }
@@ -30,10 +31,16 @@ impl<F: FnMut()> Compute for EffectCompute<F> {
 
 impl Effect {
     /// 创建副作用并立即执行一次；归当前作用域所有，作用域释放时一起停止
+    #[track_caller]
     pub fn new(f: impl FnMut() + 'static) -> Self {
         let compute: Rc<dyn Compute> = Rc::new(EffectCompute(RefCell::new(f)));
+        #[cfg(feature = "inspect")]
+        let at = std::panic::Location::caller();
         let id = with_runtime(|rt| {
             let id = rt.create(Kind::Effect, None, Some(compute));
+            // 先记下（带上属性绑定的标签），再第一次执行：执行里创建的节点不会拿走标签
+            #[cfg(feature = "inspect")]
+            rt.note_created(id, crate::inspect::NodeKind::Effect, at, None);
             rt.update_if_necessary(id);
             id
         });

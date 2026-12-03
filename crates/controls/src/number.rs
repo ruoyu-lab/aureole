@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use reactive::{Effect, Signal, signal, untracked};
 
-use super::look::look;
+use super::parts;
 use super::{Changes, Flag, Press, Stored, on_activate, on_key_capture, part};
 use aureole_core::{
     ChangeSource, Element, FieldChangeEvent, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, KeyEvent, VectorPath, PropagationPhase, Prop, RangeValue, Role, State, States,
@@ -299,13 +299,12 @@ impl NumberField {
         if let Some(view) = view {
             return view(state).field_handle(report);
         }
-        let l = look();
         let side = |shape: VectorPath, name: &'static str, blocked: Rc<dyn Fn() -> bool>, steps: f64| {
             let press = Press::new();
             let off = blocked.clone();
             let states = press.pointer_states().disabled(move || off());
             let el = on_activate(press.attach_pointer(row()).accessibility_role(Role::Button).accessibility_name(name).name(name).disabled(move || blocked()), move |source| state.step_by(steps, source));
-            part(el, &l.number_button, &button, &states).child(path(shape).size(14, 14).stroke(Stroke::new(1.8).round()))
+            part(el, &parts::number::BUTTON.style(), &button, &states).child(path(shape).size(14, 14).stroke(Stroke::new(1.8).round()))
         };
         let can_down: Rc<dyn Fn() -> bool> = Rc::new(move || !state.can_decrease());
         let can_up: Rc<dyn Fn() -> bool> = Rc::new(move || !state.can_increase());
@@ -324,12 +323,12 @@ impl NumberField {
                     }
                 })
                 .on_submit(move |_| state.commit_text(ChangeSource::Keyboard));
-            part(el, &l.number_field, &input, &States::new())
+            part(el, &parts::number::FIELD_TEXT.style(), &input, &States::new())
         };
         let (down, up) = (side(minus(), "减少", can_down, -1.0), side(plus(), "增加", can_up, 1.0));
         let states = disabled.state(States::new().focused(move || focus.is_focused()), State::Disabled);
         // 表单级的改值汇总：只报告数字输入自己的值（夹进范围之后），中间的输入框打的每个字在捕获阶段截下来
-        let el = part(disabled.apply(row()), &l.number, &style, &states)
+        let el = part(disabled.apply(row()), &parts::number::ROOT.style(), &style, &states)
             .clip(true)
             .field_handle(report)
             .on_field_change_capture(|e: &FieldChangeEvent| {

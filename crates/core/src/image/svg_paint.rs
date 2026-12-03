@@ -275,8 +275,9 @@ impl Painter<'_> {
             base: f.world,
             base_opacity: f.opacity,
             center: [0.0; 2],
-            values: LayerValues { translate: [0.0; 2], scale: 1.0, rotation: 0.0, opacity: group.opacity, offset: [0.0; 2] },
+            values: LayerValues { translate: [0.0; 2], scale: 1.0, rotation: 0.0, opacity: group.opacity, offset: [0.0; 2], blur: 0.0 },
             group: false,
+                filter: crate::visual_effects::Filter::NONE,
             depth: None,
         });
         let layer = self.layers.len() as u32;

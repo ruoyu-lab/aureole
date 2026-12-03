@@ -119,6 +119,22 @@ props! {
         reset: [|t, id| t.accessibility_set(id, |p| p.description = None)],
     }
 
+    /// 里面自己没有名字的控件（开关、滑块、输入框、下拉框、单选组、进度条，只有图标的按钮）念什么名字。
+    /// 设置页的一行用它：左边的文字是名字，右边放什么控件都不用再一个个起名。控件自己的名字（声明的、标签给的）优先
+    ///
+    /// ```no_run
+    /// # use aureole::prelude::*;
+    /// let launch = signal(true);
+    /// row().accessibility_control_name("开机时启动").child(text("开机时启动")).child(switch(launch));
+    /// ```
+    accessibility_control_name: String = String::new() => {
+        order: 65, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
+        method: editor_into, style: false, late: false, bind: typed,
+        write: |t, id, v| t.accessibility_set_control_name(id, Some(v)),
+        read: |t, id| t.accessibility.props.get(id)?.control_name.clone(),
+        reset: [|t, id| t.accessibility_set_control_name(id, None)],
+    }
+
     /// 对辅助技术隐藏这个元素和它的子孙（纯装饰、和旁边的文字重复的内容）
     accessibility_hidden: bool = false => {
         order: 70, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
@@ -252,6 +268,22 @@ props! {
         reset: [],
     }
 
+    /// 拿到焦点时全选里面的字（Tab、焦点句柄、辅助技术给的焦点；指针按下时照常放插入点）：
+    /// 点了值就地改的输入框，打字直接换掉原来的、删除键一下清空
+    ///
+    /// ```no_run
+    /// # use aureole::prelude::*;
+    /// let (name, handle) = (signal("草稿".to_owned()), FocusHandle::new());
+    /// text_field(name).select_on_focus(true).focus_handle(handle).on_mount(move || handle.focus());
+    /// ```
+    select_on_focus: bool = false => {
+        order: 175, storage: Editor, dirty: BEHAVIOR, applies: EDITOR, inherited: false, anim: [],
+        method: editor, style: false, late: false, bind: typed,
+        write: |t, id, v| t.update_editor(id, |e| e.set_select_on_focus(v)),
+        read: |t, id| editor(t, id).map(|e| e.select_on_focus()),
+        reset: [],
+    }
+
     // ---- 布局 ----
 
     /// 子元素的排列方向
@@ -313,80 +345,80 @@ props! {
 
     /// 四边相同的内边距，可做动画（[`Property::Padding`]）。[`Element::padding_x`]、[`Element::padding_y`]、
     /// 单边的 [`Element::padding_left`] 这些不管先后都盖过它
-    padding: f32 = 0.0 => {
+    padding: Length = Length::Px(0.0) => {
         order: 260, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.set_property(id, PropId::PADDING, PropertyValue::Float(v)),
-        read: |t, id| style(t, id).map(|s| number_of(s.padding.top)),
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_spacing(id, PropId::PADDING, v),
+        read: |t, id| style(t, id).map(|s| length_of(s.padding.top)),
         reset: [],
     }
 
     /// 子元素之间的间距，可做动画（[`Property::Gap`]）。[`Element::gap_x`]、[`Element::gap_y`] 不管先后都盖过它的一个方向
-    gap: f32 = 0.0 => {
+    gap: Length = Length::Px(0.0) => {
         order: 270, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.set_property(id, PropId::GAP, PropertyValue::Float(v)),
-        read: |t, id| style(t, id).map(|s| number_of(s.gap.width)),
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_spacing(id, PropId::GAP, v),
+        read: |t, id| style(t, id).map(|s| length_of(s.gap.width)),
         reset: [],
     }
 
     /// 左右内边距，盖过 `padding` 的左右两边
-    padding_x: f32 = 0.0 => {
+    padding_x: Length = Length::Px(0.0) => {
         order: 280, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
+        method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.update_style(id, |s| {
-            s.padding.left = LengthPercentage::length(v);
-            s.padding.right = LengthPercentage::length(v);
+            s.padding.left = v.lp();
+            s.padding.right = v.lp();
         }),
-        read: |t, id| style(t, id).map(|s| number_of(s.padding.left)),
+        read: |t, id| style(t, id).map(|s| length_of(s.padding.left)),
         reset: [],
     }
 
     /// 上下内边距，盖过 `padding` 的上下两边
-    padding_y: f32 = 0.0 => {
+    padding_y: Length = Length::Px(0.0) => {
         order: 290, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
+        method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.update_style(id, |s| {
-            s.padding.top = LengthPercentage::length(v);
-            s.padding.bottom = LengthPercentage::length(v);
+            s.padding.top = v.lp();
+            s.padding.bottom = v.lp();
         }),
-        read: |t, id| style(t, id).map(|s| number_of(s.padding.top)),
+        read: |t, id| style(t, id).map(|s| length_of(s.padding.top)),
         reset: [],
     }
 
     /// 左内边距，盖过 `padding`、`padding_x` 的左边
-    padding_left: f32 = 0.0 => {
+    padding_left: Length = Length::Px(0.0) => {
         order: 292, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.padding.left = LengthPercentage::length(v)),
-        read: |t, id| style(t, id).map(|s| number_of(s.padding.left)),
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.padding.left = v.lp()),
+        read: |t, id| style(t, id).map(|s| length_of(s.padding.left)),
         reset: [],
     }
 
     /// 右内边距，盖过 `padding`、`padding_x` 的右边
-    padding_right: f32 = 0.0 => {
+    padding_right: Length = Length::Px(0.0) => {
         order: 294, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.padding.right = LengthPercentage::length(v)),
-        read: |t, id| style(t, id).map(|s| number_of(s.padding.right)),
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.padding.right = v.lp()),
+        read: |t, id| style(t, id).map(|s| length_of(s.padding.right)),
         reset: [],
     }
 
     /// 上内边距，盖过 `padding`、`padding_y` 的上边
-    padding_top: f32 = 0.0 => {
+    padding_top: Length = Length::Px(0.0) => {
         order: 296, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.padding.top = LengthPercentage::length(v)),
-        read: |t, id| style(t, id).map(|s| number_of(s.padding.top)),
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.padding.top = v.lp()),
+        read: |t, id| style(t, id).map(|s| length_of(s.padding.top)),
         reset: [],
     }
 
     /// 下内边距，盖过 `padding`、`padding_y` 的下边
-    padding_bottom: f32 = 0.0 => {
+    padding_bottom: Length = Length::Px(0.0) => {
         order: 298, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.padding.bottom = LengthPercentage::length(v)),
-        read: |t, id| style(t, id).map(|s| number_of(s.padding.bottom)),
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.padding.bottom = v.lp()),
+        read: |t, id| style(t, id).map(|s| length_of(s.padding.bottom)),
         reset: [],
     }
 
@@ -508,20 +540,20 @@ props! {
     }
 
     /// 列之间（横向）的间距，不管先后都盖过 `gap` 的横向
-    gap_x: f32 = 0.0 => {
+    gap_x: Length = Length::Px(0.0) => {
         order: 430, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.gap.width = LengthPercentage::length(v)),
-        read: |t, id| style(t, id).map(|s| number_of(s.gap.width)),
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.gap.width = v.lp()),
+        read: |t, id| style(t, id).map(|s| length_of(s.gap.width)),
         reset: [],
     }
 
     /// 行之间（纵向）的间距，不管先后都盖过 `gap` 的纵向
-    gap_y: f32 = 0.0 => {
+    gap_y: Length = Length::Px(0.0) => {
         order: 440, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.gap.height = LengthPercentage::length(v)),
-        read: |t, id| style(t, id).map(|s| number_of(s.gap.height)),
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.gap.height = v.lp()),
+        read: |t, id| style(t, id).map(|s| length_of(s.gap.height)),
         reset: [],
     }
 
@@ -929,7 +961,7 @@ props! {
 
     /// 把自己连同子元素模糊，标准差是 `sigma` 逻辑像素，可做动画（[`Property::Blur`]）
     blur: f32 = 0.0 => {
-        order: 830, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 830, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [Number, 1e-2, compositor],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::BLUR, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::BLUR)),
@@ -1021,7 +1053,7 @@ props! {
     /// 只有一个图元（一张图片、一块颜色）时直接在那个图元上算，不离屏；否则先画进离屏纹理，合成时算。
     /// 滤镜参数在动、内容没变时不重画内容，直接用缓存的纹理
     filter: Filter = Filter::NONE => {
-        order: 920, storage: VisualEffects, dirty: PAINT, applies: ANY, inherited: false, anim: [Filter, 1e-3],
+        order: 920, storage: VisualEffects, dirty: PAINT, applies: ANY, inherited: false, anim: [Filter, 1e-3, compositor],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::FILTER, PropertyValue::Filter(v)),
         read: |t, id| match animated(t, id, PropId::FILTER)? {
@@ -1124,7 +1156,7 @@ props! {
     /// 文字颜色，也是路径的填充或描边色，可以继承，可做动画（[`Property::Color`]）。
     /// 也可以是渐变：铺满元素自己的框，文字和路径露出框里对应位置的颜色；子孙继承时各自铺满自己的框。
     /// 都没设时是调色板的正文颜色，跟着应用的外观（[`crate::appearance`]）
-    color: Fill = Fill::Color(crate::defaults::Palette::LIGHT.text) => {
+    color: Fill = Fill::Color(crate::theme::Palette::LIGHT.text) => {
         order: 1020, storage: Text, dirty: PAINT, applies: ANY, inherited: true, anim: [Fill, 1e-3],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::COLOR, PropertyValue::from(v)),
@@ -1161,7 +1193,7 @@ props! {
     }
 
     /// 选区的颜色（可选中的文字和输入框），可以继承；默认是半透明的强调色（跟着应用的外观）
-    selection_color: Color = crate::defaults::Palette::LIGHT.selection => {
+    selection_color: Color = crate::theme::Palette::LIGHT.selection => {
         order: 1060, storage: Text, dirty: PAINT, applies: ANY, inherited: true, anim: [],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_text_override(id, |o| o.selection = Some(v)),
@@ -1415,7 +1447,7 @@ props! {
     }
 
     /// 滚动条的颜色（默认是半透明的灰，深色外观里是半透明的白）。只对滚动视口有效
-    scrollbar_color: Color = crate::defaults::Palette::LIGHT.scrollbar => {
+    scrollbar_color: Color = crate::theme::Palette::LIGHT.scrollbar => {
         order: 1310, storage: Scroll, dirty: PAINT, applies: SCROLL, inherited: false, anim: [],
         method: exact, style: false, late: true, bind: typed,
         write: |t, id, v| t.set_scrollbar_color(id, Some(v)),
@@ -1501,13 +1533,6 @@ fn length_of(value: impl Into<Expanded>) -> Length {
     }
 }
 
-fn number_of(value: LengthPercentage) -> f32 {
-    match value.expand() {
-        taffy::style::ExpandedLengthPercentage::Length(v) => v,
-        _ => 0.0,
-    }
-}
-
 /// taffy 的几种长度展开以后，读回 [`Length`]
 enum Expanded {
     Px(f32),
@@ -1526,6 +1551,16 @@ impl From<Dimension> for Expanded {
             E::MinContent => Self::MinContent,
             E::MaxContent => Self::MaxContent,
             _ => Self::Auto,
+        }
+    }
+}
+
+impl From<LengthPercentage> for Expanded {
+    fn from(d: LengthPercentage) -> Self {
+        use taffy::style::ExpandedLengthPercentage as E;
+        match d.expand() {
+            E::Length(v) => Self::Px(v),
+            E::Percent(v) => Self::Pct(v),
         }
     }
 }

@@ -80,6 +80,7 @@ pub(super) struct Spans {
 
 /// 显示列表只改了这几段图元（按下标排好、不重叠、相邻的合成一段）：结构、图元个数、裁剪、分组、渐变、合成层表都没变
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScenePatch {
     /// 改了的图元
     pub quads: Vec<Range<u32>>,

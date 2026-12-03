@@ -10,9 +10,10 @@
 //! GL 排在软件渲染之后：wgpu 的 GL 后端是尽力而为的，同一块显卡的 Vulkan、DX12 驱动不行时 GL 驱动多半也靠不住；
 //! 确实只有 GL 驱动可用的老显卡用 `WGPU_BACKEND=gl` 只开 GL 后端。
 
+use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 /// GPU 适配器、设备和队列，所有窗口共用一份
@@ -99,8 +100,8 @@ pub enum GpuKind {
     Other,
 }
 
-impl From<wgpu::DeviceType> for GpuKind {
-    fn from(kind: wgpu::DeviceType) -> Self {
+impl GpuKind {
+    fn of(kind: wgpu::DeviceType) -> Self {
         match kind {
             wgpu::DeviceType::IntegratedGpu => Self::Integrated,
             wgpu::DeviceType::DiscreteGpu => Self::Discrete,
@@ -125,11 +126,12 @@ impl fmt::Display for GpuKind {
 
 /// 一个适配器：名字、后端、种类、驱动
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct GpuInfo {
     /// 名字，比如 "Apple M4 Pro"、"Microsoft Basic Render Driver"
     pub name: String,
     /// 图形接口：Metal、DX12、Vulkan、GL
-    pub backend: wgpu::Backend,
+    pub backend: GpuBackend,
     /// 集成、独立、软件……
     pub kind: GpuKind,
     /// 驱动名和版本（有的后端不报，是空的）
@@ -139,20 +141,53 @@ pub struct GpuInfo {
 impl GpuInfo {
     fn of(info: &wgpu::AdapterInfo) -> Self {
         let driver = [info.driver.as_str(), info.driver_info.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
-        Self { name: info.name.clone(), backend: info.backend, kind: info.device_type.into(), driver }
+        Self { name: info.name.clone(), backend: GpuBackend::of(info.backend), kind: GpuKind::of(info.device_type), driver }
     }
 }
 
 impl fmt::Display for GpuInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let backend = match self.backend {
-            wgpu::Backend::Metal => "Metal",
-            wgpu::Backend::Dx12 => "DX12",
-            wgpu::Backend::Vulkan => "Vulkan",
-            wgpu::Backend::Gl => "GL",
-            other => other.to_str(),
-        };
-        write!(f, "{}（{backend}，{}）", self.name, self.kind)
+        write!(f, "{}（{}，{}）", self.name, self.backend, self.kind)
+    }
+}
+
+/// 适配器用的图形接口
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GpuBackend {
+    /// macOS 的 Metal
+    Metal,
+    /// Windows 的 Direct3D 12
+    Dx12,
+    /// Vulkan
+    Vulkan,
+    /// OpenGL、OpenGL ES
+    Gl,
+    /// 别的（不出现在桌面平台上）
+    Other,
+}
+
+impl GpuBackend {
+    fn of(backend: wgpu::Backend) -> Self {
+        match backend {
+            wgpu::Backend::Metal => Self::Metal,
+            wgpu::Backend::Dx12 => Self::Dx12,
+            wgpu::Backend::Vulkan => Self::Vulkan,
+            wgpu::Backend::Gl => Self::Gl,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl fmt::Display for GpuBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Metal => "Metal",
+            Self::Dx12 => "DX12",
+            Self::Vulkan => "Vulkan",
+            Self::Gl => "GL",
+            Self::Other => "别的图形接口",
+        })
     }
 }
 
@@ -215,6 +250,18 @@ pub fn only_native_backend() -> bool {
     cfg!(target_os = "windows") && std::env::var_os("WGPU_BACKEND").is_none()
 }
 
+/// 能不能在建窗口之前就在后台把各个 GPU 适配器的 D3D12 设备建好（平台层的 `warm_up_gpu_devices`）：Windows 上
+/// 只开 DX12、环境变量没要求校验或调试（`WGPU_VALIDATION`、`WGPU_DEBUG` 这些）时可以。要求了不行：D3D12 的调试层
+/// 要在建第一个设备之前打开，提前建好的设备没有调试层
+pub fn gpu_warmup_allowed() -> bool {
+    warmup_allowed(only_native_backend(), wgpu::InstanceFlags::empty().with_env())
+}
+
+/// [`gpu_warmup_allowed`] 的判断：只开 DX12、实例不带任何标志（校验、调试都没要求）
+fn warmup_allowed(native_only: bool, flags: wgpu::InstanceFlags) -> bool {
+    native_only && flags.is_empty()
+}
+
 fn window_instance(display: impl wgpu::rwh::HasDisplayHandle + fmt::Debug + Send + Sync + 'static, native_only: bool) -> wgpu::Instance {
     let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display));
     if cfg!(target_os = "windows") {
@@ -229,6 +276,13 @@ fn window_instance(display: impl wgpu::rwh::HasDisplayHandle + fmt::Debug + Send
 /// 支持就开启的可选功能：时间戳查询测 GPU 耗时（软件适配器、部分驱动没有，没有就不测）；
 /// 管线缓存（只有 Vulkan 有）把编译好的管线存进磁盘，下次启动用（见 `disk_cache.rs`）
 const OPTIONAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::PIPELINE_CACHE);
+
+/// CPU 和 GPU 共用内存的适配器（Metal 上的集成显卡：Apple 芯片）：GPU 读的缓冲区也能映射，显示列表、每帧的数据由 CPU
+/// 直接写进去，不经暂存区和拷贝命令。独立显卡上这种缓冲区在内存里、GPU 隔着总线读，慢，不开。
+/// 环境变量 `AUREOLE_DIRECT_UPLOAD=0` 关掉（对照、排查用）
+fn direct_upload(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Metal && info.device_type == wgpu::DeviceType::IntegratedGpu && std::env::var("AUREOLE_DIRECT_UPLOAD").as_deref() != Ok("0")
+}
 
 impl Gpu {
     /// 进程里第几个设备：设备丢失、重新创建以后是新的编号。建在设备上的资源（外部纹理）用它认是不是这个设备的
@@ -335,7 +389,7 @@ impl Gpu {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         // 枚举时每个适配器都建了一份设备（DX12）、一份实例（Vulkan）：没用上的放掉要几百毫秒（这台机器上 8 个适配器约 450 毫秒），
         // 不放在启动的路上，交给后台线程
-        release_in_background(adapters);
+        release_in_background(move || drop(adapters));
         Ok(Self { adapter, device, queue, info, lost, errors, instance: instance.clone(), preference, display, id, generation, disk })
     }
 
@@ -376,23 +430,57 @@ impl Gpu {
 }
 
 impl Drop for Gpu {
-    /// 设备不用了：管线缓存存一次盘
+    /// 设备不用了：管线缓存存一次盘；后台还在放的适配器、设备放完了才销毁这个设备（[`release_in_background`]）
     fn drop(&mut self) {
         if let Some(disk) = &self.disk {
             disk.save();
         }
+        wait_for_background_releases();
     }
 }
 
-/// 在后台线程上放掉用不上的适配器；开不了线程时就地放
-fn release_in_background(adapters: Vec<wgpu::Adapter>) {
-    let mut adapters = Some(adapters);
-    let spawned = std::thread::Builder::new().name("释放适配器".into()).spawn({
-        let adapters = adapters.take();
-        move || drop(adapters)
+/// 后台线程上还有几批 GPU 对象在放（[`release_in_background`]），放完一批时通知等着的
+static RELEASING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+thread_local! {
+    /// 这是 [`release_in_background`] 开的线程
+    static RELEASE_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 在后台线程上放掉 GPU 对象（`release` 里丢掉它们）：没用上的适配器、提前建好的设备，放掉要几十到几百毫秒，不挡调用的线程。
+/// [`Gpu`] 丢掉时先等这些线程放完再销毁设备：Windows 上一个线程销毁设备、另一个线程同时放掉同一块显卡的适配器时，
+/// D3D12 运行时和驱动（NVIDIA）各拿着一把锁等对方，两个线程都停住、进程退不出去。
+/// 开不了线程时 `release` 不调用，它拿着的对象就地丢掉
+pub fn release_in_background(release: impl FnOnce() + Send + 'static) {
+    *RELEASING.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    let releasing = Releasing;
+    let _ = std::thread::Builder::new().name("释放适配器".into()).spawn(move || {
+        let _releasing = releasing;
+        RELEASE_THREAD.set(true);
+        release();
     });
-    if spawned.is_err() {
-        drop(adapters);
+}
+
+/// 一批在放的：丢掉时（放完、放的时候 panic、线程没开起来）计数减一，通知等着的
+struct Releasing;
+
+impl Drop for Releasing {
+    fn drop(&mut self) {
+        let (count, finished) = &RELEASING;
+        *count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        finished.notify_all();
+    }
+}
+
+/// 等 [`release_in_background`] 交出的都放完；在放的线程上丢掉设备时不等（等的是自己）
+fn wait_for_background_releases() {
+    if RELEASE_THREAD.get() {
+        return;
+    }
+    let (count, finished) = &RELEASING;
+    let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
+    while *count > 0 {
+        count = finished.wait(count).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -430,13 +518,40 @@ fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), S
 /// 启动时选适配器、要设备的耗时记在这个目标下（debug 级别），和运行时的启动分段计时同一个目标
 const STARTUP_LOG: &str = "aureole::startup";
 
+/// 同时活着的绑定组里最多有多少个非采样器的绑定（`max_non_sampler_bindings`）。只有 DX12 看它：wgpu 按它建着色器可见的
+/// 描述符堆，建设备时一次分配。默认的 100 万个在 N 卡上每个 32 字节、约 30MB 显存（核显上是系统内存）；渲染器的绑定组
+/// 一个窗口只有几个，加上每张单独纹理的大图、每张离屏纹理各一两个（数量受图片缓存、分组缓存的预算限制），远到不了这个数
+const MAX_NON_SAMPLER_BINDINGS: u32 = 65_536;
+
+/// 要设备时要的能力：默认的，适配器达不到的项按它实际的；描述符堆按 [`MAX_NON_SAMPLER_BINDINGS`] 要
+fn wanted_limits(adapter: &wgpu::Limits) -> wgpu::Limits {
+    let mut limits = wgpu::Limits::default().or_worse_values_from(adapter);
+    limits.max_non_sampler_bindings = limits.max_non_sampler_bindings.min(MAX_NON_SAMPLER_BINDINGS);
+    limits
+}
+
+/// wgpu 的分配器（Vulkan、DX12）向驱动要的整块显存多大：显卡本地的块 8–16MB，CPU 可见的块 wgpu 按一半算（4–8MB）。
+///
+/// 界面的每笔分配都很小，块要大了就有很多空着，块里还剩一笔分配就还不回去。`Performance` 档起步就是 128MB、64MB；
+/// `MemoryUsage` 档从 8MB、4MB 起，最大长到 64MB、32MB，一千张图的页面 wgpu 向驱动要了 120MB、只用了 40MB。
+/// CPU 可见的块就是任务管理器里的"共享 GPU 内存"，也算进进程的内存。最大只到 16MB、8MB 以后同一个页面要了 77MB，
+/// 进程的内存少 30MB 上下；起步的块没变，启动一样快。再小（4–8MB）就不行：每帧上传多时一次写入放不进一块，
+/// 每帧都要单独向驱动要，4 万张卡片同时动时编码慢到 4 倍。Metal 不看这个设置
+fn memory_hints() -> wgpu::MemoryHints {
+    wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 8 << 20..16 << 20 }
+}
+
 fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
-    let limits = wgpu::Limits::default().or_worse_values_from(&adapter.limits());
+    let limits = wanted_limits(&adapter.limits());
     let downlevel = adapter.get_downlevel_capabilities();
     if let Some(reason) = unmet_requirements(&limits, downlevel.flags) {
         return Err(reason);
     }
-    let optional = adapter.features() & OPTIONAL_FEATURES;
+    let mut wanted = OPTIONAL_FEATURES;
+    if direct_upload(&adapter.get_info()) {
+        wanted |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+    }
+    let optional = adapter.features() & wanted;
     let mut attempts = vec![optional];
     if !optional.is_empty() {
         attempts.push(wgpu::Features::empty());
@@ -447,14 +562,12 @@ fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)
             label: Some("device"),
             required_features: features,
             required_limits: limits.clone(),
-            // 界面的每笔分配都很小：Performance 下 Vulkan、DX12 的分配器一开始就向驱动要 128MB、64MB 起的块，
-            // 一个小窗口也占两三百 MB（核显上算进进程的内存）
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            memory_hints: memory_hints(),
             ..Default::default()
         };
         match pollster::block_on(adapter.request_device(&descriptor)) {
             Ok((device, queue)) => {
-                let full = downlevel.flags.contains(wgpu::DownlevelFlags::compliant()) && limits == wgpu::Limits::default();
+                let full = downlevel.flags.contains(wgpu::DownlevelFlags::compliant()) && limits == wanted_limits(&wgpu::Limits::default());
                 if !full && let Some(reason) = probe(&device) {
                     return Err(reason);
                 }
@@ -515,7 +628,7 @@ impl Candidate {
     fn of(info: &wgpu::AdapterInfo, display: Option<DisplayGpu>) -> Self {
         let native = !(cfg!(target_os = "windows") && info.backend == wgpu::Backend::Vulkan);
         let on_display = display.map(|d| d.vendor == info.vendor && d.device == info.device);
-        Self { backend: info.backend, kind: info.device_type.into(), native, on_display }
+        Self { backend: info.backend, kind: GpuKind::of(info.device_type), native, on_display }
     }
 }
 

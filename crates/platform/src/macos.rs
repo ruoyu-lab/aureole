@@ -39,6 +39,11 @@ pub(crate) fn content_view(window: &dyn HasWindowHandle) -> Option<&NSView> {
 }
 
 /// 用户首选的语言，例如 `"zh-Hans-CN"`、`"en-US"`
+/// 这个线程上攒着的图层改动马上交给系统合成（平时主线程回到事件循环时才交）
+pub(crate) fn commit_layer_changes() {
+    objc2_quartz_core::CATransaction::flush();
+}
+
 pub fn preferred_language() -> Option<String> {
     objc2_foundation::NSLocale::preferredLanguages().firstObject().map(|language| language.to_string())
 }

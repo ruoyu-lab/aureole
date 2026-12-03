@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use reactive::Signal;
 
-use super::look::look;
+use super::parts;
 use super::{Flag, Press, on_activate, on_key_capture, part};
 use aureole_core::{
     Date, Dismiss, Element, FieldChangeEvent, FieldHandle, FocusHandle, KeyEvent, Overlay, Placement, PropagationPhase, Role, State, States, Stroke, Style, Time, VectorPath, path, row,
@@ -78,7 +78,6 @@ pub(crate) struct Shell {
 /// 外框里一个输入框、右边一个按钮，下面弹出内容。↓ 打开（焦点进弹出层），Esc 关上（焦点回输入框）
 pub(crate) fn field_with_popup(shell: Shell) -> Element {
     let Shell { style, input, button, disabled, focus, open, draft, placeholder, commit, icon, icon_name, report, popup, on_dismiss } = shell;
-    let l = look();
     let field = {
         let (blur, submit) = (commit.clone(), commit);
         let el = text_field(draft)
@@ -92,16 +91,16 @@ pub(crate) fn field_with_popup(shell: Shell) -> Element {
             })
             .on_submit(move |_| submit());
         let el = if let Flag::Off = disabled { el } else { disabled.apply(el) };
-        part(el, &l.picker_field, &input, &States::new())
+        part(el, &parts::picker::FIELD_TEXT.style(), &input, &States::new())
     };
     let trigger = {
         let press = Press::new();
         let states = disabled.state(press.pointer_states(), State::Disabled);
         let el = on_activate(disabled.apply(press.attach_pointer(row())).accessibility_role(Role::Button).accessibility_name(icon_name.clone()).name(icon_name), move |_| open.update(|o| *o = !*o));
-        part(el, &l.picker_button, &button, &states).child(icon)
+        part(el, &parts::picker::BUTTON.style(), &button, &states).child(icon)
     };
     let states = disabled.state(States::new().focused(move || focus.is_focused()), State::Disabled).open(open);
-    let el = part(disabled.apply(row()), &l.picker, &style, &states)
+    let el = part(disabled.apply(row()), &parts::picker::ROOT.style(), &style, &states)
         .field_handle(report)
         // 只汇报控件自己的值：中间的输入框打的每个字、弹出层里的控件在捕获阶段截下来
         .on_field_change_capture(|e: &FieldChangeEvent| {

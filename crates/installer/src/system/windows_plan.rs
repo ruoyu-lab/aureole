@@ -2,8 +2,12 @@
 
 use std::path::Path;
 
+use super::notification_activator_clsid;
 use crate::engine::UNINSTALLER_NAME;
 use crate::manifest::Manifest;
+
+/// 系统为了通知启动应用时命令行里带的参数（框架解析参数时跳过以 `-` 开头的；COM 还会再加一个 `-Embedding`）
+const NOTIFICATION_LAUNCH_ARG: &str = "-ToastActivated";
 
 /// 注册表的值
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +42,7 @@ impl RegistryPlan {
     }
 }
 
-/// 卸载项、协议、文档类型。`directory` 是安装目录
+/// 卸载项、协议、文档类型、通知的激活器。`directory` 是安装目录
 pub(super) fn plan(manifest: &Manifest, directory: &Path) -> RegistryPlan {
     let mut plan = RegistryPlan::default();
     let in_dir = |relative: &str| directory.join(relative.replace('/', "\\")).display().to_string();
@@ -61,6 +65,13 @@ pub(super) fn plan(manifest: &Manifest, directory: &Path) -> RegistryPlan {
     plan.number(&uninstall, "NoRepair", 1);
     plan.number(&uninstall, "EstimatedSize", (manifest.total_size() / 1024).min(u64::from(u32::MAX)) as u32);
     plan.keys.push(uninstall);
+
+    // 通知的激活器（COM 的本地服务器）：开始菜单快捷方式上的 `ToastActivatorCLSID` 指到这里。
+    // 应用没在运行时点了通知中心里的通知，系统按它启动应用，应用启动时登记同一个 CLSID 的类工厂接下这次点击
+    let server = format!("{classes}\\CLSID\\{}", notification_activator_clsid(&manifest.identifier));
+    plan.text(&server, "", format!("{} 的通知", manifest.name));
+    plan.text(&format!("{server}\\LocalServer32"), "", format!("\"{exe}\" {NOTIFICATION_LAUNCH_ARG}"));
+    plan.keys.push(server);
 
     // 协议
     for scheme in &manifest.url_schemes {

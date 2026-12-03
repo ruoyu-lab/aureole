@@ -49,6 +49,91 @@ pub(super) struct PaintState {
     touched: Vec<u32>,
     /// 元素没有指定时用的颜色
     colors: DefaultColors,
+    /// 为什么重画（开发工具开着记录时才记）
+    #[cfg(feature = "inspect")]
+    notes: PaintNotes,
+}
+
+/// 为什么要整份重建显示列表（开发工具看：`inspect` 特性下记前几个，不开时不记）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "inspect"), allow(dead_code, reason = "只有开发工具的记录层构造这两种"))]
+pub(super) enum PaintWhy {
+    /// 这个属性变了（补不了的属性）
+    Property(PropId),
+    /// 这个属性变了，能补的属性这一次补不了（元素不再是普通的形状、要多画或少画图元……）
+    Unpatchable(PropId),
+    /// 重新布局了（原因见布局的原因）
+    Layout,
+    /// 内容变了：图片、路径、输入框
+    Content,
+    /// 焦点换了（焦点环）
+    Focus,
+    /// 浮层打开、关闭、挪了
+    Overlay,
+    /// 元素退场结束
+    Exit,
+    /// 成了合成层（时间线接管了变换、透明度）
+    Layer,
+    /// 滚动条的颜色、输入框露出来的部分
+    Scroll,
+    /// 裁剪、着色器、滤镜这些效果变了
+    Effects,
+    /// 开发工具画的框
+    Inspector,
+}
+
+/// 一次绘制前记下的原因：要整份重建的，和等着补的（元素、属性）
+#[cfg(feature = "inspect")]
+#[derive(Default)]
+pub(super) struct PaintNotes {
+    pub(super) on: bool,
+    rebuild: Vec<(Option<NodeId>, PaintWhy)>,
+    patched: Vec<(NodeId, PropId)>,
+    total: u32,
+    /// 这次绘制前刚挂上的元素：它们的属性不算原因
+    mounted: std::collections::HashSet<NodeId>,
+}
+
+/// 一次绘制做了什么、为什么（[`PaintState::take_note`]）
+#[cfg(feature = "inspect")]
+pub(super) struct PaintNote {
+    /// 整份重建了；假的是只补了几块
+    pub(super) rebuilt: bool,
+    /// 要整份重建的前几个原因：哪个元素（不属于元素的是 `None`）、为什么
+    pub(super) rebuild: Vec<(Option<NodeId>, PaintWhy)>,
+    /// 能补的改动（元素、属性）：只补了几块时是补了的；整份重建时没有别的原因就是这一次补不了
+    pub(super) patched: Vec<(NodeId, PropId)>,
+    /// 一共记了几处
+    pub(super) total: u32,
+}
+
+/// 一次绘制最多记几个重建的原因、几个补的元素
+#[cfg(feature = "inspect")]
+const MAX_REBUILD_NOTES: usize = 8;
+#[cfg(feature = "inspect")]
+const MAX_PATCH_NOTES: usize = 64;
+
+#[cfg(feature = "inspect")]
+impl PaintNotes {
+    fn rebuild(&mut self, node: Option<NodeId>, why: PaintWhy) {
+        if !self.on || node.is_some_and(|id| self.mounted.contains(&id)) {
+            return;
+        }
+        self.total += 1;
+        if self.rebuild.len() < MAX_REBUILD_NOTES && !self.rebuild.contains(&(node, why)) {
+            self.rebuild.push((node, why));
+        }
+    }
+
+    fn patched(&mut self, id: NodeId, property: PropId) {
+        if !self.on || self.mounted.contains(&id) {
+            return;
+        }
+        self.total += 1;
+        if self.patched.len() < MAX_PATCH_NOTES && !self.patched.contains(&(id, property)) {
+            self.patched.push((id, property));
+        }
+    }
 }
 
 impl PaintState {
@@ -67,13 +152,53 @@ impl PaintState {
             spans: Spans::default(),
             rebuilt: false,
             touched: Vec::new(),
-            colors: DefaultColors::new(reactive::untracked(crate::defaults::palette)),
+            colors: DefaultColors::new(&reactive::untracked(crate::theme::palette)),
+            #[cfg(feature = "inspect")]
+            notes: PaintNotes::default(),
         }
     }
 
     /// 要重新生成显示列表
     pub(super) fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    /// 要重新生成显示列表，记下为什么（`node` 是引起它的元素）
+    pub(super) fn invalidate_by(&mut self, node: Option<NodeId>, why: PaintWhy) {
+        self.dirty = true;
+        #[cfg(feature = "inspect")]
+        self.notes.rebuild(node, why);
+        #[cfg(not(feature = "inspect"))]
+        let _ = (node, why);
+    }
+
+    /// 开始、停止记为什么重画
+    #[cfg(feature = "inspect")]
+    pub(super) fn set_noting(&mut self, on: bool) {
+        self.notes = PaintNotes { on, ..PaintNotes::default() };
+    }
+
+    #[cfg(feature = "inspect")]
+    pub(super) fn noting(&self) -> bool {
+        self.notes.on
+    }
+
+    /// 刚挂上一个元素（记着原因时）：这次绘制前它的属性不算原因
+    #[cfg(feature = "inspect")]
+    pub(super) fn mounted(&mut self, id: NodeId) {
+        if self.notes.on {
+            self.notes.mounted.insert(id);
+        }
+    }
+
+    /// 绘制完：取走这次绘制的原因（没在记时是 `None`）。`rebuilt` 为假是只补了几块
+    #[cfg(feature = "inspect")]
+    pub(super) fn take_note(&mut self, rebuilt: bool) -> Option<PaintNote> {
+        if !self.notes.on {
+            return None;
+        }
+        let PaintNotes { rebuild, patched, total, .. } = std::mem::replace(&mut self.notes, PaintNotes { on: true, ..PaintNotes::default() });
+        Some(PaintNote { rebuilt, rebuild: if rebuilt { rebuild } else { Vec::new() }, patched, total })
     }
 
     pub(super) fn is_dirty(&self) -> bool {
@@ -168,11 +293,12 @@ impl PaintState {
         self.touched.clear();
     }
 
-    /// 这个节点的颜色、圆角、边框、一层外投影变了：等着原地修补（已经要整个重新生成时不用记）
-    pub(super) fn patch(&mut self, id: NodeId) {
+    /// 这个节点的颜色、圆角、边框、一层外投影（`property`）变了：等着原地修补（已经要整个重新生成时不用记）
+    pub(super) fn patch(&mut self, id: NodeId, property: PropId) {
         if !self.dirty {
             self.spans.request(id);
         }
+        self.note_patch(id, property);
     }
 
     /// 半透明元素的透明度变了（还是半透明）：等着只改它的层的透明度（已经要整个重新生成时不用记）
@@ -180,6 +306,16 @@ impl PaintState {
         if !self.dirty {
             self.spans.request_opacity(id);
         }
+        self.note_patch(id, PropId::OPACITY);
+    }
+
+    /// 记下一处能补的改动（已经要整份重建时也记：它不是重建的原因）
+    #[inline]
+    fn note_patch(&mut self, id: NodeId, property: PropId) {
+        #[cfg(feature = "inspect")]
+        self.notes.patched(id, property);
+        #[cfg(not(feature = "inspect"))]
+        let _ = (id, property);
     }
 
     /// 有等着原地修补的节点
@@ -221,7 +357,7 @@ impl PaintState {
     }
 
     /// 换成这一套调色板的默认颜色，返回变了没有
-    pub(super) fn set_colors(&mut self, palette: &crate::defaults::Palette) -> bool {
+    pub(super) fn set_colors(&mut self, palette: &crate::theme::Palette) -> bool {
         let colors = DefaultColors::new(palette);
         if colors == self.colors {
             return false;

@@ -130,7 +130,7 @@ fn release(shared: &Shared) {
 
 /// 经 DevTools 协议改页面的生命周期（`active`、`frozen`）
 fn set_web_state(shared: &Shared, state: &str) {
-    if let Some(host) = host(shared) {
-        crate::scripts::send(&host, "Page.setWebLifecycleState", &[("state", crate::scripts::Param::Text(state.to_owned()))]);
+    if host(shared).is_some() {
+        crate::devtools::command(shared, "Page.setWebLifecycleState", serde_json::json!({ "state": state }));
     }
 }

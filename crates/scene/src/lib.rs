@@ -45,7 +45,7 @@ mod viewport;
 pub use angle::{Angle, Number, deg, rad, turns};
 pub use atlas::{AtlasKind, AtlasUpdate, GlyphAtlas, MAX_ATLAS_SIZE, max_atlas_size};
 pub use color::{BT2020_TO_SRGB, Color, P3_TO_SRGB, SRGB_TO_P3, WideColor, decode_srgb, display_peak, encode_srgb, multiply_matrix3, tone_map};
-pub use display_list::{DisplayList, EMPTY_BOUNDS, Group, GroupMask, QuadEffect};
+pub use display_list::{DisplayList, EMPTY_BOUNDS, FilterChange, Group, GroupChange, GroupMask, QuadEffect};
 pub use filter::{BlendMode, ColorMatrix};
 pub use gradient::{ColorSpace, GradientPaint, GradientShape};
 pub use image::{EXTERNAL_TEXTURE_BASE, IMAGE_ATLAS_ALIGN, IMAGE_ATLAS_LEVELS, ImageData, ImageEncoding, ImageLevel, ImageUpdate};

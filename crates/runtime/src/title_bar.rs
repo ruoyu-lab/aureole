@@ -44,7 +44,12 @@ pub(crate) fn info(metrics: TitleBarMetrics, window_width: f32) -> TitleBarInfo 
         }
     }
     let controls = metrics.controls.map(|[x, y, width, height]| Rect { x, y, width, height });
-    TitleBarInfo { height: metrics.height, controls, inset_left, inset_right }
+    let mut info = TitleBarInfo::default();
+    info.height = metrics.height;
+    info.controls = controls;
+    info.inset_left = inset_left;
+    info.inset_right = inset_right;
+    info
 }
 
 /// 窗口的清屏颜色：有材质时没设背景色就是透明的（设了就是盖在材质上的一层，可以带透明度）；不透明时没设是调色板的窗口底色
@@ -52,7 +57,7 @@ pub(crate) fn info(metrics: TitleBarMetrics, window_width: f32) -> TitleBarInfo 
 pub(crate) fn clear_color(background: Option<scene::Color>, backdrop: WindowMaterial) -> scene::Color {
     match background {
         Some(color) => color,
-        None if backdrop.is_opaque() => aureole_core::defaults::palette().background,
+        None if backdrop.is_opaque() => aureole_core::theme::palette().background,
         None => scene::Color::TRANSPARENT,
     }
 }

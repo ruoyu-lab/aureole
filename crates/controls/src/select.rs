@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use reactive::{Signal, signal, untracked};
 
-use super::look::look;
+use super::parts;
 use super::{Changes, Flag, Press, Stored, Typeahead, part};
 use aureole_core::{
     Builtin, ChangeSource, ClickEvent, Direction, Dismiss, Element, FieldValue, FocusHandle, FocusRing, IntoProp, KeyEvent, Overlay, VectorPath, Placement, Prop, Rect, Role, State, States, Stroke, Style, View, column, path, row, text, IntoChangeHandler,
@@ -315,11 +315,10 @@ impl<V: Clone + PartialEq + 'static> Select<V> {
         if let Some(view) = view {
             return view(state).field_handle(field);
         }
-        let l = look();
         let anchor = signal(Rect::default());
         let press = Press::new();
         let popup = {
-            let parts = Rc::new(Parts { list: l.select_list.clone().extend(&list), option: l.select_option.clone().extend(&option), mark: l.select_mark.clone().extend(&mark) });
+            let parts = Rc::new(Parts { list: parts::select::LIST.style().extend(&list), option: parts::select::OPTION.style().extend(&option), mark: parts::select::MARK.style().extend(&mark) });
             move || option_list(&parts, state, anchor)
         };
         let typed = move |e: &KeyEvent| {
@@ -339,11 +338,11 @@ impl<V: Clone + PartialEq + 'static> Select<V> {
             .grow(1)
             .min_width(0)
             .child_when(move || state.selected_index().is_some(), move || text(move || state.shown_text()).max_lines(1))
-            .child_when(move || state.selected_index().is_none(), move || text(move || state.shown_text()).max_lines(1).color(|| aureole_core::defaults::palette().placeholder));
-        let arrow = part(path(chevron()).stroke(Stroke::new(2.0).round()), &l.select_arrow, &arrow, &base);
+            .child_when(move || state.selected_index().is_none(), move || text(move || state.shown_text()).max_lines(1).color(|| aureole_core::theme::palette().placeholder));
+        let arrow = part(path(chevron()).stroke(Stroke::new(2.0).round()), &parts::select::ARROW.style(), &arrow, &base);
         let mut el = press.attach(row()).accessibility_role(Role::ComboBox).field_handle(field);
         el = disabled.apply(el);
-        part(el, &l.select, &style, &base)
+        part(el, &parts::select::ROOT.style(), &style, &base)
             .report_bounds(anchor)
             .focus_handle(trigger)
             .accessibility_expanded(open)

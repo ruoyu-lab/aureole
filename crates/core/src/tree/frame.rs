@@ -18,7 +18,7 @@
 //!      （[`Tree::place`]，见 `tree/place.rs`）；然后元素的句柄要求的滚进视口（[`Tree::run_reveals`]，要用定位好的位置）
 //!    - 绘制：生成显示列表；有画布等着重画时推迟（[`Tree::paint_phase`]）
 //!    - 绘制之后：动图换帧、拖放的影子落向哪里、浮层跟着锚点（[`Tree::after_paint`]）
-//! 5. **写回**：滚动偏移、浮层的位置、焦点处理器、动图播完、测量结果、时间线、画布写回信号（[`write_back`]）；
+//! 5. **写回**：滚动偏移、浮层的位置、焦点处理器、动图播完、测量结果、时间线、画布、退场结束写回信号（[`write_back`]）；
 //!    写了之后界面又脏了就回到 4，一次推进最多 [`MAX_PASSES`] 遍
 //! 6. **悬停**：重新布局或者滚动过，按新位置刷新指针下的元素
 //! 7. 之后（不在这里）：窗口取走要交给渲染线程的东西（显示列表、图集、[`Tree::take_layer_updates`]），
@@ -30,7 +30,7 @@
 use std::cell::Cell;
 use std::time::Instant;
 
-use super::{FrameStats, Tree, TreeRef, animated, interaction, kinds, measure, overlays, refresh_hover, scrolling, timeline};
+use super::{FrameStats, Tree, TreeRef, anim, animated, interaction, kinds, measure, overlays, refresh_hover, scrolling, timeline};
 
 /// 一遍帧里，第一次布局之后最多再布局几遍（量出来的行高、绕排让开的区域写回后又要布局；
 /// 行高不随位置变，一般一次就够，绕排一般第二遍就稳定）
@@ -132,10 +132,10 @@ fn update_kinds(tree: &TreeRef) {
 
 /// 一遍写回里写了东西的阶段
 #[derive(Clone, Copy)]
-struct Writers([bool; 7]);
+struct Writers([bool; 8]);
 
 impl Writers {
-    const NAMES: [&'static str; 7] = ["滚动偏移", "浮层的位置", "焦点回调和拖放", "动图播完", "测量结果", "时间线", "画布"];
+    const NAMES: [&'static str; 8] = ["滚动偏移", "浮层的位置", "焦点回调和拖放", "动图播完", "测量结果", "时间线", "画布", "退场结束"];
 
     fn any(self) -> bool {
         self.0.iter().any(|&w| w)
@@ -148,7 +148,7 @@ impl Writers {
 }
 
 /// 第 5 步，这一遍的结果写回信号（已释放树的借用，信号触发的副作用可以改树）：滚动偏移、浮层实际的位置、
-/// 自动聚焦的处理器、动图播完、测量结果（只在重新布局之后才会变）、时间线、大小变了的画布。
+/// 自动聚焦的处理器、动图播完、测量结果（只在重新布局之后才会变）、时间线、大小变了的画布、等着的退场结束了。
 /// 每一样都要写（不因为前面的写了就跳过后面的）
 fn write_back(tree: &TreeRef, laid_out: bool) -> Writers {
     let scrolls = scrolling::flush(tree);
@@ -158,7 +158,8 @@ fn write_back(tree: &TreeRef, laid_out: bool) -> Writers {
     let measures = laid_out && measure::flush(tree);
     let timelines = timeline::flush(tree);
     let canvases = kinds::flush_updates(tree);
-    Writers([scrolls, overlays, input, images, measures, timelines, canvases])
+    let exits = anim::flush_exits(tree);
+    Writers([scrolls, overlays, input, images, measures, timelines, canvases, exits])
 }
 
 impl Tree {
@@ -166,7 +167,13 @@ impl Tree {
     pub(crate) fn frame(&mut self, now: f64) -> FrameStats {
         // 这一帧的动画时间：宿主时刻经动画时钟换算。轨道按它采样，卡顿之后进行中的动画按真实时间追上（和渲染线程一致）
         let time = self.anim.tick(now);
+        #[cfg(feature = "inspect")]
+        self.refresh_flashes(now);
+        #[cfg(feature = "inspect")]
+        let animating = Instant::now();
         let timelines = self.animate(time);
+        #[cfg(feature = "inspect")]
+        self.note_animate(animating.elapsed());
         self.tick_content(now);
         self.inherit_styles();
         let mut stats = FrameStats::default();
@@ -211,7 +218,7 @@ impl Tree {
         if self.text.sync_fonts() {
             self.invalidate_text();
         }
-        if self.paint.set_colors(reactive::untracked(crate::defaults::palette)) {
+        if self.paint.set_colors(&reactive::untracked(crate::theme::palette)) {
             self.layout.restyle();
             self.invalidate_text();
         }
@@ -250,13 +257,15 @@ impl Tree {
             self.layout.compute(&mut self.text, &mut self.nodes);
         }
         self.finish_inlines();
+        #[cfg(feature = "inspect")]
+        self.note_layout();
         self.layout.laid_out();
         if self.anim.sliding() {
             self.detect_slides(restyled);
         }
         self.accessibility.relayout();
         self.update_scroll_metrics(now);
-        self.paint.invalidate();
+        self.paint.invalidate_by(None, super::paint::PaintWhy::Layout);
         stats.laid_out = true;
         stats.layout_time = start.elapsed();
     }
@@ -302,6 +311,12 @@ impl Tree {
             stats.repainted |= patched > 0;
             stats.patched_quads += patched;
             stats.paint_time = start.elapsed();
+            #[cfg(feature = "inspect")]
+            if patched > 0 {
+                self.note_paint(false);
+            } else {
+                let _ = self.paint.take_note(false);
+            }
             return;
         }
         self.build_list();
@@ -315,6 +330,8 @@ impl Tree {
         self.paint.painted();
         stats.repainted = true;
         stats.paint_time = start.elapsed();
+        #[cfg(feature = "inspect")]
+        self.note_paint(true);
     }
 
     /// 绘制之后：动图换帧（刚挂载的元素已经有了位置；有东西动了时不在屏幕上的动图马上再看一次露出来没有），

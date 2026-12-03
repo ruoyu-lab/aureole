@@ -178,6 +178,7 @@ impl NodeStore {
     }
 
     /// 挂载以后给节点加一个处理器
+    #[track_caller]
     pub(super) fn add_handler(&mut self, id: NodeId, kind: EventType, handler: Handler) {
         if let Some(cold) = self.cold.get_mut(id) {
             cold.handlers.push(kind, handler);

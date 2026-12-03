@@ -11,6 +11,7 @@ struct Globals {
     dither: f32,         // 1：8 位 sRGB 目标，平滑的颜色要抖动
     headroom: f32,       // 这一帧最终的目标能显示到多亮（SDR 白的倍数）：8 位目标是 1，扩展范围的表面是显示器此刻的余量
     extended: f32,       // 1：这一帧最终的目标是扩展范围的（负的分量是广色域的颜色）；0：8 位 sRGB
+    clip_stop: u32,      // 裁剪链走到这个裁剪为止（不含它）：离屏分组合成时的裁剪，合成上屏时才用；0 表示走到底
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -82,6 +83,10 @@ struct Clip {
 // 后面是色标位置（每 4 个一组）和插值空间里预乘过的颜色。
 // 滤镜的颜色矩阵也放在这里（5 个 vec4）：图片、彩色字形、分组合成的 gradient 是它的下标
 @group(0) @binding(7) var<storage, read> gradients: array<vec4<f32>>;
+
+// 这一帧的颜色矩阵：下标带着 FRAME_FILTERS 这一位时从这里读，格式同上
+@group(0) @binding(8) var<storage, read> frame_filters: array<vec4<f32>>;
+const FRAME_FILTERS: u32 = 4194304u;
 
 // 分组的离屏纹理或模糊后的背景
 @group(1) @binding(0) var effect_texture: texture_2d<f32>;
@@ -181,8 +186,15 @@ fn color_filter(c: vec4<f32>, index: u32) -> vec4<f32> {
         return c;
     }
     let s = vec4(srgb_encode(clamp(c.rgb / c.a, vec3(0.0), vec3(1.0))), c.a);
-    let v = vec4(dot(gradients[index], s), dot(gradients[index + 1u], s), dot(gradients[index + 2u], s), dot(gradients[index + 3u], s));
-    let o = clamp(v + gradients[index + 4u], vec4(0.0), vec4(1.0));
+    var rows: array<vec4<f32>, 5>;
+    if index >= FRAME_FILTERS {
+        let i = index - FRAME_FILTERS;
+        rows = array(frame_filters[i], frame_filters[i + 1u], frame_filters[i + 2u], frame_filters[i + 3u], frame_filters[i + 4u]);
+    } else {
+        rows = array(gradients[index], gradients[index + 1u], gradients[index + 2u], gradients[index + 3u], gradients[index + 4u]);
+    }
+    let v = vec4(dot(rows[0], s), dot(rows[1], s), dot(rows[2], s), dot(rows[3], s));
+    let o = clamp(v + rows[4], vec4(0.0), vec4(1.0));
     return vec4(srgb_to_linear(o.rgb) * o.a, o.a);
 }
 
@@ -255,11 +267,12 @@ fn inverse2(m: mat2x2<f32>) -> mat2x2<f32> {
 }
 
 // 屏幕上一点（逻辑像素）在裁剪链里的覆盖率：逐层求圆角矩形的距离场再相乘。
+// 画进离屏分组时走到分组合成时的裁剪为止（globals.clip_stop）：那层裁剪合成时才用，缓存的纹理里不能缺被它截掉的部分。
 // 在分支和循环里不能求导，抗锯齿宽度用变换的缩放系数算
 fn clip_coverage(first: u32, screen: vec2<f32>) -> f32 {
     var coverage = 1.0;
     var index = first;
-    for (var depth = 0; depth < 16 && index != 0u; depth++) {
+    for (var depth = 0; depth < 16 && index != 0u && index != globals.clip_stop; depth++) {
         let clip = clips[index];
         // 最高位：所在的层可能有透视
         let layer = layers[clip.layer & 0x7fffffffu];

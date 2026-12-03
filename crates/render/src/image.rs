@@ -3,7 +3,8 @@
 //! 广色域、HDR 的图片是半精度浮点的纹理（[`ImageEncoding::Float16`]），总是单独一张，
 //! 绑定组里带着它的峰值亮度，着色器按显示器的余量做色调映射。
 //!
-//! 像素在 CPU 侧（后台线程）已经预乘、生成好各级 mip，这里只负责建纹理和上传。
+//! 像素在 CPU 侧（后台线程）已经预乘、生成好各级 mip，这里只负责建纹理和上传。共用内存的设备上像素不经队列，
+//! 直接写、经渲染通道画进纹理，参数缓冲区建的时候就写好：动图一直换帧也不用拷贝命令。
 //! 和字形图集一样，CPU 侧决定放在哪，GPU 侧按 [`ImageUpdate`] 维护纹理。
 //! 像素和更新这些数据（[`crate::ImageData`]、[`ImageUpdate`]）在 scene 里，这里只有纹理。
 
@@ -11,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::memory::{self, Kind, Ledger, Tracked};
+use crate::texture_writer::TextureWriter;
 use crate::{IMAGE_ATLAS_LEVELS, ImageEncoding, ImageLevel, ImageUpdate};
 
 /// 纹理格式：sRGB 编码、预乘 alpha。采样时硬件先转成线性再过滤，过滤在线性预乘空间里进行，
@@ -43,13 +45,15 @@ pub(crate) struct Images {
     /// 外部纹理（`external.rs`），各自一个绑定组；纹理归登记它的代码，不记显存账
     externals: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
     ledger: Arc<Ledger>,
+    /// 共用内存的设备：纹理能当渲染目标（像素经渲染通道写），参数缓冲区建的时候写好
+    direct: bool,
 }
 
 /// 一张单独的纹理（显存按格式记账：半精度浮点的每像素 8 字节）
 struct Single {
     texture: Tracked<wgpu::Texture>,
-    /// 浮点纹理的参数（峰值亮度）；8 位纹理用共用的 `plain`
-    params: Option<Tracked<wgpu::Buffer>>,
+    /// 浮点纹理的参数（峰值亮度）和它的内容；8 位纹理用共用的 `plain`
+    params: Option<(Tracked<wgpu::Buffer>, [u8; 16])>,
     group: wgpu::BindGroup,
 }
 
@@ -64,7 +68,7 @@ fn params_bytes(encoding: ImageEncoding) -> [u8; 16] {
 }
 
 impl Images {
-    pub fn new(device: &wgpu::Device, ledger: &Arc<Ledger>) -> Self {
+    pub fn new(device: &wgpu::Device, ledger: &Arc<Ledger>, direct: bool) -> Self {
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
@@ -107,12 +111,12 @@ impl Images {
             ..Default::default()
         });
         // 收到 ResetAtlas 之前用 1x1 的占位
-        let atlas = create(device, ledger, Kind::Atlas, "image atlas", [1, 1], 1, IMAGE_FORMAT);
-        let placeholder = create(device, ledger, Kind::Image, "image placeholder", [1, 1], 1, IMAGE_FORMAT);
-        // 新建的缓冲区是 0：峰值 0，8 位纹理
-        let plain = params_buffer(device, ledger);
+        let atlas = create(device, ledger, Kind::Atlas, "image atlas", [1, 1], 1, IMAGE_FORMAT, direct);
+        let placeholder = create(device, ledger, Kind::Image, "image placeholder", [1, 1], 1, IMAGE_FORMAT, direct);
+        // 峰值 0：8 位纹理
+        let plain = params_buffer(device, ledger, None, [0; 16], direct);
         let default = bind_group(device, &layout, &sampler, &atlas, &placeholder, &plain);
-        Self { layout, sampler, atlas, placeholder, plain, default, textures: HashMap::new(), externals: HashMap::new(), ledger: ledger.clone() }
+        Self { layout, sampler, atlas, placeholder, plain, default, textures: HashMap::new(), externals: HashMap::new(), ledger: ledger.clone(), direct }
     }
 
     pub fn layout(&self) -> &wgpu::BindGroupLayout {
@@ -143,14 +147,20 @@ impl Images {
         self.externals.remove(&id);
     }
 
-    pub fn apply(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, update: &ImageUpdate) {
+    /// 应用一条更新。`writer`：共用内存的设备上像素交给它（经渲染通道写），没有时经队列
+    pub fn apply(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, update: &ImageUpdate, mut writer: Option<&mut TextureWriter>) {
         match update {
             &ImageUpdate::ResetAtlas { size } => {
-                self.atlas = create(device, &self.ledger, Kind::Atlas, "image atlas", [size, size], IMAGE_ATLAS_LEVELS, IMAGE_FORMAT);
+                let atlas = create(device, &self.ledger, Kind::Atlas, "image atlas", [size, size], IMAGE_ATLAS_LEVELS, IMAGE_FORMAT, self.direct);
+                let old = std::mem::replace(&mut self.atlas, atlas);
+                if let Some(writer) = writer.as_deref_mut() {
+                    writer.discard(&old);
+                    writer.created(&self.atlas);
+                }
                 self.default = bind_group(device, &self.layout, &self.sampler, &self.atlas, &self.placeholder, &self.plain);
                 // 单独纹理的绑定组里也有图集，跟着重建
                 for single in self.textures.values_mut() {
-                    let params = single.params.as_ref().unwrap_or(&self.plain);
+                    let params = single.params.as_ref().map_or(&*self.plain, |(buffer, _)| buffer);
                     single.group = bind_group(device, &self.layout, &self.sampler, &self.atlas, &single.texture, params);
                 }
                 for (texture, group) in self.externals.values_mut() {
@@ -163,35 +173,46 @@ impl Images {
                     return;
                 }
                 for (level, data) in image.levels.iter().enumerate().take(IMAGE_ATLAS_LEVELS as usize) {
-                    upload(queue, &self.atlas, level as u32, [x >> level, y >> level], data, 4);
+                    upload(queue, writer.as_deref_mut(), &self.atlas, level as u32, [x >> level, y >> level], data, 4);
                 }
             }
             ImageUpdate::Create { id, image } => {
                 let encoding = image.encoding;
-                let texture = create(device, &self.ledger, Kind::Image, "image", image.storage(), image.levels.len() as u32, texture_format(encoding));
+                let texture = create(device, &self.ledger, Kind::Image, "image", image.storage(), image.levels.len() as u32, texture_format(encoding), self.direct);
+                if let Some(writer) = writer.as_deref_mut() {
+                    writer.created(&texture);
+                }
                 for (level, data) in image.levels.iter().enumerate() {
-                    upload(queue, &texture, level as u32, [0, 0], data, encoding.bytes_per_pixel());
+                    upload(queue, writer.as_deref_mut(), &texture, level as u32, [0, 0], data, encoding.bytes_per_pixel());
                 }
                 let params = (encoding != ImageEncoding::Srgb8).then(|| {
-                    let params = params_buffer(device, &self.ledger);
-                    queue.write_buffer(&params, 0, &params_bytes(encoding));
-                    params
+                    let bytes = params_bytes(encoding);
+                    (params_buffer(device, &self.ledger, Some(queue), bytes, self.direct), bytes)
                 });
-                let group = bind_group(device, &self.layout, &self.sampler, &self.atlas, &texture, params.as_ref().unwrap_or(&self.plain));
+                let group = bind_group(device, &self.layout, &self.sampler, &self.atlas, &texture, params.as_ref().map_or(&*self.plain, |(buffer, _)| buffer));
                 self.textures.insert(*id, Single { texture, params, group });
             }
             ImageUpdate::Write { id, image } => {
-                if let Some(single) = self.textures.get(id) {
-                    let texture = &single.texture;
+                if let Some(single) = self.textures.get_mut(id) {
                     // 格式不同（不应该发生）时不写
-                    if texture.format() != texture_format(image.encoding) {
+                    if single.texture.format() != texture_format(image.encoding) {
                         return;
                     }
-                    if let Some(params) = &single.params {
-                        queue.write_buffer(params, 0, &params_bytes(image.encoding));
+                    // 参数变了（峰值亮度）才写：直接写时换一块建的时候就写好的，绑定组跟着换；经队列时原地写
+                    let bytes = params_bytes(image.encoding);
+                    if let Some((params, old)) = single.params.as_mut()
+                        && *old != bytes
+                    {
+                        *old = bytes;
+                        if self.direct {
+                            *params = params_buffer(device, &self.ledger, None, bytes, true);
+                            single.group = bind_group(device, &self.layout, &self.sampler, &self.atlas, &single.texture, params);
+                        } else {
+                            queue.write_buffer(params, 0, &bytes);
+                        }
                     }
-                    for (level, data) in image.levels.iter().enumerate().take(texture.mip_level_count() as usize) {
-                        upload(queue, texture, level as u32, [0, 0], data, image.encoding.bytes_per_pixel());
+                    for (level, data) in image.levels.iter().enumerate().take(single.texture.mip_level_count() as usize) {
+                        upload(queue, writer.as_deref_mut(), &single.texture, level as u32, [0, 0], data, image.encoding.bytes_per_pixel());
                     }
                 }
             }
@@ -210,7 +231,15 @@ fn create(
     [width, height]: [u32; 2],
     levels: u32,
     format: wgpu::TextureFormat,
+    direct: bool,
 ) -> Tracked<wgpu::Texture> {
+    // 共用内存的设备上像素经渲染通道写（sRGB 的按不编码的视图写，字节不变），不当拷贝的目标；wgpu 清空新纹理也走渲染通道
+    let plain = [format.remove_srgb_suffix()];
+    let (usage, view_formats): (_, &[wgpu::TextureFormat]) = if direct && crate::texture_writer::writable(format) {
+        (wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT, if format.is_srgb() { &plain } else { &[] })
+    } else {
+        (wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, &[])
+    };
     let descriptor = wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
@@ -218,25 +247,42 @@ fn create(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
+        usage,
+        view_formats,
     };
     memory::texture(device, ledger, kind, &descriptor)
 }
 
-/// 一张纹理的参数（16 字节，记在缓冲区的账上），内容是 0，用 `queue.write_buffer` 写
-fn params_buffer(device: &wgpu::Device, ledger: &Arc<Ledger>) -> Tracked<wgpu::Buffer> {
-    let descriptor = wgpu::BufferDescriptor {
-        label: Some("image params"),
-        size: 16,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    };
-    memory::buffer(device, ledger, &descriptor)
+/// 一张纹理的参数（16 字节，记在缓冲区的账上），内容是 `bytes`。共用内存的设备上建的时候映射着写好（不经暂存区、不用拷贝命令）；
+/// 别的设备上经队列写（`queue` 是 `None` 时是 0：新建的缓冲区 wgpu 清成 0）
+fn params_buffer(device: &wgpu::Device, ledger: &Arc<Ledger>, queue: Option<&wgpu::Queue>, bytes: [u8; 16], direct: bool) -> Tracked<wgpu::Buffer> {
+    if direct {
+        let descriptor = wgpu::BufferDescriptor { label: Some("image params"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::MAP_WRITE, mapped_at_creation: true };
+        let buffer = memory::buffer(device, ledger, &descriptor);
+        match buffer.slice(..).get_mapped_range_mut() {
+            Ok(mut view) => view.copy_from_slice(&bytes),
+            Err(error) => tracing::error!("写不进图片参数：{error}"),
+        }
+        buffer.unmap();
+        return buffer;
+    }
+    let descriptor = wgpu::BufferDescriptor { label: Some("image params"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false };
+    let buffer = memory::buffer(device, ledger, &descriptor);
+    if let Some(queue) = queue {
+        queue.write_buffer(&buffer, 0, &bytes);
+    }
+    buffer
 }
 
-fn upload(queue: &wgpu::Queue, texture: &wgpu::Texture, level: u32, [x, y]: [u32; 2], data: &ImageLevel, bytes_per_pixel: u32) {
+/// 一级 mip 的像素写到 (x, y)：有 `writer`（共用内存的设备）时交给它，不然经队列
+fn upload(queue: &wgpu::Queue, writer: Option<&mut TextureWriter>, texture: &wgpu::Texture, level: u32, [x, y]: [u32; 2], data: &ImageLevel, bytes_per_pixel: u32) {
     if data.width == 0 || data.height == 0 {
+        return;
+    }
+    if let Some(writer) = writer
+        && crate::texture_writer::writable(texture.format())
+    {
+        writer.push(texture, level, [x, y], [data.width, data.height], &data.pixels);
         return;
     }
     queue.write_texture(

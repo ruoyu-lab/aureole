@@ -59,6 +59,7 @@ use crate::vector::{CanvasPath, CanvasRaster, LineCap, LineJoin, VectorPath, Str
 /// - 命中：[`Canvas::hit_circle`]、[`Canvas::hit_rect`] 登记能点中的区域，[`CanvasHits`] 查指针下是哪一个
 ///
 /// `draw` 里不要改信号，也不要读 [`CanvasHits`]（每次画完都会更新它，读了会一直重画）
+#[track_caller]
 pub fn canvas(draw: impl Fn(&mut Canvas) + 'static) -> Element {
     Element::from_kind(CanvasKind { draw: Box::new(draw), hits: None, drawing: Drawing::new(), described: Vec::new() })
 }
@@ -146,6 +147,7 @@ impl AccessibilityProvider for CanvasKind {
 /// 起了名字的命中区域（[`Canvas::hit_accessibility_name`]，[`Drawing::described_regions`] 读）：
 /// 自己定义的元素把它们当成辅助技术看到的子节点
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct DescribedRegion {
     /// 登记命中区域时的编号
     pub id: usize,
@@ -265,6 +267,7 @@ pub(crate) type TextMeasurer = Rc<dyn Fn(&str, &TextStyle) -> CanvasTextMetrics>
 
 /// 一段文字排出来的大小（[`Canvas::text_metrics`]），逻辑像素
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct CanvasTextMetrics {
     /// 宽
     pub width: f32,

@@ -65,7 +65,7 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
 
-use scene::{AtlasUpdate, DisplayList};
+use scene::{AtlasUpdate, DisplayList, Quad, ShaderFeatures};
 
 use crate::element::Element;
 use crate::geometry::Rect;
@@ -81,6 +81,7 @@ pub use crate::performance::record_render;
 pub use crate::recording::Recorder;
 pub use crate::system::{SystemBackend, set_motion_reduced, set_system_accent_color, set_system_appearance, set_system_backend, set_thread_system_backend, with_appearance};
 pub use crate::task::{MainThreadWaker, main_thread_waker, run_ready_tasks, set_main_thread_waker};
+pub use crate::text::prepare_system_fonts;
 pub use crate::timer::run_due_timers;
 pub use crate::tree::{DragOutRequest, ScenePatch};
 
@@ -131,6 +132,11 @@ pub trait HostWindow {
     /// 这一帧推进完了：`frame` 是要交给渲染线程的（显示列表、合成层的变化、图集）；画面静止时是 `None`，
     /// 不打扰渲染线程。`now` 是这一帧的时间
     fn submit(&self, now: f64, frame: Option<RenderFrame>);
+    /// 能把有焦点的输入框的插入点交给系统闪烁：静置时不用每次亮灭都画一帧。
+    /// 默认不能；能的窗口在它的渲染线程上处理交接，做不了时经 [`Handback::return_caret`] 退回
+    fn system_caret(&self) -> bool {
+        false
+    }
     /// 文字输入：焦点上的元素要文字输入时是插入点的位置（候选框跟着它）和用途，没有时为 `None`。
     /// 用途是密码时不开输入法，窗口在前面时请求系统的安全输入。每帧调用，自己去重
     fn set_ime(&self, ime: Option<ImeRequest>);
@@ -171,6 +177,7 @@ pub trait HostWindow {
 }
 
 /// 显示列表和其中的合成层
+#[non_exhaustive]
 pub struct Scene {
     /// 显示列表
     pub list: Arc<DisplayList>,
@@ -182,6 +189,7 @@ pub struct Scene {
 }
 
 /// 一帧要交给渲染线程的
+#[non_exhaustive]
 pub struct RenderFrame {
     /// 新的显示列表和合成层；显示列表没变时为 `None`
     pub scene: Option<Scene>,
@@ -189,10 +197,41 @@ pub struct RenderFrame {
     pub layers: Box<LayerUpdates>,
     /// 这一帧新放进图集的内容，绘制前上传
     pub atlas: Vec<AtlasUpdate>,
+    /// 插入点交给系统闪烁、收回来（只在 [`HostWindow::system_caret`] 是真的窗口上有）
+    pub caret: Option<CaretHandoff>,
+}
+
+/// 交给系统闪烁的插入点：亮着时画的图元、它在显示列表里本来的位置和闪烁的节奏
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct SystemCaret {
+    /// 亮着时画的图元（层号、裁剪都设好了）
+    pub quad: Quad,
+    /// 它在显示列表里本来排在第几个（这一帧的显示列表里没有它，后面的图元从这里开始）
+    pub index: u32,
+    /// 画它要的着色器特性（裁剪链上有透视时要）
+    pub features: ShaderFeatures,
+    /// 从这一刻（统一时钟的秒）起亮 `period` 秒、灭 `period` 秒，一直循环
+    pub epoch: f64,
+    /// 亮、灭各多久（秒）
+    pub period: f64,
+}
+
+/// 插入点的交接（[`RenderFrame::caret`]）
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum CaretHandoff {
+    /// 交给系统：这一帧的显示列表里没有插入点（它正灭着），之后主线程不为它的亮灭出帧。渲染线程做不了时经
+    /// [`Handback::return_caret`] 退回，主线程接着自己闪
+    Give(SystemCaret),
+    /// 收回来：这一帧的显示列表里还没有插入点，`Some` 时按节奏这一刻亮着的话渲染线程补画它；系统停下，和这一帧同时生效。
+    /// 之后主线程接着自己闪：这一刻该亮时下一帧起插入点画在显示列表里，该灭时到点换亮再画
+    Take(Option<SystemCaret>),
 }
 
 /// 一帧推进的结果
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct FrameReport {
     /// 这一帧做了什么（布局、绘制、耗时）
     pub stats: FrameStats,
@@ -412,11 +451,18 @@ impl<W: HostWindow> WindowHost<W> {
             return false;
         }
         let _guard = Dispatching(&self.dispatching);
+        #[cfg(feature = "inspect")]
+        let start = Instant::now();
         let handled = self.handle(event);
         loop {
             let next = self.pending.borrow_mut().pop_front();
             let Some(next) = next else { break };
             self.handle(next);
+        }
+        // 开发工具的时间线开着时：处理输入用的算进下一帧
+        #[cfg(feature = "inspect")]
+        if let Ok(mut t) = self.tree.0.try_borrow_mut() {
+            t.note_input(start.elapsed());
         }
         handled
     }
@@ -578,15 +624,22 @@ impl<W: HostWindow> WindowHost<W> {
         let start = Instant::now();
         // 后台线程交回的结果：在借用元素树之前收下，绑定它们的元素随即更新
         crate::task::run_posted();
+        #[cfg(feature = "inspect")]
+        let (tasks, advancing) = (start.elapsed(), Instant::now());
         let stats = tree::advance(&self.tree.0, now);
+        #[cfg(feature = "inspect")]
+        let advance = advancing.elapsed();
         let mut t = self.tree.0.borrow_mut();
         let atlas = t.take_atlas_updates();
         // 画面静止（没有新的图元、图集、合成层变化，也没有在动的东西）：不打扰渲染线程，让它一直睡着
         let send = stats.repainted || !atlas.is_empty() || !t.render_idle();
+        // 插入点交给系统闪烁、收回来：要在取走显示列表之前（交出时按它算着色器特性）
+        let caret = t.caret_handoff(now, send, self.window.system_caret());
         let frame = send.then(|| RenderFrame {
             scene: t.take_scene(),
             layers: Box::new(t.take_layer_updates()),
             atlas,
+            caret,
         });
         drop(t);
         self.window.submit(now, frame);
@@ -611,6 +664,8 @@ impl<W: HostWindow> WindowHost<W> {
             self.window.set_maximize_button_area(area);
         }
         crate::performance::record_main(start);
+        #[cfg(feature = "inspect")]
+        self.tree.0.borrow_mut().note_frame(&stats, tree::FrameTimes { time: now, total: start.elapsed(), tasks, advance });
         let next = self.tree.0.borrow().next_frame();
         let busy = send || stats.laid_out || next == NextFrame::Continuous;
         FrameReport { stats, busy, next }

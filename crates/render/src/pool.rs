@@ -26,8 +26,8 @@ pub(crate) struct Target {
     pub origin: [f32; 2],
     /// 给图元着色器采样这张纹理（第 1 组绑定）
     pub effect: wgpu::BindGroup,
-    /// 给模糊着色器采样这张纹理
-    pub blur: wgpu::BindGroup,
+    /// 给模糊着色器采样这张纹理（经队列上传时绑着固定的模糊参数；直接写时每帧的参数不同，模糊时现建）
+    pub blur: Option<wgpu::BindGroup>,
 }
 
 impl Target {
@@ -60,7 +60,10 @@ pub(crate) struct PoolLayouts<'a> {
     pub effect: &'a wgpu::BindGroupLayout,
     pub blur: &'a wgpu::BindGroupLayout,
     pub sampler: &'a wgpu::Sampler,
-    pub blur_params: &'a wgpu::Buffer,
+    /// 经队列上传时的模糊参数；直接写时是 `None`
+    pub blur_params: Option<&'a wgpu::Buffer>,
+    /// sRGB 的纹理带上不编码的视图格式：共用内存的设备上拷出背后的内容时按原样的字节读写（`copy_pass.rs`）
+    pub raw_views: bool,
 }
 
 impl Pool {
@@ -146,6 +149,8 @@ impl Pool {
 
 /// 建一块离屏纹理，返回它和它占的字节数
 fn create(device: &wgpu::Device, layouts: &PoolLayouts, format: wgpu::TextureFormat, size: [u32; 2]) -> (Target, u64) {
+    let raw = [crate::copy_pass::raw_format(format)];
+    let view_formats: &[wgpu::TextureFormat] = if layouts.raw_views && format.is_srgb() { &raw } else { &[] };
     let descriptor = wgpu::TextureDescriptor {
         label: Some("offscreen"),
         size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -157,7 +162,7 @@ fn create(device: &wgpu::Device, layouts: &PoolLayouts, format: wgpu::TextureFor
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
+        view_formats,
     };
     let texture = device.create_texture(&descriptor);
     let view = texture.create_view(&Default::default());
@@ -166,22 +171,27 @@ fn create(device: &wgpu::Device, layouts: &PoolLayouts, format: wgpu::TextureFor
         layout: layouts.effect,
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
     });
-    let blur = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    let blur = layouts.blur_params.map(|params| blur_bind_group(device, layouts.blur, layouts.sampler, &view, params));
+    let target = Target { texture, view, format, size, used: size, extent: [size[0] as f32, size[1] as f32], origin: [0.0; 2], effect, blur };
+    (target, texture_bytes(&descriptor))
+}
+
+/// 模糊着色器采样 `view` 的绑定组：纹理、采样器、模糊参数
+pub(crate) fn blur_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, view: &wgpu::TextureView, params: &wgpu::Buffer) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("offscreen blur source"),
-        layout: layouts.blur,
+        layout,
         entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(layouts.sampler) },
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: layouts.blur_params,
+                    buffer: params,
                     offset: 0,
                     size: wgpu::BufferSize::new(size_of::<crate::encoder::BlurParams>() as u64),
                 }),
             },
         ],
-    });
-    let target = Target { texture, view, format, size, used: size, extent: [size[0] as f32, size[1] as f32], origin: [0.0; 2], effect, blur };
-    (target, texture_bytes(&descriptor))
+    })
 }
