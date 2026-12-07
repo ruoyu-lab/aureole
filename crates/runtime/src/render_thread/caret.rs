@@ -162,11 +162,13 @@ impl RenderThread {
             view_formats: &[format.remove_srgb_suffix()],
         });
         let patch = self.caret.layer(&self.surface)?.patch(&self.gpu.device, [rect[2], rect[3]])?;
-        let _submitting = DEVICE_GATE.read().unwrap_or_else(|e| e.into_inner());
-        self.renderer.set_overlay(Some((caret.quad, caret.features)));
-        self.renderer.render(&self.gpu, &frame, viewport, layers, time, self.background, None);
-        let done = self.renderer.copy_region(&self.gpu, &frame, [rect[0], rect[1]], &patch, [rect[2], rect[3]]);
-        // 系统显示它之前要写完
+        let done = {
+            let _submitting = DEVICE_GATE.read().unwrap_or_else(|e| e.into_inner());
+            self.renderer.set_overlay(Some((caret.quad, caret.features)));
+            self.renderer.render(&self.gpu, &frame, viewport, layers, time, self.background, None);
+            self.renderer.copy_region(&self.gpu, &frame, [rect[0], rect[1]], &patch, [rect[2], rect[3]])
+        };
+        // 系统显示它之前要写完（提交已完成，等待期间释放 DEVICE_GATE，避免阻塞其他窗口配置表面）
         let _ = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(done), timeout: Some(Duration::from_secs(1)) });
         Some(rect)
     }

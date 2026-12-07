@@ -1,0 +1,502 @@
+//! 统一中间表示（IR）：块表面与标签表面解析后产出完全一致的 [`ViewIr`]，`.aurs` 产出 [`SheetIr`]。
+
+use crate::span::Span;
+
+/// `.aur` 文件的表面风格（单文件自动锁定且不可混用）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SyntaxDialect {
+    /// 花括号块表面：`column.card(gap: 12) { ... }`
+    Block,
+    /// 尖括号标签表面：`<column class="card" gap=12>...</column>`
+    Tag,
+}
+
+impl SyntaxDialect {
+    /// 可读名称。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Block => "花括号块语法",
+            Self::Tag => "尖括号标签语法",
+        }
+    }
+}
+
+/// `.aur` 顶部引入的一份 `.aurs` 样式表（或 `.aurs` 中 `@import` 的另一份样式表）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyleUse {
+    /// 相对当前文件的路径
+    pub path: String,
+    /// 是否启用组件作用域隔离（`use scoped "./card.aurs"` / `<style scoped src="./card.aurs" />`）
+    pub scoped: bool,
+    /// 源码范围
+    pub span: Span,
+}
+
+/// `.aur` 文件内联声明的样式块（`<style [scoped]>...</style>` 或 `style [scoped] { ... }`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineStyle {
+    /// 样式正文源码（保持完整 `.aurs` 语法）
+    pub source: String,
+    /// 是否启用组件作用域隔离（阻断外层样式渗入内部后代）
+    pub scoped: bool,
+    /// 整条样式块在 `.aur` 源码中的字节范围
+    pub span: Span,
+    /// 样式正文在 `.aur` 源码中的精确字节范围（供诊断行列映射回原 `.aur` 文件）
+    pub content_span: Span,
+}
+
+/// `.aur` 顶部声明的组件引入（`<import from="./card.aur" as="Card" />` 或 `import Card from "./card.aur"`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentImport {
+    /// 当前文件内使用的局部组件名（必须以大写英文字母开头，如 `Card`）
+    pub alias: String,
+    /// 来源路径：以 `.aur` 结尾表示声明式视图组件文件，其余表示 Rust 组件路径别名（如 `crate::widgets::Badge`）
+    pub source: String,
+    /// 是否指向 `.aur` 声明式组件文件
+    pub is_aur: bool,
+    /// 整条引入声明的字节范围
+    pub span: Span,
+    /// 来源路径或模块路径在源码中的字节范围
+    pub source_span: Span,
+    /// 组件别名在源码中的字节范围
+    pub alias_span: Span,
+}
+
+/// 一份 `.aur` 视图文件的统一中间表示。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewIr {
+    /// 该文件锁定的表面风格
+    pub dialect: SyntaxDialect,
+    /// 顶部引入的外部样式表（按书写顺序层叠）
+    pub styles: Vec<StyleUse>,
+    /// 同文件内联样式块（允许写在根节点之前或之后，按书写顺序层叠于外部样式表之后）
+    pub inline_styles: Vec<InlineStyle>,
+    /// 顶部引入的组件（`.aur` 声明式组件或 Rust 组件路径别名）
+    pub imports: Vec<ComponentImport>,
+    /// 视图根节点
+    pub root: NodeIr,
+}
+
+/// 视图树里的一个节点。
+#[derive(Clone, Debug, PartialEq)]
+pub enum NodeIr {
+    /// 元素或基础控件
+    Element(ElementIr),
+    /// 条件分支（`if / else` 或 `<if>/<else>`）
+    If {
+        /// 条件表达式
+        cond: ExprIr,
+        /// 条件成立时的子节点
+        then_branch: Vec<NodeIr>,
+        /// 条件不成立时的子节点（可为空）
+        else_branch: Vec<NodeIr>,
+        /// 源码范围
+        span: Span,
+    },
+    /// 列表循环（`for item in iter key ...` 或 `<for each=... item=... key=...>`）
+    For {
+        /// 循环项变量名
+        item: String,
+        /// 稳定键表达式（缺省时退化为下标）
+        key: Option<ExprIr>,
+        /// 集合表达式
+        iter: ExprIr,
+        /// 循环体子节点
+        body: Vec<NodeIr>,
+        /// 源码范围
+        span: Span,
+    },
+}
+
+/// 元素或基础控件节点。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementIr {
+    /// 元素种类名（如 `column`、`text`、`button`、`text_field`）
+    pub tag: String,
+    /// 静态样式类名列表（按书写顺序）
+    pub classes: Vec<String>,
+    /// 动态条件类名：`(类名, 条件表达式, 源码范围)`
+    pub dynamic_classes: Vec<(String, ExprIr, Span)>,
+    /// 位置参数（如 `text("你好")`、`button("保存")`、`text_field(name)`）
+    pub args: Vec<ExprIr>,
+    /// 命名属性列表（含简写属性与控件参数）
+    pub attrs: Vec<AttrIr>,
+    /// 事件绑定列表（`on_click`、`on_change` 等）
+    pub events: Vec<EventIr>,
+    /// 子节点
+    pub children: Vec<NodeIr>,
+    /// 源码范围
+    pub span: Span,
+}
+
+/// 元素上的一条命名属性。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttrIr {
+    /// 属性名（`snake_case`）
+    pub name: String,
+    /// 属性值表达式
+    pub value: ExprIr,
+    /// 源码范围
+    pub span: Span,
+}
+
+/// 元素上的一条事件绑定。
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventIr {
+    /// 事件名（如 `on_click`、`on_change`）
+    pub name: String,
+    /// 处理器表达式（方法名、闭包名或带参调用如 `remove(item.id)`）
+    pub handler: ExprIr,
+    /// 源码范围
+    pub span: Span,
+}
+
+/// 插值字符串的一段。
+#[derive(Clone, Debug, PartialEq)]
+pub enum InterpPart {
+    /// 静态字面片段
+    Text(String),
+    /// `{expr}` 表达式片段
+    Expr(ExprIr),
+}
+
+/// 一元运算符。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    /// 逻辑非 `!`
+    Not,
+    /// 算术负号 `-`
+    Neg,
+}
+
+/// 二元运算符。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    /// `+`
+    Add,
+    /// `-`
+    Sub,
+    /// `*`
+    Mul,
+    /// `/`
+    Div,
+    /// `%`
+    Rem,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+}
+
+/// 视图表达式中的字面量。
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiteralIr {
+    /// 字符串字面量
+    Str(String),
+    /// 整数
+    Int(i64),
+    /// 浮点数
+    Float(f64),
+    /// 布尔值
+    Bool(bool),
+    /// 十六进制颜色（含 `#` 前缀，如 `#2563eb`）
+    Color(String),
+    /// 带单位的数值（如 `(12.0, "px")`、`(50.0, "%")`、`(180.0, "ms")`）
+    Dimension(f64, String),
+}
+
+/// `.aur` 中允许的纯视图表达式子集。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprIr {
+    /// 绑定名或枚举关键字（如 `title`、`center`、`row`）
+    Ident(String, Span),
+    /// 成员访问（如 `item.title`、`user.profile.name`）
+    Field {
+        /// 基础表达式
+        base: Box<ExprIr>,
+        /// 字段名
+        field: String,
+        /// 源码范围
+        span: Span,
+    },
+    /// 常量字面量
+    Literal(LiteralIr, Span),
+    /// 插值字符串（`"共 {count} 项"`）
+    Interp {
+        /// 交替出现的文本与表达式段
+        parts: Vec<InterpPart>,
+        /// 源码范围
+        span: Span,
+    },
+    /// 主题令牌引用（如 `$accent`、`$surface`、`$panel_radius`）
+    Token(String, Span),
+    /// 一元运算
+    Unary {
+        /// 运算符
+        op: UnaryOp,
+        /// 操作数
+        expr: Box<ExprIr>,
+        /// 源码范围
+        span: Span,
+    },
+    /// 二元运算
+    Binary {
+        /// 运算符
+        op: BinaryOp,
+        /// 左操作数
+        left: Box<ExprIr>,
+        /// 右操作数
+        right: Box<ExprIr>,
+        /// 源码范围
+        span: Span,
+    },
+    /// 三元条件表达式 `cond ? a : b`
+    Ternary {
+        /// 条件
+        cond: Box<ExprIr>,
+        /// 成立值
+        then_expr: Box<ExprIr>,
+        /// 不成立值
+        else_expr: Box<ExprIr>,
+        /// 源码范围
+        span: Span,
+    },
+    /// 函数或方法调用（如 `calc("100% - 24px")`、`remove(item.id)`）
+    Call {
+        /// 被调表达式
+        callee: Box<ExprIr>,
+        /// 参数列表
+        args: Vec<ExprIr>,
+        /// 源码范围
+        span: Span,
+    },
+    /// 元组（如 `(200, 40)` 或 `(1, $border)`）
+    Tuple(Vec<ExprIr>, Span),
+    /// 列表字面量（如 `["低", "中", "高"]` 或 `[("a", "选项 A"), ("b", "选项 B")]`）
+    List(Vec<ExprIr>, Span),
+}
+
+impl ExprIr {
+    /// 取得表达式的源码范围。
+    pub fn span(&self) -> Span {
+        match self {
+            Self::Ident(_, s)
+            | Self::Field { span: s, .. }
+            | Self::Literal(_, s)
+            | Self::Interp { span: s, .. }
+            | Self::Token(_, s)
+            | Self::Unary { span: s, .. }
+            | Self::Binary { span: s, .. }
+            | Self::Ternary { span: s, .. }
+            | Self::Call { span: s, .. }
+            | Self::Tuple(_, s)
+            | Self::List(_, s) => *s,
+        }
+    }
+}
+
+// ---- .aurs 样式表 IR ----
+
+/// 一份 `.aurs` 样式表的中间表示（嵌套规则与嵌套 `@media` 已展平，保持书写顺序）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetIr {
+    /// `@import "./tokens.aurs";` 引入的外部样式表列表（按书写顺序）
+    pub imports: Vec<StyleUse>,
+    /// 文件顶层声明的局部样式变量（已按声明顺序解析）
+    pub vars: Vec<VarDeclIr>,
+    /// 展平后的全部规则
+    pub rules: Vec<RuleIr>,
+}
+
+/// 样式表顶层的局部变量声明：`$name: value;`。
+#[derive(Clone, Debug, PartialEq)]
+pub struct VarDeclIr {
+    /// 变量名（不含 `$`）
+    pub name: String,
+    /// 展开后的原始值文本
+    pub value: String,
+    /// 源码范围
+    pub span: Span,
+}
+
+/// `@media (...)` 响应式条件原子项（同一条规则上的多项条件以逻辑与 `and` 组合）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MediaCondIr {
+    /// 窗口逻辑宽度 `>= w`（`(min_width: 800px)`）
+    MinWidth(f32),
+    /// 窗口逻辑宽度 `<= w`（`(max_width: 760px)`）
+    MaxWidth(f32),
+    /// 窗口逻辑高度 `>= h`（`(min_height: 600px)`）
+    MinHeight(f32),
+    /// 窗口逻辑高度 `<= h`（`(max_height: 500px)`）
+    MaxHeight(f32),
+    /// 紧凑尺寸档（`SizeClass::Compact`）
+    Compact,
+    /// 中等尺寸档（`SizeClass::Regular`）
+    Regular,
+    /// 宽屏尺寸档（`SizeClass::Wide`）
+    Wide,
+    /// 深色外观
+    Dark,
+    /// 浅色外观
+    Light,
+    /// 系统开启减弱动态效果
+    ReducedMotion,
+}
+
+/// 一条展平后的样式规则。
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuleIr {
+    /// 逗号分隔的选择器列表（任一命中即生效）
+    pub selectors: Vec<SelectorIr>,
+    /// 关联的 `@media` 响应式条件列表（空表示无条件规则，多项全部成立时生效）
+    pub media: Vec<MediaCondIr>,
+    /// 属性声明列表
+    pub decls: Vec<DeclIr>,
+    /// 源码范围
+    pub span: Span,
+}
+
+/// 样式表里的状态伪类（与 `aureole_core::State` 7 种状态一一对应）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StateIr {
+    /// `:hover`
+    Hovered,
+    /// `:focused` / `:focus`
+    Focused,
+    /// `:pressed` / `:active`
+    Pressed,
+    /// `:selected`
+    Selected,
+    /// `:checked`
+    Checked,
+    /// `:open`
+    Open,
+    /// `:disabled`
+    Disabled,
+}
+
+impl StateIr {
+    /// 从 `.aurs` 冒号后的名字解析。
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "hover" | "hovered" => Some(Self::Hovered),
+            "focus" | "focused" => Some(Self::Focused),
+            "pressed" | "active" => Some(Self::Pressed),
+            "selected" => Some(Self::Selected),
+            "checked" => Some(Self::Checked),
+            "open" => Some(Self::Open),
+            "disabled" => Some(Self::Disabled),
+            _ => None,
+        }
+    }
+
+    /// 规范名称（对应 `aureole_core::State` 变体名）。
+    pub const fn variant_name(self) -> &'static str {
+        match self {
+            Self::Hovered => "Hovered",
+            Self::Focused => "Focused",
+            Self::Pressed => "Pressed",
+            Self::Selected => "Selected",
+            Self::Checked => "Checked",
+            Self::Open => "Open",
+            Self::Disabled => "Disabled",
+        }
+    }
+}
+
+/// 选择器组合子。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CombinatorIr {
+    /// 后代（空格）
+    Descendant,
+    /// 直接子代（`>`）
+    Child,
+    /// 紧邻后继兄弟（`+`）
+    NextSibling,
+}
+
+/// 复合选择器（作用在同一个元素上）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CompoundSelectorIr {
+    /// 元素种类名（`None` 表示通配 `*` 或仅按部位/类/状态匹配）
+    pub tag: Option<String>,
+    /// 控件或组件内部部位名（`::thumb`、`::header` 等，不含 `::`）
+    pub part: Option<String>,
+    /// 类名列表（不含 `.`）
+    pub classes: Vec<String>,
+    /// 状态列表
+    pub states: Vec<StateIr>,
+}
+
+impl CompoundSelectorIr {
+    /// 合并另一个复合选择器到当前选择器上（用于 `&` 嵌套拼接，如 `.card` + `&:hover.active`）。
+    pub fn merge_from(&mut self, other: &Self) {
+        if self.tag.is_none() {
+            self.tag = other.tag.clone();
+        }
+        if self.part.is_none() {
+            self.part = other.part.clone();
+        }
+        for c in &other.classes {
+            if !self.classes.contains(c) {
+                self.classes.push(c.clone());
+            }
+        }
+        for s in &other.states {
+            if !self.states.contains(s) {
+                self.states.push(*s);
+            }
+        }
+    }
+}
+
+/// 完整选择器链：`head (comb compound)*`。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SelectorIr {
+    /// 最左段的复合选择器
+    pub head: CompoundSelectorIr,
+    /// 后续组合子链
+    pub rest: Vec<(CombinatorIr, CompoundSelectorIr)>,
+}
+
+impl SelectorIr {
+    /// 单段选择器。
+    pub fn simple(head: CompoundSelectorIr) -> Self {
+        Self { head, rest: Vec::new() }
+    }
+
+    /// 末尾追加一段。
+    pub fn then(mut self, comb: CombinatorIr, compound: CompoundSelectorIr) -> Self {
+        self.rest.push((comb, compound));
+        self
+    }
+
+    /// 取得最右段的可变引用。
+    pub fn target_mut(&mut self) -> &mut CompoundSelectorIr {
+        self.rest.last_mut().map_or(&mut self.head, |(_, c)| c)
+    }
+}
+
+/// 样式规则里的一条属性声明：`prop: value;`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeclIr {
+    /// 属性名（`snake_case`）
+    pub prop: String,
+    /// 展开局部变量后的规范值文本（保留主题 `$token` 引用与 `calc(...)`）
+    pub value: String,
+    /// 源码范围
+    pub span: Span,
+}

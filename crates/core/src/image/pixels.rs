@@ -53,6 +53,17 @@ pub(crate) enum Decoded {
     Vector(super::svg::SvgDocument),
 }
 
+/// 直接把编码图片字节（PNG / JPEG / WebP / GIF 等）解码为直通 RGBA8 像素与尺寸（不做色彩配置改写，适合 GPU 贴图与通用位图）
+pub(crate) fn decode_rgba8(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("读取失败：{e}"))?;
+    let decoded = reader.decode().map_err(|e| format!("解码失败：{e}"))?;
+    let rgba = decoded.into_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((rgba.into_raw(), w, h))
+}
+
 /// 解码，按 EXIF 方向转正（手机照片），按色彩配置（PNG 的 cICP，或者嵌的 ICC）换到工作空间。
 /// 返回直通 alpha 的像素（sRGB RGBA8，或者扩展范围的线性 RGBA）和宽高
 pub(crate) fn decode(bytes: &[u8]) -> Result<(Converted, u32, u32), String> {

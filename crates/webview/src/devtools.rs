@@ -1,7 +1,7 @@
-//! DevTools 协议（[`DevTools`]）：发命令、等结果、收事件，不用打开开发者工具；还有开发者工具的窗口。
+//! DevTools 协议（[`Devtools`]）：发命令、等结果、收事件，不用打开开发者工具；还有开发者工具的窗口。
 //!
 //! 每个网页建好时装一个消息的观察者（`attach`），命令按自己分配的编号发出去（[`FIRST_ID`] 起，不和内核自己分配的撞），
-//! 结果按编号回来交给等着的人。应用的命令（[`DevTools::call`]）和框架自己的（用户脚本、截图、背景色、
+//! 结果按编号回来交给等着的人。应用的命令（[`Devtools::call`]）和框架自己的（用户脚本、截图、背景色、
 //! User-Agent）走同一条路。事件要先开对应的域（`Network.enable` 这类）才有；框架自己开着 `Page` 域。
 //!
 //! 内核的界面线程上才能发（Windows 上不是主线程，投递过去）；结果、事件在界面线程上收到，转到主线程交出去。
@@ -39,7 +39,7 @@ type Listener = Rc<dyn Fn(&serde_json::Value)>;
 
 /// 一个网页的 DevTools 状态（在 `Shared` 里，主线程上）
 #[derive(Default)]
-pub(crate) struct DevToolsState {
+pub(crate) struct DevtoolsState {
     waiting: HashMap<i32, Waiting>,
     listeners: Vec<(u64, String, Listener)>,
     next_listener: u64,
@@ -47,24 +47,24 @@ pub(crate) struct DevToolsState {
     observer: Option<cef::Registration>,
 }
 
-/// 事件的监听（[`DevTools::on_event`]），[`DevTools::remove_listener`] 撤掉
+/// 事件的监听（[`Devtools::on_event`]），[`Devtools::remove_listener`] 撤掉
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DevToolsListener(u64);
+pub struct DevtoolsListener(u64);
 
-/// 一个网页的 DevTools 协议（[`WebController::dev_tools`]）。克隆出来的是同一个网页的
+/// 一个网页的 DevTools 协议（[`WebController::devtools`]）。克隆出来的是同一个网页的
 #[derive(Clone)]
-pub struct DevTools {
+pub struct Devtools {
     shared: Rc<Shared>,
 }
 
 impl WebController {
     /// 这个网页的 DevTools 协议和开发者工具
-    pub fn dev_tools(&self) -> DevTools {
-        DevTools { shared: self.shared.clone() }
+    pub fn devtools(&self) -> Devtools {
+        Devtools { shared: self.shared.clone() }
     }
 }
 
-impl DevTools {
+impl Devtools {
     /// 发命令 `method`（`Page.reload`、`Network.getCookies`……），`params` 是参数（没有时 `serde_json::Value::Null`），
     /// 等它的结果。命令和参数见 DevTools 协议的文档。网页没打开时是 [`WebError::NotOpen`]，命令出错是 [`WebError::Protocol`]
     pub fn call(&self, method: &str, params: serde_json::Value) -> Reply<serde_json::Value> {
@@ -75,16 +75,16 @@ impl DevTools {
 
     /// 事件 `method`（`Network.requestWillBeSent` 这类）来了交给 `handler`（主线程上，参数是事件的 `params`）。
     /// 要先开对应的域（`call("Network.enable", ..)`）才有事件
-    pub fn on_event(&self, method: &str, handler: impl Fn(&serde_json::Value) + 'static) -> DevToolsListener {
+    pub fn on_event(&self, method: &str, handler: impl Fn(&serde_json::Value) + 'static) -> DevtoolsListener {
         let mut state = self.shared.devtools.borrow_mut();
         state.next_listener += 1;
         let id = state.next_listener;
         state.listeners.push((id, method.to_owned(), Rc::new(handler)));
-        DevToolsListener(id)
+        DevtoolsListener(id)
     }
 
-    /// 撤掉 [`DevTools::on_event`] 加的监听
-    pub fn remove_listener(&self, listener: DevToolsListener) {
+    /// 撤掉 [`Devtools::on_event`] 加的监听
+    pub fn remove_listener(&self, listener: DevtoolsListener) {
         self.shared.devtools.borrow_mut().listeners.retain(|(id, ..)| *id != listener.0);
     }
 
@@ -134,6 +134,36 @@ pub(crate) fn command(shared: &Shared, method: &str, params: serde_json::Value) 
     });
 }
 
+/// 发送守卫：无论是 `send_dev_tools_message` 返回 0，还是投递到界面线程本身失败而丢弃闭包，
+/// 析构时都会回到主线程清理 `waiting` 并以错误结束等待方，避免永久挂起
+struct SendGuard {
+    page: Arc<Page>,
+    id: i32,
+    sent: bool,
+}
+
+impl SendGuard {
+    fn new(page: Arc<Page>, id: i32) -> Self {
+        Self { page, id, sent: false }
+    }
+
+    fn finish(mut self, accepted: bool) {
+        if accepted {
+            self.sent = true;
+        }
+    }
+}
+
+impl Drop for SendGuard {
+    fn drop(&mut self) {
+        if !self.sent {
+            tracing::debug!("内核没收下 DevTools 命令");
+            let id = self.id;
+            self.page.on_main(move |shared| fail_send(shared, id));
+        }
+    }
+}
+
 fn send(shared: &Shared, method: &str, params: serde_json::Value, waiting: Waiting) {
     let Some(host) = host(shared) else {
         return match waiting {
@@ -145,18 +175,26 @@ fn send(shared: &Shared, method: &str, params: serde_json::Value, waiting: Waiti
             }
         };
     };
+    let (id, bytes) = enqueue_command(shared, method, params, waiting);
+    let guard = SendGuard::new(shared.page.clone(), id);
+    crate::engine::on_ui(move || {
+        guard.finish(host.send_dev_tools_message(Some(&bytes)) != 0);
+    });
+}
+
+fn enqueue_command(shared: &Shared, method: &str, params: serde_json::Value, waiting: Waiting) -> (i32, Vec<u8>) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let mut message = serde_json::json!({ "id": id, "method": method });
     if !params.is_null() {
         message["params"] = params;
     }
     shared.devtools.borrow_mut().waiting.insert(id, waiting);
-    let bytes = message.to_string().into_bytes();
-    crate::engine::on_ui(move || {
-        if host.send_dev_tools_message(Some(&bytes)) == 0 {
-            tracing::debug!("内核没收下 DevTools 命令");
-        }
-    });
+    (id, message.to_string().into_bytes())
+}
+
+fn fail_send(shared: &Rc<Shared>, id: i32) {
+    let Some(waiting) = shared.devtools.borrow_mut().waiting.remove(&id) else { return };
+    answer(shared, waiting, Err(WebError::Refused("内核没收下 DevTools 命令".into())));
 }
 
 fn answer(shared: &Rc<Shared>, waiting: Waiting, result: Result<serde_json::Value, WebError>) {

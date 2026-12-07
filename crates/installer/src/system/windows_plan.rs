@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::notification_activator_clsid;
+use super::{Registered, notification_activator_clsid};
 use crate::engine::UNINSTALLER_NAME;
 use crate::manifest::Manifest;
 
@@ -104,4 +104,20 @@ pub(super) fn plan(manifest: &Manifest, directory: &Path) -> RegistryPlan {
         }
     }
     plan
+}
+
+/// 每执行一步注册表创建/写入后即时登记到 `registered`：哪怕中途失败，回滚也能只撤销已经真正写下去的项与值
+pub(super) fn record_written(plan: &RegistryPlan, write: &RegistryWrite, value_written: bool, registered: &mut Registered) {
+    for owned in &plan.keys {
+        let under_owned = write.key == *owned || write.key.strip_prefix(owned.as_str()).is_some_and(|rest| rest.starts_with('\\'));
+        if under_owned && !registered.registry_keys.contains(owned) {
+            registered.registry_keys.push(owned.clone());
+        }
+    }
+    if value_written {
+        let pair = (write.key.clone(), write.name.clone());
+        if plan.values.contains(&pair) && !registered.registry_values.contains(&pair) {
+            registered.registry_values.push(pair);
+        }
+    }
 }

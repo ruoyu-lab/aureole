@@ -252,7 +252,7 @@ impl ElementKind for WebViewKind {
         let scale = cx.scale_factor();
         let page = &self.shared.page;
         let old = page.geometry();
-        let geometry = Geometry { size, scale, ..old };
+        let geometry = Geometry { size, scale };
         if geometry != old {
             page.set_geometry(geometry);
             crate::render::wake(&self.shared);

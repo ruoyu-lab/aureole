@@ -21,6 +21,8 @@ use crate::{CancelToken, Error};
 
 const MAGIC: &[u8; 16] = b"AUREOLE-SETUP-01";
 const FOOTER_LEN: u64 = 16 + 8 * 3;
+/// 清单 JSON 的最大允许长度（16 MiB）：防畸形/恶意安装包触发巨额内存分配或在 32 位平台截断
+const MAX_MANIFEST_LEN: u64 = 16 * 1024 * 1024;
 
 /// 打包：把程序、文件、清单拼成一个安装包
 pub struct Builder {
@@ -39,17 +41,19 @@ impl Builder {
         self.files.push((path.into(), source.into(), executable));
     }
 
-    /// 递归加一个文件夹
+    /// 递归加一个文件夹（Unix 上保留文件原有的可执行权限位）
     pub fn add_directory(&mut self, path: &str, source: &Path) -> Result<(), Error> {
         let mut entries = std::fs::read_dir(source).map_err(|e| Error::io(source, e))?.collect::<Result<Vec<_>, _>>().map_err(|e| Error::io(source, e))?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
             let inner = format!("{path}/{name}");
-            if entry.path().is_dir() {
-                self.add_directory(&inner, &entry.path())?;
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                self.add_directory(&inner, &entry_path)?;
             } else {
-                self.add(inner, entry.path(), false);
+                let executable = is_executable(&entry_path);
+                self.add(inner, entry_path, executable);
             }
         }
         Ok(())
@@ -91,6 +95,20 @@ fn write_footer(writer: &mut impl Write, stub_len: u64, manifest_offset: u64, ma
     writer.write_all(&stub_len.to_le_bytes())?;
     writer.write_all(&manifest_offset.to_le_bytes())?;
     writer.write_all(&manifest_len.to_le_bytes())
+}
+
+/// 文件在 Unix 上是否带有可执行权限位（其他平台固定为 `false`）
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
 }
 
 /// 给文件加上执行权限（Windows 上没有这回事）
@@ -139,11 +157,12 @@ impl Package {
         }
         let number = |at: usize| u64::from_le_bytes(footer[at..at + 8].try_into().expect("正好 8 字节"));
         let (stub_len, offset, manifest_len) = (number(16), number(24), number(32));
-        if offset.checked_add(manifest_len) != Some(len - FOOTER_LEN) || stub_len > offset {
-            return Err(Error::NotAPackage(format!("{} 的文件尾对不上，文件可能不完整", path.display())));
+        if offset.checked_add(manifest_len) != Some(len - FOOTER_LEN) || stub_len > offset || manifest_len > MAX_MANIFEST_LEN {
+            return Err(Error::NotAPackage(format!("{} 的文件尾对不上或清单过大，文件可能不完整", path.display())));
         }
+        let manifest_len = usize::try_from(manifest_len).map_err(|_| Error::NotAPackage(format!("{} 的清单长度超出范围", path.display())))?;
         file.seek(SeekFrom::Start(offset)).map_err(|e| Error::io(path, e))?;
-        let mut text = vec![0; manifest_len as usize];
+        let mut text = vec![0; manifest_len];
         file.read_exact(&mut text).map_err(|e| Error::io(path, e))?;
         let text = String::from_utf8(text).map_err(|_| Error::NotAPackage("清单不是 UTF-8".into()))?;
         Ok(Self { path: path.to_path_buf(), stub_len, manifest: Manifest::from_json(&text)? })

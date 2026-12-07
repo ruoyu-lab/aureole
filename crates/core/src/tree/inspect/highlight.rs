@@ -643,7 +643,6 @@ impl Tree {
 
     /// 一个小标签：圆角的底和白字；左边对齐 `at`（层内的坐标）。`clamp` 给了时（窗口宽，层内和屏幕上横着差多少）
     /// 放不下时往左挪，不超出窗口
-    #[allow(clippy::too_many_arguments, reason = "标签的几个尺寸")]
     fn paint_tag(&mut self, list: &mut DisplayList, block: &mut TextBlock, text: &str, size: f32, height: f32, pad: f32, at: [f32; 2], color: Color, clamp: Option<(f32, f32)>) {
         let style = TextStyle { size, line_height: 1.2, tabular: true, ..TextStyle::default() };
         block.update(|content, s| {

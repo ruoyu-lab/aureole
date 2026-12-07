@@ -50,7 +50,6 @@ impl CopyPass {
 
     /// 把 `source` 里从 `from` 开始的 `size` 一块写到 `target` 的 `to`（两张纹理不编码的格式一样，都有不编码的视图）。
     /// `clear`：先把整张目标清成 0（不读原来的内容），不然留着这块以外的
-    #[allow(clippy::too_many_arguments, reason = "源、目标各自的纹理和位置，大小，清不清")]
     pub(crate) fn encode(
         &mut self,
         device: &wgpu::Device,

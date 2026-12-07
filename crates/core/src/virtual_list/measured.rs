@@ -297,7 +297,7 @@ where
                     let k = key(&item);
                     let (node, scope) = old.remove(&k).unwrap_or_else(|| {
                         let scope = owner.run(Scope::new);
-                        let node = scope.run(|| tree::mount(&tree, column().child(view(item)).into_element()));
+                        let node = scope.run(|| tree::mount_in(&tree, parent, column().child(view(item)).into_element()));
                         (node, scope)
                     });
                     next.push((index, k, node, scope));
@@ -324,6 +324,7 @@ where
                 list.mounted = next.iter().map(|&(i, _, node, _)| (i, node)).collect();
                 drop(list);
                 for (node, scope) in removed {
+                    tree::cancel_gestures_within(&tree, node);
                     scope.dispose();
                     tree.borrow_mut().unmount(node);
                 }

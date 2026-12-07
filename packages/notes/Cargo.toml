@@ -8,10 +8,15 @@ description = "官方库的示例应用：一行样式都没写的笔记应用�
 publish = false
 default-run = "aureole-notes"
 
+[features]
+# 开发工具能连上工作台：cargo run -p aureole-notes --bin workbench --features devtools，再开 cargo devtools
+devtools = ["aureole/devtools"]
+
 [lints]
 workspace = true
 
 [dependencies]
 aureole.workspace = true
+aureole-dock.workspace = true
 aureole-kit.workspace = true
 aureole-theme.workspace = true

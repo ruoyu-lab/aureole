@@ -1,0 +1,38 @@
+[package]
+name = "aureole-3d"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["gui", "3d", "pbr", "wgpu", "aureole"]
+categories = ["gui", "graphics", "rendering"]
+description = "Aureole 官方三维引擎：场景、相机、基于物理的材质、阴影、拾取和交互视口，和界面在同一次提交里合成；动画、粒子、模型加载、变换手柄、碰撞漫游、屏幕空间反射是可选模块"
+
+[lints]
+workspace = true
+
+# 可选模块默认全开（开箱即用）；只要核心时 `default-features = false`，再按需打开
+[features]
+default = ["animation", "collision", "gizmo", "gltf", "particles", "reflections"]
+# 关键帧、骨骼、变形动画的播放器（骨骼蒙皮和变形目标的显示在核心里）
+animation = []
+# 球体、胶囊体碰撞，贴墙滑动，漫游角色控制器，相机防穿墙
+collision = []
+# 移动、旋转、缩放手柄
+gizmo = []
+# glTF 2.0 / GLB 加载（带动画）
+gltf = ["animation"]
+# 实例化的粒子系统
+particles = []
+# 屏幕空间反射
+reflections = []
+
+[dependencies]
+aureole = { workspace = true, features = ["gpu"] }
+
+[dev-dependencies]
+aureole-kit.workspace = true
+aureole-dock.workspace = true
+aureole-theme = { path = "../theme", default-features = false }

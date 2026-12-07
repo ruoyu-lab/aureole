@@ -11,10 +11,8 @@ use crate::cursor::{Cursor, is_space, step};
 use crate::glyphs;
 use crate::parts::tree as part;
 
-/// 每深一层往右缩多少，逻辑像素
-const INDENT: f32 = 18.0;
-
 /// 一条的下级，[`Tree::children`] 返回。`Vec` 能直接当它用：空的是没有下级
+#[non_exhaustive]
 pub enum Children<T> {
     /// 没有下级：前面没有箭头
     Leaf,
@@ -32,8 +30,169 @@ impl<T> From<Vec<T>> for Children<T> {
 
 type ChildrenOf<T> = Rc<dyn Fn(&T) -> Children<T>>;
 
+/// 树展平后的一行快照，供 [`TreeState::rows`] 返回
+#[derive(Clone)]
+pub struct TreeNode<T, K> {
+    item: T,
+    key: K,
+    depth: usize,
+    kind: Kind,
+}
+
+impl<T, K> TreeNode<T, K> {
+    /// 这一行对应的数据节点（“正在加载”占位行对应其父节点）
+    pub fn item(&self) -> &T {
+        &self.item
+    }
+
+    /// 这一行的唯一键
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+
+    /// 嵌套层级（根层为 0）
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// 是否有下级（需要展示展开箭头）
+    pub fn is_branch(&self) -> bool {
+        self.kind == Kind::Item { branch: true }
+    }
+
+    /// 是否为按需加载中的占位行
+    pub fn is_loading(&self) -> bool {
+        self.kind == Kind::Loading
+    }
+
+    fn identity(&self) -> (K, usize, Kind)
+    where
+        K: Clone,
+    {
+        (self.key.clone(), self.depth, self.kind)
+    }
+}
+
+/// 树的无头状态（`Copy`）：管理展平可见行、展开集合、选中项、延迟加载与键盘导航；
+/// 默认树界面也只调用这里的公开方法。通过 [`Tree::view`] 完全替换默认界面时可直接驱动交互
+pub struct TreeState<T: Clone + 'static, K: Clone + Eq + Hash + 'static> {
+    shared: crate::Stored<Shared<T, K>>,
+}
+
+impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Clone for TreeState<T, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Copy for TreeState<T, K> {}
+
+impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> TreeState<T, K> {
+    /// 此刻展平后的全部可见行（含展开中的“正在加载”占位行），响应式
+    pub fn rows(self) -> Vec<TreeNode<T, K>> {
+        self.shared.get().rows.get()
+    }
+
+    /// 展平可见行的底层信号（便于直接传给 `virtual_list`）
+    pub fn rows_signal(self) -> Signal<Vec<TreeNode<T, K>>> {
+        self.shared.get().rows
+    }
+
+    /// 当前选中的键，响应式
+    pub fn selected(self) -> Option<K> {
+        self.shared.get().selected.get()
+    }
+
+    /// 当前已展开的键列表，响应式
+    pub fn expanded(self) -> Vec<K> {
+        self.shared.get().expanded.get()
+    }
+
+    /// 当前游标所在的键，响应式
+    pub fn cursor(self) -> Option<K> {
+        self.shared.get().cursor.at.get()
+    }
+
+    /// 是否应当在指定键上显示键盘焦点框，响应式
+    pub fn is_keyboard_cursor(self, key: &K) -> bool {
+        let cur = self.shared.get().cursor;
+        cur.at.with(|at| at.as_ref() == Some(key)) && cur.keyboard.get()
+    }
+
+    /// 树容器的焦点句柄
+    pub fn focus_handle(self) -> FocusHandle {
+        self.shared.get().cursor.focus
+    }
+
+    /// 指定节点是否处于展开态，响应式
+    pub fn is_expanded(self, key: &K) -> bool {
+        self.shared.get().expanded.with(|e| e.contains(key))
+    }
+
+    /// 指定节点是否处于选中态，响应式
+    pub fn is_selected(self, key: &K) -> bool {
+        self.shared.get().selected.with(|s| s.as_ref() == Some(key))
+    }
+
+    /// 展开或收起指定节点
+    pub fn toggle_expand(self, key: &K) {
+        self.shared.get().toggle(key);
+    }
+
+    /// 选中指定节点（传入 `None` 清空选中）并在变化时触发 `on_change`
+    pub fn select(self, key: Option<K>) {
+        self.shared.get().set_selected(key);
+    }
+
+    /// 指针点击节点时聚焦树容器并移动游标到该行（不显示键盘框）
+    pub fn point(self, key: K) {
+        self.shared.get().cursor.point(key);
+    }
+
+    /// 激活指定节点（双击或回车）：已登记打开处理器时执行之，否则若是分支节点则切换展开/收起
+    pub fn activate(self, key: &K, branch: bool) {
+        self.shared.get().activate(key, branch);
+    }
+
+    /// 在当前作用域内为节点登记打开处理器（随作用域卸载自动移除）
+    pub fn register_open(self, key: K, handler: impl Fn() + 'static) {
+        let shared = self.shared.get();
+        shared.open.borrow_mut().insert(key.clone(), Rc::new(handler));
+        aureole::on_cleanup(move || {
+            shared.open.borrow_mut().remove(&key);
+        });
+    }
+
+    /// 处理树键盘导航（↑↓、Home/End、→ 展开或进入子级、← 收起或回父级、Enter 激活、Space 展开/收起）；消费按键时返回 `true`
+    pub fn handle_key(self, e: &KeyEvent) -> bool {
+        self.shared.get().handle(e)
+    }
+
+    /// 把外层树容器接入焦点句柄、首次聚焦定位与键盘导航
+    pub fn attach_container(self, el: Element) -> Element {
+        let shared = self.shared.get();
+        let first = move || self.selected().or_else(|| self.rows().first().map(|l| l.key().clone()));
+        shared
+            .cursor
+            .container(el, first)
+            .on_key_down(move |e: &KeyEvent| {
+                if self.handle_key(e) {
+                    e.stop_propagation();
+                }
+            })
+    }
+
+    /// 把单行接入键盘游标自动滚入视口与无障碍激活标记
+    pub fn attach_row(self, el: Element, key: K) -> Element {
+        let (el, _) = self.shared.get().cursor.row(el, key);
+        el
+    }
+}
+
+type TreeCustomView<T, K> = Box<dyn FnOnce(TreeState<T, K>) -> Element>;
+
 /// 树，[`tree`] 建
-pub struct Tree<T: 'static, K: 'static> {
+pub struct Tree<T: Clone + 'static, K: Clone + Eq + Hash + 'static> {
     roots: Rc<dyn Fn() -> Vec<T>>,
     key: Rc<dyn Fn(&T) -> K>,
     row: Rc<dyn Fn(T) -> TreeRow>,
@@ -41,7 +200,15 @@ pub struct Tree<T: 'static, K: 'static> {
     load: Option<Rc<dyn Fn(T)>>,
     selected: Option<Signal<Option<K>>>,
     expanded: Option<Signal<Vec<K>>>,
-    fill: bool,
+    full_height: bool,
+    row_height: Option<f32>,
+    on_change: Option<Rc<dyn Fn(Option<K>)>>,
+    box_style: Style,
+    row_style: Style,
+    arrow_style: Style,
+    loading_style: Style,
+    view: Option<TreeCustomView<T, K>>,
+    after: crate::ElementCalls,
 }
 
 /// 树：`roots` 是最上面一层，`key` 给每一条一个不变的键（整棵树里不重复），`row` 建一行（[`tree_row`]）。
@@ -66,7 +233,24 @@ where
     T: Clone + 'static,
     K: Clone + Eq + Hash + 'static,
 {
-    Tree { roots: Rc::new(roots), key: Rc::new(key), row: Rc::new(row), children: Rc::new(|_| Children::Leaf), load: None, selected: None, expanded: None, fill: false }
+    Tree {
+        roots: Rc::new(roots),
+        key: Rc::new(key),
+        row: Rc::new(row),
+        children: Rc::new(|_| Children::Leaf),
+        load: None,
+        selected: None,
+        expanded: None,
+        full_height: false,
+        row_height: None,
+        on_change: None,
+        box_style: Style::new(),
+        row_style: Style::new(),
+        arrow_style: Style::new(),
+        loading_style: Style::new(),
+        view: None,
+        after: Vec::new(),
+    }
 }
 
 impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Tree<T, K> {
@@ -95,18 +279,61 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Tree<T, K> {
         self
     }
 
-    /// 占满父元素的高度、自己滚动，只挂载看得见的行：一整栏都是树、可能有几千条时用，没有自己的底。不设时是和列表一样的一块，和内容一样高，跟着页面滚
-    pub fn fill(mut self) -> Self {
-        self.fill = true;
+    /// 是否占满父元素的高度并启用虚拟滚动（`true` 时只挂载看得见的行，没有自己的底，适合成百上千条；
+    /// `false` 时与内容等高，跟着页面滚）
+    pub fn full_height(mut self, full: bool) -> Self {
+        self.full_height = full;
+        self
+    }
+
+    /// 指定虚拟滚动时的固定行高（逻辑像素）；不设时默认随主题 `control_height` 缩放
+    pub fn row_height(mut self, height: impl aureole::Number) -> Self {
+        self.row_height = Some(height.to_f32().max(1.0));
+        self
+    }
+
+    /// 用户点击或按方向键改变选中项时调用（代码直接改 `selected` 信号时不触发）
+    pub fn on_change(mut self, handler: impl Fn(Option<K>) + 'static) -> Self {
+        self.on_change = Some(Rc::new(handler));
+        self
+    }
+
+    /// 覆写卡片外框样式（`full_height(false)` 模式生效）
+    pub fn box_style(mut self, style: &Style) -> Self {
+        self.box_style = self.box_style.extend(style);
+        self
+    }
+
+    /// 覆写每一行样式（支持 `selected` / `focused` 状态）
+    pub fn row_style(mut self, style: &Style) -> Self {
+        self.row_style = self.row_style.extend(style);
+        self
+    }
+
+    /// 覆写行前展开箭头容器样式
+    pub fn arrow_style(mut self, style: &Style) -> Self {
+        self.arrow_style = self.arrow_style.extend(style);
+        self
+    }
+
+    /// 覆写「正在加载」占位行样式
+    pub fn loading_style(mut self, style: &Style) -> Self {
+        self.loading_style = self.loading_style.extend(style);
+        self
+    }
+
+    /// 完全替换默认界面：展平可见行、展开/折叠、按需加载与键盘导航保留在 [`TreeState`] 中
+    pub fn view<V: View>(mut self, view: impl FnOnce(TreeState<T, K>) -> V + 'static) -> Self {
+        self.view = Some(Box::new(move |state| view(state).into_element()));
         self
     }
 
     /// 建成元素
     pub fn build(self) -> Element {
-        let Tree { roots, key, row, children, load, selected, expanded, fill } = self;
+        let Tree { roots, key, row, children, load, selected, expanded, full_height, row_height, on_change, box_style, row_style, arrow_style, loading_style, view, after } = self;
         let expanded = expanded.unwrap_or_else(|| signal(Vec::new()));
         let selected = selected.unwrap_or_else(|| signal(None));
-        let rows = signal(Vec::<Line<T, K>>::new());
+        let rows = signal(Vec::<TreeNode<T, K>>::new());
         {
             let flatten = Flatten { key, children, expanded };
             Effect::new(move || rows.set(flatten.lines(&roots())));
@@ -121,30 +348,31 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Tree<T, K> {
                 cursor.at.set(Some(key));
             }
         });
-        let shared = Rc::new(Shared { rows, selected, expanded, cursor, open: RefCell::default() });
-        let line = {
-            let shared = shared.clone();
-            move |line: Line<T, K>| match line.kind {
-                Kind::Item { branch } => shared.row(line.key, line.depth, branch, row(line.item)),
-                Kind::Loading => loading_row(line.depth),
+        let state = TreeState {
+            shared: crate::Stored::new(Shared { rows, selected, expanded, cursor, on_change, open: RefCell::default() }),
+        };
+        if let Some(custom) = view {
+            return crate::apply_after(custom(state), after);
+        }
+        let line = move |node: TreeNode<T, K>| {
+            if node.is_loading() {
+                loading_row(node.depth(), &loading_style)
+            } else {
+                default_row(state, node.key().clone(), node.depth(), node.is_branch(), row(node.item().clone()), &row_style, &arrow_style)
             }
         };
-        let id = |line: &Line<T, K>| (line.key.clone(), line.depth, line.kind);
+        let id = TreeNode::identity;
         let root = column().style(&part::ROOT.style()).accessibility_role(Role::Tree);
-        let root = if fill {
-            let height = aureole::theme::metrics().control_height;
+        let root = if full_height {
+            let height = row_height.unwrap_or_else(|| aureole::theme::metrics().control_height);
             let scroll = ScrollHandle::new();
-            follow(&shared, scroll, height);
-            root.grow(1).min_height(0).child(virtual_list(rows, id, height, line).scroll_handle(scroll).grow(1).min_height(0))
+            follow(state, scroll, height);
+            root.grow(1).min_height(0).child(virtual_list(state.rows_signal(), id, height, line).scroll_handle(scroll).grow(1).min_height(0))
         } else {
-            root.style(&part::BOX.style()).each(move || rows.get(), id, line)
+            root.style(&part::BOX.style()).style(&box_style).each(move || state.rows(), id, line)
         };
-        let first = move || selected.get().or_else(|| rows.with(|r| r.first().map(|l| l.key.clone())));
-        cursor.container(root, first).on_key_down(move |e: &KeyEvent| {
-            if shared.handle(e) {
-                e.stop_propagation();
-            }
-        })
+        let el = state.attach_container(root);
+        crate::apply_after(el, after)
     }
 }
 
@@ -154,15 +382,7 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> View for Tree<T, K> {
     }
 }
 
-/// 展平以后的一行
-#[derive(Clone)]
-struct Line<T, K> {
-    /// 这一条；"正在加载"那一行是它的上级
-    item: T,
-    key: K,
-    depth: usize,
-    kind: Kind,
-}
+element_methods!([T: Clone + 'static, K: Clone + Eq + Hash + 'static] Tree<T, K>);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
@@ -178,23 +398,23 @@ struct Flatten<T: 'static, K: 'static> {
 }
 
 impl<T: Clone, K: Clone + Eq + Hash> Flatten<T, K> {
-    fn lines(&self, roots: &[T]) -> Vec<Line<T, K>> {
+    fn lines(&self, roots: &[T]) -> Vec<TreeNode<T, K>> {
         let expanded: HashSet<K> = self.expanded.with(|e| e.iter().cloned().collect());
         let mut lines = Vec::new();
         self.push(roots, 0, &expanded, &mut lines);
         lines
     }
 
-    fn push(&self, items: &[T], depth: usize, expanded: &HashSet<K>, lines: &mut Vec<Line<T, K>>) {
+    fn push(&self, items: &[T], depth: usize, expanded: &HashSet<K>, lines: &mut Vec<TreeNode<T, K>>) {
         for item in items {
             let key = (self.key)(item);
             let children = (self.children)(item);
             let branch = !matches!(children, Children::Leaf);
             let open = expanded.contains(&key);
-            lines.push(Line { item: item.clone(), key: key.clone(), depth, kind: Kind::Item { branch } });
+            lines.push(TreeNode { item: item.clone(), key: key.clone(), depth, kind: Kind::Item { branch } });
             match children {
                 Children::Items(items) if open => self.push(&items, depth + 1, expanded, lines),
-                Children::Loading if open => lines.push(Line { item: item.clone(), key, depth: depth + 1, kind: Kind::Loading }),
+                Children::Loading if open => lines.push(TreeNode { item: item.clone(), key, depth: depth + 1, kind: Kind::Loading }),
                 _ => {}
             }
         }
@@ -202,7 +422,7 @@ impl<T: Clone, K: Clone + Eq + Hash> Flatten<T, K> {
 }
 
 /// 出现了"正在加载"的一行就去取，同一条取的过程中不重复
-fn load_when_shown<T: Clone + 'static, K: Clone + Eq + Hash + 'static>(rows: Signal<Vec<Line<T, K>>>, load: Rc<dyn Fn(T)>) {
+fn load_when_shown<T: Clone + 'static, K: Clone + Eq + Hash + 'static>(rows: Signal<Vec<TreeNode<T, K>>>, load: Rc<dyn Fn(T)>) {
     let asked = RefCell::new(HashSet::<K>::new());
     Effect::new(move || {
         let waiting: Vec<(K, T)> = rows.with(|r| r.iter().filter(|l| l.kind == Kind::Loading).map(|l| (l.key.clone(), l.item.clone())).collect());
@@ -215,15 +435,16 @@ fn load_when_shown<T: Clone + 'static, K: Clone + Eq + Hash + 'static>(rows: Sig
     });
 }
 
-/// 只挂看得见的行时，键盘走到的一行可能没挂着：按第几行滚过去
-fn follow<T: Clone + 'static, K: Clone + Eq + Hash + 'static>(shared: &Rc<Shared<T, K>>, scroll: ScrollHandle, height: f32) {
-    let shared = shared.clone();
+/// 只挂看得见的行时，键盘走到的一行可能没挂着：按第几行滚过去（零克隆读取展平列表）
+fn follow<T: Clone + 'static, K: Clone + Eq + Hash + 'static>(state: TreeState<T, K>, scroll: ScrollHandle, height: f32) {
     Effect::new(move || {
-        let at = shared.cursor.at.get();
-        if !shared.cursor.keyboard.get() {
+        let Some(at) = state.cursor() else { return };
+        if !state.is_keyboard_cursor(&at) {
             return;
         }
-        let Some(index) = at.and_then(|key| shared.index(&key)) else { return };
+        let Some(index) = state.rows_signal().with_untracked(|rows| rows.iter().position(|n| *n.key() == at && !n.is_loading())) else {
+            return;
+        };
         untracked(|| {
             let (top, offset, viewport) = (index as f32 * height, scroll.offset_y(), scroll.viewport_size()[1]);
             if top < offset {
@@ -237,10 +458,11 @@ fn follow<T: Clone + 'static, K: Clone + Eq + Hash + 'static>(shared: &Rc<Shared
 
 /// 树的逻辑：行、键盘的处理器共用
 struct Shared<T: 'static, K: 'static> {
-    rows: Signal<Vec<Line<T, K>>>,
+    rows: Signal<Vec<TreeNode<T, K>>>,
     selected: Signal<Option<K>>,
     expanded: Signal<Vec<K>>,
     cursor: Cursor<K>,
+    on_change: Option<Rc<dyn Fn(Option<K>)>>,
     /// 挂着的行的打开处理器
     open: RefCell<std::collections::HashMap<K, Rc<dyn Fn()>>>,
 }
@@ -273,12 +495,23 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Shared<T, K> {
         }
     }
 
+    /// 选中一条并在选中变化时通知 `on_change`
+    fn set_selected(&self, key: Option<K>) {
+        if self.selected.with_untracked(|cur| *cur == key) {
+            return;
+        }
+        self.selected.set(key.clone());
+        if let Some(cb) = &self.on_change {
+            cb(key);
+        }
+    }
+
     /// 键盘走到第 `to` 行，选中它
     fn go(&self, to: usize) {
         let key = self.rows.with_untracked(|r| r.get(to).map(|l| l.key.clone()));
         self.cursor.at.set(key.clone());
         self.cursor.keyboard.set(true);
-        self.selected.set(key);
+        self.set_selected(key);
     }
 
     /// 按键：处理了返回 `true`
@@ -326,62 +559,68 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Shared<T, K> {
         let from = from.and_then(|i| items.iter().position(|x| *x == i));
         step(e, from, items.len()).map(|to| items[to])
     }
+}
 
-    /// 一行
-    fn row(self: &Rc<Self>, key: K, depth: usize, branch: bool, row: TreeRow) -> Element {
-        let TreeRow { label, icon, trailing, on_open, after } = row;
-        if let Some(open) = on_open {
-            let (this, key) = (self.clone(), key.clone());
-            self.open.borrow_mut().insert(key.clone(), open);
-            aureole::on_cleanup(move || {
-                this.open.borrow_mut().remove(&key);
-            });
-        }
-        let is_open = {
-            let (expanded, key) = (self.expanded, key.clone());
-            memo(move || expanded.with(|e| e.contains(&key)))
-        };
-        let is_selected = {
-            let (selected, key) = (self.selected, key.clone());
-            memo(move || selected.with(|s| s.as_ref() == Some(&key)))
-        };
-        let mut chevron = row_chevron(branch, is_open).margin_left(depth as f32 * INDENT);
-        if branch {
-            let (this, key) = (self.clone(), key.clone());
-            chevron = chevron.on_click(move |e: &ClickEvent| {
-                this.toggle(&key);
-                e.stop_propagation();
-            });
-        }
-        let mut el = aureole::row().child(chevron);
-        if let Some(icon) = icon {
-            el = el.child(aureole::row().style(&part::ICON.style()).child(icon));
-        }
-        let name = label.clone();
-        el = el.accessibility_name(move || name()).child(text(move || label()).style(&part::LABEL.style()));
-        if !trailing.is_empty() {
-            el = el.child(trailing.into_iter().fold(aureole::row().style(&part::TRAILING.style()), Element::child));
-        }
-        let (el, here) = self.cursor.row(el, key.clone());
-        let mut el = el.style_with(&part::ROW.style(), &States::new().selected(is_selected).focused(here)).accessibility_role(Role::TreeItem).accessibility_selected(is_selected);
-        if branch {
-            el = el.accessibility_expanded(is_open);
-        }
-        let this = self.clone();
-        let el = el.on_click(move |e: &ClickEvent| {
-            this.cursor.point(key.clone());
-            this.selected.set(Some(key.clone()));
-            if e.clicks == 2 {
-                this.activate(&key, branch);
-            }
-        });
-        after.into_iter().fold(el, |el, f| f(el))
+/// 默认树行（只调用 [`TreeState`] 公开方法）
+fn default_row<T: Clone + 'static, K: Clone + Eq + Hash + 'static>(
+    state: TreeState<T, K>,
+    key: K,
+    depth: usize,
+    branch: bool,
+    row: TreeRow,
+    row_style: &Style,
+    arrow_style: &Style,
+) -> Element {
+    let TreeRow { label, icon, trailing, on_open, icon_style, label_style, trailing_style, after } = row;
+    if let Some(open) = on_open {
+        state.register_open(key.clone(), move || open());
     }
+    let is_open = {
+        let key = key.clone();
+        memo(move || state.is_expanded(&key))
+    };
+    let is_selected = {
+        let key = key.clone();
+        memo(move || state.is_selected(&key))
+    };
+    let indent = part::indent(&aureole::theme::metrics());
+    let mut chevron = row_chevron(branch, is_open, arrow_style).margin_left(depth as f32 * indent);
+    if branch {
+        let key = key.clone();
+        chevron = chevron.on_click(move |e: &ClickEvent| {
+            state.toggle_expand(&key);
+            e.stop_propagation();
+        });
+    }
+    let mut el = aureole::row().child(chevron);
+    if let Some(icon) = icon {
+        el = el.child(aureole::row().style(&part::ICON.style()).style(&icon_style).child(icon));
+    }
+    let name = label.clone();
+    el = el.accessibility_name(move || name()).child(text(move || label()).style(&part::LABEL.style()).style(&label_style));
+    if !trailing.is_empty() {
+        el = el.child(trailing.into_iter().fold(aureole::row().style(&part::TRAILING.style()).style(&trailing_style), Element::child));
+    }
+    let el = state.attach_row(el, key.clone());
+    let here_key = key.clone();
+    let row_states = States::new().selected(is_selected).focused(move || state.is_keyboard_cursor(&here_key));
+    let mut el = el.style_with(&part::ROW.style(), &row_states).style_with(row_style, &row_states).accessibility_role(Role::TreeItem).accessibility_selected(is_selected);
+    if branch {
+        el = el.accessibility_expanded(is_open);
+    }
+    let el = el.on_click(move |e: &ClickEvent| {
+        state.point(key.clone());
+        state.select(Some(key.clone()));
+        if e.clicks == 2 {
+            state.activate(&key, branch);
+        }
+    });
+    after.into_iter().fold(el, |el, f| f(el))
 }
 
 /// 前面的箭头；没有下级的留着空，名字对齐
-fn row_chevron(branch: bool, is_open: Memo<bool>) -> Element {
-    let el = row().style(&part::CHEVRON.style());
+fn row_chevron(branch: bool, is_open: Memo<bool>, arrow_style: &Style) -> Element {
+    let el = row().style(&part::CHEVRON.style()).style(arrow_style);
     if !branch {
         return el;
     }
@@ -389,8 +628,17 @@ fn row_chevron(branch: bool, is_open: Memo<bool>) -> Element {
 }
 
 /// 下级正在加载
-fn loading_row(depth: usize) -> Element {
-    row().style(&part::LOADING.style()).name("tree:loading").child(crate::spinner().size(14, 14).margin_left(depth as f32 * INDENT + 1.0)).child(text("正在加载"))
+fn loading_row(depth: usize, loading_style: &Style) -> Element {
+    let indent = part::indent(&aureole::theme::metrics());
+    row()
+        .style(&part::LOADING.style())
+        .style(loading_style)
+        .name("tree:loading")
+        .accessibility_role(Role::TreeItem)
+        .accessibility_live(Live::Polite)
+        .accessibility_name(|| crate::texts::with_kit_texts(|t| t.loading.clone()))
+        .child(crate::spinner().size(14, 14).margin_left(depth as f32 * indent + 1.0).accessibility_hidden(true))
+        .child(text(|| crate::texts::with_kit_texts(|t| t.loading.clone())))
 }
 
 /// 树的一行，[`tree_row`] 建：图标、名字、右边的东西
@@ -399,13 +647,25 @@ pub struct TreeRow {
     icon: Option<Element>,
     trailing: Vec<Element>,
     on_open: Option<Rc<dyn Fn()>>,
+    icon_style: Style,
+    label_style: Style,
+    trailing_style: Style,
     /// 元素的方法，建好元素时用上
     after: crate::ElementCalls,
 }
 
 /// 名字是 `label` 的一行
 pub fn tree_row<S: Into<String> + 'static>(label: impl IntoProp<S>) -> TreeRow {
-    TreeRow { label: crate::shared_text(label), icon: None, trailing: Vec::new(), on_open: None, after: Vec::new() }
+    TreeRow {
+        label: crate::shared_text(label),
+        icon: None,
+        trailing: Vec::new(),
+        on_open: None,
+        icon_style: Style::new(),
+        label_style: Style::new(),
+        trailing_style: Style::new(),
+        after: Vec::new(),
+    }
 }
 
 impl TreeRow {
@@ -426,11 +686,24 @@ impl TreeRow {
         self.on_open = Some(Rc::new(handler));
         self
     }
-}
 
-impl ElementMethods for TreeRow {
-    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
-        self.after.push(Box::new(f));
+    /// 覆写前置图标容器样式
+    pub fn icon_style(mut self, style: &Style) -> Self {
+        self.icon_style = self.icon_style.extend(style);
+        self
+    }
+
+    /// 覆写节点标题文字样式
+    pub fn label_style(mut self, style: &Style) -> Self {
+        self.label_style = self.label_style.extend(style);
+        self
+    }
+
+    /// 覆写右侧附加区样式
+    pub fn trailing_style(mut self, style: &Style) -> Self {
+        self.trailing_style = self.trailing_style.extend(style);
         self
     }
 }
+
+element_methods!([] TreeRow);

@@ -49,6 +49,7 @@ impl From<serde_json::Error> for WebError {
 
 /// 页面的脚本出的错（[`WebError::Script`]）
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScriptError {
     /// 错误的说明（异常的 `message`，或者抛出来的值转成的文字）
     pub message: String,

@@ -50,7 +50,6 @@ fn logged<T>(what: &str, result: Result<T, platform::PlatformError>) -> Option<T
 /// 一次放进剪贴板的内容：同一份内容的几种表示（比如同一张图的图片和文字说明），接收的程序挑自己认的。
 /// [`read`] 读出来的也是它
 #[derive(Clone, Debug, Default, PartialEq)]
-#[non_exhaustive]
 pub struct ClipboardContent {
     /// 纯文字
     pub text: Option<String>,

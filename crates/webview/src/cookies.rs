@@ -18,7 +18,6 @@ use crate::reply::{Reply, Responder, reply};
 
 /// 一个 Cookie（[`crate::WebProfile::cookies`]、[`crate::WebProfile::set_cookie`]）
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct Cookie {
     /// 名字
     pub name: String,

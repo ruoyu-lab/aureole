@@ -100,7 +100,7 @@ pub(crate) struct Rendered {
 }
 
 /// 这一帧攒下的、提交前统一写入的数据
-pub(crate) struct Frame {
+pub(crate) struct Frame<'a> {
     pub stats: RenderStats,
     /// GPU 计时：第一个渲染通道开始、最后一个结束时写时间戳
     pub timestamps: Option<wgpu::QuerySet>,
@@ -109,6 +109,9 @@ pub(crate) struct Frame {
     pub extras: Vec<Quad>,
     pub blur: Vec<u8>,
     pub blur_passes: usize,
+    /// 调用方传入的层变换切片（无合成分组追加层时直接借用上传，零拷贝）
+    pub base_layers: &'a [LayerTransform],
+    /// 有合成分组追加层时才写入的层缓冲（跨帧复用容量）
     pub layers: Vec<LayerTransform>,
     pub scale_factor: f32,
     pub time: f32,
@@ -117,7 +120,7 @@ pub(crate) struct Frame {
     pub extended: bool,
 }
 
-impl Frame {
+impl Frame<'_> {
     /// 这个目标的全局参数，返回动态偏移
     fn push_globals(&mut self, surface: &Surface) -> u32 {
         let offset = self.globals.len();
@@ -144,6 +147,9 @@ impl Frame {
 
     /// 合成分组用的层：分组此刻的透明度，缓存的纹理画好以后分组又动了时带上贴过去的变换
     fn push_layer(&mut self, warp: Option<LayerTransform>, opacity: f32) -> u32 {
+        if self.layers.is_empty() {
+            self.layers.extend_from_slice(self.base_layers);
+        }
         let mut layer = warp.unwrap_or(LayerTransform::IDENTITY);
         layer.opacity = opacity;
         layer.group_opacity = opacity;
@@ -152,7 +158,11 @@ impl Frame {
     }
 
     pub fn layer(&self, index: u32) -> LayerTransform {
-        self.layers.get(index as usize).copied().unwrap_or(LayerTransform::IDENTITY)
+        self.all_layers().get(index as usize).copied().unwrap_or(LayerTransform::IDENTITY)
+    }
+
+    pub fn all_layers(&self) -> &[LayerTransform] {
+        if self.layers.is_empty() { self.base_layers } else { &self.layers }
     }
 
     /// 这个渲染通道要写的时间戳
@@ -184,22 +194,22 @@ struct Open {
 }
 
 /// 照着计划写命令
-pub(crate) struct Encoder<'a> {
+pub(crate) struct Encoder<'a, 'b> {
     device: &'a wgpu::Device,
     commands: wgpu::CommandEncoder,
     res: &'a mut Resources,
     list: &'a ListInfo,
-    frame: Frame,
+    frame: Frame<'b>,
     open: Option<Open>,
 }
 
-impl<'a> Encoder<'a> {
-    pub fn new(device: &'a wgpu::Device, commands: wgpu::CommandEncoder, res: &'a mut Resources, list: &'a ListInfo, frame: Frame) -> Self {
+impl<'a, 'b> Encoder<'a, 'b> {
+    pub fn new(device: &'a wgpu::Device, commands: wgpu::CommandEncoder, res: &'a mut Resources, list: &'a ListInfo, frame: Frame<'b>) -> Self {
         Self { device, commands, res, list, frame, open: None }
     }
 
     /// 写完了：命令和这一帧攒下的数据
-    pub fn finish(mut self) -> (wgpu::CommandEncoder, Frame) {
+    pub fn finish(mut self) -> (wgpu::CommandEncoder, Frame<'b>) {
         self.open = None;
         (self.commands, self.frame)
     }
@@ -241,7 +251,7 @@ impl<'a> Encoder<'a> {
                     let mask_target = mask.clone().or_else(|| cached.and_then(|t| t.mask.clone()));
                     let bind = info.features.composite.then(|| self.res.composite_bind(self.device, &content_target, mask_target.as_ref()));
                     if let (Some(signature), Decision::Render { .. }) = (signature, planned.decision) {
-                        let layers = &self.frame.layers;
+                        let layers = self.frame.all_layers();
                         cache.store(group, &signature.with_blur(group.blur), layers, rect, planned.partial, scale, content, mask, bind.clone(), budget, now, &mut self.res.pool);
                     }
                     results[i] = Some(Rendered { content: content_target, mask: mask_target, rect, warp: None, bind, effective: planned.effective.clone(), info });
@@ -386,7 +396,7 @@ impl<'a> Encoder<'a> {
     }
 
     /// 开着的渲染通道（断开了就接着开一个）和资源、这一帧的数据
-    fn pass(&mut self) -> Option<(&mut wgpu::RenderPass<'static>, &Resources, &mut Frame)> {
+    fn pass(&mut self) -> Option<(&mut wgpu::RenderPass<'static>, &Resources, &mut Frame<'b>)> {
         if self.open.as_ref().is_some_and(|open| open.pass.is_none()) {
             self.begin_pass(None);
         }

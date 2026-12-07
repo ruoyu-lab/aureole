@@ -48,7 +48,6 @@ use drawn::is_drawn;
 
 /// 一格的样式：前景色、背景色（`None` 是元素的文字颜色、透明）、粗体、斜体、下划线、删除线、反色
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[non_exhaustive]
 pub struct CharCellStyle {
     /// 字的颜色；`None` 用元素的文字颜色（继承）
     pub foreground: Option<Color>,
@@ -165,7 +164,6 @@ pub enum CaretShape {
 
 /// 插入点：在第几行第几列、形状、闪不闪、颜色
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct CharGridCaret {
     /// 行
     pub row: usize,
@@ -543,6 +541,8 @@ pub struct CharGrid {
     data: Rc<RefCell<GridData>>,
     /// 改了就加一：显示它的元素订阅这个信号，下一帧重画
     version: Signal<u64>,
+    /// 最近一次布局量得的单格精确尺寸 `[宽, 高]`（按物理像素取整后的逻辑像素，避免被布局树整像素舍入放大误差）
+    cell_size: Signal<Option<[f32; 2]>>,
 }
 
 impl CharGrid {
@@ -566,12 +566,25 @@ impl CharGrid {
         }
         // 网格可以比创建它的作用域活得久（放在应用状态里），信号不归任何作用域
         let version = detached(|| signal(0u64));
-        Self { data: Rc::new(RefCell::new(data)), version }
+        let cell_size = detached(|| signal(None));
+        Self { data: Rc::new(RefCell::new(data)), version, cell_size }
     }
 
     /// 改了就加一的信号（元素订阅它）
     pub(crate) fn version_signal(&self) -> Signal<u64> {
         self.version
+    }
+
+    /// 单格精确尺寸的写回信号（由挂载时的测量刷新写回）
+    pub(crate) fn cell_size_signal(&self) -> Signal<Option<[f32; 2]>> {
+        self.cell_size
+    }
+
+    /// 当前渲染实际使用的单格精确尺寸 `[格宽, 格高]`（逻辑像素，按物理像素对齐；尚未完成首次布局时为 `None`）。
+    ///
+    /// 读取本方法会自动建立响应式依赖，字体、字号、行高或高分屏缩放倍率变更时即刻通知订阅方。
+    pub fn cell_size(&self) -> Option<[f32; 2]> {
+        self.cell_size.get()
     }
 
     /// `[列数, 行数]`
@@ -852,6 +865,12 @@ struct CacheKey {
     ligated: bool,
 }
 
+/// 缓存的一行图元及其最近命中的帧戳
+struct CachedRow {
+    quads: RowQuads,
+    stamp: u64,
+}
+
 /// 字符网格元素的内容：数据的句柄、格子的尺寸、字形和每行图元的缓存
 pub(crate) struct CharGridBlock {
     pub grid: CharGrid,
@@ -873,8 +892,10 @@ pub(crate) struct CharGridBlock {
     /// 连字开着时拼一串格子的文字、每格文字的起点（字节）和列；留着内存，不用每行都分配
     run_text: String,
     run_cells: Vec<(u32, u32)>,
-    /// 行的版本号 → 这一行的图元
-    rows: HashMap<u64, RowQuads>,
+    /// 行的版本号 → 这一行的图元及最近命中的帧戳
+    rows: HashMap<u64, CachedRow>,
+    /// 行缓存的帧戳：每次 `paint` 递增，用于 O(R) 零分配回收失效行
+    row_stamp: u64,
     /// 插入点闪烁：从什么时候算起、现在亮不亮
     blink_epoch: f64,
     pub caret_on: bool,
@@ -910,6 +931,7 @@ impl CharGridBlock {
             run_text: String::new(),
             run_cells: Vec::new(),
             rows: HashMap::new(),
+            row_stamp: 0,
             blink_epoch: 0.0,
             caret_on: true,
             unit: None,
@@ -972,6 +994,11 @@ impl CharGridBlock {
         let [cols, rows] = self.grid.size();
         self.grid.data.borrow_mut().resized = false;
         [cols as f32 * m.width, rows as f32 * m.height]
+    }
+
+    /// 最近一次布局/绘制测量出的单格精确逻辑尺寸 `[宽, 高]`（物理像素对齐，未经布局树整像素舍入）
+    pub(crate) fn measured_cell_size(&self) -> Option<[f32; 2]> {
+        self.metrics.map(|(_, m)| [m.width, m.height])
     }
 
     /// 行列数变了（要重新布局），顺便清掉"已通知"
@@ -1103,16 +1130,33 @@ impl CharGridBlock {
         data.notified = false;
         let cols = data.cols;
 
-        // 行的图元：版本号没变的直接用，变了的重新生成（缓存换成这一帧用到的行）
+        // 行的图元：版本号没变的直接用，变了的重新生成（按帧戳标记这一帧用到的行，零分配 O(R) 淘汰旧行）
+        self.row_stamp = self.row_stamp.wrapping_add(1);
+        if self.row_stamp == 0 {
+            for entry in self.rows.values_mut() {
+                entry.stamp = 0;
+            }
+            self.row_stamp = 1;
+        }
+        let stamp = self.row_stamp;
         let mut cached = std::mem::take(&mut self.rows);
-        let mut order = Vec::with_capacity(data.rows.len());
+        let mut used_rows = 0usize;
         let mut built = 0;
         for row in &data.rows {
-            if let std::collections::hash_map::Entry::Vacant(slot) = cached.entry(row.version) {
-                slot.insert(self.build_row(text, row, &m));
-                built += 1;
+            match cached.entry(row.version) {
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    let entry = slot.get_mut();
+                    if entry.stamp != stamp {
+                        entry.stamp = stamp;
+                        used_rows += 1;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(CachedRow { quads: self.build_row(text, row, &m), stamp });
+                    built += 1;
+                    used_rows += 1;
+                }
             }
-            order.push(row.version);
         }
         data.rows_built += built;
         data.shapes_built += std::mem::take(&mut self.shapes_built);
@@ -1148,8 +1192,8 @@ impl CharGridBlock {
         };
         let opacity = ink.opacity;
         // 先画所有行的底色，再画选区和方块插入点，最后画字（字在选区上面）
-        for (i, version) in order.iter().enumerate() {
-            let (dy, row) = (i as f32 * m.height, &cached[version]);
+        for (i, src) in data.rows.iter().enumerate() {
+            let (dy, row) = (i as f32 * m.height, &cached[&src.version].quads);
             quads.extend(row.backgrounds.iter().zip(&row.background_inks).map(|(q, t)| place(&tint(q, *t), dy, opacity)));
         }
         let rect = |col: usize, span: usize| Quad::new(col as f32 * m.width, 0.0, span as f32 * m.width, m.height);
@@ -1180,16 +1224,17 @@ impl CharGridBlock {
             let block = if focused { block.fill(caret_color) } else { block.fill(Color::TRANSPARENT).border(px.max(1.0), caret_color) };
             quads.push(place(&block, dy, opacity));
         }
-        for (i, version) in order.iter().enumerate() {
-            let (dy, row) = (i as f32 * m.height, &cached[version]);
+        for (i, src) in data.rows.iter().enumerate() {
+            let (dy, row) = (i as f32 * m.height, &cached[&src.version].quads);
             quads.extend(row.glyphs.iter().zip(&row.glyph_inks).map(|(q, t)| place(&tint(q, *t), dy, opacity)));
         }
-        // 输入法的预编辑画在插入点处：盖住底下的格子，加下划线，插入点画在预编辑里的位置
-        let preedit = self.preedit.clone().filter(|_| caret.row < data.rows.len());
-        let under = if preedit.is_some() { None } else { under };
+        // 输入法的预编辑画在插入点处：盖住底下的格子，加下划线，插入点画在预编辑里的位置（暂取再放回，避免每帧克隆 String）
+        let saved_preedit = self.preedit.take();
+        let active_preedit = saved_preedit.as_ref().filter(|_| caret.row < data.rows.len());
+        let under = if active_preedit.is_some() { None } else { under };
         // 预编辑盖住的第一格：插入点落在宽字中间时从这个字开始
         let preedit_start = data.rows.get(caret.row).map_or(caret.column, |r| r.head_of(caret.column));
-        if let Some((preedit, preedit_caret)) = &preedit {
+        if let Some((preedit, preedit_caret)) = active_preedit {
             let mut col = preedit_start;
             let mut caret_col = None;
             let mut glyphs = Vec::new();
@@ -1221,13 +1266,14 @@ impl CharGridBlock {
                 quads.push(place(&Quad::new(at as f32 * m.width, 0.0, line, m.height).fill(caret_color), dy, opacity));
             }
         }
+        self.preedit = saved_preedit;
         if let Some((head, span)) = under {
             let left = head as f32 * m.width;
             match caret.shape {
                 // 实心方块里的字反色：这一行方块范围里的字形、线用底色再画一遍。连字可能只有一部分在方块里，按方块切开
                 CaretShape::Block if focused => {
                     let right = left + span as f32 * m.width;
-                    let row = &cached[&order[caret.row]];
+                    let row = &cached[&data.rows[caret.row].version].quads;
                     for quad in row.glyphs.iter().filter(|q| q.kind != Quad::COLOR_GLYPH) {
                         if let Some(inside) = clipped_x(quad, left, right) {
                             quads.push(place(&inside.fill(backdrop), dy, opacity));
@@ -1244,9 +1290,9 @@ impl CharGridBlock {
         }
         drop(data);
         self.rows = cached;
-        // 这一帧没用到的行（被覆盖、移出去的）不留
-        if self.rows.len() > order.len() {
-            self.rows.retain(|v, _| order.contains(v));
+        // 这一帧没用到的行（被覆盖、移出去的）按帧戳 O(R) 回收
+        if self.rows.len() > used_rows {
+            self.rows.retain(|_, row| row.stamp == stamp);
         }
     }
 

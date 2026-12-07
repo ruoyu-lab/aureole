@@ -105,7 +105,7 @@ pub fn scroll_y(content: impl View) -> Element {
 #[track_caller]
 pub fn scroll_y_fit(content: impl View) -> Element {
     let holder = Element::default().direction(Direction::Column);
-    let mut element = Element::default().direction(Direction::Column).clip(true);
+    let mut element = Element::default().tag_name("scroll").direction(Direction::Column).clip(true);
     element.scroll = Some(Box::new(ScrollOptions::new([false, true], holder, content.into_element())));
     element
 }
@@ -131,7 +131,7 @@ fn viewport(content: impl View, axes: [bool; 2]) -> Element {
     if axes[1] {
         holder = holder.height(0);
     }
-    let mut element = Element::default().direction(direction).clip(true);
+    let mut element = Element::default().tag_name("scroll").direction(direction).clip(true);
     element.scroll = Some(Box::new(ScrollOptions::new(axes, holder, content.into_element())));
     element
 }
@@ -853,6 +853,8 @@ pub(crate) struct Scroller {
     pub handle: Option<ScrollHandle>,
     /// 滚动条的颜色；`None` 时用默认的（见 `Tree::scrollbar_color`）
     pub bar: Option<Color>,
+    /// 滚动条的粗细（逻辑像素）；`None` 时用默认的 [`BAR_THICKNESS`]，`0` 时不画滚动条
+    pub bar_size: Option<f32>,
     /// 已经在 `Scrolls::awake` 里
     pub awake: bool,
     /// 布局过一次之后才知道能滚多远；之前的程序化滚动先存着
@@ -902,6 +904,7 @@ impl Scroller {
             own: false,
             handle,
             bar,
+            bar_size: None,
             awake: false,
             laid_out: false,
             pending: Vec::new(),
@@ -919,12 +922,24 @@ impl Scroller {
         self.phys.busy() || self.estimate != [0.0; 2]
     }
 
+    /// 滚动条的粗细（逻辑像素；`<= 0` 时不画滚动条）
+    pub fn bar_thickness(&self) -> f32 {
+        self.bar_size.unwrap_or(BAR_THICKNESS).max(0.0)
+    }
+
+    /// 滚动条距视口边缘的内缩（逻辑像素）：默认 6px 时保持 2px，变细时按粗细收敛以避免悬空遮字
+    pub fn bar_inset(&self) -> f32 {
+        let t = self.bar_thickness();
+        if t <= 0.0 { 0.0 } else { (t * 0.5).clamp(0.5, BAR_INSET) }
+    }
+
     /// 新的布局结果：滚动范围、视口长度、滚动条能走的距离
     pub fn set_metrics(&mut self, metrics: Metrics, size: [f32; 2]) {
         self.metrics = metrics;
         self.size = size;
         self.phys.set_bounds(metrics.max(), metrics.viewport);
-        self.phys.travel = [0, 1].map(|axis| thumb_length(&self.phys, &metrics, size[axis], axis).map(|(_, travel)| travel));
+        let (thickness, inset) = (self.bar_thickness(), self.bar_inset());
+        self.phys.travel = [0, 1].map(|axis| thumb_length(&self.phys, &metrics, size[axis], axis, thickness, inset).map(|(_, travel)| travel));
     }
 
     /// 手指拖动，见 [`Physics::touch`]
@@ -1057,14 +1072,14 @@ fn spring_step(x0: f32, v0: f32, omega: f32, dt: f32) -> (f32, f32) {
 }
 
 /// 滚动条的长度和能走的距离（轨道减去长度）：`length` 是视口在这个方向上的边框盒长度
-fn thumb_length(phys: &Physics, metrics: &Metrics, length: f32, axis: usize) -> Option<(f32, f32)> {
-    if !phys.axes[axis] || phys.max[axis] < 0.5 {
+fn thumb_length(phys: &Physics, metrics: &Metrics, length: f32, axis: usize, thickness: f32, inset: f32) -> Option<(f32, f32)> {
+    if thickness <= 0.0 || !phys.axes[axis] || phys.max[axis] < 0.5 {
         return None;
     }
     // 两个方向都有滚动条时，各自让出角上的位置
     let other = 1 - axis;
-    let corner = if phys.axes[other] && phys.max[other] >= 0.5 { BAR_THICKNESS + BAR_INSET } else { 0.0 };
-    let track = (length - 2.0 * BAR_INSET - corner).max(0.0);
+    let corner = if phys.axes[other] && phys.max[other] >= 0.5 { thickness + inset } else { 0.0 };
+    let track = (length - 2.0 * inset - corner).max(0.0);
     let content = metrics.content[axis].max(1.0);
     let thumb = (track * metrics.viewport[axis] / content).clamp(BAR_MIN.min(track), track);
     Some((thumb, track - thumb))
@@ -1073,17 +1088,18 @@ fn thumb_length(phys: &Physics, metrics: &Metrics, length: f32, axis: usize) -> 
 /// 视口滚动条的几何：在视口的布局坐标里，滚动条位于轨道起点时的矩形，和沿轨道的当前位置（未取整）
 pub(crate) fn thumb(scroller: &Scroller, bounds: Rect, axis: usize) -> Option<(Rect, f32)> {
     let length = if axis == 0 { bounds.width } else { bounds.height };
-    let (thumb, _) = thumb_length(&scroller.phys, &scroller.metrics, length, axis)?;
+    let (thickness, inset) = (scroller.bar_thickness(), scroller.bar_inset());
+    let (thumb, _) = thumb_length(&scroller.phys, &scroller.metrics, length, axis, thickness, inset)?;
     let position = scroller.thumb_position(axis)?;
     let rect = if axis == 0 {
         Rect {
-            x: bounds.x + BAR_INSET,
-            y: bounds.y + bounds.height - BAR_INSET - BAR_THICKNESS,
+            x: bounds.x + inset,
+            y: bounds.y + bounds.height - inset - thickness,
             width: thumb,
-            height: BAR_THICKNESS,
+            height: thickness,
         }
     } else {
-        Rect { x: bounds.x + bounds.width - BAR_INSET - BAR_THICKNESS, y: bounds.y + BAR_INSET, width: BAR_THICKNESS, height: thumb }
+        Rect { x: bounds.x + bounds.width - inset - thickness, y: bounds.y + inset, width: thickness, height: thumb }
     };
     Some((rect, position))
 }

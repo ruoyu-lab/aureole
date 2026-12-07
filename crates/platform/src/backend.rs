@@ -382,6 +382,32 @@ pub trait WindowService: Send + Sync {
     /// 把窗口带到最前面（取消隐藏、还原最小化、成为主窗口）
     fn bring_to_front(&self, window: &dyn HasWindowHandle) -> Result<(), PlatformError>;
 
+    /// 显示窗口但不抢焦点（正在别的窗口里拖动时打开的窗口，抢了焦点那边的拖动就断了）。
+    /// 返回做了没有：没做时调用方照常显示（窗口库建窗口时已经按"不激活"处理的平台不用做）
+    fn show_inactive(&self, window: &dyn HasWindowHandle) -> bool {
+        let _ = window;
+        false
+    }
+
+    /// 把窗口放到同层窗口的最前面，但不激活、不抢焦点（拖动中让目标窗口盖住被拖的窗口）。返回做了没有
+    fn raise_inactive(&self, window: &dyn HasWindowHandle) -> bool {
+        let _ = window;
+        false
+    }
+
+    /// 暂时藏起窗口：看不见，但窗口还在原处、不关、不失去焦点，正在进行的拖动照常收到移动和松开。返回做了没有
+    fn set_cloaked(&self, window: &dyn HasWindowHandle, cloaked: bool) -> bool {
+        let _ = (window, cloaked);
+        false
+    }
+
+    /// 按屏幕上从前到后的叠放顺序重排 `windows` 的下标（最前面的窗口排在最前）；
+    /// 平台问不到全局叠放顺序（如 Wayland）时返回 `None`，由运行时按最近激活/置前次序回退
+    fn sort_windows_front_to_back(&self, windows: &[&dyn HasWindowHandle]) -> Option<Vec<usize>> {
+        let _ = windows;
+        None
+    }
+
     /// 启动、主窗口显示出来以后调用：没打包成 .app（从终端直接运行可执行文件）时把应用设成普通的前台应用并激活，
     /// 不然窗口出来了却拿不到键盘；打包后由系统按 Info.plist 管，不做。返回做了没有。
     /// 只在 macOS 的主线程上有事做，其他平台返回 `false`
@@ -669,7 +695,6 @@ pub trait ShellService: Send + Sync {
 
 /// 一条要发的通知
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct NotificationRequest {
     /// 标题
     pub title: String,
@@ -703,11 +728,19 @@ pub type OnNotificationResponse = Arc<dyn Fn(NotificationResponse) + Send + Sync
 
 /// 用户点了别的进程发的通知：同一个应用以前（上一次运行时）发的，那次的回调已经不在了
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NotificationActivation {
     /// 发通知时的 [`NotificationRequest::data`]
     pub data: String,
     /// 点了什么
     pub response: NotificationResponse,
+}
+
+impl NotificationActivation {
+    /// 构造一次历史通知激活事件
+    pub fn new(data: impl Into<String>, response: NotificationResponse) -> Self {
+        Self { data: data.into(), response }
+    }
 }
 
 /// 收到 [`NotificationActivation`]（在系统的线程上调用，调用方自己转回主线程）

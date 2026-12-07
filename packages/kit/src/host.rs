@@ -6,9 +6,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use aureole::prelude::*;
-use aureole::{WindowHandle, window_size};
+use aureole::{Scope, WindowHandle, on_cleanup, title_bar_info, window_size};
 
 use crate::parts;
+use crate::toast::{ToastHandle, ToastPosition, ToastRecord, ToastState};
 
 /// 排着的一个对话框，或者开着的抽屉
 #[derive(Clone)]
@@ -20,12 +21,13 @@ struct Modal {
     closed: Rc<dyn Fn()>,
 }
 
-/// 排着的一条轻提示
+type ToastViewFn = Rc<dyn Fn(ToastState) -> Element>;
+
 #[derive(Clone)]
-struct Toast {
+struct CustomToastView {
     id: u64,
     window: Option<WindowHandle>,
-    text: String,
+    view: ToastViewFn,
 }
 
 type Queue<T> = std::thread::LocalKey<Cell<Option<Signal<Vec<T>>>>>;
@@ -33,7 +35,9 @@ type Queue<T> = std::thread::LocalKey<Cell<Option<Signal<Vec<T>>>>>;
 thread_local! {
     static DIALOGS: Cell<Option<Signal<Vec<Modal>>>> = const { Cell::new(None) };
     static DRAWERS: Cell<Option<Signal<Vec<Modal>>>> = const { Cell::new(None) };
-    static TOASTS: Cell<Option<Signal<Vec<Toast>>>> = const { Cell::new(None) };
+    static TOASTS: Cell<Option<Signal<Vec<ToastRecord>>>> = const { Cell::new(None) };
+    static TOAST_POSITION: Cell<Option<Signal<ToastPosition>>> = const { Cell::new(None) };
+    static TOAST_VIEWS: Cell<Option<Signal<Vec<CustomToastView>>>> = const { Cell::new(None) };
     static NEXT: Cell<u64> = const { Cell::new(1) };
     /// 有没有挂过显示的地方（没有时提醒一次）
     static HOSTED: Cell<bool> = const { Cell::new(false) };
@@ -68,6 +72,14 @@ pub(crate) fn close_dialog(id: u64) {
     queue(&DIALOGS).update(|d| d.retain(|d| d.id != id));
 }
 
+/// 关掉一个自定义对话框并触发它的 `on_close`（和抽屉一样，在所有作用域之外执行）
+pub(crate) fn close_dialog_notify(id: u64) {
+    let dialogs = queue(&DIALOGS);
+    let Some(dialog) = dialogs.with_untracked(|d| d.iter().find(|d| d.id == id).cloned()) else { return };
+    dialogs.update(|d| d.retain(|d| d.id != id));
+    aureole::detached(|| (dialog.closed)());
+}
+
 /// 这个窗口里有没有对话框开着
 pub(crate) fn has_dialog() -> bool {
     untracked(|| front(queue(&DIALOGS), current_window())).is_some()
@@ -93,13 +105,58 @@ pub(crate) fn close_drawer(id: u64) {
     aureole::detached(|| (drawer.closed)());
 }
 
-/// 排进一条轻提示，过一会儿自己消失
-pub(crate) fn push_toast(text: String) {
+/// 排进一条轻提示，可选在指定时长后自动消失
+pub(crate) fn push_toast_record(record: ToastRecord, duration: Option<Duration>) -> ToastHandle {
     warn_unhosted();
-    let id = next_id();
+    let id = record.id;
+    queue(&TOASTS).update(|t| t.push(record));
+    if let Some(d) = duration {
+        after(d, move || dismiss_toast(id));
+    }
+    ToastHandle::new(id)
+}
+
+/// 立即关闭指定编号的轻提示
+pub(crate) fn dismiss_toast(id: u64) {
+    queue(&TOASTS).update(|t| t.retain(|t| t.id != id));
+}
+
+/// 查询指定编号的轻提示此刻是否仍显示
+pub(crate) fn is_toast_open(id: u64) -> bool {
+    queue(&TOASTS).with(|t| t.iter().any(|item| item.id == id))
+}
+
+fn toast_position_signal() -> Signal<ToastPosition> {
+    TOAST_POSITION.with(|c| {
+        c.get().unwrap_or_else(|| {
+            let s = aureole::detached(|| signal(ToastPosition::default()));
+            c.set(Some(s));
+            s
+        })
+    })
+}
+
+pub(crate) fn set_toast_position(position: ToastPosition) {
+    toast_position_signal().set(position);
+}
+
+pub(crate) fn toast_position() -> ToastPosition {
+    toast_position_signal().get()
+}
+
+pub(crate) fn toast_position_untracked() -> ToastPosition {
+    toast_position_signal().get_untracked()
+}
+
+/// 为当前窗口注册自定义轻提示渲染视图
+pub(crate) fn register_toast_view(view: ToastViewFn) {
     let window = current_window();
-    queue(&TOASTS).update(|t| t.push(Toast { id, window, text }));
-    after(Duration::from_millis(2600), move || queue(&TOASTS).update(|t| t.retain(|t| t.id != id)));
+    let id = next_id();
+    let views = queue(&TOAST_VIEWS);
+    views.update(|v| v.push(CustomToastView { id, window, view }));
+    if Scope::current().is_some() {
+        on_cleanup(move || views.update(|v| v.retain(|item| item.id != id)));
+    }
 }
 
 pub(crate) fn warn_unhosted() {
@@ -127,10 +184,17 @@ fn modal_view(modals: Signal<Vec<Modal>>, here: Option<WindowHandle>) -> Element
 }
 
 /// 对话框、抽屉、命令面板、轻提示显示在 `content` 所在的窗口里：把它包一层，挂上浮层。
-/// [`crate::shell`] 已经包好；不用外壳时包住根元素：`App::new(|| host(my_view()))`
+/// [`crate::shell`] 已经包好（并自动对齐内容区上下左右安全边距）；不用外壳时包住根元素：`App::new(|| host(my_view()))`
 pub fn host(content: impl View) -> Element {
+    host_with_insets(content, || [title_bar_info().height, 0.0, 0.0, 0.0])
+}
+
+/// 内部带四边安全区偏移（`[top, right, bottom, left]`）的宿主，由 [`crate::shell`] 调用，
+/// 使轻提示六方位自动避开标题栏/红绿灯、侧栏、浮起外边距与底部状态栏，四边保持严格等距
+pub(crate) fn host_with_insets(content: impl View, insets: impl Fn() -> [f32; 4] + 'static) -> Element {
     HOSTED.set(true);
     let here = current_window();
+    let insets: Rc<dyn Fn() -> [f32; 4]> = Rc::new(insets);
     let (dialogs, drawers, toasts) = (queue(&DIALOGS), queue(&DRAWERS), queue(&TOASTS));
 
     let drawer_layer = Overlay::new(move || modal_view(drawers, here))
@@ -159,28 +223,38 @@ pub fn host(content: impl View) -> Element {
             }
         });
 
-    let visible_toasts = move || toasts.with(|t| t.iter().filter(|t| belongs(t.window, here)).cloned().collect::<Vec<_>>());
-    let toast_layer = Overlay::new(move || {
-        column().style(&parts::toast::STACK.style()).each(visible_toasts, |t| t.id, |t| {
-            crate::motion::enter(row().style(&parts::toast::ROOT.style()).name("toast").accessibility_role(Role::Status).child(text(t.text)), 12.0, 1.0, 200)
-        })
-    })
-    .at(move || {
-        let [w, h] = window_size();
-        [w / 2.0, h - 24.0]
-    })
-    .placement(Placement::top())
-    .passthrough(true);
-
+    let toast_views = queue(&TOAST_VIEWS);
     let (commands_open, commands_layer) = crate::palette::layer(here);
 
-    column()
+    let mut root = column()
         .grow(1)
         .min_height(0)
         .min_width(0)
         .child(content)
         .overlay(move || front(drawers, here).is_some(), drawer_layer)
         .overlay(commands_open, commands_layer)
-        .overlay(move || front(dialogs, here).is_some(), dialog_layer)
-        .overlay(move || toasts.with(|t| t.iter().any(|t| belongs(t.window, here))), toast_layer)
+        .overlay(move || front(dialogs, here).is_some(), dialog_layer);
+
+    for pos in ToastPosition::ALL {
+        let visible_at = move || toasts.with(|t| t.iter().filter(|t| t.position == pos && belongs(t.window, here)).cloned().collect::<Vec<_>>());
+        let slide_y = if pos.is_top() { -12.0 } else { 12.0 };
+        let insets_fn = Rc::clone(&insets);
+        let layer = Overlay::new(move || {
+            column().style(&parts::toast::STACK.style()).align(pos.align()).each(visible_at, |t| t.id, move |record| {
+                let state = ToastState::new(record);
+                let custom = toast_views.with_untracked(|views| views.iter().rev().find(|v| belongs(v.window, here)).map(|v| v.view.clone()));
+                let body = match custom {
+                    Some(render) => render(state),
+                    None => crate::toast::render_default(state),
+                };
+                crate::motion::enter(body, slide_y, 1.0, 200)
+            })
+        })
+        .at(move || pos.anchor(window_size(), insets_fn()))
+        .placement(pos.placement())
+        .auto_focus(false);
+        root = root.overlay(move || toasts.with(|t| t.iter().any(|t| t.position == pos && belongs(t.window, here))), layer);
+    }
+
+    root
 }

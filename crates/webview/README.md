@@ -48,8 +48,8 @@ Linux 上在 Ubuntu 24.04（arm64，GNOME 46 的 Wayland 和 Xwayland）上跑�
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.4"
-aureole-webview = "0.0.1-beta.4"
+aureole = "0.0.1-beta.5"
+aureole-webview = "0.0.1-beta.5"
 ```
 
 ## 开发时运行
@@ -122,7 +122,7 @@ bridge.set_policy(BridgePolicy::origins(["app://local"]));
 
 - `page.capture(&CaptureOptions { full_page: true, .. })`：PNG、JPEG、WebP，看到的、整页、一块；
 - `page.print_to_pdf(path, &PdfOptions { landscape: true, .. })`：纸张、边距、页码范围、页眉页脚、目录；
-- `page.dev_tools()`（`DevTools`）：`call("Network.getCookies", ..)` 发 DevTools 协议的命令、等结果，`on_event` 收事件，
+- `page.devtools()`（`Devtools`）：`call("Network.getCookies", ..)` 发 DevTools 协议的命令、等结果，`on_event` 收事件，
   `show`、`inspect`、`close` 开关开发者工具的窗口；
 - `page.set_background(Color::TRANSPARENT)`：页面没画背景的地方透出网页视图下面的东西。
 

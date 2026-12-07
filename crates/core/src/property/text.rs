@@ -46,6 +46,9 @@ pub(crate) fn parse_number(text: &str) -> Result<f32, String> {
 pub(crate) fn parse_color(text: &str) -> Result<Color, String> {
     let wrong = || format!("“{}”不是颜色（#rrggbb、rgb(r, g, b)、rgba(r, g, b, a)）", text.trim());
     let t = text.trim();
+    if t.eq_ignore_ascii_case("transparent") {
+        return Ok(Color::TRANSPARENT);
+    }
     if t.starts_with('#') {
         return Color::parse_hex(t).ok_or_else(wrong);
     }

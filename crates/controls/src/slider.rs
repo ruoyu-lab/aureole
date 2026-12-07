@@ -9,7 +9,7 @@ use super::parts;
 use super::{Changes, Flag, Press, Stored, part};
 use aureole_core::{
     PointerKind,
-    Align, ChangeSource, DragEvent, Element, FieldValue, IntoChangeHandler, FocusHandle, GesturePhase, IntoProp, KeyEvent, PointerEvent, Prop, RangeValue, Rect, State, Style, View, pct,
+    Align, ChangeSource, DragEvent, Element, FieldValue, IntoChangeHandler, FocusHandle, GesturePhase, IntoProp, KeyEvent, PointerEvent, Prop, RangeValue, Rect, Role, State, Style, View, pct,
     column, rect, row, without_animation,
 };
 
@@ -355,8 +355,10 @@ impl Slider {
         }
         let slider_look = if vertical { parts::slider::ROOT_VERTICAL.style() } else { parts::slider::ROOT.style() };
         let mut el = part(el, &slider_look, &style, &states)
+            .tag_name("slider")
             .align(Align::Center)
             .report_bounds(bounds)
+            .accessibility_role(Role::Slider)
             .accessibility_value(move || RangeValue::new(value.get() as f64, min as f64, max as f64).step(unit as f64))
             .on_value_request(move |v| state.step_to(v as f32, ChangeSource::Accessibility))
             .on_pointer_move(move |e: &PointerEvent| pointer.set(e.position[axis]))

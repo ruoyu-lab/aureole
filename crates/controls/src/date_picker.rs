@@ -219,6 +219,7 @@ impl<V: PickerValue<Date>> DatePicker<V> {
         field_with_popup(Shell {
             style,
             input,
+            field_width: 104.0,
             button,
             disabled,
             focus,
@@ -238,6 +239,7 @@ impl<V: PickerValue<Date>> DatePicker<V> {
                 }
             }),
         })
+        .tag_name("date_picker")
     }
 }
 

@@ -14,7 +14,7 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::Gpu;
@@ -31,6 +31,8 @@ struct Entry {
     texture: wgpu::Texture,
     /// 建在哪个设备上（[`Gpu::id`]）
     device: u64,
+    /// 浮点 HDR 外部纹理的峰值亮度（8 位 sRGB 纹理为 `None`）
+    hdr_peak: Option<f32>,
     /// 换过几次纹理
     replaced: u64,
     /// 内容变过几次（含换纹理）
@@ -52,10 +54,12 @@ struct Registry {
     entries: Mutex<BTreeMap<u32, Entry>>,
     /// 登记表有任何变化时加一：渲染器对得上就不用锁
     revision: AtomicU64,
+    /// 所有登记项里待执行的复制总数：为 0 时 `encode_copies` 直接无锁返回
+    pending_copies: AtomicUsize,
     next: AtomicU32,
 }
 
-static REGISTRY: Registry = Registry { entries: Mutex::new(BTreeMap::new()), revision: AtomicU64::new(0), next: AtomicU32::new(0) };
+static REGISTRY: Registry = Registry { entries: Mutex::new(BTreeMap::new()), revision: AtomicU64::new(0), pending_copies: AtomicUsize::new(0), next: AtomicU32::new(0) };
 
 fn entries() -> std::sync::MutexGuard<'static, BTreeMap<u32, Entry>> {
     REGISTRY.entries.lock().unwrap_or_else(PoisonError::into_inner)
@@ -64,6 +68,39 @@ fn entries() -> std::sync::MutexGuard<'static, BTreeMap<u32, Entry>> {
 /// 登记表此刻的版本：有纹理换了、内容变了、撤销了都会变。渲染线程拿它判断要不要重画
 pub fn external_revision() -> u64 {
     REGISTRY.revision.load(Ordering::Acquire)
+}
+
+/// 递增全局外部纹理版本号，促使监听外部更新的窗口/渲染线程在下一帧重画
+pub(crate) fn bump_revision() {
+    REGISTRY.revision.fetch_add(1, Ordering::AcqRel);
+}
+
+/// 供同 crate 的 [`crate::gpu_surface`] 按编号登记或替换目标纹理（可附带 HDR 峰值亮度）
+pub(crate) fn set_for_id(id: u32, gpu: &Gpu, texture: wgpu::Texture, hdr_peak: Option<f32>) {
+    let mut entries = entries();
+    let entry = entries
+        .entry(id)
+        .or_insert_with(|| Entry { texture: texture.clone(), device: gpu.id(), hdr_peak, replaced: 0, content: 0, copies: Vec::new() });
+    entry.texture = texture;
+    entry.device = gpu.id();
+    entry.hdr_peak = hdr_peak;
+    entry.replaced += 1;
+    entry.content += 1;
+    let cleared = entry.copies.len();
+    entry.copies.clear();
+    if cleared > 0 {
+        REGISTRY.pending_copies.fetch_sub(cleared, Ordering::Release);
+    }
+    drop(entries);
+    bump_revision();
+}
+
+/// 供同 crate 的 [`crate::gpu_surface`] 在复用既有目标纹理重绘后通知分组缓存作废
+pub(crate) fn changed_for_id(id: u32) {
+    if let Some(entry) = entries().get_mut(&id) {
+        entry.content += 1;
+    }
+    bump_revision();
 }
 
 impl ExternalTexture {
@@ -85,16 +122,7 @@ impl ExternalTexture {
     /// 用 [`Self::copy_from`] 交新内容、纹理又能当渲染目标（`RENDER_ATTACHMENT`）时，共用内存的设备上复制改成画一遍：
     /// 这时 sRGB 格式的纹理要带上不编码的视图格式（`view_formats` 里有 `format.remove_srgb_suffix()`），按原样的字节写
     pub fn set(&self, gpu: &Gpu, texture: wgpu::Texture) {
-        let mut entries = entries();
-        let entry = entries.entry(self.id).or_insert_with(|| Entry { texture: texture.clone(), device: gpu.id(), replaced: 0, content: 0, copies: Vec::new() });
-        entry.texture = texture;
-        entry.device = gpu.id();
-        entry.replaced += 1;
-        entry.content += 1;
-        // 给旧纹理的复制不做了（大小可能对不上）
-        entry.copies.clear();
-        drop(entries);
-        REGISTRY.revision.fetch_add(1, Ordering::AcqRel);
+        set_for_id(self.id, gpu, texture, None);
     }
 
     /// 下一帧用 `source` 的内容放在 `origin`（物理像素）：渲染线程画下一帧之前把它复制进登记的纹理（格式要一样），
@@ -107,6 +135,12 @@ impl ExternalTexture {
         let dropped = if covers { std::mem::take(&mut entry.copies) } else { Vec::new() };
         entry.copies.push(Copy { source, origin, keep });
         entry.content += 1;
+        // 增减净值：避免先减后加瞬时跌到 0 导致渲染线程错过本次复制
+        if dropped.is_empty() {
+            REGISTRY.pending_copies.fetch_add(1, Ordering::Release);
+        } else if dropped.len() > 1 {
+            REGISTRY.pending_copies.fetch_sub(dropped.len() - 1, Ordering::Release);
+        }
         drop(entries);
         drop(dropped);
         REGISTRY.revision.fetch_add(1, Ordering::AcqRel);
@@ -123,18 +157,45 @@ impl ExternalTexture {
 
 impl Drop for ExternalTexture {
     fn drop(&mut self) {
-        entries().remove(&self.id);
+        let mut entries = entries();
+        if let Some(entry) = entries.remove(&self.id)
+            && !entry.copies.is_empty()
+        {
+            REGISTRY.pending_copies.fetch_sub(entry.copies.len(), Ordering::Release);
+        }
+        drop(entries);
         REGISTRY.revision.fetch_add(1, Ordering::AcqRel);
     }
 }
 
-/// 渲染线程这一帧之前：建在 `gpu` 上的外部纹理要复制进来的编进 `commands`（在画之前）。`copy_pass`：共用内存的设备上有
-/// （第一次用到时才建），源能采样、目标能当渲染目标时用它画一遍。返回复制做完以前要留着的东西：提交以后交给 [`release_after`]
-pub(crate) fn encode_copies(gpu: &Gpu, commands: &mut wgpu::CommandEncoder, mut copy_pass: Option<&mut Option<CopyPass>>) -> Vec<Box<dyn Any + Send>> {
+/// 显示列表用到的外部纹理（按第一次出现的顺序，不重复）
+pub(crate) fn used_ids(quad_effects: &[crate::QuadEffect]) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for effect in quad_effects {
+        if let crate::QuadEffect::Image { texture, .. } = *effect
+            && texture >= scene::EXTERNAL_TEXTURE_BASE
+            && !ids.contains(&texture)
+        {
+            ids.push(texture);
+        }
+    }
+    ids
+}
+
+/// 渲染线程这一帧之前：这一帧要画的外部纹理（`used`）要复制进来的编进 `commands`（在画之前）。
+/// 只管自己要画的：别的窗口的渲染器拿走复制、晚一步提交时，画它的窗口会读到上一帧的内容。没有人画的先攒着，整张覆盖的复制会替掉前面的。
+/// `copy_pass`：共用内存的设备上有（第一次用到时才建），源能采样、目标能当渲染目标时用它画一遍。返回复制做完以前要留着的东西：提交以后交给 [`release_after`]
+pub(crate) fn encode_copies(gpu: &Gpu, commands: &mut wgpu::CommandEncoder, used: &[u32], mut copy_pass: Option<&mut Option<CopyPass>>) -> Vec<Box<dyn Any + Send>> {
+    if used.is_empty() || REGISTRY.pending_copies.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
     let mut keep = Vec::new();
     let mut entries = entries();
-    for entry in entries.values_mut().filter(|e| e.device == gpu.id() && !e.copies.is_empty()) {
-        for copy in std::mem::take(&mut entry.copies) {
+    let mut drained = 0usize;
+    for (_, entry) in entries.iter_mut().filter(|(id, e)| used.contains(id) && e.device == gpu.id() && !e.copies.is_empty()) {
+        let copies = std::mem::take(&mut entry.copies);
+        drained += copies.len();
+        for copy in copies {
             let [x, y] = copy.origin;
             let width = copy.source.width().min(entry.texture.width().saturating_sub(x));
             let height = copy.source.height().min(entry.texture.height().saturating_sub(y));
@@ -159,6 +220,9 @@ pub(crate) fn encode_copies(gpu: &Gpu, commands: &mut wgpu::CommandEncoder, mut 
             keep.push(Box::new(copy.source) as Box<dyn Any + Send>);
             keep.extend(copy.keep);
         }
+    }
+    if drained > 0 {
+        REGISTRY.pending_copies.fetch_sub(drained, Ordering::Release);
     }
     keep
 }
@@ -207,7 +271,7 @@ pub(crate) fn sync(images: &mut Images, gpu: &Gpu, seen: &mut Seen) -> bool {
                 changed = true;
             }
             _ => {
-                images.set_external(&gpu.device, id, &entry.texture);
+                images.set_external(&gpu.device, &gpu.queue, id, &entry.texture, entry.hdr_peak);
                 seen.entries.insert(id, state);
                 changed = true;
             }

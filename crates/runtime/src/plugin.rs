@@ -5,6 +5,7 @@
 //! 也能挂这几个钩子（都在主线程上调用）：
 //!
 //! - [`crate::App::on_window_open`]：窗口创建好以后（根视图挂好、渲染线程开始了）；
+//! - [`crate::App::on_window_close`] / [`Plugin::on_window_close`]：窗口关闭时（窗口资源释放之前）；
 //! - [`crate::App::on_platform_event`]：窗口系统交来的事件，换算成输入事件之前，能把它吃掉；
 //! - [`crate::App::on_frame_start`]、[`crate::App::on_frame_end`]：每个窗口每帧推进的前后；
 //! - [`crate::App::on_exit`]：应用退出前（事件循环结束之前）。
@@ -49,6 +50,9 @@ use crate::window::WindowHandle;
 pub trait Plugin: 'static {
     /// 装进应用：拿到应用，返回装好的应用
     fn build(&self, app: App) -> App;
+
+    /// 窗口关闭时调用（主线程上、这个窗口里，窗口资源释放之前）。默认什么都不做
+    fn on_window_close(&mut self, _window: WindowHandle) {}
 }
 
 impl<F: Fn(App) -> App + 'static> Plugin for F {
@@ -219,6 +223,8 @@ pub fn at_exit(handler: impl FnOnce() + 'static) {
 #[derive(Default)]
 pub(crate) struct Hooks {
     pub(crate) window_open: Vec<WindowHook>,
+    pub(crate) window_close: Vec<WindowHook>,
+    pub(crate) plugins: RefCell<Vec<Box<dyn Plugin>>>,
     pub(crate) platform_event: Vec<PlatformEventHook>,
     pub(crate) frame_start: Vec<FrameHook>,
     pub(crate) frame_end: Vec<FrameHook>,
@@ -229,6 +235,30 @@ impl Hooks {
     /// 窗口创建好了
     pub(crate) fn window_open(&self, window: WindowHandle) {
         self.window_open.iter().for_each(|hook| hook(window));
+    }
+
+    /// 窗口关闭：先调应用挂的关闭钩子，再按安装顺序调所有插件的 [`Plugin::on_window_close`]
+    pub(crate) fn window_close(&self, window: WindowHandle) {
+        self.window_close.iter().for_each(|hook| hook(window));
+        // 取出列表再遍历，避免插件回调期间拿着 `RefCell` 借用；守卫确保即使 panic 也放回剩余插件
+        struct Restore<'a> {
+            slot: &'a RefCell<Vec<Box<dyn Plugin>>>,
+            plugins: Vec<Box<dyn Plugin>>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let mut target = self.slot.borrow_mut();
+                if target.is_empty() {
+                    *target = std::mem::take(&mut self.plugins);
+                } else {
+                    target.splice(0..0, std::mem::take(&mut self.plugins));
+                }
+            }
+        }
+        let mut guard = Restore { slot: &self.plugins, plugins: std::mem::take(&mut *self.plugins.borrow_mut()) };
+        for plugin in &mut guard.plugins {
+            plugin.on_window_close(window);
+        }
     }
 
     /// 窗口系统交来一个事件：按挂的顺序交给每个钩子，返回有没有被吃掉

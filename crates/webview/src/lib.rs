@@ -30,7 +30,7 @@
 //! 应用发消息、事件给页面，值都是 JSON（`serde`），哪些框架、来源算数由应用定（[`BridgePolicy`]）；
 //! 应用在任何框架里执行脚本、等它的结果（[`WebController::evaluate`]）。应用自己答复请求：自定义协议
 //! （[`register_scheme`]，`app://` 总是有）、拦截器直接答复、加载现成的页面内容（[`WebController::load_html`]）。
-//! 截图、存 PDF、DevTools 协议（[`DevTools`]）、透明的底色。都是原语：查找框、下载列表、全屏的样子由应用自己画。
+//! 截图、存 PDF、DevTools 协议（[`Devtools`]）、透明的底色。都是原语：查找框、下载列表、全屏的样子由应用自己画。
 //!
 //! 等结果的操作都返回 [`Reply`]（`.await` 得到 `Result<T, WebError>`）。
 //!
@@ -107,7 +107,7 @@ mod tools;
 
 pub use bridge::{Bridge, BridgePolicy, WebMessage};
 pub use capture::{Capture, CaptureFormat, CaptureOptions};
-pub use devtools::{DevTools, DevToolsListener};
+pub use devtools::{Devtools, DevtoolsListener};
 pub use error::{ScriptError, WebError};
 pub use frames::{FrameId, WebFrame, origin_of};
 pub use network::{

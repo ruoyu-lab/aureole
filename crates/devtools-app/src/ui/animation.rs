@@ -103,7 +103,7 @@ fn curve_canvas(model: Model, seq: u64) -> Element {
         {
             now += app.elapsed() * clock.speed;
         }
-        let t = now.clamp(t0, t1);
+        let t = if t0.is_finite() && t1.is_finite() && now.is_finite() { now.clamp(t0, t1.max(t0)) } else { t0 };
         let x = x_of(t);
         let value = sample(points, t);
         cx.line([x, top - 6.0], [x, bottom + 6.0], Stroke::new(1.0).dash(3.0, 3.0), theme::mark());

@@ -106,6 +106,8 @@ pub(super) struct Router {
     rotate: Option<Gesture>,
     /// 指针形状的绑定变了，窗口要重新设置
     cursor_dirty: bool,
+    /// 命中测试属性（如 `hit_test`）动态变更了，下一帧即使指针未动也要重算悬停与指针形状
+    hover_dirty: bool,
     /// 当前按着的修饰键（Shift+点击扩展选区）
     modifiers: Modifiers,
     /// 有键盘焦点的元素（或者选中了文字的可选中文字）
@@ -353,6 +355,18 @@ impl Router {
         std::mem::take(&mut self.cursor_dirty)
     }
 
+    pub(super) fn mark_hover(&mut self) {
+        self.hover_dirty = true;
+    }
+
+    pub(super) fn is_hover_dirty(&self) -> bool {
+        self.hover_dirty
+    }
+
+    pub(super) fn take_hover_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.hover_dirty)
+    }
+
     // ---- 键盘 ----
 
     pub(super) fn modifiers(&self) -> Modifiers {
@@ -510,7 +524,8 @@ impl Router {
                 self.link_press = None;
             }
         }
-        // 拖动、手势、中键：拿到它的元素没了就结束（还没开始的拖动，按下处的路径上没了的元素在仲裁时跳过）
+        // 拖动、手势、中键：拿到它的元素没了就结束。移走子树时已经先给它发过 `Cancel`（`route::cancel_gestures_within`），
+        // 这里兜底清掉；还没开始的拖动，按下处的路径上没了的元素在仲裁时跳过
         if self.drag.as_ref().is_some_and(|d| d.node.is_some_and(gone)) {
             self.drag = None;
         }

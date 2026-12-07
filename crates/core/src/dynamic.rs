@@ -71,7 +71,7 @@ where
                     let k = key(&item);
                     let (node, scope) = old.remove(&k).unwrap_or_else(|| {
                         let scope = owner.run(Scope::new);
-                        let node = scope.run(|| tree::mount(&tree, origin.element(view(item))));
+                        let node = scope.run(|| tree::mount_in(&tree, parent, origin.element(view(item))));
                         (node, scope)
                     });
                     next.push((k, node, scope));
@@ -80,6 +80,8 @@ where
                 // 不再出现的项：释放作用域（绑定和项内的信号）；有退场动画的先退场，否则直接卸载
                 removed.extend(old.into_values());
                 for (node, scope) in removed {
+                    // 拿着拖动、手势的元素在要移走的项里：趁处理器还在先发 `Cancel`
+                    tree::cancel_gestures_within(&tree, node);
                     scope.dispose();
                     let mut t = tree.borrow_mut();
                     if t.has_exit(node) {
@@ -141,6 +143,7 @@ where
                     return;
                 }
                 if let Some((_, node, scope)) = shown.take() {
+                    tree::cancel_gestures_within(&tree, node);
                     scope.dispose();
                     let mut t = tree.borrow_mut();
                     if t.has_exit(node) {
@@ -153,7 +156,7 @@ where
                     t.unmount(node);
                 }
                 let scope = owner.run(Scope::new);
-                let node = scope.run(|| tree::mount(&tree, origin.element(view(k.clone()))));
+                let node = scope.run(|| tree::mount_in(&tree, parent, origin.element(view(k.clone()))));
                 tree.borrow_mut().set_dynamic(parent, slot, vec![node]);
                 shown = Some((k, node, scope));
             });

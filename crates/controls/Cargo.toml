@@ -8,7 +8,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
-description = "Aureole 的基础控件：日期、时间、颜色、文件选择，按钮、复选框、单选组、开关、下拉选择、滑块、进度条、数字输入、标签，只用核心的公开 API 搭成"
+description = "Aureole 的基础控件：日期、时间、颜色、文件选择，表格，按钮、复选框、单选组、分段控件、开关、下拉选择、滑块、进度条、数字输入、标签，只用核心的公开 API 搭成"
 
 [lints]
 workspace = true

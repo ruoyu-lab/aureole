@@ -62,7 +62,7 @@ impl WaylandClock {
         let surface = WlSurface::from_id(&connection, id).ok()?;
         let queue = connection.new_event_queue();
         let mut pacing = CallbackPacing::new(rate.interval());
-        pacing.set_interval_hint(rate.interval());
+        pacing.set_rate_hint(rate);
         Some(Self {
             connection,
             queue,
@@ -121,7 +121,7 @@ impl FrameClock for WaylandClock {
         self.rate.set(range);
         match &self.fallback {
             Some(timer) => timer.set_rate_hint(range),
-            None => self.pacing.borrow_mut().set_interval_hint(range.interval()),
+            None => self.pacing.borrow_mut().set_rate_hint(range),
         }
     }
 

@@ -10,7 +10,8 @@
 //! - 处理器调用 `decline_gesture()`：这个元素不要，接着往外传；
 //! - 收到过 `Start` 没拿到的元素收到 `Cancel`（按当时的那一段）；之后的 `Move`、`End` 只交给拿到的元素，
 //!   按它拿到时的那一段（在捕获阶段抢到的交给 `on_*_capture`，在目标阶段拿到的两种都交）；
-//! - 停止了传播又没有元素拿到时，这个手势不开始。
+//! - 停止了传播又没有元素拿到时，这个手势不开始；
+//! - 拿到手势的元素被移走（列表里去掉了这一项、按 key 换了内容、浮层关了）时，趁它的处理器还在先收到 `Cancel`，手势就此结束。
 
 use reactive::batch;
 use smallvec::SmallVec;
@@ -208,6 +209,26 @@ pub(crate) fn pinch(tree: &TreeRef, delta: f32, phase: GesturePhase) {
 /// 触控板旋转：`radians` 是这一次转过的弧度（触控板报告的方向：正值逆时针）
 pub(crate) fn rotate(tree: &TreeRef, radians: f32, phase: GesturePhase) {
     pad::<RotateEvent>(tree, radians, phase);
+}
+
+/// 子树 `root` 要移走了：拿着捏合、旋转的元素在里面的话以 `Cancel` 结束（见 `pointer::cancel_gestures_within`）
+pub(super) fn cancel_pads_within(tree: &TreeRef, root: NodeId) {
+    let point = tree.borrow().router.pointer().unwrap_or_default();
+    let (pinch, rotate) = {
+        let mut t = tree.borrow_mut();
+        let t = &mut *t;
+        let nodes = &t.nodes;
+        let take = |g: &mut Option<Gesture>| g.take_if(|g| g.node.is_some_and(|id| nodes.is_within(id, root)));
+        (take(t.router.pinch_mut()), take(t.router.rotate_mut()))
+    };
+    batch(|| {
+        if let Some(Gesture { node: Some(owner), phase, total }) = pinch {
+            deliver(tree, owner, EventType::Pinch, phase, &mut PinchEvent::new(GesturePhase::Cancel, total, 1.0, point));
+        }
+        if let Some(Gesture { node: Some(owner), phase, total }) = rotate {
+            deliver(tree, owner, EventType::Rotate, phase, &mut RotateEvent::new(GesturePhase::Cancel, scene::rad(total), scene::Angle::ZERO, point));
+        }
+    });
 }
 
 /// 窗口失去焦点：进行中的捏合、旋转以 `Cancel` 结束（交给拿到的元素）

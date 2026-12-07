@@ -18,7 +18,7 @@ use reactive::{Effect, Scope, Signal, on_cleanup, signal, untracked};
 
 use taffy::LengthPercentageAuto;
 
-use super::{FocusCallbacks, Leave, NodeId, Tree, TreeRef, bind, layer_key, mount, run_focus_callbacks};
+use super::{FocusCallbacks, Leave, NodeId, Tree, TreeRef, bind, layer_key, mount_in, run_focus_callbacks};
 use crate::property::Property;
 use crate::element::Element;
 use crate::overlay::{AnchorSpec, Dismiss, Edge, Overlay, OverlaySpec, Placement, Side, scrollable};
@@ -86,6 +86,16 @@ impl Overlays {
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
+
+    /// 浮层宿主节点对应的逻辑父节点（声明 `.overlay(..)` 的宿主元素）
+    pub fn owner_of(&self, host: NodeId) -> Option<NodeId> {
+        self.list.iter().find(|h| h.id == host).map(|h| h.owner)
+    }
+
+    /// 某个元素上当前打开着的全部浮层宿主节点
+    pub fn hosts_of(&self, owner: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.list.iter().filter(move |h| h.owner == owner).map(|h| h.id)
+    }
 }
 
 /// 挂载元素时（子元素都挂好之后）：每个声明的浮层一个副作用，条件为真时打开、变假时关闭。
@@ -113,6 +123,7 @@ pub(super) fn declare(tree: &TreeRef, owner: NodeId, specs: Vec<OverlaySpec>) {
                 }
                 (false, Some((host, scope))) => {
                     open.set(None);
+                    super::cancel_gestures_within(&tree, host);
                     scope.dispose();
                     let callbacks = tree.borrow_mut().close_overlay(host);
                     run_focus_callbacks(callbacks);
@@ -151,7 +162,7 @@ fn open_overlay(tree: &TreeRef, owner: NodeId, overlay: &Overlay) -> NodeId {
         wrapper = wrapper.max_height(cap);
     }
     host = host.child(wrapper);
-    let id = mount(tree, host);
+    let id = mount_in(tree, owner, host);
     let anchor = match &overlay.anchor {
         AnchorSpec::Owner => Anchor::Owner,
         AnchorSpec::Point(point) => Anchor::Point(untracked(|| point())),
@@ -194,6 +205,7 @@ fn open_overlay(tree: &TreeRef, owner: NodeId, overlay: &Overlay) -> NodeId {
             exiting: Vec::new(),
         });
         t.with_input(owner, |i| i.overlays.push(id));
+        t.stylesheets.mark_dirty();
         t.layout.restyle();
         t.layout.invalidate();
         t.accessibility.touch_root();
@@ -238,7 +250,7 @@ impl Tree {
     }
 
     fn set_anchor_point(&mut self, id: NodeId, point: [f32; 2]) {
-        if let Some(host) = self.overlays.list.iter_mut().find(|h| h.id == id) {
+        if let Some(host) = self.overlays.list.iter_mut().find(|h| h.id == id && !h.closing) {
             host.anchor = Anchor::Point(point);
             self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Overlay);
         }
@@ -392,6 +404,10 @@ impl Tree {
         let window = Rect { x: 0.0, y: 0.0, width: self.layout.viewport()[0], height: self.layout.viewport()[1] };
         for index in 0..self.overlays.list.len() {
             let host = &self.overlays.list[index];
+            // 正在退场且已放好位置的浮层原地退场，避免关闭时锚点信号复位导致退场途中瞬移
+            if host.closing && host.last.is_some() {
+                continue;
+            }
             let Some(wrapper) = self.nodes.get(host.wrapper) else { continue };
             let size = [wrapper.bounds.width, wrapper.bounds.height];
             let anchor = match host.anchor {

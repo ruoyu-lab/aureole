@@ -32,6 +32,7 @@ use crate::{AtlasKind, AtlasUpdate, Clip, Color, DisplayList, Gpu, GpuTimer, Gro
 
 /// 一帧的绘制统计（[`Renderer::stats`]）：测试和性能分析用
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct RenderStats {
     /// 渲染通道数（含模糊的通道）
     pub passes: u32,
@@ -325,9 +326,14 @@ impl Resources {
     }
 }
 
-/// 显示列表的裁剪区域：下标 0 表示"不裁剪"，放一个占位
-fn clips_of(list: &DisplayList) -> Vec<Clip> {
-    std::iter::once(Clip::zeroed()).chain(list.clips.iter().copied()).collect()
+/// 每帧和上传复用的工作缓冲区：跨帧保留容量，避免每帧新建工作 `Vec` 和无条件克隆 `layers` / `clips`
+#[derive(Default)]
+struct FrameScratch {
+    globals: Vec<u8>,
+    extras: Vec<Quad>,
+    blur: Vec<u8>,
+    layers: Vec<LayerTransform>,
+    clips: Vec<Clip>,
 }
 
 /// 把 [`DisplayList`] 画到目标纹理上
@@ -361,6 +367,8 @@ pub struct Renderer {
     overlay: Option<(Quad, scene::ShaderFeatures)>,
     /// 模糊、滤镜在渲染线程上动着的分组（[`Renderer::set_group_changes`]）
     changes: Vec<GroupChange>,
+    /// 跨帧复用的编码/上传工作缓冲
+    scratch: FrameScratch,
 }
 
 impl Renderer {
@@ -407,6 +415,7 @@ impl Renderer {
             unsubmitted: false,
             overlay: None,
             changes: Vec::new(),
+            scratch: FrameScratch::default(),
         }
     }
 
@@ -549,13 +558,19 @@ impl Renderer {
 
     /// 只有普通图元（没有裁剪、分组、特效）时的快捷方式
     pub fn set_quads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, quads: &[Quad]) {
-        self.unsubmitted |= self.res.uploads.list(device, queue, quads, &[Clip::zeroed()], &[], None);
+        self.scratch.clips.clear();
+        self.scratch.clips.push(Clip::zeroed());
+        self.unsubmitted |= self.res.uploads.list(device, queue, quads, &self.scratch.clips, &[], None);
         self.list = ListInfo::plain(quads.len() as u32);
     }
 
     /// 新的显示列表：上传图元、裁剪区域和渐变，整理出每帧规划要用的部分（分组的父子关系、内容签名、着色器特性的区间）
     pub fn set_display_list(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, list: &DisplayList) {
-        self.unsubmitted |= self.res.uploads.list(device, queue, &list.quads, &clips_of(list), &list.gradients, None);
+        // 下标 0 表示"不裁剪"，放一个占位，跨次复用缓冲容量
+        self.scratch.clips.clear();
+        self.scratch.clips.push(Clip::zeroed());
+        self.scratch.clips.extend_from_slice(&list.clips);
+        self.unsubmitted |= self.res.uploads.list(device, queue, &list.quads, &self.scratch.clips, &list.gradients, None);
         self.list = ListInfo::new(list);
         // 新的显示列表里没有的分组不用再缓存
         if self.cache.state.len() > 0 {
@@ -576,9 +591,14 @@ impl Renderer {
         if quads.is_empty() {
             return;
         }
-        // 直接写时轮到的那一份可能要整份补上：带上裁剪和渐变
-        let clips = if self.res.uploads.is_direct() { clips_of(list) } else { Vec::new() };
-        self.unsubmitted |= self.res.uploads.list(device, queue, &list.quads, &clips, &list.gradients, Some(quads));
+        // 直接写时轮到的那一份可能要整份补上：裁剪未变时直接复用上次缓存好的 `scratch.clips`，避免每次修补整份克隆
+        if self.res.uploads.is_direct() && self.scratch.clips.len() != list.clips.len() + 1 {
+            self.scratch.clips.clear();
+            self.scratch.clips.push(Clip::zeroed());
+            self.scratch.clips.extend_from_slice(&list.clips);
+        }
+        let clips = if self.res.uploads.is_direct() { self.scratch.clips.as_slice() } else { &[] };
+        self.unsubmitted |= self.res.uploads.list(device, queue, &list.quads, clips, &list.gradients, Some(quads));
         if !self.list.groups.is_empty() {
             self.list.layer_bounds.clone_from(&list.layer_bounds);
             // 改过的图元在要缓存的分组里：内容签名重算（内容变了，缓存的纹理作废）
@@ -667,17 +687,20 @@ impl Renderer {
         now: Instant,
     ) -> wgpu::SubmissionIndex {
         let device = &gpu.device;
+        // 先为本帧显示列表实际引用的零拷贝 GPU 表面准备目标纹理（登记进外部纹理表），随后的 external::sync 立刻建好绑定组
+        let used_externals = crate::external::used_ids(&self.list.quad_effects);
+        let prepared_surfaces = crate::gpu_surface::prepare(gpu, &used_externals);
         // 外部纹理换了、内容变了：绑定组跟上，有图片的分组不能再用缓存
         if crate::external::sync(&mut self.res.images, gpu, &mut self.external) {
             self.cache.state.images += 1;
         }
-        let layers = if layers.is_empty() { vec![LayerTransform::IDENTITY] } else { layers.to_vec() };
+        let input_layers = if layers.is_empty() { std::slice::from_ref(&LayerTransform::IDENTITY) } else { layers };
         let budget = self.budget.unwrap_or_else(|| BUDGET.load(Ordering::Relaxed));
         self.cache.state.begin_frame();
 
         // 1. 规划：哪些分组离屏、用不用缓存，每个目标画哪几段、每段用哪种管线变体
         let frame = FrameInfo {
-            layers: &layers,
+            layers: input_layers,
             width: viewport.width,
             height: viewport.height,
             scale_factor: viewport.scale_factor,
@@ -698,24 +721,34 @@ impl Renderer {
         if let Some(writer) = &mut self.res.texture_writer {
             writer.encode(&mut commands);
         }
-        let copied = crate::external::encode_copies(gpu, &mut commands, self.res.copy_pass_slot());
+        let mut copied = crate::external::encode_copies(gpu, &mut commands, &used_externals, self.res.copy_pass_slot());
+        copied.extend(crate::gpu_surface::encode(gpu, &mut commands, prepared_surfaces, time));
         let timestamps = timer.as_deref_mut().and_then(|timer| timer.begin_frame(&mut commands));
         // 这一帧用哪一份缓冲区、绑定组（够大，图集换了时重建）。`layers` 含合成分组时加的层
         let res = &mut self.res;
         let inputs = BindInputs { layout: &res.layout, sampler: &res.sampler, atlases: [&res.mask_atlas, &res.color_atlas, &res.path_atlas] };
-        let sizes = FrameSizes { targets: plan.targets, extras: plan.extras, layers: layers.len() + plan.composites, filters: plan.filters.len() };
+        let sizes = FrameSizes { targets: plan.targets, extras: plan.extras, layers: input_layers.len() + plan.composites, filters: plan.filters.len() };
         let current = res.uploads.begin_frame(device, sizes, &inputs);
         res.current = Some(current);
         let extended = target.format() == crate::EXTENDED_FORMAT;
+        let mut globals = std::mem::take(&mut self.scratch.globals);
+        let mut extras = std::mem::take(&mut self.scratch.extras);
+        let mut blur = std::mem::take(&mut self.scratch.blur);
+        let mut frame_layers = std::mem::take(&mut self.scratch.layers);
+        globals.clear();
+        extras.clear();
+        blur.clear();
+        frame_layers.clear();
         let frame = Frame {
             stats: RenderStats::default(),
             timestamps,
             first_pass: true,
-            globals: Vec::new(),
-            extras: Vec::new(),
-            blur: Vec::new(),
+            globals,
+            extras,
+            blur,
             blur_passes: 0,
-            layers,
+            base_layers: input_layers,
+            layers: frame_layers,
             scale_factor: viewport.scale_factor,
             time,
             // 扩展范围的目标（半精度浮点）才能显示负的分量和比白亮的颜色
@@ -731,9 +764,15 @@ impl Renderer {
         drop(results);
         let (commands, frame) = encoder.finish();
 
-        // 3. 写入这一帧攒下的数据，提交
-        let data = FrameData { layers: &frame.layers, globals: &frame.globals, extras: &frame.extras, blur: &frame.blur, filters: &plan.filters };
+        // 3. 写入这一帧攒下的数据，提交（没有合成分组追加层时直接借用调用方的 `input_layers`，零拷贝）
+        let data = FrameData { layers: frame.all_layers(), globals: &frame.globals, extras: &frame.extras, blur: &frame.blur, filters: &plan.filters };
         self.res.uploads.write_frame(&gpu.queue, &data);
+        // 归还工作缓冲以跨帧复用容量
+        let Frame { stats, globals, extras, blur, layers: frame_layers, .. } = frame;
+        self.scratch.globals = globals;
+        self.scratch.extras = extras;
+        self.scratch.blur = blur;
+        self.scratch.layers = frame_layers;
         // 之前上传的跟着这一帧一起交给 GPU
         let index = gpu.queue.submit([commands.finish()]);
         self.res.uploads.submitted(&index);
@@ -746,7 +785,7 @@ impl Renderer {
         // 空闲满 IDLE_RELEASE 的缓存和离屏纹理归还显存（按时间，不按帧数：帧率不同、断断续续出帧时都一样）
         self.cache.release_idle(now, &mut self.res.pool);
         self.res.pool.end_frame(now);
-        self.finish_stats(frame.stats, &plan);
+        self.finish_stats(stats, &plan);
         // 第一帧交出去了：常用的管线放到后台先编
         if std::mem::take(&mut self.precompile) {
             self.res.pipelines.precompile(device, pipeline::common(self.format));

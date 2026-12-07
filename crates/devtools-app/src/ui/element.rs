@@ -646,7 +646,6 @@ fn state_edit_line(model: Model, id: u64, state: String, name: String) -> Elemen
 
 /// 属性名：点了变成输入框，从 `choices` 里换一个（清空回车是删掉），交给 `rename`；`removed` 时划掉、不能点；
 /// `wrong`（没有这个属性）时划掉、警示色，能点了改
-#[allow(clippy::too_many_arguments)]
 fn name_view(
     model: Model,
     _id: u64,
@@ -705,6 +704,10 @@ fn preview_toggle(model: Model, state: &str) -> Element {
     let hovered = signal(false);
     row()
         .name(format!("preview-{state}"))
+        .focusable(true)
+        .accessibility_role(Role::Switch)
+        .accessibility_checked(forced)
+        .accessibility_name(format!("预览 {state}"))
         .height(20)
         .padding_left(6)
         .padding_right(8)

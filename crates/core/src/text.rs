@@ -7,7 +7,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
-use std::mem;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -19,6 +18,7 @@ use parley::{
     OverflowWrap, PositionedLayoutItem, RangedBuilder, Selection, StyleProperty, WordBreak, YieldData,
 };
 use scene::{AtlasKind, AtlasUpdate, Color, GlyphAtlas, Quad};
+use smallvec::SmallVec;
 
 use crate::font;
 use crate::geometry::Affine;
@@ -204,6 +204,27 @@ static EMOJI: [FontFamilyName<'static>; 1] = [FontFamilyName::Generic(GenericFam
 /// 行内代码的字号是整段的这么多倍：等宽字体看起来比正文大一点
 const CODE_SCALE: f32 = 0.9;
 
+/// 行内代码的底上下相对大写字母顶与基线各外扩这么多（代码字号的倍数）：
+/// 以大写字母顶到基线的视觉主体上下居中，同时稳稳包住 `g/p/q/y` 等下伸部，避免常见无下伸词在底框里明显偏上
+const CODE_INSET_Y: f32 = 0.28;
+
+/// 行内代码的底左右比字宽出这么多（代码字号的倍数）：略宽于上下，并随字号按比例缩放
+const CODE_INSET_X: f32 = 0.28;
+
+/// 行内代码的底和旁边的字之间再空这么多（代码字号的倍数）
+const CODE_GAP: f32 = 0.15;
+
+/// 一段行内代码的字号
+fn code_size(style: &TextStyle, span: &RichSpan) -> f32 {
+    span.style.size.unwrap_or(style.size * CODE_SCALE)
+}
+
+/// 行内代码左右各要让出的宽度：(底比字宽出的, 加上和旁边的字的空隙)
+fn code_pads(size: f32) -> (f32, f32) {
+    let inset = size * CODE_INSET_X;
+    (inset, inset + size * CODE_GAP)
+}
+
 /// 富文本里一段文字自己的排版样式，没设的跟着整段
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct SpanStyle {
@@ -264,6 +285,8 @@ pub(crate) struct LinkColors {
 pub(crate) struct SpanInk {
     pub color: Option<Color>,
     pub underline: bool,
+    /// 画的时候字往下挪多少（负数往上）：行内代码的字比正文小、和正文共用基线，往上提到和正文上下居中
+    pub dy: f32,
 }
 
 /// 富文本的样式按段交给排版：每段带上自己的刷子（段号），设了的样式只作用在这一段
@@ -314,6 +337,99 @@ fn push_spans(builder: &mut RangedBuilder<'_, SpanId>, style: &TextStyle, rich: 
             builder.push(StyleProperty::OverflowWrap(OverflowWrap::BreakWord), range);
         }
     }
+    push_code_gaps(builder, style, rich, limit);
+}
+
+/// 行内代码左右让出地方：排版没有空白的盒子，就把代码前一个字和代码最后一个字的字距加宽（复制出来的文字不变）。
+/// 前一个字加宽的部分在代码外面，底往左多画一截盖住；代码最后一个字加宽的部分在代码里面，底少画一截空出缝
+fn push_code_gaps(builder: &mut RangedBuilder<'_, SpanId>, style: &TextStyle, rich: &Rich, limit: usize) {
+    // (字的范围, 这个字原来的字距, 要加的宽度)
+    let mut gaps: Vec<(Range<usize>, f32, f32)> = Vec::new();
+    let spacing = |j: usize| rich.spans[j].style.letter_spacing.unwrap_or(style.letter_spacing);
+    for (i, (span, range)) in rich.spans.iter().zip(&rich.ranges).enumerate() {
+        if !span.style.code {
+            continue;
+        }
+        let end = range.end.min(limit);
+        let kept = &span.text[..end.saturating_sub(range.start).min(span.text.len())];
+        let Some(last) = kept.chars().next_back() else { continue };
+        let (_, pad) = code_pads(code_size(style, span));
+        if last != '\n' {
+            gaps.push((end - last.len_utf8()..end, spacing(i), pad));
+        }
+        // 前一个字：在前面最后一段不空的里；换行、行内元素的占位字不加
+        let before = (0..i).rev().find(|&j| !rich.ranges[j].is_empty());
+        if let Some(j) = before
+            && let Some(c) = rich.spans[j].text.chars().next_back()
+            && c != '\n'
+            && !PLACEHOLDER.starts_with(c)
+        {
+            let at = rich.ranges[j].end;
+            gaps.push((at - c.len_utf8()..at, spacing(j), pad));
+        }
+    }
+    // 紧挨着的两段代码：中间那个字两边的都要加
+    gaps.sort_by_key(|(r, ..)| r.start);
+    let mut k = 0;
+    while k < gaps.len() {
+        let (range, base, mut extra) = gaps[k].clone();
+        while gaps.get(k + 1).is_some_and(|g| g.0 == range) {
+            k += 1;
+            extra += gaps[k].2;
+        }
+        builder.push(StyleProperty::LetterSpacing(base + extra), range);
+        k += 1;
+    }
+}
+
+/// 行内代码文字视觉主体在基线上下占多少：以大写字母顶到基线为光学居中基准，避免无下伸字符偏上
+fn code_extent(run: &parley::GlyphRun<'_, SpanId>) -> (f32, f32) {
+    let m = run.run().font_metrics();
+    (m.cap_height.unwrap_or(run.run().font_size() * 0.7), 0.0)
+}
+
+/// 第 `id` 段行内代码的字要往下挪多少（负数往上）：字（大写字母的顶到下伸部分的底）的中线挪到正文的中线上。
+/// 正文的中线是同一行正文字体上沿、下沿的正中，中文的方块字、西文都按它上下居中；一整行都是代码时用代码自己的字体。
+/// 一段只算一个值（按它出现的第一行），字和底都用它
+fn code_shift(layout: &Layout<SpanId>, id: SpanId, is_code: &dyn Fn(SpanId) -> bool) -> f32 {
+    for line in layout.lines() {
+        let runs = || line.items().filter_map(|item| match item {
+            PositionedLayoutItem::GlyphRun(run) => Some(run),
+            _ => None,
+        });
+        let Some(run) = runs().find(|run| run.style().brush == id) else { continue };
+        let own = run.run().font_metrics();
+        let body = runs()
+            .filter(|run| !is_code(run.style().brush))
+            .map(|run| (run.run().font_metrics().ascent, run.run().font_metrics().descent))
+            .reduce(|(a0, d0), (a, d)| (a0.max(a), d0.max(d)));
+        let (ascent, descent) = body.unwrap_or((own.ascent, own.descent));
+        let (cap, descender) = code_extent(&run);
+        // 都相对这一行的基线：正文的中线、字的中线
+        let body_middle = -(ascent - descent) / 2.0;
+        let glyph_middle = (descender - cap) / 2.0;
+        return body_middle - glyph_middle;
+    }
+    0.0
+}
+
+/// 紧跟在第 `i` 段行内代码后面的下一段非空文字如果是行内代码，[`push_code_gaps`] 会把后一段的 `pad`
+/// 累加到本段最后一个字上；画本段底框时要把归属后段的这一截扣掉，避免两段底框重叠
+fn code_trailing_next_pad(rich: &Rich, style: &TextStyle, i: usize, limit: usize) -> f32 {
+    let Some(next) = (i + 1..rich.spans.len()).find(|&k| !rich.ranges[k].is_empty()) else {
+        return 0.0;
+    };
+    let range = &rich.ranges[next];
+    let span = &rich.spans[next];
+    if !span.style.code {
+        return 0.0;
+    }
+    let end = range.end.min(limit);
+    let kept = &span.text[..end.saturating_sub(range.start).min(span.text.len())];
+    if kept.is_empty() {
+        return 0.0;
+    }
+    code_pads(code_size(style, span)).1
 }
 
 impl Rich {
@@ -369,9 +485,9 @@ impl Rich {
                     } else {
                         links.normal
                     };
-                    SpanInk { color: Some(span.color.unwrap_or(state)), underline: hovered }
+                    SpanInk { color: Some(span.color.unwrap_or(state)), underline: hovered, dy: 0.0 }
                 }
-                None => SpanInk { color: span.color, underline: false },
+                None => SpanInk { color: span.color, underline: false, dy: 0.0 },
             })
             .collect()
     }
@@ -392,7 +508,7 @@ fn build_block(text: &mut TextSystem, content: &str, style: &TextStyle, rich: Op
 }
 
 /// 某一段（刷子是 `id`）在每一行上占的矩形，相对文字原点。`tight` 时上下只到字的上伸、下伸部分
-/// （行内代码的底、链接的焦点环），否则是整行的高度（判断指针在不在链接上）
+/// （链接的焦点环），否则是整行的高度（判断指针在不在链接上）
 pub(crate) fn span_boxes(layout: &Layout<SpanId>, id: SpanId, tight: bool) -> Vec<Rect> {
     let mut boxes: Vec<Rect> = Vec::new();
     for line in layout.lines() {
@@ -409,6 +525,37 @@ pub(crate) fn span_boxes(layout: &Layout<SpanId>, id: SpanId, tight: bool) -> Ve
             } else {
                 (metrics.block_min_coord, metrics.block_max_coord)
             };
+            let x = run.offset();
+            // 同一行里接着的几段（中英文回退成不同的字体时会分开）合成一个
+            match boxes[first..].last_mut() {
+                Some(last) if (last.x + last.width - x).abs() < 0.5 => {
+                    let bottom = (last.y + last.height).max(y1);
+                    last.y = last.y.min(y0);
+                    last.width = x + run.advance() - last.x;
+                    last.height = bottom - last.y;
+                }
+                _ => boxes.push(Rect { x, y: y0, width: run.advance(), height: y1 - y0 }),
+            }
+        }
+    }
+    boxes
+}
+
+/// 行内代码那一段在每行上的范围：横向是字的边；纵向上下对称，中线在大写字母的中线（和旁边的字对齐）和字从顶到下伸部分的中线
+/// （字在底里居中）的正中，下边到下伸部分的底外扩 `pad`。字体没写大写字母的高度时按字号的 0.7 算
+fn code_span_boxes(layout: &Layout<SpanId>, id: SpanId, pad: f32, dy: f32) -> Vec<Rect> {
+    let mut boxes: Vec<Rect> = Vec::new();
+    for line in layout.lines() {
+        let first = boxes.len();
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+            if run.style().brush != id {
+                continue;
+            }
+            // 底包住提上去的字：大写字母的顶到下伸部分的底，上下各宽出 `pad`（和正文的中线对齐，见 `code_shift`）
+            let (cap, descender) = code_extent(&run);
+            let baseline = run.baseline() + dy;
+            let (y0, y1) = (baseline - cap - pad, baseline + descender + pad);
             let x = run.offset();
             // 同一行里接着的几段（中英文回退成不同的字体时会分开）合成一个
             match boxes[first..].last_mut() {
@@ -448,11 +595,61 @@ const BREAK_SLACK: f32 = 0.02;
 
 /// 按 `alignment` 断行、对齐。有绕排的地方时一行一行地断（parley 的逐行断行可以给每行不同的起点和宽度）：和旁边的元素在同一高度的行
 /// 从元素旁边开始、变短；剩下的宽度放不下两个字时这一行挪到元素下面。行高事先不知道，先按 `line` 估，
-/// 断完发现实际行高碰到了另一组元素就退回去按实际行高重断一次（混排字号时）
-fn break_lines(layout: &mut Layout<SpanId>, width: Option<f32>, alignment: Alignment, around: &[Around], line: f32, size: f32) {
+/// 断完发现实际行高碰到了另一组元素就退回去按实际行高重断一次（混排字号时）。
+/// 富文本里有行内代码时，以代码开头的行右移左留白 `inset`，让段落开头、换行后与折行行首的底框都能对称且不负偏移出内容左边界
+fn break_lines(
+    layout: &mut Layout<SpanId>,
+    width: Option<f32>,
+    alignment: Alignment,
+    around: &[Around],
+    line: f32,
+    style: &TextStyle,
+    rich: Option<&Rich>,
+) {
+    break_lines_once(layout, width, alignment, around, line, style.size, &[]);
+    let Some(rich) = rich.filter(|r| r.spans.iter().any(|s| s.style.code)) else {
+        return;
+    };
+    let mut indents: Vec<f32> = Vec::new();
+    for _ in 0..4 {
+        let next = code_line_indents(layout, rich, style);
+        if next.iter().all(|&v| v == 0.0) || next == indents {
+            break;
+        }
+        indents = next;
+        break_lines_once(layout, width, alignment, around, line, style.size, &indents);
+    }
+}
+
+/// 找出以行内代码开头且靠行左边界不够左边留白 `inset` 的行，返回每行需要额外右移的宽度
+fn code_line_indents(layout: &Layout<SpanId>, rich: &Rich, style: &TextStyle) -> Vec<f32> {
+    layout
+        .lines()
+        .map(|line| {
+            let Some(PositionedLayoutItem::GlyphRun(run)) = line.items().next() else { return 0.0 };
+            let Some(idx) = (run.style().brush as usize).checked_sub(1) else { return 0.0 };
+            let Some(span) = rich.spans.get(idx) else { return 0.0 };
+            if !span.style.code {
+                return 0.0;
+            }
+            let (inset, _) = code_pads(code_size(style, span));
+            if run.offset() - line.metrics().inline_min_coord + 0.01 < inset { inset } else { 0.0 }
+        })
+        .collect()
+}
+
+fn break_lines_once(
+    layout: &mut Layout<SpanId>,
+    width: Option<f32>,
+    alignment: Alignment,
+    around: &[Around],
+    line: f32,
+    size: f32,
+    indents: &[f32],
+) {
     layout.set_alignment(alignment, AlignmentOptions::default());
     let width = width.map(|w| w + BREAK_SLACK);
-    if around.is_empty() {
+    if around.is_empty() && indents.is_empty() {
         layout.break_all_lines(width);
         return;
     }
@@ -461,10 +658,12 @@ fn break_lines(layout: &mut Layout<SpanId>, width: Option<f32>, alignment: Align
     let mut breaker = layout.break_lines();
     let mut guess = line;
     let mut retried = false;
+    let mut line_index = 0usize;
     loop {
         let y = breaker.committed_y() as f32;
         let (left, right) = band(around, y, y + guess);
-        let room = (total - left - right).max(0.0);
+        let indent = indents.get(line_index).copied().unwrap_or(0.0);
+        let room = (total - left - indent - right).max(0.0);
         if room < narrow && (left > 0.0 || right > 0.0) {
             // 太窄：跳到挡着的元素下面（最早结束的那个），再看一次
             let below = around.iter().filter(|a| a.top < y + guess && a.bottom > y).map(|a| a.bottom).fold(f32::MAX, f32::min);
@@ -473,7 +672,7 @@ fn break_lines(layout: &mut Layout<SpanId>, width: Option<f32>, alignment: Align
         }
         let state = breaker.state_mut();
         state.set_layout_max_advance(total);
-        state.set_line_x(left);
+        state.set_line_x(left + indent);
         state.set_line_max_advance(room);
         match breaker.break_next() {
             None => break,
@@ -486,6 +685,7 @@ fn break_lines(layout: &mut Layout<SpanId>, width: Option<f32>, alignment: Align
                     continue;
                 }
                 (guess, retried) = (line, false);
+                line_index += 1;
             }
             Some(YieldData::MaxHeightExceeded(_)) => {}
             // 文字里没有行内的盒子；万一有，按零大小放下，保证往前走
@@ -700,20 +900,62 @@ impl TextBlock {
         }
     }
 
-    /// 行内代码的底：(矩形, 字号)，相对文字原点
+    /// 行内代码的最终底矩形：(矩形, 字号)，相对文字原点；[`crate::editor::code_quad`] 直接按这个矩形绘制，不再外扩
     pub fn code_boxes(&self) -> Vec<(Rect, f32)> {
         let (Some(rich), Some(layout)) = (self.rich.as_deref(), self.shown()) else { return Vec::new() };
+        let limit = match &self.truncated {
+            Some(t) => t.text.len().saturating_sub(ELLIPSIS.len()),
+            None => self.content.len(),
+        };
         let mut boxes = Vec::new();
-        for (i, span) in rich.spans.iter().enumerate().filter(|(_, s)| s.style.code) {
-            let size = span.style.size.unwrap_or(self.style.size * CODE_SCALE);
-            boxes.extend(span_boxes(layout, i as SpanId + 1, true).into_iter().map(|r| (r, size)));
+        let is_code = |id: SpanId| (id as usize).checked_sub(1).and_then(|i| rich.spans.get(i)).is_some_and(|s| s.style.code);
+        for (i, (span, range)) in rich.spans.iter().zip(&rich.ranges).enumerate() {
+            if !span.style.code {
+                continue;
+            }
+            let end = range.end.min(limit);
+            let kept = &span.text[..end.saturating_sub(range.start).min(span.text.len())];
+            let Some(last_char) = kept.chars().next_back() else { continue };
+            let size = code_size(&self.style, span);
+            let dy = code_shift(layout, i as SpanId + 1, &is_code);
+            let mut parts = code_span_boxes(layout, i as SpanId + 1, size * CODE_INSET_Y, dy);
+            // 字左右各露出 inset：前面让出的在前一个字里（或行首由断行右移 inset），往左多画；
+            // 后面让出的在代码里，扣掉右侧空隙 `pad - inset` 与紧邻后段代码借加的 `next_pad`
+            let (inset, pad) = code_pads(size);
+            let own_gap = if last_char != '\n' { pad - inset } else { 0.0 };
+            let next_pad = if last_char != '\n' && !PLACEHOLDER.starts_with(last_char) {
+                code_trailing_next_pad(rich, &self.style, i, limit)
+            } else {
+                0.0
+            };
+            for part in &mut parts {
+                let left = inset.min(part.x.max(0.0));
+                part.x -= left;
+                part.width += left;
+            }
+            if let Some(last) = parts.last_mut() {
+                last.width = (last.width - own_gap - next_pad).max(0.0);
+            }
+            boxes.extend(parts.into_iter().filter(|r| r.width > 0.0 && r.height > 0.0).map(|r| (r, size)));
         }
         boxes
     }
 
     /// 绘制时每段的颜色（普通文字是空的）
     pub fn inks(&self, links: LinkColors) -> Vec<SpanInk> {
-        self.rich.as_deref().map(|rich| rich.inks(links)).unwrap_or_default()
+        let Some(rich) = self.rich.as_deref() else { return Vec::new() };
+        let mut inks = rich.inks(links);
+        if let Some(layout) = self.shown()
+            && rich.spans.iter().any(|s| s.style.code)
+        {
+            let is_code = |id: SpanId| (id as usize).checked_sub(1).and_then(|i| rich.spans.get(i)).is_some_and(|s| s.style.code);
+            for (i, (span, ink)) in rich.spans.iter().zip(&mut inks).enumerate() {
+                if span.style.code {
+                    ink.dy = code_shift(layout, i as SpanId + 1, &is_code);
+                }
+            }
+        }
+        inks
     }
 
     /// 按宽度断行；行数超过 `max_lines` 时截断
@@ -721,10 +963,10 @@ impl TextBlock {
         if self.broken_at == Some(max_width) {
             return;
         }
-        let around = mem::take(&mut self.around);
-        let (line, size, alignment) = (self.line_guess(), self.style.size, self.style.alignment());
-        break_lines(self.layout(text), max_width, alignment, &around, line, size);
-        self.around = around;
+        let _ = self.layout(text);
+        let (line, style) = (self.line_guess(), self.style);
+        let layout = self.layout.as_mut().expect("刚排好");
+        break_lines(layout, max_width, style.alignment(), &self.around, line, &style, self.rich.as_deref());
         self.broken_at = Some(max_width);
         // 排版变了（重新整形、断行）都要经过这里：上次生成的字形图元、算的选区矩形不能再用
         self.glyphs.clear();
@@ -798,7 +1040,7 @@ impl TextBlock {
                 }
                 None => text.build(&shown, &self.style),
             };
-            break_lines(&mut layout, width, self.style.alignment(), &self.around, self.line_guess(), self.style.size);
+            break_lines(&mut layout, width, self.style.alignment(), &self.around, self.line_guess(), &self.style, self.rich.as_deref());
             // 极少数情况下省略号被挤到下一行：再去掉一个字
             if layout.len() <= lines || kept.is_empty() {
                 return Some(Box::new(Truncated { text: shown, layout }));
@@ -1061,7 +1303,7 @@ pub(crate) fn span_selection<B: Brush>(layout: &Layout<B>, anchor: usize, focus:
     )
 }
 
-/// 这一点所在的词（双击）：中日文按词典分词（见 [`crate::words`]），其他文字交给 parley
+/// 这一点所在的词（双击）：中日文按词典分词（见 [`crate::segmentation`]），其他文字交给 parley
 pub(crate) fn word_range<B: Brush>(layout: &Layout<B>, text: &str, x: f32, y: f32) -> Range<usize> {
     if let Some((cluster, _)) = Cluster::from_point(layout, x, y)
         && let Some(word) = crate::segmentation::word_at(text, cluster.text_range().start)
@@ -1122,12 +1364,25 @@ impl Hasher for GlyphHasher {
     }
 }
 
+/// 可变字体坐标（常规字体 0~4 个轴，放在栈上避免每段文字热路径堆分配）
+type VariationCoords = SmallVec<[i16; 4]>;
+
+#[inline]
+fn hash_coords(coords: &[i16]) -> u64 {
+    if coords.is_empty() {
+        return 0;
+    }
+    let mut hasher = DefaultHasher::new();
+    coords.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// 字符网格画字用的字面：哪个字体、可变字体的坐标、合成的粗体和斜体
 #[derive(Clone)]
 #[cfg(feature = "char-grid")]
 pub(crate) struct CellFace {
     font: FontData,
-    coords: Vec<i16>,
+    coords: VariationCoords,
     coords_hash: u64,
     embolden: bool,
     skew: i8,
@@ -1136,13 +1391,12 @@ pub(crate) struct CellFace {
 #[cfg(feature = "char-grid")]
 impl CellFace {
     fn of(run: &parley::Run<'_, SpanId>) -> Self {
-        let coords: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
-        let mut hasher = DefaultHasher::new();
-        coords.hash(&mut hasher);
+        let coords: VariationCoords = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
+        let coords_hash = hash_coords(&coords);
         let synthesis = run.synthesis();
         Self {
             font: run.font().clone(),
-            coords_hash: hasher.finish(),
+            coords_hash,
             coords,
             embolden: synthesis.embolden(),
             skew: synthesis.skew().map_or(0, |degrees| degrees.round() as i8),
@@ -1661,31 +1915,50 @@ impl TextSystem {
         let scale = self.scale;
         // 给了 `visit` 时当成不对齐来走：判断放在不对齐的那个分支里，绘制对齐的文字时循环里一条指令也不多
         let snap = world.is_translation() && visit.is_none();
+        // 有放大变换时按 0.25 倍档位量化提高字形栅格化分辨率，避免节点画布等缩放场景字形拉伸发糊；
+        // 纯平移路径保持 `raster_scale == scale`，零额外开销。
+        let raster_scale = if snap || visit.is_some() {
+            scale
+        } else {
+            let [a, b, c, d] = world.linear;
+            let t_scale = a.hypot(b).max(c.hypot(d));
+            if t_scale > 1.01 {
+                let boost = ((t_scale * 4.0).ceil() * 0.25).clamp(1.0, 4.0);
+                scale * boost
+            } else {
+                scale
+            }
+        };
         for line in layout.lines().take(lines.end).skip(lines.start) {
             for item in line.items() {
                 let PositionedLayoutItem::GlyphRun(run) = item else { continue };
                 // 富文本里自己有颜色的段用纯色（不铺整段的渐变），悬停的链接加下划线
-                let (color, gradient, hover_line) = match spans.get((run.style().brush as usize).wrapping_sub(1)) {
-                    Some(&SpanInk { color: Some(color), underline }) => (color, 0, underline),
-                    Some(&SpanInk { color: None, underline }) => (ink.color, ink.gradient, underline),
-                    None => (ink.color, ink.gradient, false),
+                let (color, gradient, hover_line, dy) = match spans.get((run.style().brush as usize).wrapping_sub(1)) {
+                    Some(&SpanInk { color: Some(color), underline, dy }) => (color, 0, underline, dy),
+                    Some(&SpanInk { color: None, underline, dy }) => (ink.color, ink.gradient, underline, dy),
+                    None => (ink.color, ink.gradient, false, 0.0),
                 };
                 let font = run.run().font();
-                let size = run.run().font_size() * scale;
-                let coords: Vec<i16> = run.run().normalized_coords().iter().map(|c| c.to_bits()).collect();
+                let logical_size = run.run().font_size();
+                let effective_scale = if raster_scale > scale && logical_size > 0.0 {
+                    let max_px = 256.0_f32.max(logical_size * scale);
+                    raster_scale.min(max_px / logical_size)
+                } else {
+                    scale
+                };
+                let size = logical_size * effective_scale;
+                let coords: VariationCoords = run.run().normalized_coords().iter().map(|c| c.to_bits()).collect();
                 let synthesis = run.run().synthesis();
                 let embolden = synthesis.embolden();
                 // 字体没有斜体时合成：栅格化时按这个角度倾斜轮廓
                 let skew = synthesis.skew().map_or(0, |degrees| degrees.round() as i8);
-                let mut hasher = DefaultHasher::new();
-                coords.hash(&mut hasher);
-                let coords_hash = hasher.finish();
+                let coords_hash = hash_coords(&coords);
 
                 if visit.is_some() {
                     visit_event(&mut visit, GlyphEvent::Run { source: *run.run(), offset: run.offset(), baseline: run.baseline() });
                 }
                 for glyph in run.positioned_glyphs() {
-                    let pen = [origin[0] + glyph.x, origin[1] + glyph.y];
+                    let pen = [origin[0] + glyph.x, origin[1] + glyph.y + dy];
                     // 对齐到物理像素：x 保留亚像素档位，y 取整
                     let (physical, subpixel) = if snap {
                         let [x, y] = world.apply(pen);
@@ -1718,7 +1991,7 @@ impl TextSystem {
                         continue;
                     };
 
-                    let (w, h) = (entry.width as f32 / scale, entry.height as f32 / scale);
+                    let (w, h) = (entry.width as f32 / effective_scale, entry.height as f32 / effective_scale);
                     let colored = entry.kind == AtlasKind::Color;
                     let mut quad = if snap {
                         let x = (physical[0] + entry.left as f32) / scale;
@@ -1726,8 +1999,8 @@ impl TextSystem {
                         Quad::glyph(x, y, w, h, entry.uv, color, colored)
                     } else {
                         // 有缩放旋转：在布局坐标里放好，再整体变换（中心变换，矩阵绕中心）
-                        let x = pen[0] + entry.left as f32 / scale;
-                        let y = pen[1] - entry.top as f32 / scale;
+                        let x = pen[0] + entry.left as f32 / effective_scale;
+                        let y = pen[1] - entry.top as f32 / effective_scale;
                         let [cx, cy] = world.apply([x + w * 0.5, y + h * 0.5]);
                         let mut quad = Quad::glyph(cx - w * 0.5, cy - h * 0.5, w, h, entry.uv, color, colored);
                         quad.transform = world.linear;
@@ -1749,7 +2022,7 @@ impl TextSystem {
                 // 穿在汉字下部的横画里看不出来；按字号定，中英混排时各段（不同的字体）也是同一条直线
                 let style = run.style();
                 let metrics = run.run().font_metrics();
-                let font_size = size / scale;
+                let font_size = logical_size;
                 let strike = (font_size * 0.06).max(1.0);
                 let underline = match &style.underline {
                     Some(d) => Some((d.offset.unwrap_or(metrics.underline_offset), d.size.unwrap_or(metrics.underline_size))),

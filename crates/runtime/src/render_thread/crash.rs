@@ -74,7 +74,7 @@ impl Crashed {
             ));
         }
         render.refill.store(true, Ordering::Release);
-        Ok(render.spawn(window, receiver, true))
+        render.spawn(window, receiver, true)
     }
 }
 

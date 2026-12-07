@@ -298,10 +298,10 @@ impl Installer {
         let mut registered = Registered::default();
         if self.options.register {
             observer(Progress { fraction: EXTRACT_SHARE + 0.03, activity: Activity::Registering });
-            // 先记下来：登记到一半失败时，回滚也要处理
-            journal.registered = Some(Registered::default());
-            registered = system::register(&manifest, &self.options)?;
-            journal.registered = Some(registered.clone());
+            // 边登记边写入 journal：哪怕登记到一半失败，已写入的注册表项、快捷方式、.desktop 也会在回滚时撤销
+            let slot = journal.registered.get_or_insert_with(Registered::default);
+            system::register(&manifest, &self.options, slot)?;
+            registered = slot.clone();
         }
 
         // 自定义的步骤
@@ -354,7 +354,8 @@ impl Installer {
             system::unregister(registered);
             // 升级失败：上一个版本的登记刚才可能被覆盖、被删掉了，恢复
             if let Some(previous) = previous {
-                let _ = system::register(&previous.manifest, &self.options);
+                let mut restored = Registered::default();
+                let _ = system::register(&previous.manifest, &self.options, &mut restored);
             }
         }
         for (target, old) in journal.committed.iter().rev() {

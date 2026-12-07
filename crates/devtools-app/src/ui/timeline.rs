@@ -1,6 +1,6 @@
 //! 时间线：帧、输入、动画、信号的写、打印在同一条时间上（应用的宿主时间），右边是此刻。
 //!
-//! - 点一个记号就选中它（检查器看它）；指着一个记号，应用的窗口里框出它的元素，旁边写着它是什么
+//! - 点一个记号就选中它（检查器看它）；指着一个记号时旁边写着它是什么
 //! - 帧的柱子按主线程这一帧重画了什么上色：红的整份重建了显示列表，绿的只补了几块图元，灰的没重画（只有渲染线程在动、
 //!   或者只是开发工具画框）；超出预算的顶上多一截深色
 //! - 空格（或者左上角的按钮）暂停应用的动画，时间线停在那一刻；按住时间线左右拖，动画拨回那时的样子
@@ -13,7 +13,7 @@ use aureole::{Overlay, Placement};
 use devtools::protocol::{EventRecord, SignalWrite};
 
 use super::console;
-use super::theme::{self, float_shadow, hline, icon, ink, ink2, ink3, mono, pane, vline};
+use super::theme::{self, hline, icon, ink, ink2, ink3, mono, pane, vline};
 use crate::model::{Model, Selection, frame_total, short_file};
 use crate::source;
 
@@ -40,8 +40,6 @@ const SPAN: (f64, f64) = (1.5, 30.0);
 struct Mark {
     /// 点了选中什么
     selection: Selection,
-    /// 指着时在应用里框出的元素
-    element: Option<u64>,
     /// 命中的范围：x、y、宽、高
     rect: [f32; 4],
     /// 时刻
@@ -142,6 +140,9 @@ fn bar_button(name: &'static str, tip: &'static str, click: impl Fn() + 'static,
     let hovered = signal(false);
     rect()
         .name(name)
+        .focusable(true)
+        .accessibility_role(Role::Button)
+        .accessibility_name(tip)
         .size(24, 24)
         .shrink(0)
         .radius(6)
@@ -169,6 +170,10 @@ fn speed_button(model: Model) -> Element {
     let slow = move || (speed() - 1.0).abs() > 1e-6;
     row()
         .name("speed")
+        .focusable(true)
+        .accessibility_role(Role::Button)
+        .accessibility_expanded(move || open.get())
+        .accessibility_name("应用动画的速度")
         .height(24)
         .padding_left(8)
         .padding_right(5)
@@ -192,25 +197,21 @@ fn speed_button(model: Model) -> Element {
 /// 选速度的菜单：选着的打勾，右边写正常、慢放
 fn speed_menu(model: Model, open: Signal<bool>) -> Element {
     let current = untracked(|| model.clock.get().speed);
-    column()
-        .name("speed-menu")
-        .min_width(150)
-        .padding(4)
-        .radius(9)
-        .background(theme::float)
-        .shadow(float_shadow)
+    theme::menu_panel("speed-menu", 150.0)
         .font_family(mono())
-        .font_size(12.5)
-        .color(ink)
         .children(SPEEDS.into_iter().map(move |value| {
             let hovered = signal(false);
             let chosen = (current - value).abs() < 1e-6;
             row()
                 .name(format!("speed-{value}×"))
+                .focusable(true)
+                .accessibility_role(Role::MenuItemRadio)
+                .accessibility_checked(chosen)
+                .accessibility_name(format!("{value}×"))
                 .height(26)
                 .padding_x(8)
                 .gap(8)
-                .radius(5)
+                .radius(6)
                 .align(Align::Center)
                 .cursor(aureole::Cursor::Pointer)
                 .background(move || if hovered.get() { theme::hover() } else { Color::TRANSPARENT })
@@ -426,7 +427,7 @@ fn draw(cx: &mut Canvas, model: Model, w: f32, h: f32, hovered: Option<usize>, m
                 cx.stroke_rect(x - 4.0, base - bar - 3.0, 9.0, bar + 6.0, 1.0, ink);
             }
             let tip = format!("第 {n} 帧 · {total:.1} ms{}{}{painted}", if over { " · 超出预算" } else { "" }, if f.laid_out { " · 布局了" } else { "" });
-            add(cx, Mark { selection: Selection::Frame(*n), element: None, rect: [x - 3.0, fy, 7.0, fh], time: f.time, tip });
+            add(cx, Mark { selection: Selection::Frame(*n), rect: [x - 3.0, fy, 7.0, fh], time: f.time, tip });
         }
     });
 
@@ -451,7 +452,7 @@ fn draw(cx: &mut Canvas, model: Model, w: f32, h: f32, hovered: Option<usize>, m
             let target = e.path.first();
             let repeats = if e.repeats > 1 { format!(" × {}", e.repeats) } else { String::new() };
             let tip = format!("{}{repeats} → {}", e.kind, target.map(|t| t.label.as_str()).unwrap_or("窗口"));
-            add(cx, Mark { selection: Selection::Event(e.seq), element: target.map(|t| t.id), rect: [x - 5.0, iy, 10.0, ih], time: e.time, tip });
+            add(cx, Mark { selection: Selection::Event(e.seq), rect: [x - 5.0, iy, 10.0, ih], time: e.time, tip });
         }
     });
 
@@ -517,7 +518,7 @@ fn draw(cx: &mut Canvas, model: Model, w: f32, h: f32, hovered: Option<usize>, m
                 "放完了"
             };
             let tip = format!("{} → {} · {state}", a.property, a.label);
-            add(cx, Mark { selection: Selection::Animation(a.seq), element: Some(a.node), rect: [x0, y, x1 - x0, 12.0], time: start, tip });
+            add(cx, Mark { selection: Selection::Animation(a.seq), rect: [x0, y, x1 - x0, 12.0], time: start, tip });
         }
     });
 
@@ -537,7 +538,7 @@ fn draw(cx: &mut Canvas, model: Model, w: f32, h: f32, hovered: Option<usize>, m
                 last = x;
             }
             let tip = format!("{name} · 写在 {}", wr.location.short());
-            add(cx, Mark { selection: Selection::Write(wr.seq), element: None, rect: [x - 3.0, sy, 7.0, sh], time: wr.time, tip });
+            add(cx, Mark { selection: Selection::Write(wr.seq), rect: [x - 3.0, sy, 7.0, sh], time: wr.time, tip });
         }
     });
 
@@ -557,7 +558,7 @@ fn draw(cx: &mut Canvas, model: Model, w: f32, h: f32, hovered: Option<usize>, m
                 }
                 let width = (x1 - x0).max(3.0);
                 cx.fill_round_rect(x0, py + 8.0, width, ph - 16.0, (ph - 16.0) / 2.0, mark.with_alpha(if chosen { 0.95 } else { 0.5 }));
-                add(cx, Mark { selection: Selection::Console(e.seq), element: None, rect: [x0, py, width.max(7.0), ph], time: e.time, tip: format!("{name} 用了 {ms:.1} ms") });
+                add(cx, Mark { selection: Selection::Console(e.seq), rect: [x0, py, width.max(7.0), ph], time: e.time, tip: format!("{name} 用了 {ms:.1} ms") });
                 continue;
             }
             if e.time < left {
@@ -567,7 +568,7 @@ fn draw(cx: &mut Canvas, model: Model, w: f32, h: f32, hovered: Option<usize>, m
             let (top, height) = if e.level == devtools::protocol::ConsoleLevel::Error { (py + 4.0, ph - 8.0) } else { (py + 7.0, ph - 14.0) };
             cx.fill_rect(x - 1.0, top, 2.0, height, if chosen { ink } else { console::level_color(e.level) });
             let what = crate::model::one_line(&crate::ansi::strip(&e.text), 60);
-            add(cx, Mark { selection: Selection::Console(e.seq), element: None, rect: [x - 3.0, py, 7.0, ph], time: e.time, tip: if what.is_empty() { "打印".to_owned() } else { what } });
+            add(cx, Mark { selection: Selection::Console(e.seq), rect: [x - 3.0, py, 7.0, ph], time: e.time, tip: if what.is_empty() { "打印".to_owned() } else { what } });
         }
     });
 
@@ -579,7 +580,7 @@ fn draw(cx: &mut Canvas, model: Model, w: f32, h: f32, hovered: Option<usize>, m
         let label = format!("{t:.2}s");
         let style = CanvasTextStyle::new(10.5).color(Color::WHITE).tabular_numbers(true);
         let width = cx.text_metrics(&label, &style).map_or(40.0, |m| m.width) + 10.0;
-        let tx = (x - width / 2.0).clamp(2.0, w - width - 2.0);
+        let tx = (x - width / 2.0).clamp(2.0, (w - width - 2.0).max(2.0));
         cx.fill_round_rect(tx, 2.0, width, 15.0, 4.0, mark);
         cx.text(tx + 5.0, 13.0, label, &style);
     }

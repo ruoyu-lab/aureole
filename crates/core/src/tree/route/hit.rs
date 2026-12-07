@@ -8,6 +8,7 @@
 use smallvec::SmallVec;
 
 use super::super::{NodeId, Tree};
+use crate::interaction::HitTest;
 use crate::vector::PathBlock;
 
 /// 命中测试的结果：从外到内，一般不深，放在栈上（指针移动不分配）
@@ -41,15 +42,40 @@ impl Tree {
         'descend: loop {
             for &id in candidates.iter().rev() {
                 let node = &self.nodes[id];
+                let hit_mode = node.input.as_deref().map_or(HitTest::Normal, |i| i.hit_test);
+                if node.exiting || hit_mode == HitTest::None {
+                    continue;
+                }
                 let is_holder = holder == Some(id);
+                let inner_holder = node.scroll.as_ref().map(|s| s.holder);
+                if hit_mode == HitTest::ChildrenOnly {
+                    // 仅子元素参与命中：隐藏或背朝屏幕时跳过子树；裁剪时须先落在本元素形状内，不裁剪则允许探测溢出的可见子元素
+                    let visible = node.extra.as_deref().is_none_or(|e| !e.hidden() && !node.backface_turned());
+                    if !visible {
+                        continue;
+                    }
+                    if !is_holder && node.paint.clip {
+                        let in_bounds = node.world_invert(point).is_some_and(|local| node.bounds.contains(local));
+                        if !in_bounds || !self.inside_shape(id, point) {
+                            continue;
+                        }
+                    }
+                    let mut inner = HitPath::new();
+                    self.hit_below(self.nodes.paint_order(id), point, &mut inner, inner_holder);
+                    if inner.is_empty() {
+                        continue;
+                    }
+                    out.push(id);
+                    out.extend(inner);
+                    return;
+                }
                 let hit = match node.extra.as_deref() {
                     None => is_holder || node.world.invert(point).is_some_and(|local| node.bounds.contains(local)),
                     Some(extra) => node.hit_extra(extra, point, is_holder),
                 };
-                if node.exiting || !hit {
+                if !hit {
                     continue;
                 }
-                let inner_holder = node.scroll.as_ref().map(|s| s.holder);
                 if !is_holder && !self.inside_shape(id, point) {
                     // 矩形里、形状外：裁剪子元素的连子元素一起不算；不裁剪的，这一点上有子元素时仍然算它
                     if node.paint.clip {

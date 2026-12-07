@@ -13,35 +13,33 @@ use crate::model::{Left, Model, Selection, TreeRow, display_kind, display_label,
 
 /// 结构的一行多高
 const ROW: f32 = 28.0;
+/// 信号列表的一行多高（分组头与信号行等高，便于虚拟列表 O(1) 滚动计算）
+const SIGNAL_ROW: f32 = 32.0;
 /// 每深一层缩进多少
 const INDENT: f32 = 14.0;
 
+/// 页面通用骨架：顶部工具/搜索条固定，下面主体撑满
+pub(super) fn page_shell(header: Element, body: Element) -> Element {
+    column()
+        .grow(1)
+        .min_height(0)
+        .child(column().shrink(0).padding_x(10).padding_top(10).padding_bottom(6).child(header))
+        .child(body.grow(1).min_height(0))
+}
+
 /// 整个左栏
 pub fn view(model: Model) -> Element {
-    column()
-        .name("left")
-        .min_height(0)
-        .child(
-            column()
-                .shrink(0)
-                .padding_x(10)
-                .padding_top(10)
-                .padding_bottom(6)
-                .child(column().child_keyed(move || model.left.get(), move |left| match left {
-                    Left::Tree => theme::search_field("tree-filter", model.tree_filter, "找元素：名字、文字、行号")
-                        .child(text(move || model.nodes.with(|n| n.iter().filter(|n| n.id != 0).count()).to_string()).font_family(mono()).font_size(11).color(ink3).shrink(0))
-                        .full_width(true),
-                    Left::Signals => theme::search_field("signal-filter", model.signal_filter, "找信号：名字、类型、值").full_width(true),
-                    Left::Console => super::console::header(model),
-                    Left::Performance => super::perf::header(model),
-                })),
-        )
-        .child(column().grow(1).min_height(0).child_keyed(move || model.left.get(), move |left| match left {
-            Left::Tree => tree(model).grow(1).min_height(0),
-            Left::Signals => signals(model).grow(1).min_height(0),
-            Left::Console => super::console::left(model).grow(1).min_height(0),
-            Left::Performance => super::perf::body(model).grow(1).min_height(0),
-        }))
+    column().name("left").min_height(0).child_keyed(move || model.left.get(), move |left| match left {
+        Left::Tree => page_shell(
+            theme::search_field("tree-filter", model.tree_filter, "找元素：名字、文字、行号")
+                .child(text(move || model.nodes.with(|n| n.iter().filter(|n| n.id != 0).count()).to_string()).font_family(mono()).font_size(11).color(ink3).shrink(0))
+                .full_width(true),
+            tree(model),
+        ),
+        Left::Signals => page_shell(theme::search_field("signal-filter", model.signal_filter, "找信号：名字、类型、值").full_width(true), signals(model)),
+        Left::Console => super::console::page(model),
+        Left::Performance => page_shell(super::perf::header(model), super::perf::body(model)),
+    })
 }
 
 /// 结构
@@ -131,6 +129,11 @@ fn tree_row(model: Model, rows: Memo<Vec<TreeRow>>, root_file: Memo<Option<Strin
     let faint = move || if selected() { pane().with_alpha(0.7) } else { ink3() };
     row()
         .name(format!("node-{key}"))
+        .focusable(true)
+        .accessibility_role(Role::TreeItem)
+        .accessibility_selected(selected)
+        .accessibility_expanded(move || has_children() && !collapsed())
+        .accessibility_name(node(display_kind))
         .height(ROW)
         .padding_left(indent)
         .padding_right(12)
@@ -183,41 +186,104 @@ fn tree_row(model: Model, rows: Memo<Vec<TreeRow>>, root_file: Memo<Option<Strin
         .child(text(at).font_family(mono()).font_size(11).max_lines(1).shrink(0).color(faint))
 }
 
-/// 信号：顶上按种类筛，下面按文件分组，应用自己的在前面
+/// 虚拟列表里的信号骨架行：不含动态变化的值/写入次数，仅结构变化时触发列表更新
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SignalListRow {
+    Header { file: String, count: usize },
+    Signal { id: u64, kind: SignalKind, name: String, ty: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum SignalRowKey {
+    Header(String),
+    Signal(u64),
+}
+
+impl SignalListRow {
+    fn key(&self) -> SignalRowKey {
+        match self {
+            SignalListRow::Header { file, .. } => SignalRowKey::Header(file.clone()),
+            SignalListRow::Signal { id, .. } => SignalRowKey::Signal(*id),
+        }
+    }
+}
+
+fn signal_display_meta(model: Model, info: &SignalInfo) -> (String, String) {
+    let kind = match info.kind {
+        SignalKind::Signal => "Signal",
+        SignalKind::Memo => "Memo",
+        SignalKind::Effect => "Effect",
+        SignalKind::Stored => "StoredValue",
+    };
+    match model.signal_name(info.location.as_ref()) {
+        Some(name) => (name, info.type_name.as_deref().map(short_type).unwrap_or_else(|| kind.to_owned())),
+        None => (model.signal_title(info), kind.to_owned()),
+    }
+}
+
+fn flatten_signal_rows(model: Model) -> Vec<SignalListRow> {
+    let groups = model.signal_groups();
+    let mut rows = Vec::with_capacity(groups.iter().map(|(_, list)| list.len() + 1).sum());
+    for (file, list) in groups {
+        rows.push(SignalListRow::Header { file, count: list.len() });
+        for info in list {
+            let (name, ty) = signal_display_meta(model, &info);
+            rows.push(SignalListRow::Signal { id: info.id, kind: info.kind, name, ty });
+        }
+    }
+    rows
+}
+
+/// 信号：顶上按种类筛，下面接入虚拟列表按文件分组，应用自己的在前面
 fn signals(model: Model) -> Element {
-    let groups = memo(move || model.signal_groups());
-    let list = scroll_y(
-        column()
-            .padding_bottom(12)
-            .child_when(move || groups.with(Vec::is_empty), move || {
-                let text = if model.signal_filter.with(|f| f.trim().is_empty()) && model.signal_kind.get().is_none() { "还没有信号（或者还在读）" } else { "没有对得上的" };
-                theme::empty(text).margin(14)
+    let rows = memo(move || flatten_signal_rows(model));
+    let empty = move || rows.with(Vec::is_empty);
+    column()
+        .min_height(0)
+        .child(kind_filter(model))
+        .child_when(empty, move || {
+            let text = if model.signal_filter.with(|f| f.trim().is_empty()) && model.signal_kind.get().is_none() { "还没有信号（或者还在读）" } else { "没有对得上的" };
+            theme::empty(text).margin(14)
+        })
+        .child(
+            virtual_list(rows, SignalListRow::key, SIGNAL_ROW, move |item: SignalListRow| match item {
+                SignalListRow::Header { file, .. } => signal_group_header(rows, file),
+                SignalListRow::Signal { id, kind, name, ty } => signal_row(model, id, kind, name, ty),
             })
-            .child(column().child_keyed(move || groups.get(), move |groups| {
-                column().children(groups.into_iter().map(move |(file, list)| {
-                    let count = list.len();
-                    column()
-                        .child(
-                            row()
-                                .padding_x(14)
-                                .padding_top(12)
-                                .padding_bottom(4)
-                                .font_family(mono())
-                                .font_size(11.5)
-                                .color(ink3)
-                                .child(text(file).grow(1).max_lines(1))
-                                .child(text(count.to_string())),
-                        )
-                        .children(list.into_iter().map(move |s| signal_row(model, s)))
-                }))
-            }))
-            .child(hidden_note(model)),
-    )
-    .name("signals")
-    .grow(1)
-    .min_height(0)
-    .scrollbar_color(theme::line2);
-    column().min_height(0).child(kind_filter(model)).child(list)
+            .name("signals")
+            .grow(1)
+            .min_height(0)
+            .padding_bottom(12)
+            .scrollbar_color(theme::line2),
+        )
+        .child(hidden_note(model))
+}
+
+/// 信号列表里的文件分组头：计数随骨架行响应式更新
+fn signal_group_header(rows: Memo<Vec<SignalListRow>>, file: String) -> Element {
+    let key = file.clone();
+    let count = move || {
+        rows.with(|all| {
+            all.iter()
+                .find_map(|r| match r {
+                    SignalListRow::Header { file: f, count } if *f == key => Some(*count),
+                    _ => None,
+                })
+                .unwrap_or(0)
+                .to_string()
+        })
+    };
+    row()
+        .height(SIGNAL_ROW)
+        .padding_x(14)
+        .padding_top(10)
+        .padding_bottom(4)
+        .align(Align::Center)
+        .font_family(mono())
+        .font_size(11.5)
+        .color(ink3)
+        .child(text(file).grow(1).max_lines(1))
+        .child(text(count))
 }
 
 /// 按种类筛：全部、信号、派生值、副作用（有存值时多一个），后面是个数；选着的浅灰的底
@@ -228,6 +294,10 @@ fn kind_filter(model: Model) -> Element {
         let chosen = move || model.signal_kind.get() == kind;
         row()
             .name(name)
+            .focusable(true)
+            .accessibility_role(Role::Tab)
+            .accessibility_selected(chosen)
+            .accessibility_name(label)
             .height(24)
             .padding_x(8)
             .gap(5)
@@ -279,42 +349,57 @@ pub fn kind_glyph(kind: SignalKind, size: f32, background: impl Fn() -> Color + 
         .child(text(kind_letter(kind)).font_family(mono()).font_size(size * 0.58).font_weight(600.0).color(color))
 }
 
-/// 一个信号：种类的字母、名字、类型，右边是值（副作用是跑过几次）
-fn signal_row(model: Model, info: SignalInfo) -> Element {
-    let id = info.id;
+/// 一个信号：种类的字母、名字、类型，右边是值（副作用是跑过几次）；
+/// 值与写入闪动均通过该信号自己的细粒度槽位更新，不订阅 30Hz `tick` 也不重建整行
+fn signal_row(model: Model, id: u64, kind: SignalKind, name: String, ty: String) -> Element {
     let selected = move || model.selection.get() == Selection::Signal(id);
     let hovered = signal(false);
-    let kind = match info.kind {
-        SignalKind::Signal => "Signal",
-        SignalKind::Memo => "Memo",
-        SignalKind::Effect => "Effect",
-        SignalKind::Stored => "StoredValue",
+    let slot = model.signal_slot(id);
+    let value = move || {
+        let format_value = |info: &SignalInfo| match info.kind {
+            SignalKind::Effect => format!("跑过 {} 次", info.runs),
+            _ => info.value.as_deref().map(|v| one_line(v, 24)).unwrap_or_default(),
+        };
+        match slot {
+            Some(slot) => slot.info.with(format_value),
+            None => model.signal(id).as_ref().map(format_value).unwrap_or_default(),
+        }
     };
-    // 读到了名字：后面写类型；没读到时名字就是类型，后面写种类
-    let (name, ty) = match model.signal_name(info.location.as_ref()) {
-        Some(name) => (name, info.type_name.as_deref().map(short_type).unwrap_or_else(|| kind.to_owned())),
-        None => (model.signal_title(&info), kind.to_owned()),
-    };
-    let value = match info.kind {
-        SignalKind::Effect => format!("跑过 {} 次", info.runs),
-        _ => info.value.as_deref().map(|v| one_line(v, 24)).unwrap_or_default(),
-    };
-    // 刚写过（时间线最近一批里有它）：字母那一格亮一下
-    let fresh = move || {
-        model.tick.get();
-        let now = model.timeline_end();
-        model.last_writes.with(|w| w.get(&id).copied()).zip(now).is_some_and(|(at, now)| now - at < 0.35)
-    };
+    // 刚写过：仅当该信号自己的写入脉冲推进时亮一下，350ms 后自动熄灭，不订阅全局 30Hz tick
+    let fresh = signal(false);
+    let flash_gen = stored_value(0_u64);
+    if let Some(slot) = slot {
+        let first = stored_value(true);
+        Effect::new(move || {
+            slot.write_pulse.get();
+            if first.get() {
+                first.set(false);
+                return;
+            }
+            let epoch = flash_gen.get().wrapping_add(1);
+            flash_gen.set(epoch);
+            fresh.set(true);
+            aureole::after(std::time::Duration::from_millis(350), move || {
+                if flash_gen.try_get() == Some(epoch) && fresh.try_get().is_some() {
+                    fresh.set(false);
+                }
+            });
+        });
+    }
     let dim = move || if selected() { pane().with_alpha(0.7) } else { ink3() };
     let glyph = kind_glyph(
-        info.kind,
+        kind,
         18.0,
-        move || if fresh() { theme::mark() } else if selected() { pane().with_alpha(0.18) } else { theme::fill() },
-        move || if fresh() { Color::WHITE } else if selected() { pane() } else { ink2() },
+        move || if fresh.get() { theme::mark() } else if selected() { pane().with_alpha(0.18) } else { theme::fill() },
+        move || if fresh.get() { Color::WHITE } else if selected() { pane() } else { ink2() },
     );
     row()
         .name(format!("signal-{id}"))
-        .height(32)
+        .focusable(true)
+        .accessibility_role(Role::ListItem)
+        .accessibility_selected(selected)
+        .accessibility_name(name.clone())
+        .height(SIGNAL_ROW)
         .padding_x(14)
         .gap(8)
         .align(Align::Center)
@@ -328,7 +413,7 @@ fn signal_row(model: Model, info: SignalInfo) -> Element {
         .child(text(name).max_lines(1).shrink(0))
         .child(text(ty).font_family(mono()).font_size(11.5).max_lines(1).shrink(1).min_width(0).color(dim))
         .child(rect().grow(1).min_width(8))
-        .child(text(value).font_family(mono()).font_size(12).max_lines(1).max_width(118).shrink(0).color(move || if selected() { pane().with_alpha(0.7) } else { ink2() }))
+        .child(text(value).name(format!("signal-value-{id}")).font_family(mono()).font_size(12).max_lines(1).max_width(118).shrink(0).color(move || if selected() { pane().with_alpha(0.7) } else { ink2() }))
 }
 
 /// 框架内部的没列出来：几个，点了列出来
@@ -337,17 +422,19 @@ fn hidden_note(model: Model) -> Element {
         let shown = model.signals.with(|s| s.len()) as u32;
         model.signal_total.get().saturating_sub(shown)
     };
-    column()
-        .padding_x(14)
-        .padding_top(18)
-        .gap(4)
-        .font_size(12)
-        .color(ink3)
-        .child_when(move || hidden() > 0 || model.internals.get(), move || {
-            row()
-                .gap(8)
-                .child(text(move || if model.internals.get() { "框架里的也列出来了".to_owned() } else { format!("框架里的 {} 个没列出", hidden()) }).grow(1))
-                .child(theme::link("toggle-internals", move || if model.internals.get() { "收起".to_owned() } else { "列出来".to_owned() }, move || model.set_internals(!model.internals.get_untracked())).font_size(12))
-        })
-        .child_when(move || hidden() > 0 && !model.internals.get(), || text("控件内部、属性绑定的信号；⌘K 也找得到"))
+    column().shrink(0).child_when(move || hidden() > 0 || model.internals.get(), move || {
+        column()
+            .padding_x(14)
+            .padding_y(10)
+            .gap(4)
+            .font_size(12)
+            .color(ink3)
+            .child(
+                row()
+                    .gap(8)
+                    .child(text(move || if model.internals.get() { "框架里的也列出来了".to_owned() } else { format!("框架里的 {} 个没列出", hidden()) }).grow(1))
+                    .child(theme::link("toggle-internals", move || if model.internals.get() { "收起".to_owned() } else { "列出来".to_owned() }, move || model.set_internals(!model.internals.get_untracked())).font_size(12)),
+            )
+            .child_when(move || hidden() > 0 && !model.internals.get(), || text("控件内部、属性绑定的信号；⌘K 也找得到"))
+    })
 }

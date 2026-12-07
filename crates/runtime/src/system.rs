@@ -244,7 +244,7 @@ pub fn is_low_power_mode() -> bool {
     if devtools::perf::low_power() {
         return true;
     }
-    forced.unwrap_or_else(|| backend().environment().is_low_power_mode())
+    forced.unwrap_or_else(|| platform::with_backend(|backend| backend.environment().is_low_power_mode()))
 }
 
 /// 系统的强调色（macOS：系统设置 → 外观；Windows：个性化 → 颜色；Linux：门户的 `accent-color`，GNOME 47+、KDE），
@@ -277,7 +277,7 @@ pub fn open_url(url: &str) -> bool {
 /// macOS 用 NSWorkspace，Windows 用 ShellExecuteW，Linux 用 `xdg-open`
 pub fn open_path(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
-    backend().shell().open_path(path).map_err(|error| tracing::warn!(path = %path.display(), "打不开：{error}")).is_ok()
+    platform::with_backend(|backend| backend.shell().open_path(path)).map_err(|error| tracing::warn!(path = %path.display(), "打不开：{error}")).is_ok()
 }
 
 /// 在访达（文件管理器）里显示并选中文件。不存在时返回 `false`。
@@ -285,7 +285,7 @@ pub fn open_path(path: impl AsRef<Path>) -> bool {
 /// 不支持时打开所在的文件夹
 pub fn reveal_path(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
-    backend().shell().reveal_path(path).map_err(|error| tracing::warn!(path = %path.display(), "没能在文件管理器里显示：{error}")).is_ok()
+    platform::with_backend(|backend| backend.shell().reveal_path(path)).map_err(|error| tracing::warn!(path = %path.display(), "没能在文件管理器里显示：{error}")).is_ok()
 }
 
 /// 放一下系统的提示音（用户在系统设置里选的那一个），比如按了做不了的键、输入不合法。返回是否放了。

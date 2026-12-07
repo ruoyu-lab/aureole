@@ -8,7 +8,7 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 readme = "README.md"
-description = "把应用打包：macOS 的 .app 和 .dmg（含通用二进制），Windows、Linux 的安装包（交给 cargo-packager）"
+description = "把应用打包：macOS 的 .app 和 .dmg（含通用二进制），Windows、Linux 的安装包（自带安装程序与 cargo-packager）"
 
 [lints]
 workspace = true
@@ -21,7 +21,7 @@ serde_json.workspace = true
 # 给打好的 .deb 加安装脚本：解开、压回它的控制信息（tar.gz）
 flate2.workspace = true
 # 安装包的格式；不要界面，打包工具不用带上框架
-aureole-installer = { path = "../installer", version = "0.0.1-beta.4", default-features = false }
+aureole-installer = { path = "../installer", version = "0.0.1-beta.5", default-features = false }
 
 # 把图标嵌进 Windows 的可执行文件
 [target.'cfg(windows)'.dependencies]

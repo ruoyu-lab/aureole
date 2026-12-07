@@ -15,7 +15,6 @@ use aureole_core::{
 
 /// 时间选择上的文字。[`TimeTexts::chinese`] 是默认的，[`TimeTexts::english`] 是英文的，也可以只改其中几项
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct TimeTexts {
     /// "上午"
     pub am: String,
@@ -321,7 +320,7 @@ struct PanelParts {
 }
 
 /// 一列
-fn time_column(state: TimeState, custom: &PanelParts, name: String, items: Vec<Item>) -> (Element, ColumnFocus) {
+fn time_column(state: TimeState, custom: &PanelParts, name: String, items: Vec<Item>, column_index: usize, which: Signal<usize>) -> (Element, ColumnFocus) {
     let handles: Rc<[FocusHandle]> = items.iter().map(|_| FocusHandle::new()).collect();
     let tests: Vec<Rc<dyn Fn(Time) -> bool>> = items.iter().map(|i| i.matches.clone()).collect();
     let selected: Rc<dyn Fn() -> usize> = Rc::new(move || {
@@ -348,6 +347,11 @@ fn time_column(state: TimeState, custom: &PanelParts, name: String, items: Vec<I
             .accessibility_name(label.clone())
             .accessibility_selected(chosen)
             .focus_handle(handle)
+            .on_focus(move |focused| {
+                if focused {
+                    which.set(column_index);
+                }
+            })
             .disabled(out_of_range)
             .builtin_handlers(|el| {
                 el.on_click(move |e: &ClickEvent| {
@@ -369,37 +373,44 @@ fn time_column(state: TimeState, custom: &PanelParts, name: String, items: Vec<I
 /// 默认的面板：只用 [`TimeState`] 的公开方法
 fn default_time_panel(state: TimeState, custom: &PanelParts) -> Element {
     let texts = state.texts();
+    let which: Signal<usize> = signal(0);
     let mut columns = Vec::new();
     if state.is_twelve_hour() {
         let hours = [12u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(|hour| {
             item(hour.to_string(), move |t| set(t, hour % 12 + if t.hour() >= 12 { 12 } else { 0 }, t.minute(), t.second()), move |t| twelve_hour_of(t) == hour)
         });
-        columns.push(time_column(state, custom, texts.hour.clone(), hours.into_iter().collect()));
+        let index = columns.len();
+        columns.push(time_column(state, custom, texts.hour.clone(), hours.into_iter().collect(), index, which));
     } else {
         let hours = (0..24u8).map(|hour| item(format!("{hour:02}"), move |t| set(t, hour, t.minute(), t.second()), move |t| t.hour() == hour)).collect();
-        columns.push(time_column(state, custom, texts.hour.clone(), hours));
+        let index = columns.len();
+        columns.push(time_column(state, custom, texts.hour.clone(), hours, index, which));
     }
     let minutes = (0..60u8).step_by(usize::from(state.minute_step())).map(|minute| item(format!("{minute:02}"), move |t| set(t, t.hour(), minute, t.second()), move |t| t.minute() == minute)).collect();
-    columns.push(time_column(state, custom, texts.minute.clone(), minutes));
+    let index = columns.len();
+    columns.push(time_column(state, custom, texts.minute.clone(), minutes, index, which));
     if state.shows_seconds() {
         let list = (0..60u8).step_by(usize::from(state.second_step())).map(|second| item(format!("{second:02}"), move |t| set(t, t.hour(), t.minute(), second), move |t| t.second() == second)).collect();
-        columns.push(time_column(state, custom, texts.second.clone(), list));
+        let index = columns.len();
+        columns.push(time_column(state, custom, texts.second.clone(), list, index, which));
     }
     if state.is_twelve_hour() {
         let periods = vec![
             item(texts.am.clone(), |t| set(t, t.hour() % 12, t.minute(), t.second()), |t| t.hour() < 12),
             item(texts.pm.clone(), |t| set(t, t.hour() % 12 + 12, t.minute(), t.second()), |t| t.hour() >= 12),
         ];
-        columns.push(time_column(state, custom, texts.period.clone(), periods));
+        let index = columns.len();
+        columns.push(time_column(state, custom, texts.period.clone(), periods, index, which));
     }
     let columns_info: Rc<Vec<ColumnFocus>> = Rc::new(columns.iter().map(|(_, focus)| focus.clone()).collect());
-    let which: Signal<usize> = signal(0);
     let to_column = {
         let columns_info = columns_info.clone();
         move |index: usize| {
-            let (handles, selected) = &columns_info[index];
+            let Some((handles, selected)) = columns_info.get(index) else { return };
             which.set(index);
-            handles[selected()].focus();
+            if let Some(handle) = handles.get(selected()) {
+                handle.focus();
+            }
         }
     };
     let mut line = row().gap(2);
@@ -423,7 +434,13 @@ fn default_time_panel(state: TimeState, custom: &PanelParts) -> Element {
     });
     let mut footer = part(row(), &parts::calendar::FOOTER.style(), &custom.footer, &States::new());
     if custom.now_button {
-        footer = footer.child(part(button(texts.now.clone()).name(texts.now.clone()), &parts::calendar::ACTION.style(), &custom.action, &States::new()).on_click(move |e: &ClickEvent| state.pick_now(e.source.into())));
+        let now = local_date_time().1;
+        let now = if state.shows_seconds() { now } else { now.with_second(0) };
+        footer = footer.child(
+            part(button(texts.now.clone()).name(texts.now.clone()), &parts::calendar::ACTION.style(), &custom.action, &States::new())
+                .disabled(!state.is_allowed(now))
+                .on_click(move |e: &ClickEvent| state.pick_now(e.source.into())),
+        );
     }
     if state.clearable() {
         footer = footer.child(part(button(texts.clear.clone()).name(texts.clear.clone()), &parts::calendar::ACTION.style(), &custom.action, &States::new()).on_click(move |e: &ClickEvent| state.clear(e.source.into())));
@@ -712,6 +729,7 @@ impl<V: PickerValue<Time>> TimePicker<V> {
         field_with_popup(Shell {
             style,
             input,
+            field_width: 104.0,
             button: button_style,
             disabled,
             focus,
@@ -731,6 +749,7 @@ impl<V: PickerValue<Time>> TimePicker<V> {
                 }
             }),
         })
+        .tag_name("time_picker")
     }
 }
 

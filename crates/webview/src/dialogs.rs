@@ -3,8 +3,9 @@
 //! 每种都能交给应用（控制器上的 `on_dialog`、`on_file_chooser`、`on_download`、`on_permission`），在主线程上调用，
 //! 拿到的对象答复一次（答复之前可以先显示自己的界面，过一会儿再答）；对象丢掉时按"取消、拒绝"答复。应用没接手时：
 //!
-//! - 对话框：Windows 上用系统的对话框（消息框；`prompt` 是带输入框的小对话框），在单独的线程上弹，界面照常画，
-//!   应用此刻的活动窗口（应用不在前台时是它自己的一个窗口）在对话框开着时不能操作。别的平台上 `alert` 直接关掉，别的按取消；
+//! - 对话框：macOS 上用挂在窗口上的系统表单，Windows 上用系统的对话框（消息框；`prompt` 是带输入框的小对话框），
+//!   在单独的线程上弹，界面照常画，应用此刻的活动窗口（应用不在前台时是它自己的一个窗口）在对话框开着时不能操作；
+//!   Linux 上 `alert` 直接关掉，其余按取消；
 //! - 选文件：框架的系统文件对话框（[`aureole::FileDialog`]）；
 //! - 下载：问存到哪里（同一个文件对话框），起始在用户的下载文件夹；
 //! - 权限：拒绝。
@@ -484,6 +485,7 @@ impl DownloadRequest {
 
 /// 一个下载此刻的样子（[`crate::WebController::downloads`]）
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Download {
     /// 编号
     pub id: u32,
@@ -842,7 +844,7 @@ impl AuthRequest {
     }
 
     /// 是代理要认证
-    pub fn proxy(&self) -> bool {
+    pub fn is_proxy(&self) -> bool {
         self.proxy
     }
 

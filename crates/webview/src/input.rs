@@ -365,6 +365,50 @@ pub(crate) fn click_at(shared: &Shared, web: [f32; 2]) {
     host.send_mouse_click_event(Some(&convert::mouse_event(web, 0)), cef::MouseButtonType::LEFT, 1, 1);
 }
 
+/// 让网页内位于 `web`（逻辑像素）的控件获得焦点但不触发点击副作用（防误触复选框或按钮）
+pub(crate) fn focus_at(shared: &Shared, web: [f32; 2]) {
+    if !web[0].is_finite() || !web[1].is_finite() {
+        return;
+    }
+    let Some(browser) = shared.browser.borrow().clone() else { return };
+    if let Some(host) = browser.host() {
+        host.set_focus(1);
+    }
+    if let Some(frame) = browser.main_frame() {
+        let code = format!("(()=>{{const e=document.elementFromPoint({},{});if(e&&e.focus)e.focus({{preventScroll:true}});}})()", web[0], web[1]);
+        let script = cef::CefString::from(code.as_str());
+        let empty = cef::CefString::from("");
+        frame.execute_java_script(Some(&script), Some(&empty), 0);
+    }
+}
+
+/// 辅助技术给输入框整段改值：先定位聚焦、全选原内容，再经原生编辑/输入法接口写入新值
+pub(crate) fn set_value_at(shared: &Shared, web: [f32; 2], value: &str) {
+    click_at(shared, web);
+    let Some(browser) = shared.browser.borrow().clone() else { return };
+    if let Some(frame) = browser.main_frame() {
+        frame.select_all();
+        if value.is_empty() {
+            frame.del();
+            return;
+        }
+    }
+    if let Some(host) = browser.host() {
+        let text = cef::CefString::from(value);
+        let range = cef::Range { from: u32::MAX, to: u32::MAX };
+        host.ime_commit_text(Some(&text), Some(&range), 0);
+    }
+}
+
+/// 辅助技术要求把视口外的节点滚入可视区域：在 `web` 处发送滚轮位移（像素，向下/向右滚动传负值）
+pub(crate) fn scroll_by(shared: &Shared, web: [f32; 2], delta: [i32; 2]) {
+    if delta == [0, 0] {
+        return;
+    }
+    let Some(host) = host(shared) else { return };
+    host.send_mouse_wheel_event(Some(&convert::mouse_event(web, convert::PRECISE)), delta[0], delta[1]);
+}
+
 /// CEF 的拖放操作的位：原样存着，不拆成整数（各平台上的整数类型不一样）
 pub(crate) type DragMask = cef::sys::cef_drag_operations_mask_t;
 

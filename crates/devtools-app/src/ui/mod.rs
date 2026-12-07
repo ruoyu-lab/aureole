@@ -2,7 +2,7 @@
 //!
 //! - 标题栏：结构、信号、控制台、性能四个页签（独立的页：标题栏下面整块一起换，各记各的选中的和左栏的宽），右边是找东西（⌘K）、在应用里选取、轮廓、时间线（⌘J）四个图标和连着哪个应用；
 //!   模拟慢的机器时前面多一个"模拟中"
-//! - 左栏：结构或信号的列表
+//! - 主区域：结构/信号页为左栏列表加右侧检查器；控制台页为全宽日志列表加可选左侧观察栏；性能页为左侧慢机模拟加右侧曲线
 //! - 检查器：选中的那一个——元素写成代码，值能直接改；事件的传播；帧的分段；动画的曲线；信号的值
 //! - 时间线：帧、输入、动画、信号的写在同一条时间上，点一个记号就选中它；空格暂停，拖动看任意一刻
 //!
@@ -32,7 +32,7 @@ use aureole::prelude::*;
 use aureole::{Overlay, Placement, title_bar_info};
 
 use crate::model::{Left, Model, Selection, Step};
-use theme::{float_shadow, hline, icon, ink, ink2, ink3, mono, pane};
+use theme::{hline, icon, ink, ink2, ink3, mono, pane};
 
 /// 弹簧是框架现成的哪一种（`smooth`、`snappy`、`bouncy`）
 pub fn spring_preset(response_ms: f64, damping_ratio: f32) -> Option<&'static str> {
@@ -43,8 +43,6 @@ pub fn spring_preset(response_ms: f64, damping_ratio: f32) -> Option<&'static st
 pub const LEFT_WIDTH: f32 = 420.0;
 /// 信号页左栏默认的宽（信号页左栏窄、检查器宽）
 pub const SIGNALS_LEFT_WIDTH: f32 = 300.0;
-/// 控制台页左栏默认的宽（打印的行长，左栏宽）
-pub const CONSOLE_LEFT_WIDTH: f32 = 640.0;
 /// 左栏最窄、检查器最窄
 const LEFT_MIN: f32 = 200.0;
 const INSPECTOR_MIN: f32 = 280.0;
@@ -104,6 +102,13 @@ fn divider(model: Model) -> Element {
     let grab = 4.0;
     row()
         .name("divider")
+        .focusable(true)
+        .accessibility_role(Role::Slider)
+        .accessibility_name("调整左栏宽度")
+        .accessibility_value(move || {
+            let w = model.page_left_width().get();
+            aureole::RangeValue::new(f64::from(w.round()), f64::from(LEFT_MIN), 800.0).step(16.0)
+        })
         .width(1.0 + grab * 2.0)
         .margin_x(-grab)
         .shrink(0)
@@ -111,6 +116,19 @@ fn divider(model: Model) -> Element {
         .stack_order(2)
         .cursor(aureole::Cursor::ColumnResize)
         .on_hover(move |inside| hovered.set(inside))
+        .on_key_down(move |e: &KeyEvent| {
+            let step = if e.modifiers.has_shift() { 40.0 } else { 16.0 };
+            let delta = match &e.key {
+                Key::Named(NamedKey::ArrowLeft) => -step,
+                Key::Named(NamedKey::ArrowRight) => step,
+                _ => return,
+            };
+            let page = untracked(|| model.page_left_width());
+            let window = untracked(aureole::window_size)[0];
+            let max = if window > 0.0 { (window - INSPECTOR_MIN).max(LEFT_MIN) } else { f32::MAX };
+            page.set((page.get_untracked() + delta).clamp(LEFT_MIN, max));
+            e.stop_propagation();
+        })
         .on_drag(move |e: &DragEvent| match e.phase {
             GesturePhase::Start => {
                 let page = untracked(|| model.page_left_width());
@@ -169,7 +187,7 @@ fn shortcuts(model: Model) {
 /// 标题栏的高
 pub const TITLE_BAR: f32 = 32.0;
 
-/// 标题栏：拖动窗口的地方，比内容深一点。左边红绿灯让开后是"结构、信号"两个页签（左栏看哪个）：选中的那个和下面的
+/// 标题栏：拖动窗口的地方，比内容深一点。左边红绿灯让开后是"结构、信号、控制台、性能"四个页签：选中的那个和下面的
 /// 内容同一个底色、上面两个圆角，连成一片。右边是找东西、在应用里选取、在应用里画什么（轮廓、重画的地方、合成层）、
 /// 时间线几个图标和连着哪个应用；系统不留窗口按钮的平台（Windows、Linux）最右边是自己画的窗口按钮。
 /// ⌘K 的浮层挂在它下面的正中
@@ -194,6 +212,7 @@ fn title_bar(model: Model) -> Element {
         .background(theme::strip)
         .child_when(connected, move || {
             row()
+                .accessibility_role(Role::TabList)
                 .align(Align::End)
                 .child(theme::tab("left-tree", "结构", TITLE_BAR, move || model.left.get() == Left::Tree, move || model.show_page(Left::Tree)))
                 .child(theme::tab("left-signals", "信号", TITLE_BAR, move || model.left.get() == Left::Signals, move || model.show_page(Left::Signals)))
@@ -239,11 +258,14 @@ mod window_glyph {
 fn window_controls() -> Element {
     let me = current_window();
     let maximized = move || me.is_some_and(WindowHandle::is_maximized);
-    let control = move |name: &'static str, glyph: Box<dyn Fn() -> &'static str>, close: bool| {
+    let control = move |name: &'static str, label: &'static str, glyph: Box<dyn Fn() -> &'static str>, close: bool| {
         let hovered = signal(false);
         let pressed = signal(false);
         rect()
             .name(name)
+            .focusable(true)
+            .accessibility_role(Role::Button)
+            .accessibility_name(label)
             .width(WINDOW_BUTTON)
             .shrink(0)
             .align(Align::Center)
@@ -270,13 +292,13 @@ fn window_controls() -> Element {
         .shrink(0)
         .margin_left(10)
         .align(Align::Stretch)
-        .child(control("window-minimize", Box::new(|| window_glyph::MINIMIZE), false).on_click(move || {
+        .child(control("window-minimize", "最小化", Box::new(|| window_glyph::MINIMIZE), false).on_click(move || {
             if let Some(w) = me {
                 w.set_minimized(true);
             }
         }))
         .child(
-            control("window-maximize", Box::new(move || if maximized() { window_glyph::RESTORE } else { window_glyph::MAXIMIZE }), false)
+            control("window-maximize", "最大化或还原", Box::new(move || if maximized() { window_glyph::RESTORE } else { window_glyph::MAXIMIZE }), false)
                 .window_maximize_button(true)
                 .on_click(move || {
                     if let Some(w) = me {
@@ -284,7 +306,7 @@ fn window_controls() -> Element {
                     }
                 }),
         )
-        .child(control("window-close", Box::new(|| window_glyph::CLOSE), true).on_click(move || {
+        .child(control("window-close", "关闭窗口", Box::new(|| window_glyph::CLOSE), true).on_click(move || {
             if let Some(w) = me {
                 w.close();
             }
@@ -298,7 +320,10 @@ fn draw_button(model: Model) -> Element {
     let any = move || model.outlines.get() || model.repaints.get() || model.layers.get();
     // 菜单挂在外面这一层上：菜单里的点击冒泡到这里时不会碰到按钮的开关
     row()
-        .child(theme::icon_button("draw", icon::DRAW, "在应用里画什么：轮廓、重画的地方、合成层", move || any() || open.get(), move || open.update(|o| *o = !*o)))
+        .child(
+            theme::icon_button("draw", icon::DRAW, "在应用里画什么：轮廓、重画的地方、合成层", move || any() || open.get(), move || open.update(|o| *o = !*o))
+                .accessibility_expanded(move || open.get()),
+        )
         .overlay(open, Overlay::new(move || draw_menu(model)).placement(Placement::bottom().end()).offset(6).on_dismiss(move |_| open.set(false)))
 }
 
@@ -309,6 +334,10 @@ fn draw_menu(model: Model) -> Element {
         let help = signal(false);
         row()
             .name(name)
+            .focusable(true)
+            .accessibility_role(Role::MenuItemCheckBox)
+            .accessibility_checked(move || on.get())
+            .accessibility_name(label)
             .height(32)
             .padding_x(8)
             .radius(6)
@@ -350,15 +379,8 @@ fn draw_menu(model: Model) -> Element {
             )
             .child(rect().grow(1))
     };
-    column()
-        .name("draw-menu")
-        .width(220)
-        .padding(5)
-        .radius(10)
-        .background(theme::float)
-        .shadow(float_shadow)
+    theme::menu_panel("draw-menu", 220.0)
         .font_size(13)
-        .color(ink)
         .child(item("draw-outlines", "轮廓", "每个看得见的元素画一圈边", model.outlines))
         .child(item("draw-repaints", "重画的地方闪一下", "只补了几块的绿色闪；整份重建时整个窗口一圈红，引起它的元素标红", model.repaints))
         .child(item("draw-layers", "合成层", "单独成层的元素画橙色的框，写着为什么成层", model.layers))
@@ -391,6 +413,10 @@ fn connection(model: Model, open: Signal<bool>) -> Element {
     let hovered = signal(false);
     row()
         .name("connection")
+        .focusable(true)
+        .accessibility_role(Role::Button)
+        .accessibility_expanded(move || open.get())
+        .accessibility_name(label)
         .height(24)
         .padding_left(8)
         .padding_right(6)
@@ -415,6 +441,10 @@ fn connection_menu(model: Model, open: Signal<bool>) -> Element {
         let hovered = signal(false);
         row()
             .name(name)
+            .focusable(true)
+            .accessibility_role(Role::MenuItemRadio)
+            .accessibility_checked(on)
+            .accessibility_name(label.clone())
             .height(30)
             .padding_x(10)
             .radius(6)
@@ -434,15 +464,8 @@ fn connection_menu(model: Model, open: Signal<bool>) -> Element {
     let connected = model.connected.get_untracked().map(|c| c.pid);
     let windows = model.windows.get_untracked();
     let current = model.window.get_untracked();
-    column()
-        .name("connection-menu")
-        .width(300)
-        .padding(6)
-        .radius(10)
-        .background(theme::float)
-        .shadow(float_shadow)
+    theme::menu_panel("connection-menu", 260.0)
         .font_size(13)
-        .color(ink)
         .child(text("应用").font_size(12).color(ink3).margin(6))
         .children(apps.into_iter().map(move |app| {
             let pid = app.pid;

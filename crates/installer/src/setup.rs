@@ -251,34 +251,85 @@ fn relocate(directory: &std::path::Path, command: &Command) -> Result<ExitCode, 
 /// Windows 上运行中的程序删不掉，让命令行等它们都退出了再删
 fn delete_self_later(directory: &std::path::Path, cleanup: Cleanup) {
     #[cfg(windows)]
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(plan) = cleanup_plan(&exe, directory, cleanup)
+    {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let script = cleanup_script(&exe, directory, cleanup);
+        let cmd_exe = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32\\cmd.exe"))
+            .unwrap_or_else(|| PathBuf::from("cmd"));
+        // `/d` 禁用注册表 AutoRun，`/v:on` 开启延迟展开；所有路径经环境变量隔离传入，绝不拼进命令串
         // 引号要原样交给 cmd：标准库的转义（\"）它不认
         // 输出不接到调用的人那里：否则它要等这个命令结束才读完（多等两秒），还会看到 rmdir 的报错
-        let _ = std::process::Command::new("cmd")
-            .raw_arg(format!("/c {script}"))
+        let mut command = std::process::Command::new(cmd_exe);
+        command
+            .args(["/d", "/v:on", "/c"])
+            .raw_arg(plan.script)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+            .stderr(std::process::Stdio::null());
+        for (key, value) in plan.envs {
+            command.env(key, value);
+        }
+        let _ = command.spawn();
     }
     #[cfg(not(windows))]
     let _ = (directory, cleanup);
 }
 
-/// 收拾用的命令：等两秒，删临时的这份；卸完了的话再删原来的卸载程序，目录空了就删目录
-/// （`rmdir` 不带 `/s`，有别的文件时不动）
 #[cfg_attr(not(windows), allow(dead_code, reason = "只有 Windows 的卸载程序要这样收拾"))]
-fn cleanup_script(exe: &std::path::Path, directory: &std::path::Path, cleanup: Cleanup) -> String {
-    let copy = format!("ping -n 3 127.0.0.1 >nul & del /q \"{}\"", exe.display());
+const CLEANUP_ENV_EXE: &str = "AUREOLE_CLEANUP_EXE";
+#[cfg_attr(not(windows), allow(dead_code, reason = "只有 Windows 的卸载程序要这样收拾"))]
+const CLEANUP_ENV_UNINSTALLER: &str = "AUREOLE_CLEANUP_UNINSTALLER";
+#[cfg_attr(not(windows), allow(dead_code, reason = "只有 Windows 的卸载程序要这样收拾"))]
+const CLEANUP_ENV_DIR: &str = "AUREOLE_CLEANUP_DIR";
+
+/// 收拾命令的隔离计划：命令模板完全固定，路径通过环境变量传给 `cmd /d /v:on /c`（延迟展开不重解析 `&`/`|`/`%`）
+#[cfg_attr(not(windows), allow(dead_code, reason = "只有 Windows 的卸载程序要这样收拾"))]
+#[derive(Debug, PartialEq, Eq)]
+struct CleanupPlan {
+    script: &'static str,
+    envs: Vec<(&'static str, PathBuf)>,
+}
+
+/// 路径里不得含双引号、通配符、重定向/管道符或控制字符（Windows 文件路径本身禁止，且会干扰 `del`/`rmdir`）
+#[cfg_attr(not(windows), allow(dead_code, reason = "只有 Windows 的卸载程序要这样收拾"))]
+fn is_safe_cleanup_path(path: &std::path::Path) -> bool {
+    let Some(text) = path.to_str() else { return false };
+    !text.is_empty() && !text.chars().any(|c| c.is_control() || matches!(c, '"' | '*' | '?' | '<' | '>' | '|'))
+}
+
+/// 收拾用的隔离命令计划：等两秒，删临时的这份；卸完了的话再删原来的卸载程序，目录空了就删目录
+/// （`rmdir` 不带 `/s`，有别的文件时不动）。若安装目录含非法字符，降级为只删临时副本
+#[cfg_attr(not(windows), allow(dead_code, reason = "只有 Windows 的卸载程序要这样收拾"))]
+fn cleanup_plan(exe: &std::path::Path, directory: &std::path::Path, cleanup: Cleanup) -> Option<CleanupPlan> {
+    if !is_safe_cleanup_path(exe) {
+        return None;
+    }
+    let copy_only = CleanupPlan {
+        script: "ping -n 3 127.0.0.1 >nul & del /q \"!AUREOLE_CLEANUP_EXE!\"",
+        envs: vec![(CLEANUP_ENV_EXE, exe.to_path_buf())],
+    };
     match cleanup {
-        Cleanup::CopyOnly => copy,
+        Cleanup::CopyOnly => Some(copy_only),
         Cleanup::Installation => {
+            if !is_safe_cleanup_path(directory) {
+                return Some(copy_only);
+            }
             let uninstaller = directory.join(UNINSTALLER_NAME);
-            format!("{copy} & del /q \"{}\" & rmdir \"{}\"", uninstaller.display(), directory.display())
+            if !is_safe_cleanup_path(&uninstaller) {
+                return Some(copy_only);
+            }
+            Some(CleanupPlan {
+                script: "ping -n 3 127.0.0.1 >nul & del /q \"!AUREOLE_CLEANUP_EXE!\" & del /q \"!AUREOLE_CLEANUP_UNINSTALLER!\" & rmdir \"!AUREOLE_CLEANUP_DIR!\"",
+                envs: vec![
+                    (CLEANUP_ENV_EXE, exe.to_path_buf()),
+                    (CLEANUP_ENV_UNINSTALLER, uninstaller),
+                    (CLEANUP_ENV_DIR, directory.to_path_buf()),
+                ],
+            })
         }
     }
 }

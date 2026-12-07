@@ -15,7 +15,7 @@ use crate::geometry::Affine;
 use crate::input::{Key, KeyInput, MouseButton, PhysicalKey};
 use crate::event::{ClickSource, ClickEvent, DragEvent, KeyEvent, PointerEvent, PointerEventKind};
 use crate::input::GesturePhase;
-use crate::interaction::{Cursor, FocusHandle, FocusRing, Interaction};
+use crate::interaction::{Cursor, FocusHandle, FocusRing, HitTest, Interaction};
 use crate::overlay::OverlaySpec;
 use crate::geometry::Rect;
 use crate::layout::Direction;
@@ -35,6 +35,8 @@ pub(crate) struct NodeInput {
     /// 有子元素的叠放次序不是 0 时，子元素按叠放次序排好的顺序（画和命中测试用；布局、Tab 仍按 `children`）
     pub order: Option<Box<[NodeId]>>,
     pub cursor: Option<Cursor>,
+    /// 指针命中测试方式（属性 `hit_test`），默认正常命中
+    pub hit_test: HitTest,
     pub disabled: bool,
     pub focusable: bool,
     pub arrows: Option<Direction>,

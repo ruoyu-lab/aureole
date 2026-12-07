@@ -71,7 +71,7 @@ pub(crate) use svg_paint::SvgTarget;
 /// ```
 #[track_caller]
 pub fn image<V: Into<ImageSource> + 'static>(source: impl IntoProp<V>) -> Element {
-    Element::from_kind(ImageBlock::default()).set(crate::property::SOURCE, source)
+    Element::from_kind(ImageBlock::default()).tag_name("image").set(crate::property::SOURCE, source)
 }
 
 /// 图片从哪来。克隆便宜（数据都是共享的）；同一个来源（同一路径、同一块内存）只解码一次
@@ -244,6 +244,12 @@ impl RgbaImage {
     /// 一张位图。像素数要和宽高对得上（放进剪贴板时检查，对不上时写入失败）
     pub fn new(width: u32, height: u32, pixels: impl Into<Arc<[u8]>>) -> Self {
         Self { width, height, pixels: pixels.into() }
+    }
+
+    /// 从编码后的图片字节（PNG、JPEG、WebP 等）解码为直通 RGBA8 位图（不改写原始通道数值，适合 GPU 贴图与通用图像）
+    pub fn from_encoded(bytes: &[u8]) -> Result<Self, String> {
+        let (raw, width, height) = pixels::decode_rgba8(bytes)?;
+        Ok(Self { width, height, pixels: Arc::from(raw) })
     }
 }
 
@@ -1097,11 +1103,11 @@ pub(crate) struct ImageArea {
 }
 
 /// 外部纹理（编号 `texture`，见 [`scene::EXTERNAL_TEXTURE_BASE`]）铺满内容区：和单独纹理的大图一样的图元，
-/// 纹理的整张对应内容区。纹理还没登记时渲染器跳过这个图元
-pub(crate) fn push_external(texture: u32, area: &ImageArea, list: &mut DisplayList) {
+/// 纹理的整张对应内容区。纹理还没登记时渲染器跳过这个图元；内容区非空且实际画出了纹理与上层边框时返回 `true`
+pub(crate) fn push_external(texture: u32, area: &ImageArea, list: &mut DisplayList) -> bool {
     let content = area.content;
     if content.width <= 0.0 || content.height <= 0.0 {
-        return;
+        return false;
     }
     let [cx, cy] = area.local.apply(content.center());
     let mut quad = Quad::new(cx - content.width * 0.5, cy - content.height * 0.5, content.width, content.height);
@@ -1117,6 +1123,7 @@ pub(crate) fn push_external(texture: u32, area: &ImageArea, list: &mut DisplayLi
     list.quad_effects.push(scene::QuadEffect::Image { quad: list.quads.len() as u32, texture });
     list.quads.push(quad);
     area.push_border(list);
+    true
 }
 
 impl ImageArea {

@@ -23,6 +23,28 @@ use zeno::{Angle, Bounds, Format, Mask, Origin, Placement, Point, Scratch, Trans
 /// 彩色图层里用文字本身颜色的那层画成的颜色（不知道文字的颜色，用灰色）
 const FOREGROUND: [u8; 4] = [128, 128, 128, 255];
 
+/// 单个彩色字形栅格化边长与像素缓冲上限，防止畸形字体触发整数溢出或巨额分配
+const MAX_COLOR_GLYPH_SIDE: u32 = 4096;
+const MAX_COLOR_GLYPH_BYTES: usize = 64 * 1024 * 1024;
+
+/// 校验 RGBA8 像素缓冲尺寸，拦截 0 尺寸、越界超大尺寸与乘法溢出
+fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > MAX_COLOR_GLYPH_SIDE || height > MAX_COLOR_GLYPH_SIDE {
+        return None;
+    }
+    let bytes = usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?.checked_mul(4)?;
+    (bytes <= MAX_COLOR_GLYPH_BYTES).then_some(bytes)
+}
+
+/// 校验浮点边长（来自轮廓边界或位图缩放）并安全转为合法正整数像素尺寸
+fn checked_side(value: f32) -> Option<u32> {
+    if !value.is_finite() || value <= 0.0 || value > MAX_COLOR_GLYPH_SIDE as f32 {
+        return None;
+    }
+    let px = value as u32;
+    (px > 0 && px <= MAX_COLOR_GLYPH_SIDE).then_some(px)
+}
+
 /// 栅格化一个字形要的：字形号、字号（物理像素）、可变字体的坐标（F2Dot14 的位）、横向的亚像素偏移（物理像素），
 /// 合成的粗体和斜体（倾斜的角度，0 是不倾斜）
 pub(super) struct GlyphRequest<'a> {
@@ -160,9 +182,11 @@ impl Rasterizer {
         let bounds = Bounds::from_points(&outline.points);
         let x = (bounds.min.x + offset.x).floor() as i32;
         let y = (bounds.min.y + offset.y).ceil() as i32;
-        let (width, height) = (bounds.width().ceil() as u32, bounds.height().ceil() as u32);
+        let width = checked_side(bounds.width().ceil())?;
+        let height = checked_side(bounds.height().ceil())?;
+        let bytes = checked_rgba_bytes(width, height)?;
         self.image.clear();
-        self.image.resize((width * height * 4) as usize, 0);
+        self.image.resize(bytes, 0);
         let mut start = (0, 0);
         for &(points, verbs, color) in &outline.layers {
             let path = (&outline.points[start.0..points], &outline.verbs[start.1..verbs]);
@@ -180,7 +204,7 @@ impl Rasterizer {
 
     /// sbix 或者 CBDT 里的 PNG 位图，按字号缩放（Mitchell 滤波）。没有这个字形、或者 PNG 解不开时是 `None`
     fn color_bitmap(&mut self, font: &FontRef, bitmaps: Bitmaps, glyph: GlyphId, size: f32) -> Option<Placement> {
-        if size == 0.0 {
+        if !size.is_finite() || size <= 0.0 {
             return None;
         }
         let bitmap = match bitmaps {
@@ -193,17 +217,21 @@ impl Rasterizer {
         let png = bitmap.png;
         let width = u32::from_be_bytes(png.get(16..20)?.try_into().ok()?);
         let height = u32::from_be_bytes(png.get(20..24)?.try_into().ok()?);
+        checked_rgba_bytes(width, height)?;
         let top = bitmap.top + if bitmap.bottom_up { height as i32 } else { 0 };
         let scale = size / bitmap.ppem as f32;
         if scale == 1.0 {
             decode_png(png, [width, height], &mut self.image)?;
             return Some(Placement { left: bitmap.left, top, width, height });
         }
+        let w = checked_side(width as f32 * scale)?;
+        let h = checked_side(height as f32 * scale)?;
+        let target_bytes = checked_rgba_bytes(w, h)?;
+        checked_rgba_bytes(w, height)?;
         decode_png(png, [width, height], &mut self.layer)?;
-        let (w, h) = ((width as f32 * scale) as u32, (height as f32 * scale) as u32);
         self.image.clear();
-        self.image.resize((w * h * 4) as usize, 0);
-        resize(&self.layer, [width, height], &mut self.image, [w, h], &mut self.resized);
+        self.image.resize(target_bytes, 0);
+        resize(&self.layer, [width, height], &mut self.image, [w, h], &mut self.resized)?;
         let (left, top) = ((bitmap.left as f32 * scale) as i32, (top as f32 * scale) as i32);
         Some(Placement { left, top, width: w, height: h })
     }
@@ -567,12 +595,17 @@ fn cbdt_bitmap<'a>(font: &FontRef<'a>, glyph: GlyphId, ppem: u16) -> Option<Bitm
 /// 解 PNG 成 RGBA（每通道 8 位），大小要和 PNG 头里的一样
 fn decode_png(png: &[u8], [width, height]: [u32; 2], into: &mut Vec<u8>) -> Option<()> {
     use png::{ColorType, Transformations};
+    let bytes = checked_rgba_bytes(width, height)?;
+    let pixels = bytes / 4;
     let mut decoder = png::Decoder::new(Cursor::new(png));
     decoder.set_transformations(Transformations::EXPAND | Transformations::STRIP_16 | Transformations::ALPHA);
     let mut reader = decoder.read_info().ok()?;
-    let pixels = (width as usize).checked_mul(height as usize)?;
+    let needed = reader.output_buffer_size()?.max(bytes);
+    if needed > MAX_COLOR_GLYPH_BYTES {
+        return None;
+    }
     into.clear();
-    into.resize(reader.output_buffer_size()?.max(pixels * 4), 0);
+    into.resize(needed, 0);
     let frame = reader.next_frame(into).ok()?;
     if (frame.width, frame.height) != (width, height) {
         return None;
@@ -588,14 +621,17 @@ fn decode_png(png: &[u8], [width, height]: [u32; 2], into: &mut Vec<u8>) -> Opti
         }
         _ => return None,
     }
-    into.truncate(pixels * 4);
+    into.truncate(bytes);
     Some(())
 }
 
 /// RGBA 图缩放：先横向再纵向，Mitchell 滤波，颜色按透明度加权（透明的像素不把颜色带进来）
-fn resize(source: &[u8], [width, height]: [u32; 2], target: &mut [u8], [target_width, target_height]: [u32; 2], scratch: &mut Vec<u8>) {
-    if target_width == 0 || target_height == 0 {
-        return;
+fn resize(source: &[u8], [width, height]: [u32; 2], target: &mut [u8], [target_width, target_height]: [u32; 2], scratch: &mut Vec<u8>) -> Option<()> {
+    let source_bytes = checked_rgba_bytes(width, height)?;
+    let target_bytes = checked_rgba_bytes(target_width, target_height)?;
+    let scratch_bytes = checked_rgba_bytes(target_width, height)?;
+    if source.len() < source_bytes || target.len() < target_bytes {
+        return None;
     }
     const S: f32 = 1.0 / 255.0;
     let pixel = |data: &[u8], at: usize| [data[at] as f32 * S, data[at + 1] as f32 * S, data[at + 2] as f32 * S, data[at + 3] as f32 * S];
@@ -604,11 +640,12 @@ fn resize(source: &[u8], [width, height]: [u32; 2], target: &mut [u8], [target_w
             *byte = (value * 255.0) as u8;
         }
     }
-    scratch.resize((target_width * height * 4) as usize, 0);
+    scratch.resize(scratch_bytes, 0);
     let (w, tw) = (width as usize, target_width as usize);
     resample(width, height, target_width, |x, y| pixel(source, (y * w + x) * 4), |x, y, p| store(&mut scratch[(y * tw + x) * 4..][..4], p));
     let scratch = &*scratch;
     resample(height, target_width, target_height, |y, x| pixel(scratch, (y * tw + x) * 4), |y, x, p| store(&mut target[(y * tw + x) * 4..][..4], p));
+    Some(())
 }
 
 /// 沿一个方向重新采样：`input(i, j)` 是第 `j` 行（列）第 `i` 个像素，长度从 `len` 变成 `new_len`，共 `lines` 行（列）

@@ -11,8 +11,8 @@
 //!
 //! Linux 上（.deb、AppImage）程序在 `/usr/bin`，资源在 `/usr/lib/<程序名>/`：CEF 的运行文件、子进程程序（编的时候
 //! rpath 是 `$ORIGIN`）、`chrome-sandbox` 都放在资源的目录里，主程序编的时候 rpath 指过去（[`linux_rpath`]），CEF 视图
-//! 按 `libcef.so` 实际在哪找别的文件。.deb 装好时把 `chrome-sandbox` 设成属于 root、带 setuid 位（[`linux_postinst`]）：
-//! Ubuntu 24.04 起普通程序用不了用户命名空间，子进程的沙箱靠它；AppImage 设不了，那里不开沙箱
+//! 按 `libcef.so` 实际在哪找别的文件。.deb 装好时给子进程的沙箱铺路（[`linux_postinst`]）：Ubuntu 24.04 起装一份
+//! 许用户命名空间的 AppArmor 配置，`chrome-sandbox` 也设成属于 root、带 setuid 位备着；AppImage 都设不了，那里不开沙箱
 
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,7 @@ use crate::installers::Format;
 pub const PACKAGE: &str = "aureole-webview";
 pub const HELPER: &str = "aureole-webview-helper";
 
-/// Windows 上主程序旁边要有的 CEF 文件（CEF 156 验证过）：内核、崩溃处理、ICU 数据、V8 快照、资源包、
+/// Windows 上主程序旁边要有的 CEF 文件（CEF 158 验证过）：内核、崩溃处理、ICU 数据、V8 快照、资源包、
 /// 显卡用的着色器编译器，没有显卡加速时 WebGL 用的软件 Vulkan
 const WINDOWS_FILES: [&str; 12] = [
     "libcef.dll",
@@ -40,7 +40,7 @@ const WINDOWS_FILES: [&str; 12] = [
     "vk_swiftshader_icd.json",
     "vulkan-1.dll",
 ];
-/// Linux 上资源目录里要有的 CEF 文件（CEF 156 验证过）：内核、ICU 数据、V8 快照、资源包、没有显卡加速时用的软件 Vulkan、
+/// Linux 上资源目录里要有的 CEF 文件（CEF 158 验证过）：内核、ICU 数据、V8 快照、资源包、没有显卡加速时用的软件 Vulkan、
 /// 子进程的 setuid 沙箱程序
 const LINUX_FILES: [&str; 10] = [
     "libcef.so",
@@ -74,19 +74,59 @@ pub const LINUX_DEPENDS: [&str; 15] = [
     "libglib2.0-0t64 | libglib2.0-0",
 ];
 
-/// Linux 上主程序的 rpath：.deb 里运行文件在资源的目录（cargo-packager 把资源放在 `usr/lib/<程序名>`，程序在 `usr/bin`），
+/// Linux 上主程序的 rpath：自安装程序把运行文件装在主程序同目录（`$ORIGIN`）；
+/// .deb 里运行文件在资源的目录（cargo-packager 把资源放在 `usr/lib/<程序名>`，程序在 `usr/bin`），
 /// AppImage 里直接在 `usr/lib`（见 `installers`）
 pub fn linux_rpath(bin: &str) -> String {
-    format!("$ORIGIN/../lib/{bin}:$ORIGIN/../lib")
+    format!("$ORIGIN:$ORIGIN/../lib/{bin}:$ORIGIN/../lib")
 }
 
-/// .deb 装好以后跑的脚本：`chrome-sandbox` 设成属于 root、带 setuid 位
+/// .deb 装好以后跑的脚本。子进程的沙箱两条路，哪条能用 CEF 视图用哪条（见 CEF 视图的 `engine/linux.rs`）：
+/// - 用户命名空间：Ubuntu 24.04 起只给有 AppArmor 配置、配置里许了 `userns` 的程序用。系统有这个限制时装一份配置
+///   （主程序和子进程程序各一条，不限制别的，只许用户命名空间），主程序就能用命名空间的沙箱；
+/// - setuid 的 `chrome-sandbox`：内核只在主程序旁边或者启动前设好的环境变量里找，.deb 里它在资源的目录、不在主程序旁边，
+///   所以主要给关掉了用户命名空间、又没有 AppArmor 限制的老系统备着（启动前设 `CHROME_DEVEL_SANDBOX` 时用）
 pub fn linux_postinst(bin: &str) -> String {
-    format!(
-        "#!/bin/sh\nset -e\n# CEF 视图的子进程沙箱：Ubuntu 24.04 起普通程序用不了用户命名空间，要靠 setuid 的 chrome-sandbox\n\
-         chown root:root '/usr/lib/{bin}/chrome-sandbox'\nchmod 4755 '/usr/lib/{bin}/chrome-sandbox'\n"
-    )
+    POSTINST.replace("{bin}", bin).replace("{helper}", HELPER)
 }
+
+/// .deb 卸载以后跑的脚本：去掉装的 AppArmor 配置
+pub fn linux_postrm(bin: &str) -> String {
+    POSTRM.replace("{bin}", bin)
+}
+
+const POSTINST: &str = "#!/bin/sh
+set -e
+chown root:root '/usr/lib/{bin}/chrome-sandbox'
+chmod 4755 '/usr/lib/{bin}/chrome-sandbox'
+if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && command -v apparmor_parser >/dev/null 2>&1; then
+  cat > '/etc/apparmor.d/aureole-{bin}' <<'PROFILE'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile aureole-{bin} /usr/bin/{bin} flags=(unconfined) {
+  userns,
+}
+
+profile aureole-{bin}-helper /usr/lib/{bin}/{helper} flags=(unconfined) {
+  userns,
+}
+PROFILE
+  apparmor_parser -r -W '/etc/apparmor.d/aureole-{bin}' || true
+fi
+";
+
+const POSTRM: &str = "#!/bin/sh
+set -e
+if [ \"$1\" = remove ] || [ \"$1\" = purge ]; then
+  if [ -e '/etc/apparmor.d/aureole-{bin}' ]; then
+    if command -v apparmor_parser >/dev/null 2>&1; then
+      apparmor_parser -R '/etc/apparmor.d/aureole-{bin}' || true
+    fi
+    rm -f '/etc/apparmor.d/aureole-{bin}'
+  fi
+fi
+";
 
 /// 语言包的目录；找不到界面语言的语言包时 CEF 用这一个
 const LOCALES: &str = "locales";

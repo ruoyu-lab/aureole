@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{E_FAIL, HGLOBAL};
 use windows::Win32::Graphics::Imaging::{
@@ -19,13 +19,14 @@ use windows::Win32::Graphics::Imaging::{
     IWICPalette, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, GetHGlobalFromStream, IPropertyBag2};
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx, CoUninitialize, STREAM_SEEK_CUR};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, STREAM_SEEK_CUR};
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalFlags, GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT};
 
 use super::{ClipFormat, ClipboardContent, RgbaImage, dib};
@@ -107,13 +108,19 @@ pub(crate) unsafe fn global_bytes(handle: HANDLE) -> Option<Vec<u8>> {
     if handle.is_null() {
         return None;
     }
-    // SAFETY: 调用方保证句柄有效；锁住以后到解锁之前指针有效，有 `GlobalSize` 个字节
+    // SAFETY: 调用方保证句柄有效；先查大小：0 字节的可移动块会被系统标为已丢弃导致 `GlobalLock` 返回空，
+    // 用 `GlobalFlags` 区分有效的 0 字节块和无效句柄（`GMEM_INVALID_HANDLE = 0x8000`）
     unsafe {
+        const GMEM_INVALID_HANDLE: u32 = 0x8000;
+        let size = GlobalSize(handle);
+        if size == 0 {
+            return (GlobalFlags(handle) != GMEM_INVALID_HANDLE).then(Vec::new);
+        }
         let pointer = GlobalLock(handle).cast::<u8>();
         if pointer.is_null() {
             return None;
         }
-        let bytes = std::slice::from_raw_parts(pointer, GlobalSize(handle)).to_vec();
+        let bytes = std::slice::from_raw_parts(pointer, size).to_vec();
         GlobalUnlock(handle);
         Some(bytes)
     }
@@ -123,11 +130,12 @@ pub(crate) unsafe fn global_bytes(handle: HANDLE) -> Option<Vec<u8>> {
 pub(crate) struct Global(HANDLE);
 
 impl Global {
-    /// 分配并拷进 `bytes`；分配不了时是 `None`
+    /// 分配并拷进 `bytes`；分配不了时是 `None`。
+    /// Windows 的 `SetClipboardData` 要求句柄可锁且非 0 字节，空切片分配 1 字节清零内存（避免未初始化垃圾字节）
     pub(crate) fn new(bytes: &[u8]) -> Option<Self> {
-        // SAFETY: 新分配的内存块至少 `bytes.len()` 字节，锁住时指针有效，和 `bytes` 不重叠；锁不住时还掉
+        // SAFETY: 使用 `GMEM_ZEROINIT` 清零分配至少 1 字节，锁住时指针有效，和 `bytes` 不重叠；锁不住时还掉
         unsafe {
-            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+            let handle = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1));
             if handle.is_null() {
                 return None;
             }
@@ -136,7 +144,9 @@ impl Global {
                 GlobalFree(handle);
                 return None;
             }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
+            if !bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer, bytes.len());
+            }
             GlobalUnlock(handle);
             Some(Self(handle))
         }
@@ -220,10 +230,37 @@ pub fn read_image() -> Result<Option<RgbaImage>, PlatformError> {
     Ok(bytes.and_then(|bytes| dib::decode(&bytes)))
 }
 
+/// 最近一次由本进程写入的 0 字节自定义格式：按剪贴板序号记录，避免和 1 字节 `[0]` 混淆或把别的进程写入的数据误判为空
+static EMPTY_CUSTOM: Mutex<Option<(u32, Vec<u32>)>> = Mutex::new(None);
+
+fn record_empty_custom(sequence: u32, formats: Vec<u32>) {
+    let mut slot = EMPTY_CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = (!formats.is_empty()).then_some((sequence, formats));
+}
+
+fn resolve_custom_bytes(bytes: Option<Vec<u8>>, sequence: u32, format: u32) -> Option<Vec<u8>> {
+    let bytes = bytes?;
+    if bytes.as_slice() == [0] {
+        let is_empty = EMPTY_CUSTOM
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|(recorded_seq, formats)| *recorded_seq == sequence && formats.contains(&format));
+        if is_empty {
+            return Some(Vec::new());
+        }
+    }
+    Some(bytes)
+}
+
 /// 剪贴板上应用自己定的格式，原样的字节
 pub fn read_custom(name: &str) -> Result<Option<Vec<u8>>, PlatformError> {
     let Some(format) = custom_format(name).filter(|format| available(*format)) else { return Ok(None) };
-    Ok(read_bytes(&OpenBoard::new()?, format))
+    let open = OpenBoard::new()?;
+    let bytes = read_bytes(&open, format);
+    // SAFETY: 纯查询剪贴板当前序号，不涉及指针
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    Ok(resolve_custom_bytes(bytes, sequence, format))
 }
 
 /// 剪贴板上的文件
@@ -279,8 +316,12 @@ pub fn write(content: &ClipboardContent) -> Result<(), PlatformError> {
     if !files.is_empty() {
         add(u32::from(CF_HDROP), &dib::encode_file_list(&files))?;
     }
+    let mut empty_custom = Vec::new();
     for (name, bytes) in &content.custom {
         let format = custom_format(name).ok_or_else(|| PlatformError::System(format!("登记不了剪贴板格式「{name}」").into()))?;
+        if bytes.is_empty() {
+            empty_custom.push(format);
+        }
         add(format, bytes)?;
     }
     let _open = OpenBoard::new()?;
@@ -295,6 +336,8 @@ pub fn write(content: &ClipboardContent) -> Result<(), PlatformError> {
         }
         global.release();
     }
+    // SAFETY: 仍持有剪贴板锁，序号与本次写入严格对应
+    record_empty_custom(unsafe { GetClipboardSequenceNumber() }, empty_custom);
     Ok(())
 }
 
@@ -345,27 +388,6 @@ pub fn decode_code_page(code_page: u32, bytes: &[u8]) -> Option<String> {
     code_page_to_wide(code_page, bytes).map(|wide| String::from_utf16_lossy(&wide))
 }
 
-/// 这一段代码要用 COM（图片编解码）：线程上还没有时初始化（单线程套间），用完配对释放；
-/// 已经是多线程套间（`RPC_E_CHANGED_MODE`）也能用，什么都不做
-struct ComScope(bool);
-
-impl ComScope {
-    fn enter() -> Self {
-        // SAFETY: 和 Drop 里的 CoUninitialize 配对（只在成功时）
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-        Self(hr.is_ok())
-    }
-}
-
-impl Drop for ComScope {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: 和 enter 里成功的 CoInitializeEx 配对
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
 fn imaging_factory() -> windows::core::Result<IWICImagingFactory> {
     // SAFETY: 调用方初始化了 COM；类编号是系统的图片编解码工厂
     unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
@@ -373,7 +395,7 @@ fn imaging_factory() -> windows::core::Result<IWICImagingFactory> {
 
 /// 编码成 PNG（系统的图片编解码，直通 alpha）；不行时记一条、返回 `None`
 pub(crate) fn encode_png(image: &RgbaImage) -> Option<Vec<u8>> {
-    let _com = ComScope::enter();
+    let _com = crate::system::windows::Com::init();
     let stride = image.width.checked_mul(4)?;
     // SAFETY: COM 在上面初始化好了
     unsafe { encode_png_with_com(image, stride) }.map_err(|error| tracing::warn!("编码不了 PNG：{error}")).ok()
@@ -415,7 +437,7 @@ unsafe fn encode_png_with_com(image: &RgbaImage, stride: u32) -> windows::core::
 
 /// 解码 PNG（或者系统认识的其他图片格式）成直通 alpha 的 RGBA；坏数据、太大的图是 `None`
 pub(crate) fn decode_png(bytes: &[u8]) -> Option<RgbaImage> {
-    let _com = ComScope::enter();
+    let _com = crate::system::windows::Com::init();
     // SAFETY: COM 在上面初始化好了；流直接读 `bytes`，`bytes` 活到函数结束、比解码器长；输出缓冲区有 stride × height 个字节
     unsafe {
         let factory = imaging_factory().ok()?;

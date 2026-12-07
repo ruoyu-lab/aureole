@@ -15,7 +15,7 @@ use render::{Gpu, GpuPreference};
 use scene::{Color, Viewport};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
-use winit::event::{StartCause, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{CursorIcon, Fullscreen, WindowId, WindowLevel};
 
@@ -101,6 +101,12 @@ impl App {
         self
     }
 
+    /// 窗口关闭时调用（窗口资源释放之前），在主线程、在这个窗口里（`current_window` 就是它）。每个窗口一次
+    pub fn on_window_close(mut self, handler: impl Fn(WindowHandle) + 'static) -> Self {
+        self.hooks.window_close.push(Box::new(handler));
+        self
+    }
+
     /// 窗口系统交来的事件，在换算成输入事件、交给元素树之前，按挂的顺序调用（[`PlatformEvent`]）。
     /// 处理器用 [`PlatformEvent::stop_propagation`] 把它吃掉，元素树就收不到；窗口自己的处理（改大小、关闭请求……）照常
     pub fn on_platform_event(mut self, handler: impl Fn(&PlatformEvent) + 'static) -> Self {
@@ -128,7 +134,7 @@ impl App {
         self
     }
 
-    /// 按装的顺序装上插件（装的时候装的插件排在后面，接着装），直到装完
+    /// 按装的顺序装上插件（装的时候装的插件排在后面，接着装），直到装完；装好的插件留到运行期接收生命周期钩子
     pub(crate) fn build_plugins(mut self) -> Self {
         loop {
             let plugins = std::mem::take(&mut self.plugins);
@@ -137,6 +143,7 @@ impl App {
             }
             for plugin in plugins {
                 self = plugin.build(self);
+                self.hooks.plugins.get_mut().push(plugin);
             }
         }
     }
@@ -496,6 +503,8 @@ struct WinitWindow {
     hidden_title_bar: bool,
     /// 这次输入交给系统拖动窗口了：换算的状态里按着的键要清掉
     window_dragged: Cell<bool>,
+    /// 上一次提交给渲染线程时看到的外部纹理/GPU 表面版本号：2D 静止但 3D 表面更新时靠它发送轻量合成帧
+    last_external: Cell<u64>,
     /// 窗口的大小真正变之前已经按这个大小出过一帧（[`watch_live_resize`]）：紧接着的 `Resized` 不用再出
     presized: Cell<Option<PhysicalSize<u32>>>,
     /// Linux：指针在窗口边缘（指针形状是调整大小的）
@@ -561,7 +570,7 @@ impl WinitWindow {
     /// 密码框有焦点、窗口在前面时打开系统的安全输入，否则关上（只有 macOS 有，别的平台什么都不做）
     fn update_secure_input(&self) {
         let wanted = self.focused.get() && self.ime.get().is_some_and(|r| r.purpose == ImePurpose::Password);
-        if self.secure.get() != wanted && platform::set_secure_input(wanted) {
+        if self.secure.get() != wanted && platform::with_backend(|backend| backend.window().set_secure_input(wanted)).is_ok() {
             self.secure.set(wanted);
         }
     }
@@ -594,7 +603,7 @@ impl Drop for WinitWindow {
     /// 窗口关了：安全输入还给系统
     fn drop(&mut self) {
         if self.secure.get() {
-            platform::set_secure_input(false);
+            let _ = platform::with_backend(|backend| backend.window().set_secure_input(false));
         }
     }
 }
@@ -612,14 +621,22 @@ impl HostWindow for WinitWindow {
         cfg!(target_os = "macos") && *ENABLED.get_or_init(|| std::env::var("AUREOLE_SYSTEM_CARET").map_or(true, |v| v != "0"))
     }
 
-    fn submit(&self, _now: f64, frame: Option<RenderFrame>) {
+    fn submit(&self, now: f64, frame: Option<RenderFrame>) {
+        let external = render::external_revision();
         match frame {
             Some(RenderFrame { scene, layers, atlas, caret, .. }) => {
+                self.last_external.set(external);
                 // 表面的颜色输出要在这一帧的内容之前定下来：第一次出现广色域的颜色时就画在扩展范围的表面上
                 self.output().update(scene.as_ref().map(|s| s.list.extended), &self.sender);
                 let _ = self.sender.send(RenderMsg::Frame { scene, layers, atlas, caret });
             }
-            None => self.output().update(None, &self.sender),
+            None => {
+                self.output().update(None, &self.sender);
+                if external != self.last_external.get() {
+                    self.last_external.set(external);
+                    let _ = self.sender.send(RenderMsg::ExternalFrame(now));
+                }
+            }
         }
     }
 
@@ -826,6 +843,20 @@ impl ApplicationHandler<UserEvent> for Runner {
             window::with_current(handle, || w.handle_event(event, stopped));
         }
         self.process(event_loop);
+        // 这个窗口的事件可能经共享信号改了别的窗口的界面：只恢复被标脏的窗口，静止的窗口照旧睡着
+        self.wake_dirty();
+    }
+
+    /// 系统级设备原始事件：仅转发硬件相对鼠标位移给获焦窗口的 3D 自由漫游 / 指针锁定订阅者
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _device_id: DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && dx.is_finite()
+            && dy.is_finite()
+        {
+            let _handling = Handling::enter();
+            window::dispatch_raw_mouse_delta([dx, dy]);
+            self.wake_dirty();
+        }
     }
 
     /// 应用退出前：插件和应用挂的退出钩子
@@ -916,6 +947,7 @@ impl Runner {
             self.wake_all();
         }
         self.process(event_loop);
+        self.wake_dirty();
         let now = Instant::now();
         for w in self.windows.values_mut() {
             window::with_current(w.handle, || w.drop_files());
@@ -949,6 +981,8 @@ impl Runner {
                 }
             }
         }
+        // 上面出帧或回调（report_bounds、写回信号等）可能又把别的窗口标脏：暂停前先唤醒它们
+        self.wake_dirty();
         // 连续几帧什么都没做的窗口暂停时钟：画面静止时不再被帧唤醒
         for w in self.windows.values() {
             w.maybe_sleep();
@@ -997,6 +1031,15 @@ impl Runner {
     fn wake_all(&self) {
         for w in self.windows.values() {
             w.wake_up();
+        }
+    }
+
+    /// 元素树有待做的工作（别的窗口的事件或帧写回经共享信号把它标脏）的窗口恢复帧时钟
+    fn wake_dirty(&self) {
+        for w in self.windows.values() {
+            if w.tree().needs_frame() {
+                w.wake_up();
+            }
         }
     }
 
@@ -1051,7 +1094,7 @@ impl Runner {
                     }
                     Request::TitleBarChanged(handle) => {
                         if let Some(w) = self.ids.get(&handle).and_then(|id| self.windows.get(id)) {
-                            w.refresh_title_bar();
+                            window::with_current(handle, || w.refresh_title_bar());
                         }
                     }
                 }
@@ -1068,6 +1111,7 @@ impl Runner {
             min_size,
             resizable,
             always_on_top,
+            active,
             fullscreen,
             decorations,
             background,
@@ -1087,6 +1131,7 @@ impl Runner {
             .with_resizable(resizable)
             .with_decorations(decorations)
             .with_window_level(if always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal })
+            .with_active(active)
             .with_theme(winit_theme(reactive::untracked(aureole_core::appearance_mode)))
             // 无障碍适配器要在窗口第一次显示之前建好
             .with_visible(false);
@@ -1123,7 +1168,13 @@ impl Runner {
         let hidden_title_bar = title_bar == TitleBar::Hidden;
         let attributes = crate::title_bar::window_attributes(attributes, title_bar, backdrop);
         let start = Instant::now();
-        let window = Arc::new(event_loop.create_window(attributes).expect("创建窗口失败"));
+        let window = match event_loop.create_window(attributes) {
+            Ok(window) => Arc::new(window),
+            Err(error) => {
+                self.abort_open(event_loop, handle, None, &initial_title, hidden_title_bar, decorations, &format!("创建窗口失败：{error}"));
+                return;
+            }
+        };
         // macOS 上窗口库建窗口时把这个位置当成内容区的左上角，`position()`、`set_position` 用的却是整个窗口的：
         // 显示之前按整个窗口再放一次，存下的位置下次照样放回去，不会每次往上漂一个标题栏
         if let Some([x, y]) = position {
@@ -1156,14 +1207,22 @@ impl Runner {
             backdrop = WindowMaterial::Opaque;
         }
         let accessibility = AccessibilityAdapter::with_event_loop_proxy(event_loop, &window, self.proxy.clone());
-        window.set_visible(true);
+        if active || !crate::system::backend().window().show_inactive(&*window) {
+            window.set_visible(true);
+        }
         // macOS：显示的改动马上交给系统合成，不等主线程挂载完界面、回到事件循环才交。窗口早上屏，系统早把它算成看得见的，
         // 渲染线程才拿得到画布
         crate::system::backend().window().window_shown(&*window);
         crate::performance::startup_step("建窗口、无障碍适配器", start);
 
         let start = Instant::now();
-        let mut surface = self.instance.create_surface(window.clone()).expect("创建 surface 失败");
+        let mut surface = match self.instance.create_surface(window.clone()) {
+            Ok(surface) => surface,
+            Err(error) => {
+                self.abort_open(event_loop, handle, Some(&window), &initial_title, hidden_title_bar, decorations, &format!("创建表面失败：{error}"));
+                return;
+            }
+        };
         crate::performance::startup_step("建表面", start);
         let start = Instant::now();
         // 第一个窗口选适配器；之后的窗口共用（设备丢失过时用重新创建的那个）
@@ -1181,7 +1240,13 @@ impl Runner {
                         tracing::warn!("DX12 上没有能用的 GPU，换别的图形接口再试：{error}");
                         self.all_backends = true;
                         self.instance = render::instance_with_all_backends(event_loop.owned_display_handle());
-                        surface = self.instance.create_surface(window.clone()).expect("创建 surface 失败");
+                        surface = match self.instance.create_surface(window.clone()) {
+                            Ok(surface) => surface,
+                            Err(error) => {
+                                self.abort_open(event_loop, handle, Some(&window), &initial_title, hidden_title_bar, decorations, &format!("创建表面失败：{error}"));
+                                return;
+                            }
+                        };
                         Gpu::request_for_display(&self.instance, Some(&surface), self.gpu_preference, display)
                     }
                     other => other,
@@ -1189,10 +1254,17 @@ impl Runner {
                 .map(Arc::new)
             }
         };
-        let gpu = gpu.unwrap_or_else(|error| {
-            window.set_visible(false);
-            gpu_failed(&error)
-        });
+        let gpu = match gpu {
+            Ok(gpu) => gpu,
+            Err(error) if !self.windows.is_empty() => {
+                self.abort_open(event_loop, handle, Some(&window), &initial_title, hidden_title_bar, decorations, &format!("子窗口获取 GPU 失败：{error}"));
+                return;
+            }
+            Err(error) => {
+                window.set_visible(false);
+                gpu_failed(&error)
+            }
+        };
         self.gpu = Some(gpu.clone());
         // wgpu 已经拿回了提前建好的设备：放掉留着的，没选中的适配器的设备在后台线程上销毁（设备销毁前等它放完）
         if let Some(warmup) = self.gpu_warmup.take() {
@@ -1241,8 +1313,13 @@ impl Runner {
                 if let Prop::Dynamic(f) = title {
                     let window = window.clone();
                     let tree = tree.downgrade();
+                    let last = RefCell::new(initial_title.clone());
                     Effect::new(move || {
                         let title = f();
+                        if *last.borrow() == title {
+                            return;
+                        }
+                        *last.borrow_mut() = title.clone();
                         window.set_title(&title);
                         // 改标题时系统可能重新摆放标题栏
                         if hidden_title_bar {
@@ -1272,8 +1349,8 @@ impl Runner {
         let refill = Arc::new(AtomicBool::new(false));
         // 帧时钟：跟着窗口所在的显示器（macOS 的显示链接、Windows 的合成器时钟或垂直消隐、Wayland 的表面帧回调），
         // 拿不到时是计时器。等刷新的后台线程（Windows）等到一帧时叫醒事件循环；计时器要渲染线程回报呈现的时刻
-        // 低电量模式：建窗口时问一次（之后事件循环里隔一会儿问一次）
-        self.low_power = crate::system::is_low_power_mode();
+        // 低电量模式：只有 macOS 开着时会把窗口画面限制在 60fps，建窗口时问一次（之后事件循环里隔一会儿问一次）
+        self.low_power = cfg!(target_os = "macos") && crate::system::is_low_power_mode();
         self.low_power_checked = Some(Instant::now());
         let options = FrameClockOptions { rate: frame_rate(&window, self.low_power, self.rate_cap), waker: Some(frame_waker(self.proxy.clone())) };
         let clock = crate::system::backend().frame_clock(&*window, options);
@@ -1281,13 +1358,27 @@ impl Runner {
         let feedback = clock.present_feedback();
         let main = aureole_core::main_thread_sender();
         let start = Instant::now();
-        let render = RenderThread::new(surface, caps, gpu, viewport, initial, !backdrop.is_opaque(), initial_title.clone(), handback, refill.clone(), feedback, main);
+        let render = match RenderThread::new(surface, caps, gpu, viewport, initial, !backdrop.is_opaque(), initial_title.clone(), handback, refill.clone(), feedback, main) {
+            Ok(render) => render,
+            Err(error) => {
+                scope.dispose();
+                self.abort_open(event_loop, handle, Some(&window), &initial_title, hidden_title_bar, decorations, &format!("初始化渲染线程失败：{error}"));
+                return;
+            }
+        };
         // 表面配置好了（交换链放到了系统合成的对象上）：提交，系统才开始合成它
         if let Some(Err(error)) = composition.as_ref().map(|target| target.commit()) {
             tracing::warn!("提交不了系统合成的对象：{error}");
         }
         crate::performance::startup_step("配置表面、建渲染器", start);
-        let render_thread = render.spawn(handle, receiver, false);
+        let render_thread = match render.spawn(handle, receiver, false) {
+            Ok(thread) => thread,
+            Err(error) => {
+                scope.dispose();
+                self.abort_open(event_loop, handle, Some(&window), &initial_title, hidden_title_bar, decorations, &error);
+                return;
+            }
+        };
 
         let host_window = WinitWindow {
             handle,
@@ -1305,6 +1396,7 @@ impl Runner {
             composition,
             hidden_title_bar,
             window_dragged: Cell::new(false),
+            last_external: Cell::new(render::external_revision()),
             presized: Cell::new(None),
             #[cfg(target_os = "linux")]
             on_resize_edge: Cell::new(false),
@@ -1351,13 +1443,11 @@ impl Runner {
             translate,
             on_close_request,
         };
-        if !self.warned_low_power && self.low_power {
+        if !self.warned_low_power
+            && let Some(warning) = low_power_warning(cfg!(target_os = "macos"), self.low_power)
+        {
             self.warned_low_power = true;
-            if cfg!(target_os = "macos") {
-                tracing::warn!("系统开着低电量模式，窗口画面会被限制在 60fps，框架也按每秒 60 帧出（系统设置 → 电池 → 能耗模式）");
-            } else {
-                tracing::warn!("系统开着低电量模式，窗口画面会被限制在 60fps（系统设置 → 电池 → 能耗模式）");
-            }
+            tracing::warn!("{warning}");
         }
         self.ids.insert(handle, window.id());
         self.windows.insert(window.id(), open);
@@ -1371,9 +1461,39 @@ impl Runner {
         window::with_current(handle, || self.hooks.window_open(handle));
     }
 
+    /// 打开窗口中途失败时的干净清理：记录错误、摘除已挂接的系统资源与窗口句柄；若仍有其他窗口打开则继续运行
+    fn abort_open(
+        &self,
+        event_loop: &ActiveEventLoop,
+        handle: WindowHandle,
+        window: Option<&winit::window::Window>,
+        title: &str,
+        hidden_title_bar: bool,
+        decorations: bool,
+        reason: &str,
+    ) {
+        if let Some(window) = window {
+            window.set_visible(false);
+            #[cfg(feature = "menus")]
+            if decorations && !hidden_title_bar {
+                menu::detach_window(window);
+            }
+            if hidden_title_bar {
+                crate::system::backend().window().detach_title_bar(window);
+            }
+        }
+        #[cfg(not(feature = "menus"))]
+        let _ = decorations;
+        if detach_failed_open(handle, title, reason, self.windows.is_empty(), self.quits_on_last_window_closed) {
+            event_loop.exit();
+        }
+    }
+
     fn close(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
         let Some(mut w) = self.windows.remove(&id) else { return };
         self.ids.remove(&w.handle);
+        // 窗口即将关闭：在资源释放、窗口句柄摘除之前通知关闭钩子与插件
+        window::with_current(w.handle, || self.hooks.window_close(w.handle));
         #[cfg(feature = "menus")]
         menu::detach_window(w.window());
         // 平台层拿着回调（回调拿着窗口宿主）：先摘掉，才释放得了
@@ -1730,6 +1850,11 @@ fn unsynced_frame_rate(capped: bool) -> FrameRateRange {
     FrameRateRange::up_to(if capped { 60.0 } else { 120.0 })
 }
 
+/// 仅在系统实际受低电量限帧的平台（macOS）提示 60fps 低电量告警，避免其他平台误报 macOS 设置路径
+fn low_power_warning(is_macos: bool, low_power: bool) -> Option<&'static str> {
+    (is_macos && low_power).then_some("系统开着低电量模式，窗口画面会被限制在 60fps，框架也按每秒 60 帧出（系统设置 → 电池 → 能耗模式）")
+}
+
 /// 帧时钟的后台线程（Windows 等合成器时钟、垂直消隐的线程）等到一帧时叫醒事件循环：
 /// 发一个 [`UserEvent::Frame`]，事件循环在这一轮的 `about_to_wait` 里把帧交出去
 fn frame_waker(proxy: EventLoopProxy<UserEvent>) -> std::task::Waker {
@@ -1935,4 +2060,11 @@ fn cursor_icon(cursor: Cursor) -> CursorIcon {
         // 新加的形状窗口库还没有对应的：先用默认的（核心不能依赖窗口库，这里查不出漏了哪个）
         _ => CursorIcon::Default,
     }
+}
+
+/// 打开窗口失败后摘除窗口句柄并记录错误；返回是否需要退出事件循环（仍有其他窗口打开时绝不退出）
+fn detach_failed_open(handle: WindowHandle, title: &str, reason: &str, no_open_windows: bool, quits_on_last_window_closed: bool) -> bool {
+    tracing::error!(window = %title, "{reason}");
+    window::detach(handle);
+    no_open_windows && quits_on_last_window_closed
 }

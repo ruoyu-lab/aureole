@@ -8,11 +8,21 @@ repository.workspace = true
 readme = "README.md"
 keywords.workspace = true
 categories.workspace = true
-description = "Aureole 的外观包：给基础控件和组件换一套样子，侧栏、内容区、分组、控件、圆角、强调色自由组合"
+description = "Aureole 的外观包：给基础控件和组件换一套样子，侧栏、内容区、分组、控件、圆角、大小、强调色自由组合"
 
 [lints]
 workspace = true
 
+# 默认只开停靠库：外观包是给 kit 用的，图表用到时再打开，不用的应用不编译它们
+[features]
+default = ["dock"]
+# 图表跟着外观换配色、圆角、大小
+charts = ["dep:aureole-charts"]
+# 停靠工作台跟着外观换分隔、标签、浮岛
+dock = ["dep:aureole-dock"]
+
 [dependencies]
 aureole.workspace = true
+aureole-charts = { workspace = true, optional = true }
+aureole-dock = { workspace = true, optional = true }
 aureole-kit.workspace = true

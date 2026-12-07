@@ -1,0 +1,17 @@
+[package]
+name = "aureole-markup-syntax"
+description = "Aureole 声明式视图（.aur）与样式表（.aurs）的词法、语法解析、统一中间表示与静态校验"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+# 刻意保持零第三方依赖：过程宏与运行时共用，确保编译极快
+[dependencies]

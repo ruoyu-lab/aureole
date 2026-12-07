@@ -25,7 +25,6 @@ use aureole_core::{
 ///
 /// 模板里能写 `{year}`、`{month}`（数字）、`{month_name}`、`{day}`、`{weekday}`。
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct CalendarTexts {
     /// 表头的星期，从星期一开始
     pub weekdays: [String; 7],
@@ -451,7 +450,7 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
             .child(nav(NEXT_FAR, &texts.next_year, 12))
     };
 
-    let weekdays = state.weekdays().into_iter().fold(row().accessibility_role(Role::Row), |line, weekday| {
+    let weekdays = state.weekdays().into_iter().fold(row().margin_bottom(6).accessibility_role(Role::Row), |line, weekday| {
         let name = options.texts.weekday_names[usize::from(weekday.from_monday())].clone();
         let short = options.texts.weekdays[usize::from(weekday.from_monday())].clone();
         line.child(part(row(), &parts::calendar::WEEKDAY.style(), &options.weekday, &States::new()).accessibility_role(Role::ColumnHeader).accessibility_name(name).child(text(short)))
@@ -489,7 +488,7 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
         };
         part(el, &parts::calendar::DAY.style(), &options.day, &states).child(content)
     };
-    let grid = (0..CalendarState::CELLS / 7).fold(column().accessibility_role(Role::Grid), |grid, line| {
+    let grid = (0..CalendarState::CELLS / 7).fold(column().accessibility_role(Role::Grid).child(weekdays), |grid, line| {
         let days = (0..7).fold(row().accessibility_role(Role::Row), |days, column| days.child(cell(line * 7 + column)));
         grid.child(days)
     });
@@ -531,7 +530,7 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
         has_footer = true;
     }
 
-    let panel = part(column(), &parts::calendar::ROOT.style(), &options.panel, &States::new()).child(header).child(weekdays).child(grid);
+    let panel = part(column(), &parts::calendar::ROOT.style(), &options.panel, &States::new()).child(header).child(grid);
     if has_footer { panel.child(footer) } else { panel }
 }
 
@@ -620,8 +619,7 @@ macro_rules! calendar_options {
             self
         }
 
-        /// 改每一天的样子：选中状态是当前的值，勾选状态是今天，禁用状态是别的月的和不能选的。
-        /// 换深色时这里也要写文字颜色：默认的样子在选中时有自己的颜色，平时就不从面板继承了
+        /// 改每一天的样子：选中状态是当前的值，勾选状态是今天，禁用状态是别的月的和不能选的
         pub fn day_style(mut self, style: &Style) -> Self {
             self.options.day = self.options.day.extend(style);
             self

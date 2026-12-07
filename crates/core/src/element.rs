@@ -73,19 +73,25 @@ impl Origin {
 /// 横向排列子元素的容器
 #[track_caller]
 pub fn row() -> Element {
-    Element::default().direction(Direction::Row)
+    let mut el = Element::default().tag_name("row");
+    el.props.put(PropId::DIRECTION, Direction::Row.into_slot(|v| v), false);
+    el.default_direction = Some(Direction::Row);
+    el
 }
 
 /// 纵向排列子元素的容器
 #[track_caller]
 pub fn column() -> Element {
-    Element::default().direction(Direction::Column)
+    let mut el = Element::default().tag_name("column");
+    el.props.put(PropId::DIRECTION, Direction::Column.into_slot(|v| v), false);
+    el.default_direction = Some(Direction::Column);
+    el
 }
 
 /// 一个矩形，也可以有子元素（默认横向排列）
 #[track_caller]
 pub fn rect() -> Element {
-    Element::default()
+    Element::default().tag_name("rect")
 }
 
 /// 单行输入框（基础控件之一），内容和 `value` 双向同步：输入时写回信号（输入法预编辑期间不写，
@@ -110,7 +116,7 @@ pub fn rect() -> Element {
 /// ```
 #[track_caller]
 pub fn text_field(value: Signal<String>) -> Element {
-    let el = Element::from_kind(EditorBlock::new(value, false));
+    let el = Element::from_kind(EditorBlock::new(value, false)).tag_name("text_field");
     el.focus_ring(crate::interaction::FocusRing::NONE).style(&crate::theme::TEXT_FIELD.style())
 }
 
@@ -137,7 +143,7 @@ pub fn text_field(value: Signal<String>) -> Element {
 /// ```
 #[track_caller]
 pub fn text_area(value: Signal<String>) -> Element {
-    let el = Element::from_kind(EditorBlock::new(value, true)).clip(true);
+    let el = Element::from_kind(EditorBlock::new(value, true)).tag_name("text_area").clip(true);
     el.focus_ring(crate::interaction::FocusRing::NONE).style(&crate::theme::TEXT_AREA.style())
 }
 
@@ -146,7 +152,7 @@ pub fn text_area(value: Signal<String>) -> Element {
 /// 宽度不够时自动换行；中英文混排、emoji 由系统字体自动回退
 #[track_caller]
 pub fn text<S: Into<String> + 'static>(content: impl IntoProp<S>) -> Element {
-    Element::from_kind(crate::text::TextBlock::default()).set(crate::property::TEXT, content)
+    Element::from_kind(crate::text::TextBlock::default()).tag_name("text").set(crate::property::TEXT, content)
 }
 
 /// 矢量路径：图标、自定义形状、折线图。默认用文字颜色（[`Element::color`]，可继承）填充，
@@ -159,7 +165,7 @@ pub fn text<S: Into<String> + 'static>(content: impl IntoProp<S>) -> Element {
 /// ```
 #[track_caller]
 pub fn path(path: impl IntoProp<VectorPath>) -> Element {
-    Element::from_kind(crate::vector::PathBlock::default()).set(crate::property::PATH, path)
+    Element::from_kind(crate::vector::PathBlock::default()).tag_name("path").set(crate::property::PATH, path)
 }
 
 /// 元素的描述，挂载时才变成元素树里的节点。
@@ -196,6 +202,17 @@ pub struct Element {
     pub(crate) image: Option<Box<crate::image::ImageExtras>>,
     /// 元素的种类（[`Element::from_kind`]）；容器没有
     pub(crate) kind: Option<Box<dyn ElementKind>>,
+    /// 语义种类名（供样式表种类选择器匹配，如 `"row"`、`"column"`、`"button"`）
+    pub(crate) tag: Option<&'static str>,
+    /// 部位名（样式表的 `::part` 选择器用）：用了主题部位的样式对象时自动记下，指向部位的静态名字，不分配
+    pub(crate) part: Option<std::borrow::Cow<'static, str>>,
+    /// 样式类名与子树样式表配置（默认 `None`，不用时零堆分配）
+    pub(crate) sheet: Option<Box<crate::stylesheet::ElementSheetProps>>,
+    /// 通过 `.style` / `.style_with` / `.style_when` 应用的样式对象（只在样式表管着的子树里用：和样式表的规则一起层叠、失配时退回）。
+    /// 常见的只用一个样式对象，放在元素里面，不分配
+    pub(crate) applied_styles: crate::style::AppliedStyles,
+    /// `row()` / `column()` 自带的默认排布方向（允许被 `.aurs` 覆盖并在失配时恢复；显式 `.direction(...)` 会清空它）
+    pub(crate) default_direction: Option<Direction>,
     /// 建这个元素的源码位置
     #[cfg(feature = "inspect")]
     pub(crate) location: &'static std::panic::Location<'static>,
@@ -224,6 +241,11 @@ impl Default for Element {
             rich: None,
             image: None,
             kind: None,
+            tag: None,
+            part: None,
+            sheet: None,
+            applied_styles: crate::style::AppliedStyles::new(),
+            default_direction: None,
             #[cfg(feature = "inspect")]
             location: std::panic::Location::caller(),
             #[cfg(feature = "inspect")]
@@ -346,12 +368,29 @@ impl Element {
     /// 值可以是静态值、闭包、信号、派生值，能转换的和链式方法一样转换（`Color` 转成 `Fill`、数字转成 `Length`，
     /// 见 [`FromPropValue`]）；同一个属性设几次时后设的算数
     pub fn set<T: FromPropValue<V>, V: 'static>(mut self, key: PropKey<T>, value: impl IntoProp<V>) -> Self {
-        self.props.put(key.id(), value.into_slot(T::from_prop_value), false);
+        let id = key.id();
+        if id == PropId::DIRECTION {
+            self.default_direction = None;
+        }
+        self.props.put(id, value.into_slot(T::from_prop_value), false);
         self
+    }
+
+    /// 按属性编号与文字值解析并设置静态值（与 [`PropMetadata::parse`](crate::property::PropMetadata::parse) 同源）
+    pub fn set_parsed(mut self, id: PropId, text: &str) -> Result<Self, crate::property::registry::ParseError> {
+        let stored = (id.metadata().parse_stored)(text)?;
+        if id == PropId::DIRECTION {
+            self.default_direction = None;
+        }
+        self.props.put(id, Slot::Static(stored), false);
+        Ok(self)
     }
 
     /// 设一个属性（已经换成建造者里的值）
     pub(crate) fn put(&mut self, id: PropId, slot: Slot) {
+        if id == PropId::DIRECTION {
+            self.default_direction = None;
+        }
         self.props.put(id, slot, false);
     }
 

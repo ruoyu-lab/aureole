@@ -9,7 +9,7 @@
 //!   文件交给回调，运行时换成和窗口库一样的窗口事件。
 //! - Linux：窗口库只提供文件（X11 的 XDND、Wayland 的数据设备都不开放别的类型），不支持别的内容，照样能拖文件。
 //!
-//! 这个进程自己拖出去的（[`crate::begin_drag_out`] 开始、还没结束的会话）经过自己的窗口时，种类里标着 [`ExternalDataKinds::own`]：
+//! 这个进程自己拖出去的（[`crate::WindowService::begin_drag_out`] 开始、还没结束的会话）经过自己的窗口时，种类里标着 [`ExternalDataKinds::own`]：
 //! 内容是空的也交给回调（应用自己的窗口之间拖元素，真正的数据留在进程里）。这时 macOS 上的文件也不转给窗口库，
 //! 和 Windows 一样交给回调。
 
@@ -38,7 +38,7 @@ pub struct ExternalDataKinds {
     pub rich_text: bool,
     /// 应用登记过的自己定的格式（[`accept_custom_format`]）里至少有一种
     pub custom: bool,
-    /// 是这个进程自己拖出去的（[`crate::begin_drag_out`] 开始、还没结束的会话；同一时刻只有一次拖放，所以就是它）
+    /// 是这个进程自己拖出去的（[`crate::WindowService::begin_drag_out`] 开始、还没结束的会话；同一时刻只有一次拖放，所以就是它）
     pub own: bool,
 }
 

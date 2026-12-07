@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "aureole"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 dependencies = [
  "aureole-controls",
  "aureole-core",
@@ -491,11 +491,11 @@ dependencies = [
 
 [[package]]
 name = "aureole-animation"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 
 [[package]]
 name = "aureole-controls"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 dependencies = [
  "aureole-core",
  "aureole-reactive",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-core"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 dependencies = [
  "accesskit",
  "aureole-animation",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-platform"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-reactive"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 dependencies = [
  "slotmap",
  "tracing",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-render"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 dependencies = [
  "aureole-scene",
  "bytemuck",
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-runtime"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -603,14 +603,14 @@ dependencies = [
 
 [[package]]
 name = "aureole-scene"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "aureole-webview"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 dependencies = [
  "accesskit",
  "aureole",

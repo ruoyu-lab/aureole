@@ -54,9 +54,9 @@ type CheckboxView = Box<dyn FnOnce(CheckboxState) -> Element>;
 ///         .gap(8)
 ///         .focusable(true)
 ///         .accessibility_role(Role::CheckBox)
-///         .accessibility_checked(move || state.checked())
+///         .accessibility_checked(move || state.is_checked())
 ///         .on_click(move |e: &ClickEvent| state.toggle(e.source.into()))
-///         .child(text(move || if state.checked() { "●" } else { "○" }))
+///         .child(text(move || if state.is_checked() { "●" } else { "○" }))
 ///         .child(text(move || state.label().unwrap_or_default()))
 /// });
 /// ```
@@ -77,12 +77,12 @@ struct CheckboxShared {
 
 impl CheckboxState {
     /// 勾没勾，响应式
-    pub fn checked(self) -> bool {
+    pub fn is_checked(self) -> bool {
         self.checked.get()
     }
 
     /// 是不是半选（[`Checkbox::indeterminate`]），响应式
-    pub fn indeterminate(self) -> bool {
+    pub fn is_indeterminate(self) -> bool {
         self.mixed.get()
     }
 

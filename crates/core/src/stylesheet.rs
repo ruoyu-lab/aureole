@@ -1,0 +1,398 @@
+//! 样式表与选择规则层叠：按元素种类、样式名标签（[`Element::class`]）、状态和父子/后代/兄弟关系匹配，
+//! 按特异性与书写顺序层叠合成最终样式；元素直接设的内联属性永远优先于样式表。
+//!
+//! 样式表在构造时按最右简单选择器编译成索引桶（按类名、种类名分桶），只在子树挂载、结构变化、
+//! 类名变化或样式表热更新时增量重算，不进入每帧热路径。链式 API 与 `.aur` / `.aurs` 共用同一套引擎。
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::element::Element;
+use crate::property::{IntoProp, Prop};
+use crate::style::{State, States, Style};
+
+/// 两个简单选择器段之间的结构关系。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Combinator {
+    /// 任意后代（`A B`）
+    Descendant,
+    /// 直接子元素（`A > B`）
+    Child,
+    /// 紧邻的后一个兄弟元素（`A + B`）
+    NextSibling,
+}
+
+/// 选择器链中的单一段：可选元素种类名、可选部位名（`::part`）、零或多个样式类名、以及状态位掩码。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompoundSelector {
+    /// 元素种类名（如 `"row"`、`"column"`、`"text"`、`"button"`）；`None` 表示匹配任意元素（含 `*`）
+    pub tag: Option<Box<str>>,
+    /// 控件或自定义组件内部部位名（如 `"thumb"`、`"track"`、`"header"`）；`None` 表示不限部位
+    pub part: Option<Box<str>>,
+    /// 必须同时具备的样式类名列表（不含前导 `.`）
+    pub classes: Vec<Box<str>>,
+    /// 状态位掩码（`State::bit()` 的按位或）
+    pub states: u16,
+}
+
+impl CompoundSelector {
+    /// 匹配任意元素（`*`）
+    pub fn any() -> Self {
+        Self::default()
+    }
+
+    /// 按元素种类匹配（如 `CompoundSelector::tag("column")`）
+    pub fn tag(name: impl Into<Box<str>>) -> Self {
+        Self { tag: Some(name.into()), part: None, classes: Vec::new(), states: 0 }
+    }
+
+    /// 按内部部位名匹配（如 `CompoundSelector::part("thumb")` 对应 `::thumb`）
+    pub fn part(name: impl Into<Box<str>>) -> Self {
+        Self { tag: None, part: Some(name.into()), classes: Vec::new(), states: 0 }
+    }
+
+    /// 按样式类名匹配（如 `CompoundSelector::class("card")`）
+    pub fn class(name: impl Into<Box<str>>) -> Self {
+        Self { tag: None, part: None, classes: vec![name.into()], states: 0 }
+    }
+
+    /// 追加内部部位名条件（如 `::thumb`）
+    pub fn with_part(mut self, name: impl Into<Box<str>>) -> Self {
+        self.part = Some(name.into());
+        self
+    }
+
+    /// 追加一个必须同时具备的样式类名
+    pub fn with_class(mut self, name: impl Into<Box<str>>) -> Self {
+        self.classes.push(name.into());
+        self
+    }
+
+    /// 追加一个交互状态条件（如 `State::Hovered`、`State::Disabled`）
+    pub fn with_state(mut self, state: State) -> Self {
+        self.states |= state.bit();
+        self
+    }
+
+    /// 追加一组原始状态位掩码
+    pub fn with_state_mask(mut self, mask: u16) -> Self {
+        self.states |= mask;
+        self
+    }
+
+    /// 本段的结构条件（不含动态状态）是否匹配给定元素种类、部位名与类名集合
+    pub(crate) fn matches_static(&self, tag: Option<&str>, part: Option<&str>, classes: &[Box<str>]) -> bool {
+        if let Some(want_tag) = self.tag.as_deref()
+            && tag != Some(want_tag)
+        {
+            return false;
+        }
+        if let Some(want_part) = self.part.as_deref()
+            && part != Some(want_part)
+        {
+            return false;
+        }
+        self.classes.iter().all(|need| classes.iter().any(|has| has.as_ref() == need.as_ref()))
+    }
+
+    /// 特异性：`(类名数 + 状态数, 种类名数 + 部位名数)`
+    pub(crate) fn specificity(&self) -> (u16, u16) {
+        let cs = self.classes.len() as u16 + self.states.count_ones() as u16;
+        let tp = u16::from(self.tag.is_some()) + u16::from(self.part.is_some());
+        (cs, tp)
+    }
+}
+
+/// 一条完整的选择器链：从左到右排列，每段与下一段之间由 [`Combinator`] 连接。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selector {
+    /// `(选择器段, 连接下一段的组合子)`；最后一段的组合子必为 `None`
+    pub segments: Vec<(CompoundSelector, Option<Combinator>)>,
+}
+
+impl Selector {
+    /// 单段选择器（如 `.card`、`row.header:hover`）
+    pub fn simple(compound: CompoundSelector) -> Self {
+        Self { segments: vec![(compound, None)] }
+    }
+
+    /// 通过关系组合子接上右侧更深一层的选择器段（如 `A > B`、`A B`、`A + B`）
+    pub fn then(mut self, combinator: Combinator, next: CompoundSelector) -> Self {
+        if let Some(last) = self.segments.last_mut() {
+            last.1 = Some(combinator);
+        }
+        self.segments.push((next, None));
+        self
+    }
+
+    /// 最右（目标元素）选择器段
+    pub fn target(&self) -> Option<&CompoundSelector> {
+        self.segments.last().map(|(c, _)| c)
+    }
+
+    /// 整条选择器的层叠特异性：`(类与状态总数, 种类名总数)`
+    pub fn specificity(&self) -> (u16, u16) {
+        self.segments.iter().fold((0u16, 0u16), |(a, b), (seg, _)| {
+            let (sa, sb) = seg.specificity();
+            (a.saturating_add(sa), b.saturating_add(sb))
+        })
+    }
+}
+
+/// 样式表规则的响应式生效条件（如 `@media (min_width: 800px)`、`@media (dark)`）。
+pub type RuleCondition = Rc<dyn Fn() -> bool>;
+
+/// 样式表中的一条规则：选择器 + 样式声明 + 可选响应式条件 + 书写序。
+#[derive(Clone)]
+pub struct StyleRule {
+    /// 匹配规则的选择器链
+    pub selector: Selector,
+    /// 命中时应用的样式对象（可包含响应式主题色、过渡动画与嵌套状态）
+    pub style: Style,
+    /// 可选的响应式条件（返回 `true` 时生效，如窗口宽度断点或深浅外观）
+    pub condition: Option<RuleCondition>,
+    /// 书写顺序（同特异性时后写的胜出）
+    pub order: u32,
+}
+
+impl StyleRule {
+    /// 新建一条规则（`order` 在加入 [`StyleSheet`] 时自动按插入顺序补齐或保留）
+    pub fn new(selector: Selector, style: Style) -> Self {
+        Self { selector, style, condition: None, order: 0 }
+    }
+
+    /// 给规则附加响应式条件（例如窗口尺寸断点或深浅外观；条件变化时原地切换、不重建节点）
+    pub fn when(mut self, condition: impl Fn() -> bool + 'static) -> Self {
+        self.condition = Some(Rc::new(condition));
+        self
+    }
+}
+
+struct CompiledSheet {
+    rules: Vec<StyleRule>,
+    /// 按最右段部位名分桶（`::part` 规则只访问真正标有该部位的节点，常规节点零开销）
+    by_part: HashMap<Box<str>, Vec<usize>>,
+    /// 按最右段首个类名分桶，避免全表扫描
+    by_class: HashMap<Box<str>, Vec<usize>>,
+    /// 无类名与部位名但有种类名时按种类名分桶
+    by_tag: HashMap<Box<str>, Vec<usize>>,
+    /// 既无部位、类名也无种类名的通配规则（如 `*`、`:hover`）
+    universal: Vec<usize>,
+    /// 是否作为组件作用域隔离边界（阻止外层样式表渗入本组件内部后代）
+    scoped: bool,
+}
+
+impl CompiledSheet {
+    fn build(mut rules: Vec<StyleRule>, scoped: bool) -> Self {
+        let mut by_part: HashMap<Box<str>, Vec<usize>> = HashMap::new();
+        let mut by_class: HashMap<Box<str>, Vec<usize>> = HashMap::new();
+        let mut by_tag: HashMap<Box<str>, Vec<usize>> = HashMap::new();
+        let mut universal = Vec::new();
+        for (idx, rule) in rules.iter_mut().enumerate() {
+            rule.order = idx as u32;
+            let Some(target) = rule.selector.target() else { continue };
+            if let Some(part) = &target.part {
+                by_part.entry(part.clone()).or_default().push(idx);
+            } else if let Some(first_class) = target.classes.first() {
+                by_class.entry(first_class.clone()).or_default().push(idx);
+            } else if let Some(tag) = &target.tag {
+                by_tag.entry(tag.clone()).or_default().push(idx);
+            } else {
+                universal.push(idx);
+            }
+        }
+        Self { rules, by_part, by_class, by_tag, universal, scoped }
+    }
+
+    pub(crate) fn candidates(&self, tag: Option<&str>, part: Option<&str>, classes: &[Box<str>], out: &mut Vec<usize>) {
+        out.clear();
+        out.extend_from_slice(&self.universal);
+        if let Some(part) = part
+            && let Some(bucket) = self.by_part.get(part)
+        {
+            out.extend_from_slice(bucket);
+        }
+        if let Some(tag) = tag
+            && let Some(bucket) = self.by_tag.get(tag)
+        {
+            out.extend_from_slice(bucket);
+        }
+        for class in classes {
+            if let Some(bucket) = self.by_class.get(class.as_ref()) {
+                out.extend_from_slice(bucket);
+            }
+        }
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+}
+
+/// 编译后的样式表（克隆只增加引用计数）。可静态挂到子树，也可装进 `Signal<StyleSheet>` 供调试期热重载。
+#[derive(Clone, Default)]
+pub struct StyleSheet(Option<Rc<CompiledSheet>>);
+
+impl StyleSheet {
+    /// 空样式表
+    pub fn new() -> Self {
+        Self(None)
+    }
+
+    /// 由一组规则构建并编译索引表
+    pub fn from_rules(rules: Vec<StyleRule>) -> Self {
+        if rules.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Rc::new(CompiledSheet::build(rules, false))))
+        }
+    }
+
+    /// 追加一条规则并返回新的样式表
+    pub fn rule(self, selector: Selector, style: Style) -> Self {
+        let scoped = self.is_scoped();
+        let mut rules = self.0.as_ref().map_or_else(Vec::new, |c| c.rules.clone());
+        rules.push(StyleRule::new(selector, style));
+        Self(Some(Rc::new(CompiledSheet::build(rules, scoped))))
+    }
+
+    /// 追加一条带响应式条件（如 `@media`）的规则
+    pub fn rule_when(self, selector: Selector, style: Style, condition: impl Fn() -> bool + 'static) -> Self {
+        let scoped = self.is_scoped();
+        let mut rules = self.0.as_ref().map_or_else(Vec::new, |c| c.rules.clone());
+        rules.push(StyleRule::new(selector, style).when(condition));
+        Self(Some(Rc::new(CompiledSheet::build(rules, scoped))))
+    }
+
+    /// 标记为组件作用域隔离样式表：挂载该样式表的节点成为作用域边界，外层样式表不再渗入其内部后代
+    pub fn scoped(self) -> Self {
+        let rules = self.0.as_ref().map_or_else(Vec::new, |c| c.rules.clone());
+        Self(Some(Rc::new(CompiledSheet::build(rules, true))))
+    }
+
+    /// 是否启用了组件作用域隔离
+    pub fn is_scoped(&self) -> bool {
+        self.0.as_ref().is_some_and(|c| c.scoped)
+    }
+
+    /// 合并另一份样式表（`other` 的规则排在后面，同特异性时后加入的优先）
+    pub fn extend(self, other: &StyleSheet) -> Self {
+        let scoped = self.is_scoped() || other.is_scoped();
+        let Some(other) = &other.0 else {
+            return if scoped && !self.is_scoped() { self.scoped() } else { self };
+        };
+        let mut rules = self.0.as_ref().map_or_else(Vec::new, |c| c.rules.clone());
+        rules.extend(other.rules.iter().cloned());
+        if rules.is_empty() && !scoped {
+            Self(None)
+        } else {
+            Self(Some(Rc::new(CompiledSheet::build(rules, scoped))))
+        }
+    }
+
+    /// 是否不包含任何规则
+    pub fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(|c| c.rules.is_empty())
+    }
+
+    /// 规则总数
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |c| c.rules.len())
+    }
+
+    pub(crate) fn rules(&self) -> &[StyleRule] {
+        self.0.as_ref().map_or(&[], |c| &c.rules)
+    }
+
+    pub(crate) fn candidates(&self, tag: Option<&str>, part: Option<&str>, classes: &[Box<str>], out: &mut Vec<usize>) {
+        if let Some(compiled) = &self.0 {
+            compiled.candidates(tag, part, classes, out);
+        } else {
+            out.clear();
+        }
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl IntoProp<StyleSheet> for StyleSheet {
+    fn into_prop(self) -> Prop<StyleSheet> {
+        Prop::Static(self)
+    }
+}
+
+/// 建造者 [`Element`] 上暂存的样式类名与样式表配置（默认 `None`，不用时零堆分配）。
+#[derive(Default)]
+pub(crate) struct ElementSheetProps {
+    pub static_classes: Vec<Box<str>>,
+    pub dynamic_classes: Vec<Prop<String>>,
+    pub toggle_classes: Vec<(Box<str>, Prop<bool>)>,
+    pub stylesheet: Option<Prop<StyleSheet>>,
+    pub extra_states: Option<States>,
+}
+
+/// 按空白拆分类名列表并去重。
+pub(crate) fn split_classes(text: &str, out: &mut Vec<Box<str>>) {
+    for token in text.split_whitespace() {
+        let name = token.strip_prefix('.').unwrap_or(token);
+        if !name.is_empty() && !out.iter().any(|c| c.as_ref() == name) {
+            out.push(name.into());
+        }
+    }
+}
+
+impl Element {
+    /// 声明元素的语义种类名（用于样式表种类选择器如 `row`、`column`、`button`）。
+    pub fn tag_name(mut self, tag: &'static str) -> Self {
+        self.tag = Some(tag);
+        self
+    }
+
+    /// 声明元素的内部部位名（用于 `.aurs` 与样式表的 `::part` 选择器，例如 `slider::thumb`、`my_card::header`）。
+    ///
+    /// 内置基础控件与使用 [`crate::theme::Part`] 的官方包/第三方组件会自动标注部位名；
+    /// 任何自定义组件也可直接调用 `.part("header")` 开放内部部位给外部样式表定制。
+    pub fn part(mut self, name: impl Into<Box<str>>) -> Self {
+        let name: Box<str> = name.into();
+        if !name.is_empty() {
+            self.part = Some(std::borrow::Cow::Owned(name.into()));
+        }
+        self
+    }
+
+    /// 为元素添加一个或多个样式类名（空白分隔，如 `"card active"`），支持静态字符串与响应式闭包。
+    pub fn class<S: Into<String> + 'static>(mut self, names: impl IntoProp<S>) -> Self {
+        let props = self.sheet.get_or_insert_with(Default::default);
+        match names.into_prop() {
+            Prop::Static(s) => split_classes(&s.into(), &mut props.static_classes),
+            Prop::Dynamic(f) => props.dynamic_classes.push(Prop::Dynamic(Box::new(move || f().into()))),
+        }
+        self
+    }
+
+    /// 按条件开关单个样式类名：条件为真时具备该类名，为假时移除；条件变化时仅增量重算受影响的样式。
+    pub fn class_when(mut self, name: impl Into<Box<str>>, on: impl IntoProp<bool>) -> Self {
+        let props = self.sheet.get_or_insert_with(Default::default);
+        let name = name.into();
+        match on.into_prop() {
+            Prop::Static(true) => split_classes(&name, &mut props.static_classes),
+            Prop::Static(false) => {}
+            Prop::Dynamic(f) => props.toggle_classes.push((name, Prop::Dynamic(f))),
+        }
+        self
+    }
+
+    /// 为当前元素及其整棵子树挂载一份样式表（支持静态 [`StyleSheet`] 与响应式 `Signal<StyleSheet>` 热更新）。
+    pub fn stylesheet(mut self, sheet: impl IntoProp<StyleSheet>) -> Self {
+        let props = self.sheet.get_or_insert_with(Default::default);
+        props.stylesheet = Some(sheet.into_prop());
+        self
+    }
+}

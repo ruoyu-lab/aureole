@@ -28,19 +28,20 @@ mod input;
 
 pub use crate::tree::take_ignored_children;
 use std::any::Any;
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use scene::Color;
 
 pub use crate::canvas::{Canvas, DescribedRegion, Drawing};
+use crate::canvas::{CanvasTextMetrics, CanvasTextStyle};
 pub use accessibility::{AccessibilityAction, AccessibilityContext, AccessibilityProvider};
 pub(crate) use accessibility::child_id;
 pub use input::{Focusable, Handled, InputTarget, SubTarget, TargetContext, TextInputClient};
 use crate::element::Element;
 use crate::geometry::Rect;
 use crate::property::registry::{Dirty, KindMask, PropId};
-use crate::text::{TextStyle, TextSystem};
+use crate::text::{TextAlign, TextStyle, TextSystem};
 
 /// 一种带内容的元素。见[模块说明](self)。
 ///
@@ -227,6 +228,35 @@ impl MeasureContext<'_> {
     pub fn scale_factor(&self) -> f32 {
         self.text.scale()
     }
+
+    /// 按字号量一段文字的尺寸（`max_width` 为 `None` 时不断行），返回 `[宽, 高]`（逻辑像素，向上取整；空文字宽为 0、高为一行）
+    pub fn measure_text(&mut self, text: &str, font_size: f32, max_width: Option<f32>) -> [f32; 2] {
+        let style = TextStyle { size: font_size, ..TextStyle::default() };
+        let metrics = self.measure_text_style(text, &style, max_width);
+        [metrics.width.ceil(), metrics.height.ceil()]
+    }
+
+    /// 按画布文字样式量一段文字的尺寸和首行基线（`max_width` 为 `None` 时不断行），逻辑像素
+    pub fn measure_text_with(&mut self, text: &str, style: &CanvasTextStyle, max_width: Option<f32>) -> CanvasTextMetrics {
+        let resolved = style.resolve(&TextStyle::default());
+        self.measure_text_style(text, &resolved, max_width)
+    }
+
+    /// 按元素继承的文字样式（`drawing` 在 [`ElementKind::restyle`] 里记下的）叠加 `style` 量一段文字的尺寸和首行基线
+    pub fn measure_text_in(&mut self, drawing: &Drawing, text: &str, style: &CanvasTextStyle, max_width: Option<f32>) -> CanvasTextMetrics {
+        let resolved = style.resolve(&drawing.style);
+        self.measure_text_style(text, &resolved, max_width)
+    }
+
+    fn measure_text_style(&mut self, text: &str, style: &TextStyle, max_width: Option<f32>) -> CanvasTextMetrics {
+        let limit = max_width.map(|w| if w.is_finite() { w.max(0.0) } else { f32::MAX });
+        let mut layout = self.text.build(text, style);
+        layout.break_all_lines(limit);
+        let width = if text.is_empty() { 0.0 } else { layout.width() };
+        let height = layout.height();
+        let baseline = layout.lines().next().map_or(0.0, |line| line.metrics().baseline);
+        CanvasTextMetrics { width, height, baseline }
+    }
 }
 
 /// 继承下来的文字样式（[`ElementKind::restyle`]）
@@ -256,9 +286,54 @@ impl StyleContext {
         self.style.line_height
     }
 
-    /// 选区的颜色
+    /// 字体族名；使用系统界面字体时为 `None`
+    pub fn font_family(&self) -> Option<Arc<str>> {
+        crate::font::family_name(self.style.family)
+    }
+
+    /// 是否斜体
+    pub fn is_italic(&self) -> bool {
+        self.style.italic
+    }
+
+    /// 是否有下划线（不继承，只反映元素自己设的值）
+    pub fn has_underline(&self) -> bool {
+        self.style.underline
+    }
+
+    /// 是否有删除线（不继承，只反映元素自己设的值）
+    pub fn has_strikethrough(&self) -> bool {
+        self.style.strikethrough
+    }
+
+    /// 字距，逻辑像素
+    pub fn letter_spacing(&self) -> f32 {
+        self.style.letter_spacing
+    }
+
+    /// 行内水平对齐
+    pub fn text_align(&self) -> TextAlign {
+        self.style.align
+    }
+
+    /// 是否启用等宽数字（OpenType `tnum`）
+    pub fn has_tabular_numbers(&self) -> bool {
+        self.style.tabular
+    }
+
+    /// 选区的颜色（有焦点时）
     pub fn selection_color(&self) -> Color {
         self.selection
+    }
+
+    /// 没有焦点时选区的颜色
+    pub fn inactive_selection_color(&self) -> Color {
+        self.inactive
+    }
+
+    /// 输入框占位文字的颜色；元素自己指定了文字颜色时为 `None`（按文字颜色变淡）
+    pub fn placeholder_color(&self) -> Option<Color> {
+        self.placeholder
     }
 }
 
@@ -341,6 +416,8 @@ pub struct PaintContext<'a> {
     pub(crate) ink: crate::text::Ink,
     /// 从这个下标起的图元自己设好了层和裁剪（[`Drawing::paint`] 放进去的）
     pub(crate) placed: Option<usize>,
+    /// 内容已经把元素的边框画在内容上面（如 [`Self::external_texture`]），背景形状图元不再重复画边框
+    pub(crate) border_over_content: bool,
 }
 
 impl PaintContext<'_> {
@@ -370,7 +447,9 @@ impl PaintContext<'_> {
     /// 纹理的内容变了由登记它的代码报告，渲染线程自己重画，不用重新生成显示列表
     pub fn external_texture(&mut self, texture: u32) {
         let area = crate::tree::image_area(self.tree, self.id, self.area);
-        crate::image::push_external(texture, &area, self.list);
+        if crate::image::push_external(texture, &area, self.list) {
+            self.border_over_content = true;
+        }
     }
 }
 
@@ -389,7 +468,6 @@ pub struct KindInfo {
 /// 一种元素的登记：名字、属于哪几类（适用的属性按它从属性表里筛）、做一个这种元素的函数。
 /// 按名字找它（[`kind_spec`]）
 #[derive(Clone, Copy, Debug)]
-#[non_exhaustive]
 pub struct KindSpec {
     /// 名字：和 [`ElementKind::name`]、工厂函数同名
     pub name: &'static str,

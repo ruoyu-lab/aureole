@@ -13,7 +13,6 @@ use crate::gradient::Gradient;
 /// 投影：偏移、模糊半径（高斯模糊标准差的 2 倍）、扩展和颜色。默认画在形状外面；
 /// [`Shadow::inner`] 是内阴影，画在形状里面（边框以内）。几层叠在一起用 [`crate::Element::shadow`]
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct Shadow {
     /// 水平偏移，逻辑像素，正值向右
     pub x: f32,

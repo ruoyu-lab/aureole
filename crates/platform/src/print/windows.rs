@@ -1,7 +1,7 @@
 //! Windows 的打印：`PrintDlgEx` 给打印机的设备上下文，`StartDoc` / `StretchDIBits` / `EndDoc` 一页一页印。
 //! 对话框和印都在自己的线程里（对话框是模态的，在主线程上会挡住事件循环；印的时候驱动可能要一会儿）。
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use raw_window_handle::HasWindowHandle;
 use windows_sys::Win32::Foundation::{ERROR_CANCELLED, GlobalFree, S_OK};
@@ -24,21 +24,51 @@ fn devices() -> std::sync::MutexGuard<'static, Vec<(u64, isize, u32)>> {
     DEVICES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 打印机设备上下文的 RAII 守卫：离开作用域或发生 panic 时自动释放
+struct DeviceContext(HDC);
+
+impl Drop for DeviceContext {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: 设备上下文归本守卫独占，只释放一次
+            unsafe { DeleteDC(self.0) };
+        }
+    }
+}
+
+/// 释放未消费的打印机设备上下文（由 [`PrintSetup::drop`] 调用）
+pub(crate) fn discard(target: u64) {
+    let device = {
+        let mut devices = devices();
+        devices.iter().position(|(id, ..)| *id == target).map(|index| devices.remove(index))
+    };
+    if let Some((_, dc, _)) = device {
+        drop(DeviceContext(dc as HDC));
+    }
+}
+
 /// 弹出打印对话框，马上返回；对话框在自己的线程里，关掉后在那个线程调用 `done`。没有父窗口时不弹（系统要求有）
 pub fn print_dialog(parent: Option<&dyn HasWindowHandle>, done: PrintDialogDone) {
     let Some(owner) = parent.and_then(crate::system::windows::hwnd) else {
         return done(Err(PlatformError::System("打印对话框要有父窗口".into())));
     };
+    let done = Arc::new(Mutex::new(Some(done)));
+    let notify = Arc::clone(&done);
     let spawned = std::thread::Builder::new().name("打印对话框".into()).spawn(move || {
         let result = {
             let _com = crate::system::windows::Com::init();
             // SAFETY: COM 在这个线程上初始化好了；父窗口是活着的窗口（对话框开着时系统把它禁用）
             unsafe { show(owner) }
         };
-        done(result);
+        if let Some(done) = notify.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            done(result);
+        }
     });
     if let Err(error) = spawned {
         tracing::error!("打印对话框的线程开不出来：{error}");
+        if let Some(done) = done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            done(Err(PlatformError::System(format!("打印对话框的线程开不出来：{error}").into())));
+        }
     }
 }
 
@@ -103,21 +133,29 @@ pub fn print(setup: PrintSetup, title: &str, pages: Vec<RgbaImage>, done: PrintD
         return done(Err(PlatformError::System("这次打印已经印过了，或者不是对话框给的".into())));
     };
     let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let done = Arc::new(Mutex::new(Some(done)));
+    let notify = Arc::clone(&done);
     let spawned = std::thread::Builder::new().name("打印".into()).spawn(move || {
-        let dc = dc as HDC;
+        let dc = DeviceContext(dc as HDC);
         let result = super::check_pages(&pages).and_then(|()| {
             if pages.is_empty() {
                 return Ok(true);
             }
             // SAFETY: 对话框给的设备上下文，只有这个线程在用；文档名以 0 结尾
-            unsafe { print_pages(dc, &title, &pages, copies) }
+            unsafe { print_pages(dc.0, &title, &pages, copies) }
         });
-        // SAFETY: 印完了，设备上下文不再用
-        unsafe { DeleteDC(dc) };
-        done(result);
+        drop(dc);
+        if let Some(done) = notify.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            done(result);
+        }
     });
     if let Err(error) = spawned {
+        // 线程启动失败：立刻释放设备上下文并把错误交回调用方
+        drop(DeviceContext(dc as HDC));
         tracing::error!("打印的线程开不出来：{error}");
+        if let Some(done) = done.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            done(Err(PlatformError::System(format!("打印的线程开不出来：{error}").into())));
+        }
     }
 }
 

@@ -369,6 +369,12 @@ impl WindowTree {
         tree::visit_drop(&self.0, point, data)
     }
 
+    /// 元素树此刻有待推进的工作（布局、绘制、原地修补、合成层更新或进行中的动画等）。
+    /// 多窗口共享响应式状态时，一个窗口的输入可能把另一个时钟已暂停的窗口标脏，宿主靠它按需恢复那个窗口的帧时钟
+    pub fn needs_frame(&self) -> bool {
+        self.0.borrow().needs_frame()
+    }
+
     /// 不保活的句柄：放进这棵树自己的绑定里时用，不让它们互相拉住
     pub fn downgrade(&self) -> WeakWindowTree {
         WeakWindowTree(Rc::downgrade(&self.0))

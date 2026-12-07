@@ -8,8 +8,8 @@
 //!   印的时候也在自己的线程里 `StartDoc`、每页 `StretchDIBits` 铺满能印到的范围、`EndDoc`。
 //! - Linux：还没有（[`crate::Capabilities::supports_print`] 是假）。
 //!
-//! 对话框给的设备留在平台层，[`PrintSetup`] 只带编号：之后不管印不印都要交一次 [`crate::DialogService::print`]
-//! （不印时交空的页），设备才释放。
+//! 对话框给的设备留在平台层，[`PrintSetup`] 只带编号：交给 [`crate::DialogService::print`] 后由平台消费并释放，
+//! 若未消费直接丢弃，[`PrintSetup`] 在释放时也会自动清理平台层持有的设备资源。
 
 use crate::PlatformError;
 
@@ -29,6 +29,15 @@ pub struct PrintSetup {
     pub dpi: f32,
     /// 这次打印在平台层的编号：对话框给的设备留在平台层
     pub(crate) id: u64,
+}
+
+impl Drop for PrintSetup {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        macos::discard(self.id);
+        #[cfg(target_os = "windows")]
+        windows::discard(self.id);
+    }
 }
 
 /// 打印对话框关掉了：选好时是 `Ok(Some(..))`，取消是 `Ok(None)`。可能在别的线程调用

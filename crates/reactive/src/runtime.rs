@@ -266,6 +266,10 @@ pub(crate) struct Runtime {
     pending_dispose: RefCell<Vec<NodeId>>,
     mark_stack: RefCell<Vec<(NodeId, State, NodeId)>>,
     running_effects: Cell<bool>,
+    /// 大于 0：正在 [`crate::tagged_writes`] 里，或者正在执行带标记的副作用（见 `tagged`）
+    tagging: Cell<u32>,
+    /// 带标记的副作用：排进来时正在带标记的写入里，执行时 `tagging` 加一
+    tagged: RefCell<HashSet<NodeId>>,
     /// 作用域上提供的值（[`crate::provide_context`]）：(作用域, 值)。很少（每个窗口一两个），线性查找
     contexts: RefCell<Vec<(NodeId, Rc<dyn Any>)>>,
     /// 开发工具的记录（`inspect` 特性，见 `inspect.rs`）
@@ -293,6 +297,8 @@ impl Runtime {
             pending_dispose: RefCell::new(Vec::new()),
             mark_stack: RefCell::new(Vec::new()),
             running_effects: Cell::new(false),
+            tagging: Cell::new(0),
+            tagged: RefCell::new(HashSet::new()),
             contexts: RefCell::new(Vec::new()),
             #[cfg(feature = "inspect")]
             records: crate::inspect::Records::default(),
@@ -534,6 +540,7 @@ impl Runtime {
             stack.extend(node.observers.iter().map(|&o| (o, State::Dirty, source)));
 
             let mut has_dead = Vec::new();
+            let tagging = self.tagging.get() > 0;
             while let Some((id, state, parent)) = stack.pop() {
                 let Some(node) = nodes.get_mut(id) else {
                     if !has_dead.contains(&parent) {
@@ -541,6 +548,10 @@ impl Runtime {
                     }
                     continue;
                 };
+                // 带标记的写入碰到的副作用都带上标记，已经排着队的也算
+                if tagging && node.kind == Kind::Effect {
+                    self.tagged.borrow_mut().insert(id);
+                }
                 let next = match (node.state, state) {
                     (State::Clean, _) => state,
                     // 上次没算完：一定重算，并且像干净的节点一样往下传
@@ -566,6 +577,17 @@ impl Runtime {
             }
         }
         self.flush();
+    }
+
+    /// `f` 里的写入带标记（见 [`crate::tagged_writes`]）
+    pub(crate) fn tagged_writes<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.tagging.set(self.tagging.get() + 1);
+        let _restore = Defer::new(|| self.tagging.set(self.tagging.get() - 1));
+        f()
+    }
+
+    pub(crate) fn is_tagged_update(&self) -> bool {
+        self.tagging.get() > 0
     }
 
     /// 现在就执行待执行的副作用，即使在批量更新中间（正在执行副作用时除外）
@@ -608,6 +630,16 @@ impl Runtime {
                 }
                 // 副作用执行时可能写入信号、再排入新的副作用，留到下一轮
                 for &id in &batch {
+                    // 带标记的副作用执行期间也算带标记的写入：它引起的连锁更新同样带上标记
+                    let tagged = self.tagged.borrow_mut().remove(&id);
+                    if tagged {
+                        self.tagging.set(self.tagging.get() + 1);
+                    }
+                    let _untag = Defer::new(|| {
+                        if tagged {
+                            self.tagging.set(self.tagging.get() - 1);
+                        }
+                    });
                     panics.catch(|| self.update_if_necessary(id));
                 }
                 batch.clear();
@@ -684,6 +716,11 @@ impl Runtime {
             // 通常它已经是 Check 并且排过队；从 Clean（或上次没算完）直接变 Dirty 的副作用要补排
             if matches!(observer.state, State::Clean | State::Interrupted) && observer.kind == Kind::Effect {
                 pending.push(o);
+                // 只给这次新排进来、稍后才执行的副作用带标记。已经排着的（多半正是带标记执行、顺带重算这个派生值的那个副作用自己）
+                // 不再加：加上的话它执行完还留着标记，下一次和这次无关的更新也会被当成带标记的
+                if self.tagging.get() > 0 {
+                    self.tagged.borrow_mut().insert(o);
+                }
             }
             observer.state = State::Dirty;
         }
@@ -867,6 +904,9 @@ impl Runtime {
             self.note_disposed(id);
             if node.kind == Kind::Scope && !contexts.is_empty() {
                 contexts.retain(|(owner, _)| *owner != id);
+            }
+            if node.kind == Kind::Effect && !self.tagged.borrow().is_empty() {
+                self.tagged.borrow_mut().remove(&id);
             }
             // 读过本节点的计算：从它们的依赖里去掉。
             // 本节点读过的源：它们观察者列表里的记录在下次通知时惰性清理。

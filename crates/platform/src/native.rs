@@ -66,12 +66,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl NativeBackend {
-    /// macOS 的显示链接（[`crate::DisplayLink`] 和帧时钟共用）
-    #[cfg(target_os = "macos")]
-    pub(crate) fn display_link(&self, window: &dyn HasWindowHandle, rate: crate::FrameRateRange) -> Option<crate::frame::DisplayLinkClock> {
-        crate::frame::DisplayLinkClock::new(window, rate)
-    }
-
     /// Windows 的消息钩子（装在窗口库的事件循环上）：分发消息之前把菜单栏的快捷键翻译成菜单命令，翻译了返回 `true`，
     /// 这条消息就不再分发。没装菜单栏时什么都不做
     #[cfg(all(feature = "menus", target_os = "windows"))]
@@ -143,7 +137,7 @@ impl PlatformBackend for NativeBackend {
 
     fn capabilities(&self) -> Capabilities {
         let macos = cfg!(target_os = "macos");
-        // macOS、Windows 都有的：拖到应用外面、指针位置、低电量（省电模式）
+        // macOS、Windows 都有的：拖到应用外面、指针位置、显示器颜色能力、低电量（省电模式）、打印
         let macos_or_windows = cfg!(any(target_os = "macos", target_os = "windows"));
         let desktop = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
         Capabilities {
@@ -162,9 +156,9 @@ impl PlatformBackend for NativeBackend {
             supports_drag_out: macos_or_windows,
             supports_external_drop: cfg!(any(target_os = "macos", target_os = "windows")),
             supports_pointer_position: macos_or_windows,
-            supports_display_color: macos,
+            supports_display_color: macos_or_windows,
             supports_open_events: crate::open::imp::delivers_events(),
-            supports_settings_watch: cfg!(any(target_os = "windows", target_os = "linux")),
+            supports_settings_watch: desktop,
             supports_low_power_detection: macos_or_windows,
             supports_single_instance: cfg!(any(unix, windows)),
             supports_hidden_title_bar: desktop,
@@ -189,7 +183,7 @@ impl PlatformBackend for NativeBackend {
             return Box::new(TimerClock::new(options.rate));
         }
         #[cfg(target_os = "macos")]
-        if let Some(clock) = self.display_link(window, options.rate) {
+        if let Some(clock) = crate::frame::DisplayLinkClock::new(window, options.rate) {
             return Box::new(clock);
         }
         #[cfg(target_os = "windows")]
@@ -260,6 +254,52 @@ impl WindowService for NativeBackend {
     #[cfg(target_os = "windows")]
     fn display_adapter(&self, window: &dyn HasWindowHandle) -> Option<crate::DisplayAdapter> {
         crate::display::display_adapter(window)
+    }
+
+    fn show_inactive(&self, window: &dyn HasWindowHandle) -> bool {
+        imp::show_inactive(window)
+    }
+
+    fn set_cloaked(&self, window: &dyn HasWindowHandle, cloaked: bool) -> bool {
+        #[cfg(target_os = "macos")]
+        return crate::macos::set_cloaked(window, cloaked);
+        #[cfg(target_os = "windows")]
+        return crate::system::windows::set_cloaked(window, cloaked);
+        #[cfg(target_os = "linux")]
+        return crate::system::x11::set_cloaked(window, cloaked);
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (window, cloaked);
+            false
+        }
+    }
+
+    fn raise_inactive(&self, window: &dyn HasWindowHandle) -> bool {
+        #[cfg(target_os = "macos")]
+        return crate::macos::show_inactive(window);
+        #[cfg(target_os = "windows")]
+        return crate::system::windows::raise_inactive(window);
+        #[cfg(target_os = "linux")]
+        return crate::system::x11::raise_inactive(window);
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = window;
+            false
+        }
+    }
+
+    fn sort_windows_front_to_back(&self, windows: &[&dyn HasWindowHandle]) -> Option<Vec<usize>> {
+        #[cfg(target_os = "macos")]
+        return crate::macos::sort_windows_front_to_back(windows);
+        #[cfg(target_os = "windows")]
+        return crate::system::windows::sort_windows_front_to_back(windows);
+        #[cfg(target_os = "linux")]
+        return crate::system::x11::sort_windows_front_to_back(windows);
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            let _ = windows;
+            None
+        }
     }
 
     fn pointer_position(&self, window: &dyn HasWindowHandle) -> Option<[f32; 2]> {
@@ -974,6 +1014,16 @@ mod generic {
 
     /// 只有 macOS 的窗口库在滚轮事件里补发指针移动
     pub fn handling_wheel_event() -> bool {
+        false
+    }
+
+    /// 不抢焦点地显示窗口：Windows 由窗口库按建窗口时的"不激活"显示；
+    /// Linux X11 先补写 `_NET_WM_USER_TIME = 0`，仍返回 `false` 交由窗口库统一映射以保持可见态同步
+    pub fn show_inactive(window: &dyn HasWindowHandle) -> bool {
+        #[cfg(target_os = "linux")]
+        crate::system::x11::prepare_show_inactive(window);
+        #[cfg(not(target_os = "linux"))]
+        let _ = window;
         false
     }
 

@@ -16,7 +16,7 @@ use std::rc::Rc;
 use aureole::prelude::*;
 use devtools::protocol::{ConsoleEntry, ConsoleLevel, ConsoleSource, SourceLocation, StackFrame};
 
-use super::theme::{self, float_shadow, icon, ink, ink2, ink3, mono};
+use super::theme::{self, icon, ink, ink2, ink3, mono};
 use aureole::{Overlay, Placement};
 use super::why;
 use crate::ansi::{self, Paint};
@@ -129,22 +129,27 @@ pub fn items(model: Model) -> Vec<Item> {
 
 // ---- 顶上一行、左边的盯着的值 ----
 
+/// 整页控制台：顶栏计数与列表共享同一份 `memo` 筛选结果，避免重复扫描
+pub fn page(model: Model) -> Element {
+    let rows = memo(move || items(model));
+    super::left::page_shell(header(model, rows), left(model, rows))
+}
+
 /// 这一页的内容：开着左边时左边是盯着的值，右边一行行
-pub fn left(model: Model) -> Element {
+fn left(model: Model, rows: Memo<Vec<Item>>) -> Element {
     row()
         .min_height(0)
         .child_when(move || model.console_sidebar.get(), move || row().shrink(0).child(watches(model)).child(theme::vline()))
-        .child(list(model).grow(1).min_width(0).min_height(0))
+        .child(list(model, rows).grow(1).min_width(0).min_height(0))
 }
 
-/// 搜索框右边的数：筛出来几行
-pub fn shown_count(model: Model) -> Element {
-    let shown = memo(move || items(model).len());
-    text(move || shown.get().to_string()).font_family(mono()).font_size(11).color(ink3).shrink(0)
+/// 搜索框右边的数：筛出来几行（与列表共享同一份 `rows`）
+fn shown_count(rows: Memo<Vec<Item>>) -> Element {
+    text(move || rows.with(Vec::len).to_string()).font_family(mono()).font_size(11).color(ink3).shrink(0)
 }
 
 /// 顶上一行：左边开关、清空、级别的菜单，右边找的框
-pub fn header(model: Model) -> Element {
+fn header(model: Model, rows: Memo<Vec<Item>>) -> Element {
     let dropped = move || model.console_dropped.get();
     row()
         .name("console-toolbar")
@@ -153,7 +158,7 @@ pub fn header(model: Model) -> Element {
         .child(tool_button("console-sidebar", theme::icon::SIDEBAR, "左边：盯着的值", move || model.console_sidebar.get(), move || model.console_sidebar.update(|s| *s = !*s)))
         .child(tool_button("console-clear", theme::icon::CLEAR, "清空（只清工具里的）", || false, move || model.clear_console()))
         .child(levels_button(model).margin_right(4))
-        .child(theme::search_field("console-filter", model.console_filter, "筛选：文字、模块、文件").child(shown_count(model)).grow(1).min_width(0))
+        .child(theme::search_field("console-filter", model.console_filter, "筛选：文字、模块、文件").child(shown_count(rows)).grow(1).min_width(0))
         .child_when(move || dropped() > 0, move || text(move || format!("丢了最早的 {} 条", dropped())).font_size(11.5).color(ink3).margin_left(6).shrink(0).tooltip("应用里最多留 5000 条"))
 }
 
@@ -162,6 +167,9 @@ pub(super) fn tool_button(name: &'static str, glyph: &'static str, tip: &'static
     let hovered = signal(false);
     rect()
         .name(name)
+        .focusable(true)
+        .accessibility_role(Role::Button)
+        .accessibility_name(tip)
         .size(30, 30)
         .shrink(0)
         .radius(8)
@@ -191,6 +199,10 @@ fn levels_button(model: Model) -> Element {
     };
     row()
         .name("console-levels")
+        .focusable(true)
+        .accessibility_role(Role::Button)
+        .accessibility_expanded(move || open.get())
+        .accessibility_name("按日志级别筛选")
         .height(30)
         .padding_x(10)
         .gap(4)
@@ -209,7 +221,7 @@ fn levels_button(model: Model) -> Element {
 }
 
 fn levels_menu(model: Model) -> Element {
-    column().name("console-level-menu").min_width(180).padding(4).radius(9).background(theme::float).shadow(float_shadow).font_size(12.5).children((0..LEVELS.len()).map(move |i| {
+    theme::menu_panel("console-level-menu", 180.0).children((0..LEVELS.len()).map(move |i| {
         let (name, label) = LEVELS[i];
         let hovered = signal(false);
         let on = move || model.console_levels.with(|l| l[i]);
@@ -217,10 +229,14 @@ fn levels_menu(model: Model) -> Element {
         let dot = [ConsoleLevel::Error, ConsoleLevel::Warn, ConsoleLevel::Info, ConsoleLevel::Debug][i];
         row()
             .name(name)
+            .focusable(true)
+            .accessibility_role(Role::MenuItemCheckBox)
+            .accessibility_checked(on)
+            .accessibility_name(label)
             .height(28)
             .padding_x(8)
             .gap(8)
-            .radius(5)
+            .radius(6)
             .align(Align::Center)
             .cursor(aureole::Cursor::Pointer)
             .background(move || if hovered.get() { theme::hover() } else { Color::TRANSPARENT })
@@ -243,13 +259,19 @@ fn watches(model: Model) -> Element {
         .padding_x(10)
         .padding_y(8)
         .gap(2)
-        .child(text("盯着的值").font_size(11.5).color(ink3).padding_x(8).padding_bottom(4))
-        .child(column().gap(2).child_keyed(move || ids.get(), move |ids| {
-            if ids.is_empty() {
-                return column().padding_x(8).child(text("代码里用 console::watch(\"名字\", 信号) 盯着一个信号，它的值就在这里原地变").font_size(12).color(ink3));
-            }
-            column().gap(2).children(ids.into_iter().map(move |id| watch_row(model, id)))
-        }))
+        .child(text("盯着的值").font_size(11.5).color(ink3).padding_x(8).padding_bottom(4).shrink(0))
+        .child(
+            scroll_y(column().gap(2).child_keyed(move || ids.get(), move |ids| {
+                if ids.is_empty() {
+                    return column().padding_x(8).child(text("代码里用 console::watch(\"名字\", 信号) 盯着一个信号，它的值就在这里原地变").font_size(12).color(ink3));
+                }
+                column().gap(2).children(ids.into_iter().map(move |id| watch_row(model, id)))
+            }))
+            .name("console-watches-scroll")
+            .grow(1)
+            .min_height(0)
+            .scrollbar_color(theme::line2),
+        )
 }
 
 fn watch_row(model: Model, id: u64) -> Element {
@@ -298,8 +320,7 @@ fn watch_row(model: Model, id: u64) -> Element {
 }
 
 /// 一行行：新的来了、在最底下时跟着滚；往上翻着时底下写"↓ 新的 N 条"
-fn list(model: Model) -> Element {
-    let rows = memo(move || items(model));
+fn list(model: Model, rows: Memo<Vec<Item>>) -> Element {
     let scroller = ScrollHandle::new();
     let follow = signal(true);
     let missed = signal(0_usize);
@@ -336,13 +357,13 @@ fn list(model: Model) -> Element {
                 if model.console.with(|c| c.is_empty()) {
                     "还没打印过：println!、dbg!、tracing、panic、console::log! 都会出现在这里".to_owned()
                 } else {
-                    "筛掉了全部：换个级别、来源或者文字".to_owned()
+                    "筛掉了全部：换个级别或者文字".to_owned()
                 }
             };
-            theme::empty(message).margin(14)
+            theme::empty(message).name("console-empty").margin(14)
         })
         .child(
-            virtual_list(rows, |it: &Item| (it.entry.seq, it.count), measured(), move |it: Item| line(model, it))
+            virtual_list(rows, |it: &Item| it.entry.seq, measured(), move |it: Item| line(model, rows, it))
                 .name("console-lines")
                 .grow(1)
                 .min_height(0)
@@ -388,9 +409,11 @@ fn list(model: Model) -> Element {
 /// 所以每一行的字都从同一处开始。字一律是正常的颜色（错误是红的、调试是淡的），警告、错误靠图标和淡淡的底色认，底色是一块圆角，
 /// 离左右两头 2、离上下的线 4。每一行下面一条淡淡的细线（警告、错误也是），左边从字的位置开始，右边不到边。字能选中；有终端里看不到的东西的行，字前面一个 ▶（排在字里），
 /// 点它才展开、收起详情。右边是打印的那一行（蓝色的链接）
-fn line(model: Model, item: Item) -> Element {
+fn line(model: Model, rows: Memo<Vec<Item>>, item: Item) -> Element {
     let e = item.entry.clone();
     let seq = e.seq;
+    let initial_count = item.count;
+    let count = memo(move || rows.with(|r| r.binary_search_by_key(&seq, |it| it.entry.seq).ok().map_or(initial_count, |idx| r[idx].count)));
     let selected = move || model.selection.get() == Selection::Console(seq);
     let level = e.level;
     let tint = move || match level {
@@ -403,35 +426,42 @@ fn line(model: Model, item: Item) -> Element {
         ConsoleLevel::Debug | ConsoleLevel::Trace => ink3(),
         _ => ink(),
     };
-    // 左边那一列：连着几条时是个数（按级别上色），不然警告、错误是图标，别的空着
-    let mark: Option<Element> = if item.count > 1 {
-        let ground = move || match level {
-            ConsoleLevel::Error => theme::warn(),
-            ConsoleLevel::Warn => theme::layer(),
-            _ => theme::fill_focus(),
-        };
-        let number = move || if matches!(level, ConsoleLevel::Error | ConsoleLevel::Warn) { Color::WHITE } else { ink2() };
-        let shown = if item.count > 999 { "999+".to_owned() } else { item.count.to_string() };
-        Some(
-            row()
-                .height(16)
-                .min_width(16)
-                .padding_x(4)
-                .radius(8)
-                .align(Align::Center)
-                .justify(Justify::Center)
-                .background(ground)
-                .child(text(shown).name(format!("console-count-{seq}")).font_family(mono()).font_size(10).color(number)),
-        )
-    } else {
-        match level {
-            ConsoleLevel::Error => Some(level_icon(true)),
-            ConsoleLevel::Warn => Some(level_icon(false)),
-            _ => None,
-        }
-    };
-    // 个数很大时撑宽一点，别的都一样宽
-    let slot = row().min_width(GUTTER).height(20).shrink(0).align(Align::Center).justify(Justify::Center).children(mark);
+    // 左边那一列：连着几条时原地更新计数，不重建整行；否则警告、错误是图标，别的空着
+    let slot = row()
+        .min_width(GUTTER)
+        .height(20)
+        .shrink(0)
+        .align(Align::Center)
+        .justify(Justify::Center)
+        .child_keyed(move || count.get() > 1, move |many| {
+            if many {
+                let ground = move || match level {
+                    ConsoleLevel::Error => theme::warn(),
+                    ConsoleLevel::Warn => theme::layer(),
+                    _ => theme::fill_focus(),
+                };
+                let number = move || if matches!(level, ConsoleLevel::Error | ConsoleLevel::Warn) { Color::WHITE } else { ink2() };
+                let shown = move || {
+                    let c = count.get();
+                    if c > 999 { "999+".to_owned() } else { c.to_string() }
+                };
+                row()
+                    .height(16)
+                    .min_width(16)
+                    .padding_x(4)
+                    .radius(8)
+                    .align(Align::Center)
+                    .justify(Justify::Center)
+                    .background(ground)
+                    .child(text(shown).name(format!("console-count-{seq}")).font_family(mono()).font_size(10).color(number))
+            } else {
+                match level {
+                    ConsoleLevel::Error => level_icon(true),
+                    ConsoleLevel::Warn => level_icon(false),
+                    _ => rect(),
+                }
+            }
+        });
     let place = e.location.clone().map(|l| place_link(model, l).margin_top(1));
     let detail_key = format!("d{seq}");
     let detail_open = memo(move || model.console_open.with(|o| o.contains(&detail_key)));

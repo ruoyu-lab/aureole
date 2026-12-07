@@ -281,7 +281,12 @@ pub(crate) fn plain(text: &str) -> String {
             out.push_str(&rest[start..]);
             return out;
         };
-        out.push_str(&after[label + LINK_LABEL.len_utf8()..end]);
+        let label_start = label + LINK_LABEL.len_utf8();
+        if end < label_start {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+        out.push_str(&after[label_start..end]);
         rest = &after[end + LINK_END.len_utf8()..];
     }
     out.push_str(rest);

@@ -12,6 +12,7 @@
 //! `WM_ERASEBKGND` 里填，窗口的大小变了以后当场重填一次，露出来的那条和背景一样，不是黑的。
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -35,9 +36,24 @@ thread_local! {
     static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
+/// 占住 [`BUSY`] 的 RAII 守卫：回调里发生 panic 也会自动复位，不会永久锁死
+struct BusyGuard;
+
+impl BusyGuard {
+    fn try_enter() -> Option<Self> {
+        BUSY.with(|busy| (!busy.replace(true)).then_some(Self))
+    }
+}
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.with(|busy| busy.set(false));
+    }
+}
+
 struct Subclass {
     previous: WNDPROC,
-    on_resize: OnLiveResize,
+    on_resize: Rc<OnLiveResize>,
     /// 窗口自己的位图填什么颜色（`COLORREF`）；`None` 时不管，交给原来的过程
     background: Cell<Option<u32>>,
 }
@@ -51,9 +67,15 @@ fn hwnd_of(window: &dyn HasWindowHandle) -> Result<HWND, PlatformError> {
 }
 
 /// 窗口上的子类的状态，没挂时是空指针。指针是 [`watch`] 里 `Box::into_raw` 的，在 `WM_NCDESTROY` 之前一直有效
-fn state_of(hwnd: HWND) -> *const Subclass {
+fn state_of(hwnd: HWND) -> *mut Subclass {
     // SAFETY: 只读这个线程上的窗口的属性，名字以 0 结尾
-    unsafe { GetPropW(hwnd, STATE_PROPERTY) }.cast_const().cast()
+    unsafe { GetPropW(hwnd, STATE_PROPERTY) }.cast()
+}
+
+/// 在不跨越系统调用或重入的前提下短暂借用子类状态
+fn with_state<R>(hwnd: HWND, f: impl FnOnce(&Subclass) -> R) -> Option<R> {
+    // SAFETY: 见 `state_of`；窗口消息都在窗口的线程上，闭包只读写轻量字段或克隆句柄，不保留引用
+    unsafe { state_of(hwnd).as_ref() }.map(f)
 }
 
 /// 内容区的大小要变时先调用 `on_resize`（见模块说明）。已经挂着时什么也不做。窗口销毁时自己放掉
@@ -64,7 +86,7 @@ pub(crate) fn watch(window: &dyn HasWindowHandle, on_resize: OnLiveResize) -> Re
     }
     // SAFETY: `hwnd` 是这个线程上活着的窗口；窗口过程这个值就是这个函数指针类型，0 是 `None`
     let previous = unsafe { std::mem::transmute::<isize, WNDPROC>(GetWindowLongPtrW(hwnd, GWLP_WNDPROC)) };
-    let state = Box::into_raw(Box::new(Subclass { previous, on_resize, background: Cell::new(None) }));
+    let state = Box::into_raw(Box::new(Subclass { previous, on_resize: Rc::new(on_resize), background: Cell::new(None) }));
     // 属性先挂好：换了窗口过程以后，第一条消息就要读它
     // SAFETY: 名字以 0 结尾；`state` 一直活到 `WM_NCDESTROY`；换上的是签名一致的窗口过程
     unsafe {
@@ -84,10 +106,8 @@ pub(crate) fn watch(window: &dyn HasWindowHandle, on_resize: OnLiveResize) -> Re
 /// 窗口自己的位图用这个颜色填（8 位 sRGB）；`None` 不填。要先 [`watch`]，没挂子类时什么也不做
 pub(crate) fn set_background(window: &dyn HasWindowHandle, color: Option<[u8; 3]>) {
     let Ok(hwnd) = hwnd_of(window) else { return };
-    // SAFETY: 见 `state_of`；只在窗口的线程上调用
-    let Some(state) = (unsafe { state_of(hwnd).as_ref() }) else { return };
     let color = color.map(colorref);
-    if state.background.replace(color) != color {
+    if with_state(hwnd, |state| state.background.replace(color) != color).unwrap_or(false) {
         repaint(hwnd);
     }
 }
@@ -116,13 +136,21 @@ fn needs_frame(before: [u32; 2], after: [u32; 2]) -> bool {
 /// # Safety
 /// 由系统调用；窗口属性里的 `Subclass` 是 [`watch`] 里挂的，`WM_NCDESTROY` 时放掉
 unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let raw = state_of(hwnd);
-    // SAFETY: 见 `state_of`；窗口消息都在窗口的线程上
-    let Some(state) = (unsafe { raw.as_ref() }) else {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_message(hwnd, msg, wparam, lparam))) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!("实时调整大小窗口过程发生 panic（消息 {msg:#x}），已拦下防止跨 FFI 展开");
+            // SAFETY: 参数都是系统交来的；出错时交给系统默认处理
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let Some(previous) = with_state(hwnd, |state| state.previous) else {
         // SAFETY: 参数都是系统交来的
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
-    let previous = state.previous;
     match msg {
         WM_NCCALCSIZE if wparam != 0 => {
             let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -131,47 +159,65 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let before = size_of_rect(&client);
             // SAFETY: 参数都是系统交来的
             let result = unsafe { CallWindowProcW(previous, hwnd, msg, wparam, lparam) };
-            // SAFETY: `wparam` 不为 0 时 `lparam` 指向 `NCCALCSIZE_PARAMS`，第一项此刻是新的内容区，这次消息处理完之前有效
-            let after = size_of_rect(unsafe { &(*(lparam as *const NCCALCSIZE_PARAMS)).rgrc[0] });
+            let params = lparam as *const NCCALCSIZE_PARAMS;
+            if params.is_null() {
+                return result;
+            }
+            // SAFETY: `params` 非空，`wparam` 不为 0 时指向 `NCCALCSIZE_PARAMS`，第一项此刻是新的内容区，这次消息处理完之前有效
+            let after = size_of_rect(unsafe { &(*params).rgrc[0] });
             // SAFETY: 只读窗口的状态
             let minimized = unsafe { IsIconic(hwnd) } != 0;
-            if needs_frame(before, after) && !minimized && !BUSY.with(Cell::get) {
-                BUSY.with(|busy| busy.set(true));
-                (state.on_resize)(after);
-                BUSY.with(|busy| busy.set(false));
+            if needs_frame(before, after) && !minimized {
+                // `CallWindowProcW` 期间窗口可能已被销毁：重新查状态并克隆回调，保证回调运行期间对象存活且无悬垂借用
+                let on_resize = with_state(hwnd, |state| Rc::clone(&state.on_resize));
+                if let Some(on_resize) = on_resize
+                    && let Some(_guard) = BusyGuard::try_enter()
+                {
+                    on_resize(after);
+                }
             }
             result
         }
-        WM_ERASEBKGND if state.background.get().is_some() => {
-            let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-            // SAFETY: `wparam` 是系统交来的设备上下文；画刷用完就删
-            unsafe {
-                GetClientRect(hwnd, &mut client);
-                let brush = CreateSolidBrush(state.background.get().unwrap_or_default());
-                FillRect(wparam as HDC, &client, brush);
-                DeleteObject(brush);
+        WM_ERASEBKGND => {
+            if let Some(color) = with_state(hwnd, |state| state.background.get()).flatten() {
+                let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                // SAFETY: `wparam` 是系统交来的设备上下文；画刷用完就删
+                unsafe {
+                    GetClientRect(hwnd, &mut client);
+                    let brush = CreateSolidBrush(color);
+                    FillRect(wparam as HDC, &client, brush);
+                    DeleteObject(brush);
+                }
+                return 1;
             }
-            1
+            // SAFETY: 参数都是系统交来的
+            unsafe { CallWindowProcW(previous, hwnd, msg, wparam, lparam) }
         }
         WM_WINDOWPOSCHANGED => {
             // SAFETY: 参数都是系统交来的
             let result = unsafe { CallWindowProcW(previous, hwnd, msg, wparam, lparam) };
+            let pos = lparam as *const WINDOWPOS;
+            if pos.is_null() {
+                return result;
+            }
             // 大小变了：新露出来的那块当场填上背景色，不等 `WM_PAINT`（拖着窗口的边时它要等到消息队列空了才来）
-            // SAFETY: `lparam` 指向系统交来的 `WINDOWPOS`，这次消息处理完之前有效；窗口这时还活着
-            let resized = unsafe { (*(lparam as *const WINDOWPOS)).flags } & SWP_NOSIZE == 0;
-            // SAFETY: 窗口过程处理时窗口可能没了：重新取状态
-            if resized && unsafe { state_of(hwnd).as_ref() }.is_some_and(|s| s.background.get().is_some()) {
+            // SAFETY: `pos` 非空，指向系统交来的 `WINDOWPOS`，这次消息处理完之前有效；窗口这时还活着
+            let resized = unsafe { (*pos).flags } & SWP_NOSIZE == 0;
+            // 窗口过程处理时窗口可能没了：重新取状态
+            if resized && with_state(hwnd, |state| state.background.get().is_some()).unwrap_or(false) {
                 repaint(hwnd);
             }
             result
         }
         WM_NCDESTROY => {
-            // 摘掉自己：窗口过程换回去、属性摘掉、状态放掉，再交给原来的过程
-            // SAFETY: 窗口还活着；`raw` 是 `watch` 里 `Box::into_raw` 的，之后不再用
+            // 摘掉自己：先摘掉属性、换回原来的窗口过程，此时没有任何活跃的 `&Subclass` 引用，放掉状态再交给原来的过程
+            // SAFETY: 窗口还活着；`RemovePropW` 返回 `watch` 里 `Box::into_raw` 存进去的指针，非空时只释放一次
             unsafe {
+                let raw = RemovePropW(hwnd, STATE_PROPERTY).cast::<Subclass>();
                 SetWindowLongPtrW(hwnd, GWLP_WNDPROC, previous.map_or(0, |f| f as *const () as isize));
-                RemovePropW(hwnd, STATE_PROPERTY);
-                drop(Box::from_raw(raw.cast_mut()));
+                if !raw.is_null() {
+                    drop(Box::from_raw(raw));
+                }
                 CallWindowProcW(previous, hwnd, msg, wparam, lparam)
             }
         }

@@ -1,14 +1,16 @@
 //! 模糊匹配：命令面板用。按空格拆开，每一段都要对上；先找连着的，再找按顺序出现的。
 
-/// 对上了多少分、对上的是第几个字
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Hit {
+/// 模糊匹配结果：得分越高越靠前，`marks` 是命中字符在 `label` 中的字符下标
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    /// 匹配得分（前缀与连续词匹配更高，别名匹配次之）
     pub score: i32,
+    /// `label` 中命中的字符下标列表（升序且已去重，便于高亮渲染）
     pub marks: Vec<usize>,
 }
 
 /// `query` 里的每一段在 `label` 里，或者在 `hints`（别名、分组）里。名字对上的比别名对上的靠前；空的总是对得上
-pub(crate) fn matches(query: &str, label: &str, hints: &[&str]) -> Option<Hit> {
+pub fn matches(query: &str, label: &str, hints: &[&str]) -> Option<Hit> {
     let label = lower(label);
     let mut all = Hit { score: 0, marks: Vec::new() };
     for word in query.split_whitespace() {

@@ -13,6 +13,113 @@ use crate::icon::IconSource;
 /// 嵌进去的图标有这些尺寸
 #[cfg(windows)]
 const SIZES: [u32; 6] = [16, 24, 32, 48, 64, 256];
+/// 不分语言（`MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL)`）
+#[cfg(windows)]
+const LANGUAGE_NEUTRAL: u16 = 0;
+/// 原始数据资源（`RT_RCDATA`）
+#[cfg(windows)]
+const RT_RCDATA: u16 = 10;
+
+/// 顺序执行“写入 → 提交；写入失败时先保留写入错误再放弃”，确保放弃阶段的清理不会覆盖真正的失败原因
+#[cfg_attr(not(windows), allow(dead_code, reason = "只有打 Windows 的包时才用，测试在每个系统上都跑"))]
+fn run_resource_transaction<T, E>(
+    session: T,
+    write: impl FnOnce(&T) -> Result<(), E>,
+    commit: impl FnOnce(T) -> Result<(), E>,
+    discard: impl FnOnce(T),
+) -> Result<(), E> {
+    match write(&session) {
+        Ok(()) => commit(session),
+        Err(error) => {
+            discard(session);
+            Err(error)
+        }
+    }
+}
+
+#[cfg(windows)]
+enum ResourceNameRef<'a> {
+    Id(u16),
+    Text(&'a [u16]),
+}
+
+/// Windows 可执行文件资源更新会话：`UpdateResourceW` 失败时立即捕获 `last_os_error()`，
+/// 未提交离开作用域时自动放弃改动，避免 `EndUpdateResourceW` 覆盖真正的错误码或泄漏句柄
+#[cfg(windows)]
+struct UpdateSession(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl UpdateSession {
+    fn open(exe: &Path) -> Result<Self, String> {
+        use windows_sys::Win32::System::LibraryLoader::BeginUpdateResourceW;
+
+        let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: 路径以 0 结尾；不删除已有的其他资源
+        let handle = unsafe { BeginUpdateResourceW(path.as_ptr(), 0) };
+        if handle.is_null() {
+            return Err(format!("改不了 {} 的资源：{}", exe.display(), std::io::Error::last_os_error()));
+        }
+        Ok(Self(handle))
+    }
+
+    /// 写入（`Some(bytes)`）或删除（`None`）一项资源；调用方需保证 `bytes` 与文本名在会话提交前一直有效
+    fn set(&self, kind: u16, name: ResourceNameRef<'_>, language: u16, data: Option<&[u8]>) -> Result<(), std::io::Error> {
+        use windows_sys::Win32::System::LibraryLoader::UpdateResourceW;
+
+        let number = std::ptr::without_provenance::<u16>;
+        let name_ptr = match name {
+            ResourceNameRef::Id(id) => number(usize::from(id)),
+            ResourceNameRef::Text(text) => text.as_ptr(),
+        };
+        let (ptr, len) = match data {
+            Some(bytes) => {
+                let len = u32::try_from(bytes.len()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "资源超过 4 GiB"))?;
+                (bytes.as_ptr().cast(), len)
+            }
+            None => (std::ptr::null(), 0),
+        };
+        // SAFETY: `self.0` 是 `BeginUpdateResourceW` 返回的有效更新句柄；资源类型为整数编号，
+        // 名称为整数编号或以 0 结尾的宽字符串；`ptr` 与 `len` 对应有效字节切片或空指针/0（表示删除）
+        if unsafe { UpdateResourceW(self.0, number(usize::from(kind)), name_ptr, language, ptr, len) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn commit(mut self) -> Result<(), std::io::Error> {
+        use windows_sys::Win32::System::LibraryLoader::EndUpdateResourceW;
+
+        let handle = std::mem::replace(&mut self.0, std::ptr::null_mut());
+        // SAFETY: `handle` 由 `open` 打开且只提交一次，清空字段后 `Drop` 不再重复关闭
+        if unsafe { EndUpdateResourceW(handle, 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for UpdateSession {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::LibraryLoader::EndUpdateResourceW;
+
+        if !self.0.is_null() {
+            // SAFETY: 未提交的更新句柄在这里传 1 放弃改动并释放；失败错误码已在 `set` 中提前捕获
+            unsafe { EndUpdateResourceW(self.0, 1) };
+        }
+    }
+}
+
+/// 统一执行一次可执行文件资源更新，确保写入失败时先保留原始系统错误码再放弃改动
+#[cfg(windows)]
+fn update_resources(
+    exe: &Path,
+    what: &str,
+    write: impl FnOnce(&UpdateSession) -> Result<(), std::io::Error>,
+) -> Result<(), String> {
+    let session = UpdateSession::open(exe)?;
+    run_resource_transaction(session, write, UpdateSession::commit, drop).map_err(|error| format!("{what}失败：{error}"))
+}
 
 /// 图标组资源的内容：头（类型 1、张数），每张一项（边长，256 写成 0；32 位色；数据的长度；图标资源的编号，从 1 开始）。
 /// 和 .ico 的目录几乎一样，只是最后一项是编号，不是文件里的位置
@@ -32,14 +139,6 @@ fn group_entry_bytes(entries: &[(u32, Vec<u8>)]) -> Vec<u8> {
 /// 把图标嵌进 `exe`。现成的 .icns 画不了时说明一下，不嵌（不影响打包）
 #[cfg(windows)]
 pub fn embed(exe: &Path, source: &IconSource) -> Result<(), String> {
-    use windows_sys::Win32::System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW};
-
-    // 资源的类型和编号是"整数当指针传"，系统不会去读它指向的地方
-    let number = std::ptr::without_provenance::<u16>;
-    let (rt_icon, rt_group_icon) = (number(3), number(14));
-    /// 不分语言（`MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL)`）
-    const LANGUAGE: u16 = 0;
-
     let entries = match SIZES.iter().map(|&size| Ok((size, crate::icon::png_at(source, size)?))).collect::<Result<Vec<_>, String>>() {
         Ok(entries) => entries,
         Err(error) => {
@@ -47,24 +146,13 @@ pub fn embed(exe: &Path, source: &IconSource) -> Result<(), String> {
             return Ok(());
         }
     };
-    let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: 路径以 0 结尾；不删除已有的资源（别的资源留着）
-    let update = unsafe { BeginUpdateResourceW(path.as_ptr(), 0) };
-    if update.is_null() {
-        return Err(format!("改不了 {} 的资源：{}", exe.display(), std::io::Error::last_os_error()));
-    }
     let group = group_entry_bytes(&entries);
-    // SAFETY: `update` 是上面打开的；数据在 EndUpdateResourceW 之前一直活着，长度填对了
-    let written = unsafe {
-        entries.iter().enumerate().all(|(i, (_, png))| UpdateResourceW(update, rt_icon, number(i + 1), LANGUAGE, png.as_ptr().cast(), png.len() as u32) != 0)
-            && UpdateResourceW(update, rt_group_icon, number(1), LANGUAGE, group.as_ptr().cast(), group.len() as u32) != 0
-    };
-    // SAFETY: 写失败时放弃改动（第二个参数非 0），成功时写回文件；之后不再用 `update`
-    let finished = unsafe { EndUpdateResourceW(update, if written { 0 } else { 1 }) } != 0;
-    if !written || !finished {
-        return Err(format!("写 {} 的图标失败：{}", exe.display(), std::io::Error::last_os_error()));
-    }
-    Ok(())
+    update_resources(exe, &format!("写 {} 的图标", exe.display()), |session| {
+        for (i, (_, png)) in entries.iter().enumerate() {
+            session.set(RT_ICON, ResourceNameRef::Id(i as u16 + 1), LANGUAGE_NEUTRAL, Some(png))?;
+        }
+        session.set(RT_GROUP_ICON, ResourceNameRef::Id(1), LANGUAGE_NEUTRAL, Some(&group))
+    })
 }
 
 /// 只有 Windows 的可执行文件要嵌（资源的格式是 Windows 的）
@@ -92,24 +180,9 @@ pub const AS_INVOKER_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" st
 /// 用到 CEF 视图的应用嵌 CEF 要的（[`crate::webview::MANIFEST`]）
 #[cfg(windows)]
 pub fn embed_manifest(exe: &Path, manifest: &str) -> Result<(), String> {
-    use windows_sys::Win32::System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW};
-
-    let number = std::ptr::without_provenance::<u16>;
-    let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: 路径以 0 结尾；不删除已有的资源
-    let update = unsafe { BeginUpdateResourceW(path.as_ptr(), 0) };
-    if update.is_null() {
-        return Err(format!("改不了 {} 的资源：{}", exe.display(), std::io::Error::last_os_error()));
-    }
-    // SAFETY: `update` 是上面打开的；清单在 EndUpdateResourceW 之前一直活着，长度填对了；之后不再用 `update`
-    let finished = unsafe {
-        let written = UpdateResourceW(update, number(24), number(1), 0, manifest.as_ptr().cast(), manifest.len() as u32) != 0;
-        EndUpdateResourceW(update, if written { 0 } else { 1 }) != 0 && written
-    };
-    if !finished {
-        return Err(format!("写 {} 的清单失败：{}", exe.display(), std::io::Error::last_os_error()));
-    }
-    Ok(())
+    update_resources(exe, &format!("写 {} 的清单", exe.display()), |session| {
+        session.set(RT_MANIFEST, ResourceNameRef::Id(1), LANGUAGE_NEUTRAL, Some(manifest.as_bytes()))
+    })
 }
 
 #[cfg(not(windows))]
@@ -125,25 +198,10 @@ pub const APP_ID_RESOURCE: &str = "AUREOLE_APP_ID";
 /// 声明成进程的应用标识：任务栏分组、系统通知认的都是它，和安装程序建的开始菜单快捷方式上写的一样，不管应用是怎么启动的
 #[cfg(windows)]
 pub fn embed_identifier(exe: &Path, identifier: &str) -> Result<(), String> {
-    use windows_sys::Win32::System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW};
-
-    let rt_rcdata = std::ptr::without_provenance::<u16>(10);
     let name: Vec<u16> = APP_ID_RESOURCE.encode_utf16().chain(Some(0)).collect();
-    let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: 路径以 0 结尾；不删除已有的资源
-    let update = unsafe { BeginUpdateResourceW(path.as_ptr(), 0) };
-    if update.is_null() {
-        return Err(format!("改不了 {} 的资源：{}", exe.display(), std::io::Error::last_os_error()));
-    }
-    // SAFETY: `update` 是上面打开的；名字以 0 结尾，数据在 EndUpdateResourceW 之前一直活着，长度填对了；之后不再用 `update`
-    let finished = unsafe {
-        let written = UpdateResourceW(update, rt_rcdata, name.as_ptr(), 0, identifier.as_ptr().cast(), identifier.len() as u32) != 0;
-        EndUpdateResourceW(update, if written { 0 } else { 1 }) != 0 && written
-    };
-    if !finished {
-        return Err(format!("写 {} 的包标识符失败：{}", exe.display(), std::io::Error::last_os_error()));
-    }
-    Ok(())
+    update_resources(exe, &format!("写 {} 的包标识符", exe.display()), |session| {
+        session.set(RT_RCDATA, ResourceNameRef::Text(&name), LANGUAGE_NEUTRAL, Some(identifier.as_bytes()))
+    })
 }
 
 #[cfg(not(windows))]
@@ -255,26 +313,11 @@ fn version_resource(info: &VersionInfo) -> Vec<u8> {
 /// 把版本信息写进 `exe`（资源类型 16，编号 1，不分语言）：先去掉已有的版本信息（各种语言的），不然两份并存，显示哪份说不准
 #[cfg(windows)]
 pub fn embed_version(exe: &Path, info: &VersionInfo) -> Result<(), String> {
-    use windows_sys::Win32::System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW};
-
     remove_resources(exe, &[RT_VERSION])?;
     let data = version_resource(info);
-    let number = std::ptr::without_provenance::<u16>;
-    let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: 路径以 0 结尾；不删除已有的资源
-    let update = unsafe { BeginUpdateResourceW(path.as_ptr(), 0) };
-    if update.is_null() {
-        return Err(format!("改不了 {} 的资源：{}", exe.display(), std::io::Error::last_os_error()));
-    }
-    // SAFETY: `update` 是上面打开的；数据在 EndUpdateResourceW 之前一直活着，长度填对了；之后不再用 `update`
-    let finished = unsafe {
-        let written = UpdateResourceW(update, number(usize::from(RT_VERSION)), number(1), 0, data.as_ptr().cast(), data.len() as u32) != 0;
-        EndUpdateResourceW(update, if written { 0 } else { 1 }) != 0 && written
-    };
-    if !finished {
-        return Err(format!("写 {} 的版本信息失败：{}", exe.display(), std::io::Error::last_os_error()));
-    }
-    Ok(())
+    update_resources(exe, &format!("写 {} 的版本信息", exe.display()), |session| {
+        session.set(RT_VERSION, ResourceNameRef::Id(1), LANGUAGE_NEUTRAL, Some(&data))
+    })
 }
 
 #[cfg(not(windows))]
@@ -318,34 +361,20 @@ enum ResourceName {
 /// 先去掉它的图标、版本信息、清单，再写应用的，不然新旧两份并存
 #[cfg(windows)]
 pub fn remove_resources(exe: &Path, types: &[u16]) -> Result<(), String> {
-    use windows_sys::Win32::System::LibraryLoader::{BeginUpdateResourceW, EndUpdateResourceW, UpdateResourceW};
-
     let found = list_resources(exe, types)?;
     if found.is_empty() {
         return Ok(());
     }
-    let number = std::ptr::without_provenance::<u16>;
-    let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: 路径以 0 结尾；不删除别的资源
-    let update = unsafe { BeginUpdateResourceW(path.as_ptr(), 0) };
-    if update.is_null() {
-        return Err(format!("改不了 {} 的资源：{}", exe.display(), std::io::Error::last_os_error()));
-    }
-    // SAFETY: `update` 是上面打开的；数据传空指针、长度 0 是删除这一项；名字的字符串以 0 结尾、在调用期间活着
-    let finished = unsafe {
-        let removed = found.iter().all(|(kind, name, language)| {
+    update_resources(exe, &format!("去掉 {} 原来的资源", exe.display()), |session| {
+        for (kind, name, language) in &found {
             let name = match name {
-                ResourceName::Id(id) => number(usize::from(*id)),
-                ResourceName::Text(text) => text.as_ptr(),
+                ResourceName::Id(id) => ResourceNameRef::Id(*id),
+                ResourceName::Text(text) => ResourceNameRef::Text(text),
             };
-            UpdateResourceW(update, number(usize::from(*kind)), name, *language, std::ptr::null(), 0) != 0
-        });
-        EndUpdateResourceW(update, if removed { 0 } else { 1 }) != 0 && removed
-    };
-    if !finished {
-        return Err(format!("去掉 {} 原来的资源失败：{}", exe.display(), std::io::Error::last_os_error()));
-    }
-    Ok(())
+            session.set(*kind, name, *language, None)?;
+        }
+        Ok(())
+    })
 }
 
 /// `exe` 里这几类资源：类型、编号或名字、语言

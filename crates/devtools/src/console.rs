@@ -31,6 +31,8 @@ use crate::protocol::{CauseLinkInfo, ConsoleEntry, ConsoleLevel, ConsoleSource, 
 
 /// 应用里最多留这么多条
 pub const MAX: usize = 5000;
+/// 最多同时保留这么多条 `console::watch` 监视项（超出时先清理已释放信号，再淘汰最久未更新的条目）
+pub const MAX_WATCHES: usize = 256;
 /// 一行没写完（没有换行）、一个值的括号还没配上，等这么久就当它写完了
 const IDLE: Duration = Duration::from_millis(150);
 /// 一个值最多合这么多行
@@ -49,6 +51,48 @@ struct Buffer {
     watch_revision: u64,
     /// 调用栈还在后台解析的几条（编号、什么时候开始的）：它和它后面的先不发
     resolving: Vec<(u64, Instant)>,
+}
+
+impl Buffer {
+    /// 清理对应信号已被释放的监视项
+    fn prune_dead_watches(&mut self, is_signal_alive: impl Fn(u64) -> bool) {
+        self.watches.retain(|(w, _)| w.signal.is_none_or(&is_signal_alive));
+    }
+
+    /// 记录或更新一条监视项；值未变时返回 `false`；达到 [`MAX_WATCHES`] 时先清理已释放信号，再淘汰最久未更新项
+    fn record_watch(
+        &mut self,
+        id: u64,
+        name: &str,
+        value: String,
+        signal: Option<u64>,
+        location: SourceLocation,
+        time: f64,
+        is_signal_alive: impl Fn(u64) -> bool,
+    ) -> bool {
+        if let Some((w, rev)) = self.watches.iter_mut().find(|(w, _)| w.id == id) {
+            if w.value == value {
+                return false;
+            }
+            self.watch_revision += 1;
+            w.value = value;
+            w.changes += 1;
+            w.time = time;
+            *rev = self.watch_revision;
+            return true;
+        }
+        if self.watches.len() >= MAX_WATCHES {
+            self.prune_dead_watches(is_signal_alive);
+            while self.watches.len() >= MAX_WATCHES {
+                let Some((oldest, _)) = self.watches.iter().enumerate().min_by_key(|(_, (_, rev))| *rev) else { break };
+                self.watches.remove(oldest);
+            }
+        }
+        self.watch_revision += 1;
+        let revision = self.watch_revision;
+        self.watches.push((WatchInfo { id, name: name.to_owned(), value, changes: 0, time, location, signal }, revision));
+        true
+    }
 }
 
 static BUFFER: Mutex<Buffer> =
@@ -112,6 +156,14 @@ fn wake() {
     {
         wake();
     }
+}
+
+/// 在主线程清理已随作用域销毁的监视项，防止 `watches` 列表长期累积
+pub(crate) fn prune_dead_watches() {
+    if !on_main_thread() {
+        return;
+    }
+    lock().prune_dead_watches(|id| reactive::inspect::node(id).is_some());
 }
 
 /// 工具要不要控制台（代理在订阅变了、断开时调用）
@@ -362,11 +414,11 @@ fn debug_macro(text: &str) -> Option<(SourceLocation, Option<String>, String)> {
 }
 
 mod capture {
-    //! 把标准输出、标准错误换成管道。后台线程等着读；打印自己的一条之前（`console::log!`、tracing、panic），
-    //! 打印的那个线程先把管道里已经写了的读完（[`super::sync`]），先后才对得上。两边都拿着同一把锁读
+    //! 把标准输出、标准错误换成管道。后台线程阻塞等着读；打印自己的一条之前（`console::log!`、tracing、panic），
+    //! 先把管道里已经写了的读完（[`super::sync`]），先后才对得上
     use std::sync::{Arc, Mutex};
 
-    use super::{Assembler, IDLE, push};
+    use super::{Assembler, push};
     use crate::protocol::ConsoleSource;
 
     #[derive(Clone, Copy)]
@@ -407,6 +459,10 @@ mod capture {
     }
 
     impl Captured {
+        fn emit(&self, entry: crate::protocol::ConsoleEntry) {
+            push(entry);
+        }
+
         /// 写到原来的终端
         pub(crate) fn write_original(&self, bytes: &[u8]) {
             self.pipe.write_original(bytes);
@@ -417,29 +473,55 @@ mod capture {
             self.pipe.to_terminal(f);
         }
 
-        /// 读完管道里已经有的（不等），写回终端，按行记下；`finish` 时没写完的、括号没配上的也记下
-        pub(crate) fn drain(&self, finish: bool) -> bool {
+        /// 供同步路径调用：把管道里已写入的字节排空并送入控制台，确保顺序一致
+        pub(crate) fn sync_drain(&self) {
+            self.pipe.sync_drain(self);
+        }
+
+        /// 收到新字节：写回原终端并喂给行组装器
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pub(crate) fn accept_bytes(&self, bytes: &[u8]) {
+            let _guard = super::Draining::enter();
+            self.pipe.write_original(bytes);
+            let mut assembler = self.assembler.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assembler.feed(bytes, &mut |e| self.emit(e));
+        }
+
+        /// 将尚未闭合的行或括号块作为完整一条发出
+        #[cfg_attr(not(windows), allow(dead_code))]
+        pub(crate) fn finish_pending(&self) {
             let _guard = super::Draining::enter();
             let mut assembler = self.assembler.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut buf = [0_u8; 16 * 1024];
+            assembler.idle(&mut |e| self.emit(e));
+        }
+
+        /// 读完管道里已经有的（不等），写回终端，按行记下；`finish` 时没写完的、括号没配上的也记下
+        pub(crate) fn drain_local(&self, buf: &mut [u8], finish: bool) -> bool {
+            let _guard = super::Draining::enter();
+            let mut assembler = self.assembler.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let open = loop {
-                match self.pipe.read_ready(&mut buf) {
+                match self.pipe.read_ready(buf) {
                     Some(0) => break true,
                     Some(n) => {
                         self.pipe.write_original(&buf[..n]);
-                        assembler.feed(&buf[..n], &mut push);
+                        assembler.feed(&buf[..n], &mut |e| self.emit(e));
                     }
                     None => break false,
                 }
             };
             if finish {
-                assembler.idle(&mut push);
+                assembler.idle(&mut |e| self.emit(e));
             }
             open
         }
 
-        fn pending(&self) -> bool {
+        pub(crate) fn pending(&self) -> bool {
             self.assembler.lock().map(|a| a.pending()).unwrap_or(false)
+        }
+
+        /// 恢复标准输出并关闭写端，唤醒阻塞的读取线程安全退出
+        pub(crate) fn close(&self) {
+            self.pipe.close_write();
         }
     }
 
@@ -449,27 +531,18 @@ mod capture {
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
         let pipe = platform::Pipe::open(stream)?;
-        let captured = Arc::new(Captured { pipe, assembler: Mutex::new(Assembler::new(stream.source())) });
+        pipe.mark_reader_starting();
+        let captured = Arc::new(Captured {
+            pipe,
+            assembler: Mutex::new(Assembler::new(stream.source())),
+        });
         let reader = captured.clone();
         let spawned = std::thread::Builder::new().name(stream.thread_name().into()).spawn(move || {
-            loop {
-                // 有没写完的：最多等一会儿，到时候当它写完了
-                let wait = reader.pending().then_some(IDLE);
-                match reader.pipe.wait(wait) {
-                    platform::Wait::Ready => {
-                        if !reader.drain(false) {
-                            return;
-                        }
-                    }
-                    platform::Wait::Timeout => {
-                        reader.drain(true);
-                    }
-                    platform::Wait::Closed => return,
-                }
-            }
+            reader.pipe.run_reader(&reader);
         });
         if spawned.is_err() {
-            captured.pipe.restore();
+            captured.pipe.mark_reader_stopped();
+            captured.close();
             return None;
         }
         Some(captured)
@@ -478,12 +551,14 @@ mod capture {
     #[cfg(unix)]
     mod platform {
         use std::os::fd::RawFd;
+        use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
         use std::time::Duration;
 
-        use super::Stream;
+        use super::{Captured, Stream};
+        use crate::console::IDLE;
 
         /// 等的结果
-        pub(crate) enum Wait {
+        enum Wait {
             Ready,
             Timeout,
             Closed,
@@ -506,8 +581,9 @@ mod capture {
         /// 管道（读的一头不阻塞）、被换掉的描述符和它们原来指的（dup 出来的）
         pub(crate) struct Pipe {
             targets: Vec<(RawFd, RawFd)>,
-            read: RawFd,
-            write: RawFd,
+            restored: AtomicBool,
+            read: AtomicI32,
+            write: AtomicI32,
         }
 
         impl Pipe {
@@ -541,7 +617,14 @@ mod capture {
                     libc::fcntl(read, libc::F_SETFD, libc::FD_CLOEXEC);
                     libc::fcntl(write, libc::F_SETFD, libc::FD_CLOEXEC);
                     let flags = libc::fcntl(read, libc::F_GETFL);
-                    libc::fcntl(read, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    if flags < 0 || libc::fcntl(read, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+                        for (_, o) in pairs {
+                            libc::close(o);
+                        }
+                        libc::close(read);
+                        libc::close(write);
+                        return None;
+                    }
                     for &(target, _) in &pairs {
                         if libc::dup2(write, target) < 0 {
                             for &(t, o) in &pairs {
@@ -553,15 +636,35 @@ mod capture {
                             return None;
                         }
                     }
-                    Some(Self { targets: pairs, read, write })
+                    Some(Self { targets: pairs, restored: AtomicBool::new(false), read: AtomicI32::new(read), write: AtomicI32::new(write) })
                 }
             }
 
-            /// 换不成后台线程：换回原来的
-            pub(crate) fn restore(&self) {
+            pub(crate) fn mark_reader_starting(&self) {}
+
+            pub(crate) fn mark_reader_stopped(&self) {}
+
+            fn restore_targets(&self) {
                 for &(target, original) in &self.targets {
                     // SAFETY: 两个都是开着的文件描述符
                     unsafe { libc::dup2(original, target) };
+                }
+            }
+
+            /// 换回原来的标准输出/错误（幂等）
+            pub(crate) fn restore(&self) {
+                if !self.restored.swap(true, Ordering::AcqRel) {
+                    self.restore_targets();
+                }
+            }
+
+            /// 恢复标准描述符并关闭管道写端，使后台读线程收到 EOF 后退出
+            pub(crate) fn close_write(&self) {
+                self.restore();
+                let write = self.write.swap(-1, Ordering::AcqRel);
+                if write >= 0 {
+                    // SAFETY: `write` 是由本结构独占持有的有效管道写端描述符，且只关闭一次
+                    unsafe { libc::close(write) };
                 }
             }
 
@@ -569,7 +672,7 @@ mod capture {
             pub(crate) fn write_original(&self, mut bytes: &[u8]) {
                 let Some(&(_, original)) = self.targets.first() else { return };
                 while !bytes.is_empty() {
-                    // SAFETY: `original` 是 dup 出来、一直开着的文件描述符；指针和长度来自同一个切片
+                    // SAFETY: `original` 是 dup 出来、在 Drop 前一直开着的文件描述符；指针和长度来自同一个切片
                     let n = unsafe { libc::write(original, bytes.as_ptr().cast(), bytes.len()) };
                     if n <= 0 {
                         return;
@@ -579,24 +682,63 @@ mod capture {
             }
 
             pub(crate) fn to_terminal(&self, f: impl FnOnce()) {
-                self.restore();
+                self.restore_targets();
                 f();
-                for &(target, _) in &self.targets {
-                    // SAFETY: 都是开着的文件描述符，换回管道
-                    unsafe { libc::dup2(self.write, target) };
+                let write = self.write.load(Ordering::Acquire);
+                if write >= 0 && !self.restored.load(Ordering::Acquire) {
+                    for &(target, _) in &self.targets {
+                        // SAFETY: 都是开着的文件描述符，换回管道
+                        unsafe { libc::dup2(write, target) };
+                    }
+                }
+            }
+
+            pub(crate) fn sync_drain(&self, captured: &Captured) {
+                let mut buf = [0_u8; 16 * 1024];
+                captured.drain_local(&mut buf, true);
+            }
+
+            pub(crate) fn run_reader(&self, captured: &Captured) {
+                let mut buf = [0_u8; 16 * 1024];
+                loop {
+                    let wait = captured.pending().then_some(IDLE);
+                    match self.wait(wait) {
+                        Wait::Ready => {
+                            if !captured.drain_local(&mut buf, false) {
+                                captured.finish_pending();
+                                return;
+                            }
+                        }
+                        Wait::Timeout => {
+                            captured.drain_local(&mut buf, true);
+                        }
+                        Wait::Closed => {
+                            captured.finish_pending();
+                            return;
+                        }
+                    }
                 }
             }
 
             /// 等到能读（`wait` 是最多等多久）
-            pub(crate) fn wait(&self, wait: Option<Duration>) -> Wait {
+            fn wait(&self, wait: Option<Duration>) -> Wait {
                 loop {
-                    let mut poll = libc::pollfd { fd: self.read, events: libc::POLLIN, revents: 0 };
+                    let read = self.read.load(Ordering::Acquire);
+                    if read < 0 {
+                        return Wait::Closed;
+                    }
+                    let mut poll = libc::pollfd { fd: read, events: libc::POLLIN, revents: 0 };
                     let timeout = wait.map_or(-1, |w| w.as_millis() as libc::c_int);
                     // SAFETY: `poll` 指向本地的一个 pollfd，个数是 1
                     let ready = unsafe { libc::poll(&mut poll, 1, timeout) };
                     match ready {
                         0 => return Wait::Timeout,
-                        n if n > 0 => return Wait::Ready,
+                        n if n > 0 => {
+                            if poll.revents & libc::POLLNVAL != 0 {
+                                return Wait::Closed;
+                            }
+                            return Wait::Ready;
+                        }
                         _ if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
                         _ => return Wait::Closed,
                     }
@@ -606,8 +748,12 @@ mod capture {
             /// 读已经有的，不等：读到几个字节；没有了是 `Some(0)`，读完了（写的一头都关了）、出错是 `None`
             pub(crate) fn read_ready(&self, buf: &mut [u8]) -> Option<usize> {
                 loop {
+                    let read = self.read.load(Ordering::Acquire);
+                    if read < 0 {
+                        return None;
+                    }
                     // SAFETY: 读进 `buf`，长度就是它的长度
-                    let n = unsafe { libc::read(self.read, buf.as_mut_ptr().cast(), buf.len()) };
+                    let n = unsafe { libc::read(read, buf.as_mut_ptr().cast(), buf.len()) };
                     if n > 0 {
                         return Some(n as usize);
                     }
@@ -621,33 +767,63 @@ mod capture {
                     }
                 }
             }
+
+        }
+
+        impl Drop for Pipe {
+            fn drop(&mut self) {
+                self.close_write();
+                let read = self.read.swap(-1, Ordering::AcqRel);
+                if read >= 0 {
+                    // SAFETY: `Pipe` 正在释放（Arc 计数归零，读线程已退出），读端描述符只关闭一次
+                    unsafe { libc::close(read) };
+                }
+                for &(_, original) in &self.targets {
+                    // SAFETY: `original` 为 `F_DUPFD_CLOEXEC` 复制出的独立描述符，恢复目标后安全释放
+                    unsafe { libc::close(original) };
+                }
+            }
         }
     }
 
     #[cfg(windows)]
     mod platform {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
         use std::time::{Duration, Instant};
 
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_OPERATION_ABORTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
         use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+        use windows_sys::Win32::System::IO::CancelIoEx;
         use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 
-        use super::Stream;
+        use super::{Captured, Stream};
+        use crate::console::IDLE;
 
-        /// 等的结果
-        pub(crate) enum Wait {
-            Ready,
-            Timeout,
+        struct WinSync {
+            requested: u64,
+            completed: u64,
+            in_read: bool,
+            reader_alive: bool,
+            closed: bool,
+        }
+
+        enum ReadStep {
+            Bytes(usize),
+            Interrupted,
             Closed,
         }
 
         /// 管道、原来的终端（不带控制台的应用里没有）、被换掉的是哪一路。句柄存成数，好在线程之间传
         pub(crate) struct Pipe {
-            which: STD_HANDLE,
+            which: Option<STD_HANDLE>,
             original: Option<usize>,
-            read: usize,
-            write: usize,
+            restored: AtomicBool,
+            read: AtomicUsize,
+            write: AtomicUsize,
+            sync: Mutex<WinSync>,
+            ready: Condvar,
         }
 
         fn handle(raw: usize) -> HANDLE {
@@ -680,14 +856,55 @@ mod capture {
                         CloseHandle(write);
                         return None;
                     }
-                    Some(Self { which, original, read: read as usize, write: write as usize })
+                    Some(Self {
+                        which: Some(which),
+                        original,
+                        restored: AtomicBool::new(false),
+                        read: AtomicUsize::new(read as usize),
+                        write: AtomicUsize::new(write as usize),
+                        sync: Mutex::new(WinSync { requested: 0, completed: 0, in_read: false, reader_alive: false, closed: false }),
+                        ready: Condvar::new(),
+                    })
                 }
             }
 
+            pub(crate) fn mark_reader_starting(&self) {
+                let mut state = self.sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.reader_alive = true;
+            }
+
+            pub(crate) fn mark_reader_stopped(&self) {
+                let mut state = self.sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.reader_alive = false;
+                self.ready.notify_all();
+            }
+
             pub(crate) fn restore(&self) {
-                if let Some(original) = self.original {
+                if !self.restored.swap(true, Ordering::AcqRel)
+                    && let (Some(which), Some(original)) = (self.which, self.original)
+                {
                     // SAFETY: 换回这个进程自己的标准句柄
-                    unsafe { SetStdHandle(self.which, handle(original)) };
+                    unsafe { SetStdHandle(which, handle(original)) };
+                }
+            }
+
+            /// 恢复标准句柄、关闭写端并取消挂起的阻塞读，使后台读取线程立即唤醒退出
+            pub(crate) fn close_write(&self) {
+                self.restore();
+                {
+                    let mut state = self.sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.closed = true;
+                    self.ready.notify_all();
+                }
+                let write = self.write.swap(0, Ordering::AcqRel);
+                if write != 0 {
+                    // SAFETY: `write` 是由 CreatePipe 创建的独立写端句柄，仅关闭一次
+                    unsafe { CloseHandle(handle(write)) };
+                }
+                let read = self.read.load(Ordering::Acquire);
+                if read != 0 {
+                    // SAFETY: `read` 在 `Drop` 前一直有效，CancelIoEx 仅唤醒阻塞中的 ReadFile
+                    unsafe { CancelIoEx(handle(read), std::ptr::null()) };
                 }
             }
 
@@ -705,67 +922,196 @@ mod capture {
             }
 
             pub(crate) fn to_terminal(&self, f: impl FnOnce()) {
-                let Some(original) = self.original else {
+                let (Some(which), Some(original)) = (self.which, self.original) else {
                     f();
                     return;
                 };
                 // SAFETY: 换的是这个进程自己的标准句柄，两个句柄都开着
-                unsafe { SetStdHandle(self.which, handle(original)) };
+                unsafe { SetStdHandle(which, handle(original)) };
                 f();
-                // SAFETY: 同上，换回管道
-                unsafe { SetStdHandle(self.which, handle(self.write)) };
-            }
-
-            /// 管道里有几个字节能读；管道坏了是 `None`
-            fn available(&self) -> Option<u32> {
-                let mut available = 0_u32;
-                // SAFETY: 只看有多少字可读，不读进缓冲（指针是空的）
-                let ok = unsafe { PeekNamedPipe(handle(self.read), std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut available, std::ptr::null_mut()) };
-                (ok != 0).then_some(available)
-            }
-
-            /// 等到能读：没给 `wait` 时一直等（隔一会儿看一次），给了最多等这么久
-            pub(crate) fn wait(&self, wait: Option<Duration>) -> Wait {
-                let until = wait.map(|w| Instant::now() + w);
-                loop {
-                    match self.available() {
-                        None => return Wait::Closed,
-                        Some(n) if n > 0 => return Wait::Ready,
-                        Some(_) => {}
-                    }
-                    if until.is_some_and(|u| Instant::now() >= u) {
-                        return Wait::Timeout;
-                    }
-                    std::thread::sleep(Duration::from_millis(if wait.is_some() { 15 } else { 30 }));
+                let write = self.write.load(Ordering::Acquire);
+                if write != 0 && !self.restored.load(Ordering::Acquire) {
+                    // SAFETY: 同上，换回管道
+                    unsafe { SetStdHandle(which, handle(write)) };
                 }
             }
 
-            /// 读已经有的，不等
+            /// 通知阻塞读线程排空当前管道数据并等待其完成（避免跨线程并发调用 PeekNamedPipe 触发同步管道阻塞死锁）
+            pub(crate) fn sync_drain(&self, _captured: &Captured) {
+                let mut state = self.sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.closed || !state.reader_alive {
+                    return;
+                }
+                state.requested += 1;
+                let target = state.requested;
+                self.ready.notify_all();
+                while state.completed < target && state.reader_alive && !state.closed {
+                    let read = self.read.load(Ordering::Acquire);
+                    if state.in_read && read != 0 {
+                        // SAFETY: 调用者持有 Arc<Captured>，`read` 保持有效，CancelIoEx 唤醒阻塞 ReadFile
+                        unsafe { CancelIoEx(handle(read), std::ptr::null()) };
+                    }
+                    let (next, _) = self.ready.wait_timeout(state, Duration::from_millis(2)).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = next;
+                }
+            }
+
+            /// 后台读取循环：空闲时阻塞 ReadFile（零定时唤醒），仅在存在未闭合行/块的短窗口内等待 IDLE 超时
+            pub(crate) fn run_reader(&self, captured: &Captured) {
+                struct ExitGuard<'a>(&'a Pipe);
+                impl Drop for ExitGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.mark_reader_stopped();
+                    }
+                }
+                let _exit = ExitGuard(self);
+                let _draining = super::super::Draining::enter();
+                let mut buf = [0_u8; 16 * 1024];
+                loop {
+                    let sync_target = {
+                        let state = self.sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if state.closed {
+                            captured.finish_pending();
+                            return;
+                        }
+                        (state.requested > state.completed).then_some(state.requested)
+                    };
+                    if let Some(target) = sync_target {
+                        let open = captured.drain_local(&mut buf, true);
+                        let mut state = self.sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.completed = state.completed.max(target);
+                        self.ready.notify_all();
+                        if !open {
+                            return;
+                        }
+                        continue;
+                    }
+                    if captured.pending() {
+                        let deadline = Instant::now() + IDLE;
+                        loop {
+                            match self.available() {
+                                None => {
+                                    captured.finish_pending();
+                                    return;
+                                }
+                                Some(n) if n > 0 => {
+                                    if !captured.drain_local(&mut buf, false) {
+                                        captured.finish_pending();
+                                        return;
+                                    }
+                                    break;
+                                }
+                                Some(_) => {}
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                captured.finish_pending();
+                                break;
+                            }
+                            let state = self.sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if state.closed {
+                                captured.finish_pending();
+                                return;
+                            }
+                            if state.requested > state.completed {
+                                break;
+                            }
+                            let slice = (deadline - now).min(Duration::from_millis(15));
+                            let _ = self.ready.wait_timeout(state, slice);
+                        }
+                        continue;
+                    }
+                    {
+                        let mut state = self.sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if state.closed {
+                            return;
+                        }
+                        if state.requested > state.completed {
+                            continue;
+                        }
+                        state.in_read = true;
+                    }
+                    let step = self.read_blocking(&mut buf);
+                    {
+                        let mut state = self.sync.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.in_read = false;
+                    }
+                    match step {
+                        ReadStep::Bytes(n) => captured.accept_bytes(&buf[..n]),
+                        ReadStep::Interrupted => {}
+                        ReadStep::Closed => {
+                            captured.finish_pending();
+                            return;
+                        }
+                    }
+                }
+            }
+
+            /// 管道里有几个字节能读；管道坏了是 `None`（仅在后台读线程调用）
+            fn available(&self) -> Option<u32> {
+                let read = self.read.load(Ordering::Acquire);
+                if read == 0 {
+                    return None;
+                }
+                let mut available = 0_u32;
+                // SAFETY: 只看有多少字可读，不读进缓冲（指针是空的），且仅在读线程空闲时调用
+                let ok = unsafe { PeekNamedPipe(handle(read), std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut available, std::ptr::null_mut()) };
+                (ok != 0).then_some(available)
+            }
+
+            /// 阻塞读管道直到有字节到达、被 CancelIoEx 唤醒或写端关闭
+            fn read_blocking(&self, buf: &mut [u8]) -> ReadStep {
+                let read = self.read.load(Ordering::Acquire);
+                if read == 0 {
+                    return ReadStep::Closed;
+                }
+                let mut got = 0_u32;
+                // SAFETY: 读进 `buf`，最多其长度；`read` 在读线程退出前保持有效
+                let ok = unsafe { ReadFile(handle(read), buf.as_mut_ptr(), buf.len().min(u32::MAX as usize) as u32, &mut got, std::ptr::null_mut()) };
+                if ok != 0 && got > 0 {
+                    return ReadStep::Bytes(got as usize);
+                }
+                // SAFETY: GetLastError 无前提条件
+                if ok == 0 && unsafe { GetLastError() } == ERROR_OPERATION_ABORTED {
+                    return ReadStep::Interrupted;
+                }
+                ReadStep::Closed
+            }
+
+            /// 读已经有的，不等（仅在后台读线程调用）
             pub(crate) fn read_ready(&self, buf: &mut [u8]) -> Option<usize> {
+                let read = self.read.load(Ordering::Acquire);
+                if read == 0 {
+                    return None;
+                }
                 let available = self.available()?;
                 if available == 0 {
                     return Some(0);
                 }
                 let want = (available as usize).min(buf.len());
-                let mut read = 0_u32;
-                // SAFETY: 读进 `buf`，最多它的长度
-                let ok = unsafe { ReadFile(handle(self.read), buf.as_mut_ptr(), want as u32, &mut read, std::ptr::null_mut()) };
-                (ok != 0 && read > 0).then_some(read as usize)
+                let mut got = 0_u32;
+                // SAFETY: 读进 `buf`，最多已有字节与 `buf` 长度的较小值
+                let ok = unsafe { ReadFile(handle(read), buf.as_mut_ptr(), want as u32, &mut got, std::ptr::null_mut()) };
+                (ok != 0 && got > 0).then_some(got as usize)
+            }
+
+        }
+
+        impl Drop for Pipe {
+            fn drop(&mut self) {
+                self.close_write();
+                let read = self.read.swap(0, Ordering::AcqRel);
+                if read != 0 {
+                    // SAFETY: `Pipe` 正在释放（读线程已退出），读端句柄只关闭一次
+                    unsafe { CloseHandle(handle(read)) };
+                }
             }
         }
     }
 
     #[cfg(not(any(unix, windows)))]
     mod platform {
-        use std::time::Duration;
-
-        use super::Stream;
-
-        pub(crate) enum Wait {
-            Ready,
-            Timeout,
-            Closed,
-        }
+        use super::{Captured, Stream};
 
         /// 这个平台上不换
         pub(crate) struct Pipe;
@@ -778,14 +1124,15 @@ mod capture {
             pub(crate) fn open(_: Stream) -> Option<Self> {
                 None
             }
-            pub(crate) fn restore(&self) {}
+            pub(crate) fn mark_reader_starting(&self) {}
+            pub(crate) fn mark_reader_stopped(&self) {}
+            pub(crate) fn close_write(&self) {}
             pub(crate) fn write_original(&self, _: &[u8]) {}
             pub(crate) fn to_terminal(&self, f: impl FnOnce()) {
                 f();
             }
-            pub(crate) fn wait(&self, _: Option<Duration>) -> Wait {
-                Wait::Closed
-            }
+            pub(crate) fn sync_drain(&self, _: &Captured) {}
+            pub(crate) fn run_reader(&self, _: &Captured) {}
             pub(crate) fn read_ready(&self, _: &mut [u8]) -> Option<usize> {
                 None
             }
@@ -821,7 +1168,7 @@ fn sync() {
     let _ = io::stdout().flush();
     if let Some(terminal) = TERMINAL.get() {
         for captured in [&terminal.stdout, &terminal.stderr].into_iter().flatten() {
-            captured.drain(true);
+            captured.sync_drain();
         }
     }
 }
@@ -980,6 +1327,22 @@ fn capturing(function: &str) -> bool {
     !function.contains("::tests::") && PREFIXES.iter().any(|p| function.starts_with(p))
 }
 
+/// 是否属于外部依赖（cargo 缓存）或标准库/编译器源码路径，同时兼容 `/` 与 `\` 分隔符
+fn is_external_source(file: &str) -> bool {
+    if file.starts_with("/rustc") || file.starts_with("\\rustc") {
+        return true;
+    }
+    let mut parts = file.split(['/', '\\']);
+    let mut saw_prefix = false;
+    while let Some(part) = parts.next() {
+        if saw_prefix && (part == ".cargo" || part == "rustc") && parts.clone().next().is_some() {
+            return true;
+        }
+        saw_prefix = true;
+    }
+    false
+}
+
 /// 应用自己的代码：不是框架、标准库、别的库的
 fn is_app(function: &str, location: Option<&SourceLocation>) -> bool {
     const NOT_APP: [&str; 16] =
@@ -988,7 +1351,7 @@ fn is_app(function: &str, location: Option<&SourceLocation>) -> bool {
         return false;
     }
     // 别的库（cargo 的缓存里）、标准库的源码
-    !location.is_some_and(|l| l.framework || l.file.contains("/.cargo/") || l.file.contains("/rustc/") || l.file.starts_with("/rustc"))
+    !location.is_some_and(|l| l.framework || is_external_source(&l.file))
 }
 
 // ---- aureole::console ----
@@ -1032,28 +1395,15 @@ impl console::Sink for ConsoleSink {
     }
 
     fn watch(&self, id: u64, name: &str, value: String, signal: Option<u64>, at: &'static Location<'static>) {
-        {
+        let changed = {
             let mut buffer = lock();
-            buffer.watch_revision += 1;
-            let revision = buffer.watch_revision;
-            let time = host_now();
-            match buffer.watches.iter_mut().find(|(w, _)| w.id == id) {
-                Some((w, rev)) => {
-                    if w.value == value {
-                        return;
-                    }
-                    w.value = value;
-                    w.changes += 1;
-                    w.time = time;
-                    *rev = revision;
-                }
-                None => {
-                    let location = source_location(at.file(), at.line(), at.column());
-                    buffer.watches.push((WatchInfo { id, name: name.to_owned(), value, changes: 0, time, location, signal }, revision));
-                }
-            }
+            let location = source_location(at.file(), at.line(), at.column());
+            let main = on_main_thread();
+            buffer.record_watch(id, name, value, signal, location, host_now(), |sig| !main || reactive::inspect::node(sig).is_some())
+        };
+        if changed {
+            wake();
         }
-        wake();
     }
 }
 

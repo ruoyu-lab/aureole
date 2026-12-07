@@ -1,4 +1,4 @@
-//! 属性的来源和覆盖层：节点上每个属性的值从哪来（[`Source`]），临时盖掉一个值（[`Tree::override_prop`]）。
+//! 属性的来源和覆盖层：节点上每个属性的值从哪来（[`crate::property::registry::ValueSource`]），临时盖掉一个值（[`Tree::override_prop`]）。
 //!
 //! - 挂载时记下元素设了哪些属性、其中哪些是绑定、哪些是样式对象设的：三个按编号的位集，放在节点不常读的那一半，
 //!   不用分配。正在动画、继承、覆盖着这几种在查询时现算。
@@ -44,6 +44,11 @@ impl Sources {
     #[cfg(feature = "inspect")]
     pub(super) fn contains(&self, prop: PropId) -> bool {
         self.set.contains(prop) && !self.span.contains(prop)
+    }
+
+    /// 节点内联写下的所有属性位集
+    pub(super) fn set_props(&self) -> PropSet {
+        self.set
     }
 
     /// 设在了不适用的元素上，没有绑定
@@ -102,7 +107,7 @@ impl Tree {
 
     /// 节点上一个属性此刻的值从哪来。节点不在时是 `None`。
     /// 先后：覆盖着、正在动画、样式对象设的、绑定、静态值、从祖先继承、默认值
-    #[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
+    #[cfg_attr(not(any(test, feature = "inspect")), allow(dead_code, reason = "属性系统按名字查来源与覆盖，供开发工具（inspect 特性）与测试使用"))]
     pub(crate) fn prop_source(&self, id: NodeId, prop: PropId) -> Option<ValueSource> {
         let node = self.nodes.get(id)?;
         if !self.overrides.is_empty() && self.overrides.contains_key(&(id, prop)) {
@@ -129,16 +134,10 @@ impl Tree {
         })
     }
 
-    /// 节点上不是默认值的属性和它们的来源，按编号
-    #[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
-    pub(crate) fn prop_sources(&self, id: NodeId) -> Vec<(PropId, ValueSource)> {
-        PropId::all().filter_map(|p| Some((p, self.prop_source(id, p)?))).filter(|(_, s)| *s != ValueSource::Default).collect()
-    }
-
     /// 覆盖层：把节点上一个属性临时换成 `value`（立刻生效，不做动画），盖过链式方法、绑定和样式对象；
     /// 再覆盖一次换成新的值。`None` 撤掉覆盖，回到底下的值（覆盖期间绑定给过新值的，回到最新的）。
     /// 值的类型不对、节点不在、属性不能覆盖（遮罩、布局位置）、要撤掉的没被覆盖时什么都不做，返回 `false`
-    #[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
+    #[cfg_attr(not(any(test, feature = "inspect")), allow(dead_code, reason = "属性系统按名字查来源与覆盖，供开发工具（inspect 特性）与测试使用"))]
     pub(crate) fn override_prop(&mut self, id: NodeId, prop: PropId, value: Option<AnyValue>) -> bool {
         if !self.nodes.contains_key(id) {
             return false;
@@ -183,12 +182,6 @@ impl Tree {
         }
         super::anim::instantly(|| (meta.reset)(self, id));
         true
-    }
-
-    /// 被覆盖着的属性
-    #[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
-    pub(crate) fn is_overridden(&self, id: NodeId, prop: PropId) -> bool {
-        !self.overrides.is_empty() && self.overrides.contains_key(&(id, prop))
     }
 
     /// 绑定要写新值时先过这里：属性被覆盖着就把新值记成撤掉覆盖后回到的值，返回 `None`（不写）；否则原样还回去

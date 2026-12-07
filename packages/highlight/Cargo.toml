@@ -1,0 +1,17 @@
+[package]
+name = "aureole-highlight"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Aureole 的语法高亮：按行增量的词法分析（带跨行状态）和跟着外观走的配色，代码编辑器和 Markdown 代码块共用"
+
+[lints]
+workspace = true
+
+[dependencies]
+aureole.workspace = true

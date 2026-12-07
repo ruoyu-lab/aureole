@@ -134,6 +134,10 @@ fn range_button(model: Model) -> Element {
     };
     row()
         .name("perf-range")
+        .focusable(true)
+        .accessibility_role(Role::Button)
+        .accessibility_expanded(move || open.get())
+        .accessibility_name("时间范围")
         .height(30)
         .padding_x(10)
         .gap(4)
@@ -152,14 +156,18 @@ fn range_button(model: Model) -> Element {
 }
 
 fn range_menu(model: Model, open: Signal<bool>) -> Element {
-    column().name("perf-range-menu").min_width(150).padding(4).radius(9).background(theme::float).shadow(float_shadow).font_size(12.5).children(RANGES.into_iter().map(move |(range, label)| {
+    theme::menu_panel("perf-range-menu", 150.0).children(RANGES.into_iter().map(move |(range, label)| {
         let hovered = signal(false);
         row()
             .name(format!("perf-range-{range}"))
+            .focusable(true)
+            .accessibility_role(Role::MenuItemRadio)
+            .accessibility_checked(move || model.perf_range.get() == range)
+            .accessibility_name(format!("最近 {label}"))
             .height(28)
             .padding_x(8)
             .gap(8)
-            .radius(5)
+            .radius(6)
             .align(Align::Center)
             .cursor(aureole::Cursor::Pointer)
             .background(move || if hovered.get() { theme::hover() } else { Color::TRANSPARENT })
@@ -230,7 +238,6 @@ fn lanes(model: Model) -> Element {
         })
 }
 
-#[allow(clippy::too_many_arguments, reason = "这一条要的几样都是这一页共用的")]
 fn lane(
     model: Model,
     span: Memo<Span>,
@@ -394,45 +401,120 @@ fn reading(id: &str, s: &PerfSample, span: &Span) -> Reading {
     }
 }
 
-/// CPU、显存展开的一行行
+/// CPU、显存展开的一行行：固定行骨架，悬停切换样本时仅细粒度更新文字，不重建整棵 breakdown 子树
 fn breakdown(id: &'static str, focus: Memo<Option<PerfSample>>) -> Element {
-    column().name(format!("perf-breakdown-{id}")).padding_left(28).padding_right(16).padding_bottom(10).gap(4).font_size(12).child_keyed(move || focus.get(), move |s| {
-        let Some(s) = s else { return column() };
-        let row_of = |color: Option<Color>, name: String, value: String, extra: Option<String>| {
-            row()
-                .gap(8)
-                .align(Align::Center)
-                .child(rect().size(10, 10).radius(2).shrink(0).background(color.unwrap_or(Color::TRANSPARENT)))
-                .child(text(name).color(ink).width(220).max_lines(1))
-                .child(text(value).font_family(mono()).font_size(11.5).color(ink).width(70).text_align(TextAlign::End))
-                .children(extra.map(|e| text(e).font_size(11.5).color(theme::layer())))
-        };
-        let fine = |t: String| text(t).font_size(11.5).color(ink3).margin_left(18);
+    fn row_of(
+        row_name: String,
+        color: Option<usize>,
+        label: impl IntoProp<String>,
+        value_name: String,
+        value: impl IntoProp<String>,
+        extra: Option<Box<dyn Fn() -> String>>,
+    ) -> Element {
+        let mut r = row()
+            .name(row_name)
+            .gap(8)
+            .align(Align::Center)
+            .child(rect().size(10, 10).radius(2).shrink(0).background(move || color.map_or(Color::TRANSPARENT, series)))
+            .child(text(label).color(ink).width(220).max_lines(1))
+            .child(text(value).name(value_name).font_family(mono()).font_size(11.5).color(ink).width(70).text_align(TextAlign::End));
+        if let Some(extra) = extra {
+            r = r.child(text(extra).font_size(11.5).color(theme::layer));
+        }
+        r
+    }
+    fn fine(t: impl IntoProp<String>) -> Element {
+        text(t).font_size(11.5).color(ink3).margin_left(18)
+    }
+    let has_sample = memo(move || focus.with(Option::is_some));
+    column().name(format!("perf-breakdown-{id}")).padding_left(28).padding_right(16).padding_bottom(10).gap(4).font_size(12).child_when(move || has_sample.get(), move || {
         if id == "cpu" {
-            let c = s.cpu;
-            let any = c.simulated.iter().any(|&x| x > 0.5);
-            let sim = |x: f32| (x > 0.5).then(|| format!("其中模拟 {}%", x.round()));
+            let sim_text = |idx: usize| -> Box<dyn Fn() -> String> {
+                Box::new(move || {
+                    focus.with(|f| {
+                        let x = f.as_ref().map_or(0.0, |s| s.cpu.simulated[idx]);
+                        if x > 0.5 { format!("其中模拟 {}%", x.round()) } else { String::new() }
+                    })
+                })
+            };
             column()
                 .gap(4)
-                .child(row_of(Some(series(0)), "主线程".into(), format!("{}%", (c.main + c.simulated[0]).round()), sim(c.simulated[0])))
-                .child(row_of(Some(series(1)), "渲染线程".into(), format!("{}%", (c.render + c.simulated[1]).round()), sim(c.simulated[1])))
-                .child(row_of(Some(series(2)), format!("后台（{} 个线程）", c.worker_threads), format!("{}%", (c.workers + c.simulated[2]).round()), sim(c.simulated[2])))
-                .child(row_of(Some(series(4)), "别的线程（系统、字体、开发工具）".into(), format!("{}%", c.other.round()), None))
-                .child(fine(format!("{}100% 是一个核占满，主线程只能用一个核", if any { "斜线是模拟多出来的：线程在等，没真的占 CPU。" } else { "" })))
+                .child(row_of(
+                    "perf-breakdown-cpu-main".into(),
+                    Some(0),
+                    "主线程",
+                    "perf-breakdown-cpu-main-value".into(),
+                    move || focus.with(|f| f.as_ref().map_or_else(String::new, |s| format!("{}%", (s.cpu.main + s.cpu.simulated[0]).round()))),
+                    Some(sim_text(0)),
+                ))
+                .child(row_of(
+                    "perf-breakdown-cpu-render".into(),
+                    Some(1),
+                    "渲染线程",
+                    "perf-breakdown-cpu-render-value".into(),
+                    move || focus.with(|f| f.as_ref().map_or_else(String::new, |s| format!("{}%", (s.cpu.render + s.cpu.simulated[1]).round()))),
+                    Some(sim_text(1)),
+                ))
+                .child(row_of(
+                    "perf-breakdown-cpu-workers".into(),
+                    Some(2),
+                    move || focus.with(|f| format!("后台（{} 个线程）", f.as_ref().map_or(0, |s| s.cpu.worker_threads))),
+                    "perf-breakdown-cpu-workers-value".into(),
+                    move || focus.with(|f| f.as_ref().map_or_else(String::new, |s| format!("{}%", (s.cpu.workers + s.cpu.simulated[2]).round()))),
+                    Some(sim_text(2)),
+                ))
+                .child(row_of(
+                    "perf-breakdown-cpu-other".into(),
+                    Some(4),
+                    "别的线程（系统、字体、开发工具）",
+                    "perf-breakdown-cpu-other-value".into(),
+                    move || focus.with(|f| f.as_ref().map_or_else(String::new, |s| format!("{}%", s.cpu.other.round()))),
+                    None,
+                ))
+                .child(fine(move || {
+                    let any = focus.with(|f| f.as_ref().is_some_and(|s| s.cpu.simulated.iter().any(|&x| x > 0.5)));
+                    format!("{}100% 是一个核占满，主线程只能用一个核", if any { "斜线是模拟多出来的：线程在等，没真的占 CPU。" } else { "" })
+                }))
         } else {
             let names = ["图集（字、路径、小图）", "图片（放不进图集的大图）", "离屏（分组、模糊）", "缓存（内容没变的分组）", "缓冲区（图元、裁剪、渐变）"];
-            let mut out = column().gap(4).children(names.iter().enumerate().map(|(i, n)| row_of(Some(series([0, 2, 1, 3, 4][i])), (*n).to_owned(), format!("{:.1} MB", mb(s.vram.parts[i])), None)));
-            if let Some(system) = s.vram.system {
-                let extra = system.saturating_sub(s.vram.total());
-                out = out.child(row_of(None, "交换链、驱动（系统那边多出来的）".into(), format!("{:.1} MB", mb(extra)), None));
-            }
-            if let Some(budget) = s.vram.budget {
-                out = out.child(fine(format!("系统给的上限 {:.1} GB", budget as f32 / 1_073_741_824.0)));
-            }
-            if s.adapter.starts_with("Apple") {
-                out = out.child(fine("Apple 芯片上显存和内存是同一块，这些也算在内存里".to_owned()));
-            }
-            out
+            let colors = [0, 2, 1, 3, 4];
+            let has_system = memo(move || focus.with(|f| f.as_ref().and_then(|s| s.vram.system).is_some()));
+            let has_budget = memo(move || focus.with(|f| f.as_ref().and_then(|s| s.vram.budget).is_some()));
+            let is_apple = memo(move || focus.with(|f| f.as_ref().is_some_and(|s| s.adapter.starts_with("Apple"))));
+            column()
+                .gap(4)
+                .children(names.into_iter().enumerate().map(move |(i, label)| {
+                    row_of(
+                        format!("perf-breakdown-vram-{i}"),
+                        Some(colors[i]),
+                        label,
+                        format!("perf-breakdown-vram-{i}-value"),
+                        move || focus.with(|f| f.as_ref().map_or_else(String::new, |s| format!("{:.1} MB", mb(s.vram.parts[i])))),
+                        None,
+                    )
+                }))
+                .child_when(move || has_system.get(), move || {
+                    row_of(
+                        "perf-breakdown-vram-system".into(),
+                        None,
+                        "交换链、驱动（系统那边多出来的）",
+                        "perf-breakdown-vram-system-value".into(),
+                        move || {
+                            focus.with(|f| {
+                                let extra = f.as_ref().and_then(|s| s.vram.system.map(|sys| sys.saturating_sub(s.vram.total()))).unwrap_or(0);
+                                format!("{:.1} MB", mb(extra))
+                            })
+                        },
+                        None,
+                    )
+                })
+                .child_when(move || has_budget.get(), move || {
+                    fine(move || {
+                        let budget = focus.with(|f| f.as_ref().and_then(|s| s.vram.budget)).unwrap_or(0);
+                        format!("系统给的上限 {:.1} GB", budget as f32 / 1_073_741_824.0)
+                    })
+                })
+                .child_when(move || is_apple.get(), || fine("Apple 芯片上显存和内存是同一块，这些也算在内存里"))
         }
     })
 }
@@ -718,7 +800,7 @@ fn pin_card(model: Model, span: Memo<Span>, pinned: Memo<Option<f64>>, width: Si
         .inset_top(-1)
         .height(24)
         .padding_left(9)
-        .padding_right(4)
+        .padding_right(3)
         .gap(8)
         .radius(6)
         .align(Align::Center)
@@ -738,11 +820,14 @@ fn pin_card(model: Model, span: Memo<Span>, pinned: Memo<Option<f64>>, width: Si
             rect()
                 .name("perf-pin-close")
                 .size(18, 18)
-                .radius(4)
+                .radius(3)
                 .align(Align::Center)
                 .justify(Justify::Center)
                 .color(ink3)
                 .cursor(aureole::Cursor::Pointer)
+                .focusable(true)
+                .accessibility_role(Role::Button)
+                .accessibility_name("取消钉住")
                 .tooltip("取消钉住")
                 .on_click(move || model.perf_pin.set(None))
                 .child(icon(icon::CLOSE, 12.0)),
@@ -810,6 +895,10 @@ fn segmented<T: PartialEq + Copy + 'static>(name: &'static str, options: Vec<(&'
         let hovered = signal(false);
         text(label)
             .name(format!("{name}-{i}"))
+            .focusable(true)
+            .accessibility_role(Role::RadioButton)
+            .accessibility_checked(on)
+            .accessibility_name(label)
             .grow(1)
             .height(24)
             .radius(5)
@@ -831,6 +920,10 @@ fn check(name: &'static str, label: &'static str, note: &'static str, on: impl F
     let hovered = signal(false);
     row()
         .name(name)
+        .focusable(true)
+        .accessibility_role(Role::CheckBox)
+        .accessibility_checked(on)
+        .accessibility_name(label)
         .gap(8)
         .padding_y(5)
         .align(Align::Start)

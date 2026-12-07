@@ -2,7 +2,7 @@
 
 用 Aureole 写应用的人能指望什么：升级时什么不会变，变了会怎么告诉你。
 
-**现在是测试版。** 版本是 `0.0.1-beta.4`：第一个正式版之前，任何一个版本都可能有破坏性改动，改了写在[更新记录](../CHANGELOG.md)里。下面的约定从第一个正式版开始生效。
+**现在是测试版。** 版本是 `0.0.1-beta.5`：第一个正式版之前，任何一个版本都可能有破坏性改动，改了写在[更新记录](../CHANGELOG.md)里。下面的约定从第一个正式版开始生效。
 
 ## 版本号
 
@@ -16,7 +16,7 @@
 
 所以写 `aureole = "0.3"` 时，`cargo update` 只会升到 `0.3.x`，不会破坏你的代码。各个 crate 的版本一起走。
 
-测试版要写全版本号（`aureole = "0.0.1-beta.4"`），`cargo add` 也要写上（`cargo add aureole@0.0.1-beta.4`）：Cargo 默认不选测试版。
+测试版要写全版本号（`aureole = "0.0.1-beta.5"`），`cargo add` 也要写上（`cargo add aureole@0.0.1-beta.5`）：Cargo 默认不选测试版。
 
 ## 约定管什么
 
@@ -32,6 +32,9 @@
 ## 约定不管什么
 
 - **试验性的 crate**：`aureole-webview`（CEF 视图）每个版本都可能改，正式版之前也不保证跟着下面的规矩走。
+- **试验性的特性**：门面的 `markup`和 `gpu`刚做出第一版，1.0 之前每个版本都可能改，改了写进更新记录。核心里给样式表用的 `class`、`part`、`stylesheet`、`StyleSheet` 和 `calc()` 跟着 `markup` 一起算试验性的。
+- **第一版的官方包**：`aureole-charts`、`aureole-highlight`、`aureole-3d` 1.0 之前每个版本都可能改（不只是换界面的那一层）。
+- **官方包换掉整个界面的那一层**：`aureole-kit`、`aureole-dock` 里组件的状态类型（`TabsState` 这类）、`.view(|state| ..)`、停靠库不带界面的交互层（`interaction`），1.0 之前每个小版本都可能调整（方法改名、增删，换成更合适的写法），改了写进更新记录。外观里的部位、组件上按部位改样子的 `*_style` 方法、内容插槽照下面的规矩走。
 - **直接依赖子 crate**：`aureole-core`、`aureole-runtime` 这些是实现的一部分，只通过 `aureole` 用才受约定保护。`aureole_core::internal` 和标了 `#[doc(hidden)]` 的随时会改。
 - **文字**：日志、错误信息、`Debug` 的输出，不要拿来做判断。
 - **像素**：基础控件默认的样子、抗锯齿的结果可能在小版本里调整，写进更新记录。要固定的外观用样式对象自己写。
@@ -56,25 +59,19 @@
 
 枚举默认不标 `#[non_exhaustive]`，符合下面一条才标：
 
-- **列的是外部世界的东西，或者以后可能加种类**：标。比如 `Cursor`、`PointerKind`、`ClipFormat`、`WindowMaterial`、`PlatformError`、`GpuError`、`BlendMode`、`Easing`。`match` 时要写 `_` 分支。
-- **种类本来就是封闭的，用户通常会完整地 `match`**：不标。比如 `ImageState`（加载中、好了、出错）、`OpenSource`、`Direction`、`Side`、`Handled`。这时标上只会逼每个用户多写一条永远走不到的分支。
+- **列的是外部世界的东西，或者以后可能加种类**：标。比如 `Cursor`、`PointerKind`、`ClipFormat`、`WindowMaterial`、`OpenSource`、`PlatformError`、`GpuError`、`BlendMode`、`Easing`。`match` 时要写 `_` 分支。
+- **种类本来就是封闭的，用户通常会完整地 `match`**：不标。比如 `ImageState`（加载中、好了、出错）、`Direction`、`Side`、`Handled`。这时标上只会逼每个用户多写一条永远走不到的分支。
 
 加新的公开枚举时要想这一条：发布之后再标，本身就是破坏性改动。
 
 ## 结构体怎么定
 
-字段都公开的结构体加字段算破坏性改动：别人可能用字面量构造它、完整地解构它。所以按用途分三种：
+字段都公开的结构体加字段算破坏性改动：别人可能用字面量构造它、完整地解构它。所以按用途分两种：
 
-- **值**：字段就是它的全部，不会再加。比如 `Rect`、`Color`、`WideColor`、`Spring`、`RangeValue`、`RgbaImage`、`PointerId`。不标，照常用字面量写。
-- **框架交给你读的**：统计、信息、事件、测试快照、宿主拿到的请求。比如 `FrameStats`、`DisplayInfo`、`ScrollEvent`、`ElementInfo`、`ImeRequest`。标 `#[non_exhaustive]`：读字段不受影响，以后加字段不算破坏。
-- **你构造了交给框架的设置和输入，以后多半要加字段**：比如 `Tween`、`Shadow`、`Stroke`、`ClipboardContent`、控件的文字、`Conventions`、`KeyInput`。也标，同时给构造函数和同名的链式方法（`KeyInput::new(键, 修饰键).text("@")`），或者先取一套预设、默认值再改字段：
+- **开发者自己构造的值、配置、文案与输入**：比如 `Rect`、`Color`、`WideColor`、`Spring`、`Tween`、`Shadow`、`Stroke`、`FocusRing`、`Palette`、`Metrics`、`Conventions`、`ClipboardContent`、`GpuSurfaceOptions`、`KeyInput`、控件的 `*Texts`、官方包的外观与选项类型（如 `Look`、`DockOptions`）。**不标 `#[non_exhaustive]`**，支持直接用字面量或 `..Default::default()` 构造，同时也保留链式构造函数方便按需改写。
+- **框架交给你读的**：统计、信息、事件、测试快照、宿主拿到的请求。比如 `FrameStats`、`DisplayInfo`、`ScrollEvent`、`ElementInfo`、`ImeRequest`、`Capabilities`、`OpenRequest`。标 `#[non_exhaustive]`：读字段不受影响，以后加字段不算破坏。
 
-```rust,ignore
-let mut texts = CalendarTexts::chinese();
-texts.today = "回到今天".into();
-```
-
-标了的结构体在别的 crate 里不能用字面量构造，`..Default::default()` 也不行。字段不公开、只有方法的结构体不受这一条管。
+字段不公开、只有方法的结构体不受这一条管。
 
 ## 公开接口里的第三方 crate
 
@@ -87,8 +84,9 @@ texts.today = "回到今天".into();
 | `bitflags` | `Modifiers`、`Buttons` 这些标志类型实现的 trait |
 | `bytemuck` | `Color` 实现的 `Pod`、`Zeroable` |
 | `tokio` | `tokio` 特性里的 `Handle` |
+| `wgpu` | `gpu` 特性里的 `aureole::gpu::wgpu`（整个重新导出）、`GpuFrameContext` 交出来的设备、队列、命令 |
 
-别的依赖（渲染、布局、排版、窗口库）不出现在公开接口里，升级它们不影响你的代码。
+别的依赖（渲染、布局、排版、窗口库）不出现在公开接口里（打开 `gpu` 特性时的 `wgpu` 除外），升级它们不影响你的代码。
 
 ## 废弃
 

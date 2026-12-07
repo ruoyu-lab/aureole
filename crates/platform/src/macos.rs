@@ -8,7 +8,7 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
 use objc2::{MainThreadMarker, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventType, NSView};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventType, NSView, NSWindow, NSWindowNumberListOptions};
 use objc2_foundation::{NSArray, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -28,6 +28,59 @@ pub fn pointer_position(window: &dyn HasWindowHandle) -> Option<[f32; 2]> {
     Some([point.x as f32, y as f32])
 }
 
+/// 显示窗口但不成为主窗口、不抢键盘（`orderFront`，不是窗口库的 `makeKeyAndOrderFront`）。
+/// 已最小化的窗口不动（对最小化的 `NSWindow` 调 `orderFront` 会把它从程序坞拉出来）
+pub fn show_inactive(window: &dyn HasWindowHandle) -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    let Ok(handle) = window.window_handle() else { return false };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return false };
+    // SAFETY: raw-window-handle 保证窗口存活期间 ns_view 指向有效的 NSView
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    let Some(ns_window) = view.window() else { return false };
+    if ns_window.isMiniaturized() {
+        return false;
+    }
+    ns_window.orderFront(None);
+    true
+}
+
+/// 暂时藏起窗口（整窗透明度降到 0）：窗口还在原处，仍是按下鼠标的那个窗口，之后的拖动和松开照常交给它
+pub fn set_cloaked(window: &dyn HasWindowHandle, cloaked: bool) -> bool {
+    if MainThreadMarker::new().is_none() {
+        return false;
+    }
+    let Ok(handle) = window.window_handle() else { return false };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return false };
+    // SAFETY: raw-window-handle 保证窗口存活期间 ns_view 指向有效的 NSView
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    let Some(ns_window) = view.window() else { return false };
+    ns_window.setAlphaValue(if cloaked { 0.0 } else { 1.0 });
+    true
+}
+
+/// 按屏幕上从前到后的叠放顺序重排 `windows` 的下标（当前空间里本应用可见窗口的最前者排在最前）。
+/// 不可见或已最小化的窗口保持原本的相对次序排在后面
+pub fn sort_windows_front_to_back(windows: &[&dyn HasWindowHandle]) -> Option<Vec<usize>> {
+    let mtm = MainThreadMarker::new()?;
+    let numbers = NSWindow::windowNumbersWithOptions(NSWindowNumberListOptions::empty(), mtm)?;
+    let ordered: Vec<isize> = (0..numbers.count()).map(|i| numbers.objectAtIndex(i).integerValue()).collect();
+    let ranks: Vec<usize> = windows
+        .iter()
+        .map(|window| {
+            content_view(*window)
+                .and_then(|view| view.window())
+                .map(|ns| ns.windowNumber())
+                .and_then(|num| ordered.iter().position(|&n| n == num))
+                .unwrap_or(usize::MAX)
+        })
+        .collect();
+    let mut indices: Vec<usize> = (0..windows.len()).collect();
+    indices.sort_by_key(|&i| ranks[i]);
+    Some(indices)
+}
+
 /// 窗口的内容视图（只在主线程上）
 pub(crate) fn content_view(window: &dyn HasWindowHandle) -> Option<&NSView> {
     MainThreadMarker::new()?;
@@ -38,12 +91,12 @@ pub(crate) fn content_view(window: &dyn HasWindowHandle) -> Option<&NSView> {
     Some(unsafe { handle.ns_view.cast().as_ref() })
 }
 
-/// 用户首选的语言，例如 `"zh-Hans-CN"`、`"en-US"`
 /// 这个线程上攒着的图层改动马上交给系统合成（平时主线程回到事件循环时才交）
 pub(crate) fn commit_layer_changes() {
     objc2_quartz_core::CATransaction::flush();
 }
 
+/// 用户首选的语言，例如 `"zh-Hans-CN"`、`"en-US"`
 pub fn preferred_language() -> Option<String> {
     objc2_foundation::NSLocale::preferredLanguages().firstObject().map(|language| language.to_string())
 }

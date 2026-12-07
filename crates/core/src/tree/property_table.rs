@@ -25,7 +25,7 @@ use crate::editor::SubmitKey;
 use crate::element::{Element, Shader};
 use crate::gradient::Fill;
 use crate::image::{ImageFit, ImageSource};
-use crate::interaction::{Cursor, FocusRing};
+use crate::interaction::{Cursor, FocusRing, HitTest};
 use crate::layout::{Align, Direction, Justify, Length, Place, Tracks, align_items, flex_direction, justify_content};
 use crate::property::registry::*;
 use crate::property::{IntoProp, PropertyValue};
@@ -88,13 +88,13 @@ props! {
         reset: [],
     }
 
-    // ---- 无障碍（多行输入框的转给里面的编辑区） ----
+    // ---- 无障碍 ----
 
     /// 无障碍角色。不设时按元素推断（文字是标签、输入框是文本框、能点的是按钮……），
     /// 推断不出来的容器不出现在无障碍树里（子元素直接归到上一层）
     accessibility_role: Role = Role::GenericContainer => {
         order: 40, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set(id, |p| p.role = Some(v)),
         read: |t, id| t.accessibility.props.get(id)?.role,
         reset: [|t, id| t.accessibility_set(id, |p| p.role = None)],
@@ -104,7 +104,7 @@ props! {
     /// 图片的名字就是替代文字：没有名字的图片（和矢量图标）当作装饰，辅助技术跳过
     accessibility_name: String = String::new() => {
         order: 50, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor_into, style: false, late: false, bind: typed,
+        method: into, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set(id, |p| p.label = Some(v)),
         read: |t, id| t.accessibility.props.get(id)?.label.clone(),
         reset: [|t, id| t.accessibility_set(id, |p| p.label = None)],
@@ -113,7 +113,7 @@ props! {
     /// 补充说明，念完名字和状态后念
     accessibility_description: String = String::new() => {
         order: 60, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor_into, style: false, late: false, bind: typed,
+        method: into, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set(id, |p| p.description = Some(v)),
         read: |t, id| t.accessibility.props.get(id)?.description.clone(),
         reset: [|t, id| t.accessibility_set(id, |p| p.description = None)],
@@ -129,7 +129,7 @@ props! {
     /// ```
     accessibility_control_name: String = String::new() => {
         order: 65, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor_into, style: false, late: false, bind: typed,
+        method: into, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set_control_name(id, Some(v)),
         read: |t, id| t.accessibility.props.get(id)?.control_name.clone(),
         reset: [|t, id| t.accessibility_set_control_name(id, None)],
@@ -138,7 +138,7 @@ props! {
     /// 对辅助技术隐藏这个元素和它的子孙（纯装饰、和旁边的文字重复的内容）
     accessibility_hidden: bool = false => {
         order: 70, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set(id, |p| p.hidden = v),
         read: |t, id| t.accessibility.props.get(id).map(|p| p.hidden),
         reset: [],
@@ -149,7 +149,7 @@ props! {
     /// 里面声明了 `Live::Off` 的子树不算在内，变了也不念（实时区域里一直在变、又不该念的计时、进度数字）
     accessibility_live: Live = Live::Off => {
         order: 80, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         // 声明了 `Live::Off` 也要记下：它把子树从外面的实时区域里排除（见 `subtree_text`），和没声明不一样
         write: |t, id, v| t.accessibility_set(id, |p| p.live = Some(v)),
         read: |t, id| t.accessibility.props.get(id)?.live,
@@ -159,7 +159,7 @@ props! {
     /// 勾选状态（复选框、开关、切换按钮），可以绑定信号；`Toggled::Mixed` 是半选
     accessibility_checked: Toggled = Toggled::False => {
         order: 90, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor_into, style: false, late: false, bind: typed,
+        method: into, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set(id, |p| p.toggled = Some(v)),
         read: |t, id| t.accessibility.props.get(id)?.toggled,
         reset: [|t, id| t.accessibility_set(id, |p| p.toggled = None)],
@@ -168,7 +168,7 @@ props! {
     /// 选中状态（标签页、列表里的选项）
     accessibility_selected: bool = false => {
         order: 100, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set(id, |p| p.selected = Some(v)),
         read: |t, id| t.accessibility.props.get(id)?.selected,
         reset: [|t, id| t.accessibility_set(id, |p| p.selected = None)],
@@ -177,7 +177,7 @@ props! {
     /// 展开状态（下拉菜单的按钮、可折叠的分组）
     accessibility_expanded: bool = false => {
         order: 110, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set(id, |p| p.expanded = Some(v)),
         read: |t, id| t.accessibility.props.get(id)?.expanded,
         reset: [|t, id| t.accessibility_set(id, |p| p.expanded = None)],
@@ -187,7 +187,7 @@ props! {
     /// 读屏软件的焦点跟着它走，移到哪一项念哪一项。一个容器里同一时刻只该有一个
     accessibility_active: bool = false => {
         order: 115, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set_active(id, v),
         read: |t, id| t.accessibility.props.get(id).map(|p| p.active),
         reset: [|t, id| t.accessibility_set_active(id, false)],
@@ -207,7 +207,7 @@ props! {
     /// ```
     accessibility_value: RangeValue = RangeValue::new(0.0, 0.0, 1.0) => {
         order: 120, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set(id, |p| p.value = Some(v)),
         read: |t, id| t.accessibility.props.get(id)?.value,
         reset: [|t, id| t.accessibility_set(id, |p| p.value = None)],
@@ -216,13 +216,13 @@ props! {
     /// 值的文字（"40%"、"第 3 页，共 10 页"），读屏软件念它而不是数字
     accessibility_value_text: String = String::new() => {
         order: 130, storage: Accessibility, dirty: ACCESSIBILITY, applies: ANY, inherited: false, anim: [],
-        method: editor_into, style: false, late: false, bind: typed,
+        method: into, style: false, late: false, bind: typed,
         write: |t, id, v| t.accessibility_set(id, |p| p.value_text = Some(v)),
         read: |t, id| t.accessibility.props.get(id)?.value_text.clone(),
         reset: [|t, id| t.accessibility_set(id, |p| p.value_text = None)],
     }
 
-    // ---- 输入框（多行输入框的转给里面的编辑区） ----
+    // ---- 输入框 ----
 
     /// 密码模式（只对单行输入框有效）：每个字显示成一个圆点，不能复制、剪切，不用输入法，不记撤销；
     /// 绑定的信号里照样是真的内容。可以绑定（"显示密码"的开关）。对辅助技术是密码框，只念圆点
@@ -234,7 +234,7 @@ props! {
     /// ```
     password: bool = false => {
         order: 140, storage: Editor, dirty: PAINT | ACCESSIBILITY, applies: EDITOR, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.set_password(id, v),
         read: |t, id| editor(t, id).map(|e| e.password()),
         reset: [],
@@ -243,7 +243,7 @@ props! {
     /// 输入框为空时显示的提示文字
     placeholder: String = String::new() => {
         order: 150, storage: Editor, dirty: PAINT, applies: EDITOR, inherited: false, anim: [],
-        method: editor_into, style: false, late: false, bind: typed,
+        method: into, style: false, late: false, bind: typed,
         write: |t, id, v| t.update_editor(id, |e| e.set_placeholder(v)),
         read: |t, id| editor(t, id).map(|e| e.placeholder_text().to_owned()),
         reset: [],
@@ -253,7 +253,7 @@ props! {
     /// [`SubmitKey::Enter`] 是回车提交、Shift+回车换行。单行输入框总是回车提交
     submit_key: SubmitKey = SubmitKey::Enter => {
         order: 160, storage: Editor, dirty: BEHAVIOR, applies: EDITOR, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.update_editor(id, |e| e.set_submit_key(Some(v))),
         read: |t, id| editor(t, id)?.submit_key(),
         reset: [|t, id| t.update_editor(id, |e| e.set_submit_key(None))],
@@ -262,7 +262,7 @@ props! {
     /// 输入框里按 Tab 插入制表符（默认 Tab 留给焦点切换）
     accepts_tab: bool = false => {
         order: 170, storage: Editor, dirty: BEHAVIOR, applies: EDITOR, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.update_editor(id, |e| e.set_accepts_tab(v)),
         read: |t, id| editor(t, id).map(|e| e.accepts_tab()),
         reset: [],
@@ -278,7 +278,7 @@ props! {
     /// ```
     select_on_focus: bool = false => {
         order: 175, storage: Editor, dirty: BEHAVIOR, applies: EDITOR, inherited: false, anim: [],
-        method: editor, style: false, late: false, bind: typed,
+        method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.update_editor(id, |e| e.set_select_on_focus(v)),
         read: |t, id| editor(t, id).map(|e| e.select_on_focus()),
         reset: [],
@@ -1030,8 +1030,7 @@ props! {
         order: 900, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [],
         method: manual, style: true, late: false, bind: typed,
         write: |t, id, v| {
-            let index = t.register_shader(&v);
-            let index = u16::try_from(index).expect("自定义着色器太多");
+            let index = t.register_shader(id, &v);
             t.update_paint(id, |p| p.shader = index);
         },
         read: |t, id| t.shader_of(id),
@@ -1358,6 +1357,30 @@ props! {
         }],
     }
 
+    /// 指针命中测试方式（[`HitTest::Normal`] / [`HitTest::ChildrenOnly`] / [`HitTest::None`]）：
+    /// 控制点击、悬停、滚轮与拖放等指针输入是否命中本元素或整棵子树；支持动态信号绑定与样式覆写
+    hit_test: HitTest = HitTest::Normal => {
+        order: 1241, storage: Interaction, dirty: BEHAVIOR, applies: ANY, inherited: false, anim: [],
+        method: exact, style: true, late: false, bind: typed,
+        write: |t, id, v| {
+            let changed = t.node_input(id).map_or(HitTest::Normal, |i| i.hit_test) != v;
+            t.with_input(id, |i| i.hit_test = v);
+            if changed {
+                t.router.mark_hover();
+                t.router.mark_cursor();
+            }
+        },
+        read: |t, id| Some(t.node_input(id).map_or(HitTest::Normal, |i| i.hit_test)),
+        reset: [|t, id| {
+            let changed = t.node_input(id).is_some_and(|i| i.hit_test != HitTest::Normal);
+            if changed {
+                t.with_input(id, |i| i.hit_test = HitTest::Normal);
+                t.router.mark_hover();
+                t.router.mark_cursor();
+            }
+        }],
+    }
+
     /// 窗口的拖动区域：按住这里拖动窗口，双击按系统设置缩放或最小化窗口。自己画标题栏（`TitleBar::Hidden`）时设在标题栏上。
     ///
     /// 里面能接按下的元素（按钮、输入框、有 `on_click` 的元素……）照常响应，按在它们上面不拖窗口；
@@ -1387,6 +1410,7 @@ props! {
         method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| {
             t.with_input(id, |i| i.disabled = v);
+            t.sync_disabled_state(id, v);
             super::accessibility::disabled_changed(t, id);
             // 正在里面组字：放弃
             if v {
@@ -1453,6 +1477,15 @@ props! {
         write: |t, id, v| t.set_scrollbar_color(id, Some(v)),
         read: |t, id| t.nodes.get(id)?.scroll.as_ref()?.bar,
         reset: [|t, id| t.set_scrollbar_color(id, None)],
+    }
+
+    /// 滚动条的粗细（逻辑像素，默认 6；设 0 不画滚动条，横向指高度、纵向指宽度）。只对滚动视口有效
+    scrollbar_size: f32 = crate::scroll::BAR_THICKNESS => {
+        order: 1320, storage: Scroll, dirty: PAINT, applies: SCROLL, inherited: false, anim: [],
+        method: exact, style: false, late: true, bind: typed,
+        write: |t, id, v| t.set_scrollbar_size(id, Some(v)),
+        read: |t, id| t.nodes.get(id)?.scroll.as_ref()?.bar_size,
+        reset: [|t, id| t.set_scrollbar_size(id, None)],
     }
 }
 
@@ -1527,6 +1560,7 @@ fn length_of(value: impl Into<Expanded>) -> Length {
     match value.into() {
         Expanded::Px(v) => Length::Px(v),
         Expanded::Pct(v) => Length::Pct(v * 100.0),
+        Expanded::Calc(h) => crate::calc::length_from_handle(h),
         Expanded::Auto => Length::Auto,
         Expanded::MinContent => Length::MinContent,
         Expanded::MaxContent => Length::MaxContent,
@@ -1537,6 +1571,7 @@ fn length_of(value: impl Into<Expanded>) -> Length {
 enum Expanded {
     Px(f32),
     Pct(f32),
+    Calc(taffy::style::CalcHandle),
     Auto,
     MinContent,
     MaxContent,
@@ -1548,6 +1583,7 @@ impl From<Dimension> for Expanded {
         match d.expand() {
             E::Length(v) => Self::Px(v),
             E::Percent(v) => Self::Pct(v),
+            E::Calc(h) => Self::Calc(h),
             E::MinContent => Self::MinContent,
             E::MaxContent => Self::MaxContent,
             _ => Self::Auto,
@@ -1561,6 +1597,7 @@ impl From<LengthPercentage> for Expanded {
         match d.expand() {
             E::Length(v) => Self::Px(v),
             E::Percent(v) => Self::Pct(v),
+            E::Calc(h) => Self::Calc(h),
         }
     }
 }
@@ -1571,6 +1608,7 @@ impl From<LengthPercentageAuto> for Expanded {
         match d.expand() {
             E::Length(v) => Self::Px(v),
             E::Percent(v) => Self::Pct(v),
+            E::Calc(h) => Self::Calc(h),
             _ => Self::Auto,
         }
     }
@@ -1620,30 +1658,11 @@ pub(crate) fn mark_grid(tree: &TreeRef, id: NodeId) {
     tree.borrow_mut().update_style(id, |s| s.display = Display::Grid);
 }
 
-#[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
+#[allow(dead_code, reason = "属性系统按名字读值的底层能力，现在只有测试用")]
 impl Tree {
     /// 节点上一个属性自己设的值，按注册表里这个属性的读函数读。
     /// 没设的继承属性、写进布局样式以后读不回来的（网格轨道）、遮罩是 `None`
     pub(crate) fn prop_value(&self, id: NodeId, prop: PropId) -> Option<AnyValue> {
         (prop.metadata().read)(self, id)
-    }
-
-    /// 按注册表写一个属性的值，和这个属性的链式方法设静态值一样（声明了过渡的照样过渡）。值的类型不对时什么都不做，返回 `false`。
-    /// 属性被覆盖着（[`Tree::override_prop`]）时不写，记成撤掉覆盖后回到的值
-    pub(crate) fn set_prop(&mut self, id: NodeId, prop: PropId, value: &AnyValue) -> bool {
-        let meta = prop.metadata();
-        if self.is_overridden(id, prop) {
-            if !meta.accepts(value) {
-                return false;
-            }
-            self.overrides.insert((id, prop), Some(value.clone()));
-            return true;
-        }
-        (meta.write)(self, id, value)
-    }
-
-    /// 回到没设的样子：多数是写默认值，继承的属性是去掉自己设的值
-    pub(crate) fn reset_prop(&mut self, id: NodeId, prop: PropId) {
-        (prop.metadata().reset)(self, id)
     }
 }

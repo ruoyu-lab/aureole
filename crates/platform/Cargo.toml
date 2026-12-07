@@ -25,7 +25,7 @@ libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
-objc2-foundation = { workspace = true, features = ["NSRunLoop", "NSString", "NSObject", "NSProcessInfo", "NSGeometry", "NSLocale", "NSArray", "NSURL", "NSUserDefaults", "NSBundle", "NSError", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSDate", "NSOperation", "block2", "NSData", "NSDictionary", "NSSet", "NSRange"] }
+objc2-foundation = { workspace = true, features = ["NSRunLoop", "NSString", "NSObject", "NSProcessInfo", "NSGeometry", "NSLocale", "NSArray", "NSURL", "NSUserDefaults", "NSBundle", "NSError", "NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSDistributedNotificationCenter", "NSDate", "NSOperation", "block2", "NSData", "NSDictionary", "NSSet", "NSRange", "NSValue"] }
 objc2-app-kit = { workspace = true, features = ["NSView", "NSResponder", "NSWindow", "NSEvent", "NSGraphics", "NSApplication", "NSMenu", "NSMenuItem", "objc2-quartz-core", "NSPanel", "NSSavePanel", "NSOpenPanel", "NSWorkspace", "NSAccessibility", "block2", "objc2-uniform-type-identifiers", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSImage", "NSPasteboard", "NSPasteboardItem", "NSGraphicsContext", "NSColor", "NSColorSpace", "objc2-core-foundation", "NSRunningApplication", "NSAlert", "NSVisualEffectView", "NSButton", "NSControl", "NSBitmapImageRep", "NSImageRep", "NSPrintInfo", "NSPrintOperation", "NSPrintPanel"] }
 objc2-quartz-core = { workspace = true, features = ["CADisplayLink", "CAFrameRateRange", "CALayer", "CATransaction", "objc2-core-foundation"] }
 # 文件对话框、系统通知

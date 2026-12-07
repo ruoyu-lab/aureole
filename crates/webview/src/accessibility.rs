@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use accesskit::{Action, Node, Role};
+use accesskit::{Action, ActionData, Node, Role, Toggled};
 use aureole_core::kinds::{AccessibilityAction, AccessibilityContext, AccessibilityProvider, Handled, TargetContext};
 use cef::rc::Rc as _;
 use cef::sys::cef_value_type_t;
@@ -47,10 +47,31 @@ impl Ax {
         }
     }
 
+    fn bool(&self) -> Option<bool> {
+        match self {
+            Ax::Bool(v) => Some(*v),
+            Ax::Int(v) => Some(*v != 0),
+            Ax::Str(s) => match s.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn int(&self) -> Option<i64> {
         match self {
             Ax::Int(v) => Some(*v),
             Ax::Double(v) => Some(*v as i64),
+            _ => None,
+        }
+    }
+
+    fn f64(&self) -> Option<f64> {
+        match self {
+            Ax::Int(v) => Some(*v as f64),
+            Ax::Double(v) if v.is_finite() => Some(*v),
             _ => None,
         }
     }
@@ -121,6 +142,24 @@ struct AxNode {
     level: Option<usize>,
     /// 被忽略的、看不见的（不读）
     hidden: bool,
+    /// 勾选 / 开关三态
+    checked: Option<Toggled>,
+    /// 是否禁用
+    disabled: bool,
+    /// 是否展开 / 折叠
+    expanded: Option<bool>,
+    /// 是否选中
+    selected: Option<bool>,
+    /// 是否只读
+    readonly: bool,
+    /// 是否必填
+    required: bool,
+    /// 是否多行输入
+    multiline: bool,
+    /// 范围控件当前值与上下界
+    numeric: Option<f64>,
+    min_numeric: Option<f64>,
+    max_numeric: Option<f64>,
     /// 相对偏移容器的位置和大小，物理像素：x、y、宽、高
     location: [f32; 4],
     /// 偏移容器（0 是没有）
@@ -128,6 +167,33 @@ struct AxNode {
     /// 自己的滚动偏移（是容器时减掉）
     scroll: [f32; 2],
     children: Vec<i64>,
+}
+
+/// 从 CEF 节点属性与状态列表解析勾选三态
+fn parse_checked(attr: Option<&Ax>, states: &[&str]) -> Option<Toggled> {
+    if let Some(val) = attr {
+        match val {
+            Ax::Int(1) => return Some(Toggled::False),
+            Ax::Int(2) => return Some(Toggled::True),
+            Ax::Int(3) => return Some(Toggled::Mixed),
+            Ax::Bool(true) => return Some(Toggled::True),
+            Ax::Bool(false) => return Some(Toggled::False),
+            Ax::Str(s) => match s.as_str() {
+                "false" => return Some(Toggled::False),
+                "true" => return Some(Toggled::True),
+                "mixed" => return Some(Toggled::Mixed),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    if states.contains(&"mixed") {
+        Some(Toggled::Mixed)
+    } else if states.contains(&"checked") {
+        Some(Toggled::True)
+    } else {
+        None
+    }
 }
 
 impl AxNode {
@@ -138,6 +204,21 @@ impl AxNode {
         let text = |key: &str| attribute(key).and_then(Ax::str).unwrap_or_default().to_owned();
         let location = node.get("location").map(bounds).unwrap_or_default();
         let states: Vec<&str> = node.get("state").map(Ax::list).unwrap_or_default().iter().filter_map(Ax::str).collect();
+        let restriction = attribute("restriction");
+        let disabled = states.contains(&"disabled")
+            || matches!(restriction, Some(Ax::Int(3)))
+            || matches!(restriction, Some(Ax::Str(s)) if s == "disabled");
+        let readonly = states.contains(&"readOnly")
+            || matches!(restriction, Some(Ax::Int(1)))
+            || matches!(restriction, Some(Ax::Str(s)) if s == "readOnly");
+        let expanded = if states.contains(&"expanded") {
+            Some(true)
+        } else if states.contains(&"collapsed") {
+            Some(false)
+        } else {
+            attribute("expanded").and_then(Ax::bool)
+        };
+        let selected = attribute("selected").and_then(Ax::bool).or_else(|| states.contains(&"selected").then_some(true));
         Some((
             id,
             Self {
@@ -148,6 +229,16 @@ impl AxNode {
                 placeholder: text("placeholder"),
                 level: attribute("hierarchicalLevel").and_then(Ax::int).and_then(|l| usize::try_from(l).ok()),
                 hidden: states.iter().any(|s| matches!(*s, "ignored" | "invisible")),
+                checked: parse_checked(attribute("checkedState"), &states),
+                disabled,
+                expanded,
+                selected,
+                readonly,
+                required: states.contains(&"required"),
+                multiline: states.contains(&"multiline"),
+                numeric: attribute("valueForRange").and_then(Ax::f64),
+                min_numeric: attribute("minValueForRange").and_then(Ax::f64),
+                max_numeric: attribute("maxValueForRange").and_then(Ax::f64),
                 location,
                 container: node.get("offset_container_id").and_then(Ax::int).unwrap_or(0),
                 scroll: [attribute("scrollX").and_then(Ax::float).unwrap_or(0.0), attribute("scrollY").and_then(Ax::float).unwrap_or(0.0)],
@@ -244,45 +335,69 @@ impl AxTree {
         [x, y, width, height]
     }
 
-    /// 按文档顺序列出要交给框架的节点（见模块说明）
-    fn items(&self) -> Vec<i64> {
+    /// 投影出保留真实父子层级的语义子树（透明展开无语义包装容器，语义原子控件不再重复展开内部纯文字）
+    fn projected(&self) -> Vec<ProjectedItem> {
         let mut out = Vec::new();
         if let Some(root) = self.root {
             let children = self.nodes.get(&root).map(|n| n.children.clone()).unwrap_or_default();
             for child in children {
-                self.collect(child, &mut out, 0);
+                self.collect_tree(child, &mut out, 0);
             }
         }
         out
     }
 
-    fn collect(&self, id: i64, out: &mut Vec<i64>, depth: usize) {
+    fn collect_tree(&self, id: i64, out: &mut Vec<ProjectedItem>, depth: usize) {
         let Some(node) = self.nodes.get(&id) else { return };
-        if depth > 256 {
+        if depth > 256 || node.hidden {
             return;
         }
-        let whole = role_of(&node.role).is_some();
-        if whole && !node.hidden {
-            out.push(id);
+        if let Some(role) = leaf_role_of(node) {
+            out.push(ProjectedItem { id, role, children: Vec::new() });
             return;
         }
-        if node.role == "staticText" && !node.hidden && !node.name.trim().is_empty() {
-            out.push(id);
+        if node.role == "staticText" && !node.name.trim().is_empty() {
+            out.push(ProjectedItem { id, role: Role::Label, children: Vec::new() });
             return;
         }
+        if let Some(role) = container_role_of(node) {
+            let mut kids = Vec::new();
+            for &child in &node.children {
+                self.collect_tree(child, &mut kids, depth + 1);
+            }
+            if !kids.is_empty() || !node.name.trim().is_empty() || !node.value.trim().is_empty() {
+                out.push(ProjectedItem { id, role, children: kids });
+            }
+            return;
+        }
+        // 无语义包装容器（如 genericContainer / paragraph）：将其有意义的后代提升到当前层级
         for &child in &node.children {
-            self.collect(child, out, depth + 1);
+            self.collect_tree(child, out, depth + 1);
         }
     }
 }
 
-/// 内核的角色里整个算一项的那些，对应框架的角色；别的（容器、段落……）往里展开
-fn role_of(role: &str) -> Option<Role> {
-    Some(match role {
+/// 投影后的层级无障碍节点
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectedItem {
+    id: i64,
+    role: Role,
+    children: Vec<ProjectedItem>,
+}
+
+/// 语义原子控件角色：整个节点算一项，不再展开内部纯文字，避免读屏重复播报
+fn leaf_role_of(node: &AxNode) -> Option<Role> {
+    Some(match node.role.as_str() {
         "heading" => Role::Heading,
         "link" => Role::Link,
         "button" => Role::Button,
-        "textField" => Role::TextInput,
+        "textField" => {
+            if node.multiline {
+                Role::MultilineTextInput
+            } else {
+                Role::TextInput
+            }
+        }
         "textFieldWithComboBox" => Role::EditableComboBox,
         "searchBox" => Role::SearchInput,
         "checkBox" => Role::CheckBox,
@@ -291,12 +406,179 @@ fn role_of(role: &str) -> Option<Role> {
         "comboBoxSelect" | "popUpButton" | "comboBoxMenuButton" => Role::ComboBox,
         "image" => Role::Image,
         "slider" => Role::Slider,
+        "spinButton" => Role::SpinButton,
         "listBoxOption" => Role::ListBoxOption,
         "menuItem" => Role::MenuItem,
+        "menuItemCheckBox" => Role::MenuItemCheckBox,
+        "menuItemRadio" => Role::MenuItemRadio,
         "tab" => Role::Tab,
         "progressIndicator" => Role::ProgressIndicator,
         _ => return None,
     })
+}
+
+/// 有语义的结构容器 / 地标角色：保留层级以便读屏按地标、列表、表格、对话框、树导航
+fn container_role_of(node: &AxNode) -> Option<Role> {
+    Some(match node.role.as_str() {
+        "navigation" => Role::Navigation,
+        "main" => Role::Main,
+        "banner" => Role::Banner,
+        "contentInfo" => Role::ContentInfo,
+        "complementary" => Role::Complementary,
+        "region" if !node.name.trim().is_empty() => Role::Region,
+        "search" => Role::Search,
+        "form" => Role::Form,
+        "dialog" => Role::Dialog,
+        "alertDialog" => Role::AlertDialog,
+        "list" => Role::List,
+        "listItem" => Role::ListItem,
+        "listBox" => Role::ListBox,
+        "table" => Role::Table,
+        "grid" => Role::Grid,
+        "treeGrid" => Role::TreeGrid,
+        "row" => Role::Row,
+        "cell" | "gridCell" => Role::Cell,
+        "columnHeader" => Role::ColumnHeader,
+        "rowHeader" => Role::RowHeader,
+        "tabList" => Role::TabList,
+        "tabPanel" => Role::TabPanel,
+        "menu" => Role::Menu,
+        "menuBar" => Role::MenuBar,
+        "toolbar" => Role::Toolbar,
+        "tree" => Role::Tree,
+        "treeItem" => Role::TreeItem,
+        "radioGroup" => Role::RadioGroup,
+        "group" if !node.name.trim().is_empty() => Role::Group,
+        "article" => Role::Article,
+        _ => return None,
+    })
+}
+
+fn is_text_input_role(role: Role) -> bool {
+    matches!(role, Role::TextInput | Role::MultilineTextInput | Role::SearchInput | Role::EditableComboBox | Role::SpinButton)
+}
+
+fn is_interactive_leaf(role: Role) -> bool {
+    role != Role::Label && role != Role::Image && role != Role::ProgressIndicator
+}
+
+/// 由 `AxNode` 构建 `accesskit::Node`（含角色、文案、完整状态、数值范围、子节点挂接与允许动作）
+fn build_accesskit_node(node: &AxNode, role: Role, rect: [f32; 4], child_ids: Vec<accesskit::NodeId>) -> Node {
+    let mut out = Node::new(role);
+    if !node.name.is_empty() {
+        out.set_label(node.name.as_str());
+        // 文字节点念的是值
+        if role == Role::Label {
+            out.set_value(node.name.as_str());
+        }
+    }
+    if !node.value.is_empty() {
+        out.set_value(node.value.as_str());
+    }
+    if !node.description.is_empty() {
+        out.set_description(node.description.as_str());
+    }
+    if !node.placeholder.is_empty() {
+        out.set_placeholder(node.placeholder.as_str());
+    }
+    if let Some(level) = node.level {
+        out.set_level(level);
+    }
+    if let Some(checked) = node.checked {
+        out.set_toggled(checked);
+    }
+    if node.disabled {
+        out.set_disabled();
+    }
+    if let Some(expanded) = node.expanded {
+        out.set_expanded(expanded);
+    }
+    if let Some(selected) = node.selected {
+        out.set_selected(selected);
+    }
+    if node.readonly {
+        out.set_read_only();
+    }
+    if node.required {
+        out.set_required();
+    }
+    if let Some(v) = node.numeric {
+        out.set_numeric_value(v);
+    }
+    if let Some(min) = node.min_numeric {
+        out.set_min_numeric_value(min);
+    }
+    if let Some(max) = node.max_numeric {
+        out.set_max_numeric_value(max);
+    }
+    if !child_ids.is_empty() {
+        out.set_children(child_ids);
+    }
+    out.set_bounds(accesskit::Rect::new(rect[0] as f64, rect[1] as f64, rect[2] as f64, rect[3] as f64));
+    if !node.disabled {
+        out.add_action(Action::ScrollIntoView);
+        let is_leaf = leaf_role_of(node).is_some();
+        if is_leaf && is_interactive_leaf(role) {
+            out.add_action(Action::Click);
+            out.add_action(Action::Focus);
+            if is_text_input_role(role) && !node.readonly {
+                out.add_action(Action::SetValue);
+            }
+        }
+    }
+    out
+}
+
+/// 计算把目标矩形 `[x, y, width, height]`（逻辑像素）滚入 `[0, 0, vw, vh]` 视口所需的滚轮增量（正为向上/向左）
+fn scroll_into_view_delta(rect: [f32; 4], viewport: [f32; 2]) -> [i32; 2] {
+    let [x, y, w, h] = rect;
+    let [vw, vh] = viewport;
+    let dy = if y < 0.0 {
+        (-y).ceil() as i32
+    } else if vh > 0.0 && y + h > vh {
+        -(y + h - vh).ceil() as i32
+    } else {
+        0
+    };
+    let dx = if x < 0.0 {
+        (-x).ceil() as i32
+    } else if vw > 0.0 && x + w > vw {
+        -(x + w - vw).ceil() as i32
+    } else {
+        0
+    };
+    [dx, dy]
+}
+
+fn hash_node_state(node: &AxNode, role: Role, rect: [f32; 4], child_keys: &[u32]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (role as u8, &node.name, &node.value, &node.description, &node.placeholder, node.level, node.checked.map(|c| c as u8), node.disabled).hash(&mut hasher);
+    (node.expanded, node.selected, node.readonly, node.required, node.multiline, node.numeric.map(f64::to_bits), node.min_numeric.map(f64::to_bits), node.max_numeric.map(f64::to_bits)).hash(&mut hasher);
+    (rect.map(f32::to_bits), child_keys).hash(&mut hasher);
+    hasher.finish()
+}
+
+fn emit_projected(tree: &AxTree, item: &ProjectedItem, cx: &mut AccessibilityContext, scale: f32, origin: aureole_core::Rect, is_direct_child: bool) {
+    let Some(node) = tree.nodes.get(&item.id) else { return };
+    let Ok(raw_key) = u32::try_from(item.id) else { return };
+    let key = raw_key & 0x7FFF_FFFF;
+    let mut child_keys = Vec::with_capacity(item.children.len());
+    for child in &item.children {
+        if let Ok(ck) = u32::try_from(child.id) {
+            child_keys.push(ck & 0x7FFF_FFFF);
+        }
+        emit_projected(tree, child, cx, scale, origin, false);
+    }
+    let [x, y, width, height] = tree.absolute(item.id);
+    let rect = [origin.x + x / scale, origin.y + y / scale, origin.x + (x + width) / scale, origin.y + (y + height) / scale];
+    let stamp = hash_node_state(node, item.role, rect, &child_keys);
+    let child_ids: Vec<accesskit::NodeId> = child_keys.iter().map(|&ck| cx.child_id(ck)).collect();
+    let role = item.role;
+    if is_direct_child {
+        cx.push_child(key, stamp, || build_accesskit_node(node, role, rect, child_ids));
+    } else {
+        cx.push_descendant(key, stamp, || build_accesskit_node(node, role, rect, child_ids));
+    }
 }
 
 wrap_accessibility_handler! {
@@ -372,63 +654,54 @@ impl AccessibilityProvider for WebViewKind {
         let scale = self.shared.page.geometry().scale;
         let scale = if scale > 0.0 { scale } else { 1.0 };
         let origin = cx.content_rect();
-        for id in tree.items() {
-            let Some(node) = tree.nodes.get(&id) else { continue };
-            let [x, y, width, height] = tree.absolute(id);
-            let rect = [origin.x + x / scale, origin.y + y / scale, origin.x + (x + width) / scale, origin.y + (y + height) / scale];
-            let mut hasher = DefaultHasher::new();
-            (&node.role, &node.name, &node.value, &node.placeholder, node.level, rect.map(f32::to_bits)).hash(&mut hasher);
-            let Ok(key) = u32::try_from(id) else { continue };
-            cx.push_child(key & 0x7FFF_FFFF, hasher.finish(), || {
-                let role = role_of(&node.role).unwrap_or(Role::Label);
-                let mut out = Node::new(role);
-                if !node.name.is_empty() {
-                    out.set_label(node.name.as_str());
-                    // 文字节点念的是值
-                    if role == Role::Label {
-                        out.set_value(node.name.as_str());
-                    }
-                }
-                if !node.value.is_empty() {
-                    out.set_value(node.value.as_str());
-                }
-                if !node.description.is_empty() {
-                    out.set_description(node.description.as_str());
-                }
-                if !node.placeholder.is_empty() {
-                    out.set_placeholder(node.placeholder.as_str());
-                }
-                if let Some(level) = node.level {
-                    out.set_level(level);
-                }
-                out.set_bounds(accesskit::Rect::new(rect[0] as f64, rect[1] as f64, rect[2] as f64, rect[3] as f64));
-                if role != Role::Label {
-                    out.add_action(Action::Click);
-                    out.add_action(Action::Focus);
-                }
-                out
-            });
+        for item in tree.projected() {
+            emit_projected(&tree, &item, cx, scale, origin, true);
         }
     }
 
-    /// 读屏软件点了一项：在它的中心给页面点一下。要聚焦一项时不处理，框架把焦点给网页视图
-    /// （内核没有按无障碍节点聚焦的接口；点一下会误触复选框之类的）
+    /// 辅助技术动作分发：支持点击、无副作用聚焦、输入框整段设值与滚入视口；禁用项直接拒绝
     fn action(&mut self, action: &AccessibilityAction, _cx: &mut TargetContext) -> Handled {
         let Some(key) = action.child else { return Handled::No };
-        if action.action != Action::Click {
-            return Handled::No;
-        }
-        let center = {
+        let (center, rect_logical, role, disabled, readonly) = {
             let tree = self.shared.ax_tree.borrow();
-            if !tree.nodes.contains_key(&i64::from(key)) {
-                return Handled::No;
-            }
+            let Some(node) = tree.nodes.get(&i64::from(key)) else { return Handled::No };
             let [x, y, width, height] = tree.absolute(i64::from(key));
             let scale = self.shared.page.geometry().scale;
             let scale = if scale > 0.0 { scale } else { 1.0 };
-            [(x + width / 2.0) / scale, (y + height / 2.0) / scale]
+            let rect = [x / scale, y / scale, width / scale, height / scale];
+            let center = [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0];
+            let role = leaf_role_of(node).or_else(|| container_role_of(node)).unwrap_or(Role::Label);
+            (center, rect, role, node.disabled, node.readonly)
         };
-        crate::input::click_at(&self.shared, center);
-        Handled::Yes
+        if disabled {
+            return Handled::No;
+        }
+        match action.action {
+            Action::Click => {
+                crate::input::click_at(&self.shared, center);
+                Handled::Yes
+            }
+            Action::Focus => {
+                crate::input::focus_at(&self.shared, center);
+                // 返回 Handled::No 让元素树一并将宿主键盘焦点切给网页视图
+                Handled::No
+            }
+            Action::SetValue => {
+                if !is_text_input_role(role) || readonly {
+                    return Handled::No;
+                }
+                let Some(ActionData::Value(value)) = action.data else { return Handled::No };
+                crate::input::set_value_at(&self.shared, center, value);
+                Handled::Yes
+            }
+            Action::ScrollIntoView => {
+                let viewport = self.shared.page.geometry().size;
+                let delta = scroll_into_view_delta(rect_logical, viewport);
+                let anchor = [viewport[0] / 2.0, viewport[1] / 2.0];
+                crate::input::scroll_by(&self.shared, anchor, delta);
+                Handled::Yes
+            }
+            _ => Handled::No,
+        }
     }
 }

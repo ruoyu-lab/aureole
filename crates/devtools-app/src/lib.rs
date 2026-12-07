@@ -1,24 +1,30 @@
 //! Aureole 的开发工具窗口：另一个进程，本身也是一个 Aureole 应用。连上装了 `DevtoolsPlugin` 的应用，
-//! 应用在它自己的窗口里照常用，这里不放应用的画面。左栏是结构或信号，检查器把选中的写成代码，下面一条时间线放着帧、
-//! 输入、动画、信号的写。要指认一个元素，点"在应用里选取"到应用的窗口里点一下，应用自己画出框和标签。
+//! 应用在它自己的窗口里照常用，这里不放应用的画面。四页分别为结构、信号、控制台与性能：结构/信号页左侧列表、右侧检查器把选中的写成代码，下面一条时间线放着帧、
+//! 输入、动画、信号的写与打印。要指认一个元素，点"在应用里选取"到应用的窗口里点一下，应用自己画出框和标签。
 //! 应用卡住时工具不跟着卡，也不干扰应用的性能测量。
 //!
-//! - [`model`]：界面看的状态。收到的消息改信号，要发的请求经 [`model::Model::send`]，不碰连接（测试不用连接）
-//! - [`client`]：连接和找应用：后台线程读消息，投递回主线程
-//! - [`code`]：写成代码：属性、曲线写成链式方法
-//! - [`source`]：源码：读信号的名字，在编辑器里打开
-//! - [`settings`]：记住窗口的位置和大小（按显示器分开记）、左栏的宽、时间线收没收起来
-//! - [`ui`]：界面
+//! 外部入口为 [`run`]（窗口设置见 [`window`]）。内部实现模块（`model`、`client`、`code`、`source`、`settings`、`ui` 等）
+//! 只用于工具自身与集成测试，已从公开文档隐藏。
 
+#[doc(hidden)]
 pub mod client;
+#[doc(hidden)]
 pub mod ansi;
+#[doc(hidden)]
 pub mod color;
+#[doc(hidden)]
 pub mod debug_value;
+#[doc(hidden)]
 pub mod code;
+#[doc(hidden)]
 pub mod model;
+#[doc(hidden)]
 pub mod nested;
+#[doc(hidden)]
 pub mod settings;
+#[doc(hidden)]
 pub mod source;
+#[doc(hidden)]
 pub mod ui;
 
 use aureole::prelude::*;
@@ -85,9 +91,6 @@ fn remember(model: model::Model, saved: settings::Settings) {
     if let Some(width) = saved.signals_left_width {
         model.signals_left_width.set(width.max(160.0));
     }
-    if let Some(width) = saved.console_left_width {
-        model.console_left_width.set(width.max(160.0));
-    }
     if let Some(shown) = saved.console_sidebar {
         model.console_sidebar.set(shown);
     }
@@ -101,7 +104,6 @@ fn remember(model: model::Model, saved: settings::Settings) {
         let [width, height] = handle.size();
         let left = model.left_width.get();
         let signals_left = model.signals_left_width.get();
-        let console_left = model.console_left_width.get();
         let console_sidebar = model.console_sidebar.get();
         let timeline = model.timeline_shown.get();
         let n = pending.get() + 1;
@@ -114,7 +116,6 @@ fn remember(model: model::Model, saved: settings::Settings) {
                 s.remember(&settings::screens(), [x, y, width, height]);
                 s.left_width = Some(left);
                 s.signals_left_width = Some(signals_left);
-                s.console_left_width = Some(console_left);
                 s.console_sidebar = Some(console_sidebar);
                 s.timeline = Some(timeline);
             });

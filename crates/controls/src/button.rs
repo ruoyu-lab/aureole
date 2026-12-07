@@ -34,7 +34,7 @@ use aureole_core::{Element, Role, View, row};
 #[track_caller]
 pub fn button(content: impl View) -> Element {
     // 没有部位：悬停、焦点、按下、禁用由样式对象让元素自己记（禁用是元素的 `.disabled(..)`，后面再设也算）
-    let el = row().focusable(true).accessibility_role(Role::Button).style(&parts::button::ROOT.style());
+    let el = row().tag_name("button").focusable(true).accessibility_role(Role::Button).style(&parts::button::ROOT.style());
     // 按钮的点击交给使用的人加的 on_click，之后停止传播（外面的可点击元素不再收到）
     on_activate(el.child(content), |_| {})
 }

@@ -362,6 +362,22 @@ impl Tree {
         }
     }
 
+    /// 滚动条的粗细（属性 `scrollbar_size`，`None` 是默认的 6px；`0` 不画）：重算轨道长度并重画
+    pub(super) fn set_scrollbar_size(&mut self, id: NodeId, size: Option<f32>) {
+        let normalized = size.map(|v| if v.is_finite() { v.max(0.0) } else { BAR_THICKNESS });
+        let Some(scroll) = self.nodes.get_mut(id).and_then(|n| n.scroll.as_deref_mut()) else { return };
+        if scroll.bar_size != normalized {
+            scroll.bar_size = normalized;
+            if scroll.laid_out {
+                let metrics = scroll.metrics;
+                let box_size = scroll.size;
+                scroll.set_metrics(metrics, box_size);
+                scroll.dirty = true;
+            }
+            self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Scroll);
+        }
+    }
+
     /// 虚拟列表：把一行放到内容里的 (0, top)，宽度占满；高度固定，或者（`None`）按内容
     pub(crate) fn place_row(&mut self, id: NodeId, top: f32, height: Option<f32>) {
         self.update_style(id, |s| {
@@ -942,14 +958,16 @@ impl Tree {
         self.pick(&path, delta)
     }
 
-    /// 指针下从外到内的元素（滚动的命中测试）；没有指针、没有位移时为 `None`
-    fn wheel_path(&mut self, delta: [f32; 2]) -> Option<Vec<NodeId>> {
+    /// 指针下从外到内的元素（滚动的命中测试）；没有指针、没有位移时为 `None`。用栈上 [`HitPath`] 收集，避免滚轮热路径堆分配
+    fn wheel_path(&mut self, delta: [f32; 2]) -> Option<HitPath> {
         let point = self.router.pointer()?;
         if delta == [0.0; 2] {
             return None;
         }
         self.refresh_worlds();
-        Some(self.hit_path(point))
+        let mut path = HitPath::new();
+        self.hit_into(point, &mut path);
+        Some(path)
     }
 
     /// 在指针下的元素（从外到内）里选视口，见 [`Self::route`]
@@ -1120,7 +1138,7 @@ impl Tree {
                 filter: crate::visual_effects::Filter::NONE,
                 depth: None,
             });
-            let mut quad = Quad::new(rect.x, rect.y, rect.width, rect.height).radius(BAR_THICKNESS * 0.5).fill(s.bar.unwrap_or(self.paint.colors().scrollbar));
+            let mut quad = Quad::new(rect.x, rect.y, rect.width, rect.height).radius(s.bar_thickness() * 0.5).fill(s.bar.unwrap_or(self.paint.colors().scrollbar));
             quad.layer = layers.len() as u32;
             quad.clip = clip;
             list.quads.push(quad);

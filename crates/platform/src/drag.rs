@@ -108,6 +108,10 @@ pub fn begin_drag_out(window: &dyn HasWindowHandle, content: &ClipboardContent, 
         let icon = workspace.iconForFile(&NSString::from_str(&path.to_string_lossy()));
         items.push(item(ProtocolObject::from_ref(&*url), &icon, point, items.len()));
     }
+    // 调用方显式传入了文件列表但全部已失效且没有其他有效载荷时，不退化为空的进程内拖出
+    if !content.files.is_empty() && items.is_empty() && !has_non_file_payload(content) {
+        return false;
+    }
     if let Some((data, icon)) = data_item(content, !items.is_empty()) {
         let icon = icon.unwrap_or_else(|| {
             let plain = UTType::typeWithIdentifier(&NSString::from_str("public.plain-text"));
@@ -150,6 +154,13 @@ pub fn begin_drag_out(window: &dyn HasWindowHandle, content: &ClipboardContent, 
     SOURCE.with(|s| *s.borrow_mut() = Some(source));
     SESSION.with(|s| *s.borrow_mut() = Some((session, ns_window.windowNumber())));
     true
+}
+
+fn has_non_file_payload(content: &ClipboardContent) -> bool {
+    content.text.as_deref().is_some_and(|t| !t.is_empty())
+        || content.rich_text.is_some()
+        || content.image.as_ref().is_some_and(crate::RgbaImage::is_valid)
+        || !content.custom.is_empty()
 }
 
 /// 文字、带格式的文字、图片、应用自己定的格式放在同一项上（和剪贴板一样）；都没有、有文件（`files`）时是 `None`，

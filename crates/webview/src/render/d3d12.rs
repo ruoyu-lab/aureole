@@ -179,22 +179,19 @@ fn matches(resource: &ID3D12Resource, size: [u32; 2], format: DXGI_FORMAT) -> bo
         && desc.Format == format
 }
 
-/// 在自己的队列上把共享纹理复制进目标纹理
-pub(super) struct Copier {
-    /// 建在哪个设备上（[`Gpu::id`]）
-    device: u64,
+/// 析构时同步等待复制队列空闲的超时时间；超期且设备仍存活时移交后台回收线程继续等待，避免强释活跃资源
+const DROP_WAIT: Duration = Duration::from_secs(1);
+
+/// 复制队列持有的 D3D12 资源集合：析构时可整体移交后台回收线程，确保命令完全结束后再释放
+struct CopierGpu {
     raw: ID3D12Device,
     queue: ID3D12CommandQueue,
     /// 轮着用的命令分配器、列表，和用它们的那次复制的编号：复制做完以前不能重用
     ring: [(ID3D12CommandAllocator, ID3D12GraphicsCommandList, u64); RING],
     /// 复制做完时发：wgpu 的队列采样之前（在 GPU 上）等它
     copied: ID3D12Fence,
-    copied_value: u64,
-    /// 每帧在 CPU 上等复制做完：内核的共享纹理不是轮着用的时候（见 [`Copier::copy`]）
-    strict: bool,
     /// wgpu 的队列发：在它之前提交的命令（可能在采样目标纹理）都做完了
     idle: ID3D12Fence,
-    idle_value: u64,
     event: Handle,
     /// 目标纹理：自己建的资源，和包成的 wgpu 纹理
     target: Option<(ID3D12Resource, wgpu::Texture)>,
@@ -204,6 +201,47 @@ pub(super) struct Copier {
     retired: Vec<(ID3D12Resource, u64)>,
 }
 
+// SAFETY: 这些 D3D12 对象都是自由线程的（引用计数、方法在任何线程上都能调）；
+// 正常使用期间只有拿着离屏绘制的锁的一个线程在录命令，析构超时移交后台线程后不再有其他访问
+unsafe impl Send for CopierGpu {}
+
+impl CopierGpu {
+    /// 复制编号 `value` 是否已经完成（或者设备已移除，不会再继续执行未完成命令）
+    fn is_done_or_lost(&self, value: u64) -> bool {
+        // SAFETY: 只读 fence 的已完成值与设备移除状态
+        unsafe {
+            let done = self.copied.GetCompletedValue();
+            done >= value || done == u64::MAX || self.raw.GetDeviceRemovedReason().is_err()
+        }
+    }
+
+    /// 在 CPU 上等编号 `value` 的复制做完，最多 `limit`。等到了（或者早就做完了 / 设备已移除）是 `true`
+    fn wait(&self, value: u64, limit: Duration) -> bool {
+        if self.is_done_or_lost(value) {
+            return true;
+        }
+        // SAFETY: 等自己的事件，超时按毫秒截断
+        unsafe {
+            self.copied.SetEventOnCompletion(value, self.event.0).is_ok()
+                && WaitForSingleObject(self.event.0, limit.as_millis().min(u128::from(u32::MAX)) as u32) == WAIT_OBJECT_0
+        }
+    }
+}
+
+/// 在自己的队列上把共享纹理复制进目标纹理
+pub(super) struct Copier {
+    /// 建在哪个设备上（[`Gpu::id`]）
+    device: u64,
+    /// 实际持有的 D3D12 资源（仅在 [`Drop`] 中取出）
+    gpu: Option<CopierGpu>,
+    /// 已在复制队列上发出的最大 fence 编号
+    copied_value: u64,
+    /// 每帧在 CPU 上等复制做完：内核的共享纹理不是轮着用的时候（见 [`Copier::copy`]）
+    strict: bool,
+    /// 已经在 wgpu 队列上发出的最大 `idle` fence 编号
+    idle_value: u64,
+}
+
 /// 弹出层：自己的纹理（平时在 COPY_SOURCE 状态）、大小、格式，叠在目标纹理的哪里（物理像素）
 struct Popup {
     resource: ID3D12Resource,
@@ -211,10 +249,6 @@ struct Popup {
     format: wgpu::TextureFormat,
     at: [u32; 2],
 }
-
-// SAFETY: 这些 D3D12 对象都是自由线程的（引用计数、方法在任何线程上都能调）；
-// 同一时刻只有拿着离屏绘制的锁的一个线程在录命令
-unsafe impl Send for Copier {}
 
 /// 一帧复制的结果
 pub(super) struct Copied {
@@ -256,20 +290,20 @@ impl Copier {
             let event = CreateEventW(None, false, false, None).map_err(|e| failed("事件", e))?;
             Ok(Self {
                 device: gpu.id(),
-                raw,
-                queue,
-                ring,
-                copied,
+                gpu: Some(CopierGpu { raw, queue, ring, copied, idle, event: Handle(event), target: None, popup: None, retired: Vec::new() }),
                 copied_value: 0,
                 strict: false,
-                idle,
                 idle_value: 0,
-                event: Handle(event),
-                target: None,
-                popup: None,
-                retired: Vec::new(),
             })
         }
+    }
+
+    fn gpu(&self) -> &CopierGpu {
+        self.gpu.as_ref().expect("析构前有效")
+    }
+
+    fn gpu_mut(&mut self) -> &mut CopierGpu {
+        self.gpu.as_mut().expect("析构前有效")
     }
 
     /// 建在哪个设备上
@@ -286,15 +320,16 @@ impl Copier {
         let begin = Instant::now();
         self.check_rotation(source);
         let format = source.format.add_srgb_suffix();
-        let fresh = !self.target.as_ref().is_some_and(|(_, t)| t.width() == source.size[0] && t.height() == source.size[1] && t.format() == format);
+        let fresh = !self.gpu().target.as_ref().is_some_and(|(_, t)| t.width() == source.size[0] && t.height() == source.size[1] && t.format() == format);
         if fresh {
             // 旧的目标纹理可能还在被复制：等它做完再放掉（复制排在后面，放掉以后才执行就出错了）
-            let old = self.target.take();
+            let old = self.gpu_mut().target.take();
             self.retire(old.map(|(resource, _)| resource));
-            self.target = Some(self.create_target(gpu, source.size, format)?);
+            let created = self.create_target(gpu, source.size, format)?;
+            self.gpu_mut().target = Some(created);
         }
-        let (target, texture) = self.target.clone().expect("刚建好");
-        let popup = self.popup.as_ref().map(|p| (p.resource.clone(), p.at, p.size));
+        let (target, texture) = self.gpu().target.clone().expect("刚建好");
+        let popup = self.gpu().popup.as_ref().map(|p| (p.resource.clone(), p.at, p.size));
         let value = self.submit(gpu, limit, |list| {
             // SAFETY: 目标纹理在 `SAMPLED` 状态（每次复制完都转回来），共享纹理允许同时访问、从 COMMON 状态隐式地当复制的来源；
             // 弹出层的纹理平时在 COPY_SOURCE 状态
@@ -316,16 +351,16 @@ impl Copier {
     pub(super) fn copy_popup(&mut self, gpu: &Gpu, source: &Shared, at: [u32; 2], limit: Duration) -> Result<Copied, String> {
         let begin = Instant::now();
         self.check_rotation(source);
-        let Some((target, texture)) = self.target.clone() else { return Err("页面还没有一帧".into()) };
+        let Some((target, texture)) = self.gpu().target.clone() else { return Err("页面还没有一帧".into()) };
         let format = source.format.add_srgb_suffix();
-        let fits = self.popup.as_ref().is_some_and(|p| p.size == source.size && p.format == format);
+        let fits = self.gpu().popup.as_ref().is_some_and(|p| p.size == source.size && p.format == format);
         if !fits {
-            let old = self.popup.take();
+            let old = self.gpu_mut().popup.take();
             self.retire(old.map(|p| p.resource));
             let resource = self.create_resource(source.size, format, D3D12_RESOURCE_STATE_COPY_SOURCE)?;
-            self.popup = Some(Popup { resource, size: source.size, format, at });
+            self.gpu_mut().popup = Some(Popup { resource, size: source.size, format, at });
         }
-        let popup = self.popup.as_mut().expect("刚建好");
+        let popup = self.gpu_mut().popup.as_mut().expect("刚建好");
         popup.at = at;
         let (resource, size) = (popup.resource.clone(), popup.size);
         let bounds = [texture.width(), texture.height()];
@@ -345,14 +380,14 @@ impl Copier {
 
     /// 弹出层关了：之后的页面帧不再叠它
     pub(super) fn hide_popup(&mut self) {
-        let old = self.popup.take();
+        let old = self.gpu_mut().popup.take();
         self.retire(old.map(|p| p.resource));
     }
 
     /// 交来的共享纹理上一次的复制还没做完：内核不是轮着用纹理的，之后每帧都在 CPU 上等（见 [`Copier::copy`]）
     fn check_rotation(&mut self, source: &Shared) {
         // SAFETY: 只读 fence 的值
-        let done = unsafe { self.copied.GetCompletedValue() };
+        let done = unsafe { self.gpu().copied.GetCompletedValue() };
         if !self.strict && source.last_copy > done {
             self.strict = true;
             tracing::debug!("CEF 的共享纹理交回来时上一次的复制还没做完，之后每帧等复制做完");
@@ -361,11 +396,13 @@ impl Copier {
 
     /// 不再用的资源：可能还排在复制队列里，最近一次复制做完以后才放掉
     fn retire(&mut self, resource: Option<ID3D12Resource>) {
+        let copied_value = self.copied_value;
+        let gpu = self.gpu_mut();
         // SAFETY: 只读 fence 的值
-        let done = unsafe { self.copied.GetCompletedValue() };
-        self.retired.retain(|(_, value)| *value > done);
+        let done = unsafe { gpu.copied.GetCompletedValue() };
+        gpu.retired.retain(|(_, value)| *value > done);
         if let Some(resource) = resource {
-            self.retired.push((resource, self.copied_value));
+            gpu.retired.push((resource, copied_value));
         }
     }
 
@@ -374,46 +411,52 @@ impl Copier {
     fn submit(&mut self, gpu: &Gpu, limit: Duration, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Result<u64, String> {
         // 这一套命令上次用的那次复制做完了才能重用
         let slot = (self.copied_value as usize + 1) % RING;
-        if !self.wait(self.ring[slot].2, limit) {
+        let slot_used = self.gpu().ring[slot].2;
+        if !self.gpu().wait(slot_used, limit) {
             return Err("前面的复制还没做完".into());
         }
         let hal_queue = || {
-            // SAFETY: 只在 D3D12 后端上取出底层队列，只用它登记要等、要发的 fence
+            // SAFETY: 只在 D3D12 后端上取出底层队列，只用它发/登记 fence
             unsafe { gpu.queue.as_hal::<Dx12>() }.ok_or_else(|| "GPU 队列不是 D3D12 后端".to_owned())
         };
-        // wgpu 的队列里之前提交的命令做完时发 `idle`：登记在下一次提交上，自己马上提交一次空的
+        // 直接在底层 D3D12 队列上插入 signal fence，不在离屏回调线程里空提交 `gpu.queue.submit([])`
         self.idle_value += 1;
-        hal_queue()?.add_signal_fence(self.idle.clone(), self.idle_value);
-        gpu.queue.submit([]);
-        self.copied_value += 1;
-        let (allocator, list, used) = &mut self.ring[slot];
-        // SAFETY: 这一套命令上次的复制做完了（上面等过），分配器、列表可以重用；资源都在这个设备上
-        unsafe {
-            let fail = |e: windows::core::Error| format!("录不了复制的命令（{e}）");
-            allocator.Reset().map_err(fail)?;
-            list.Reset(&*allocator, None).map_err(fail)?;
-            record(list);
-            list.Close().map_err(fail)?;
-            self.queue.Wait(&self.idle, self.idle_value).map_err(fail)?;
-            self.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().map_err(fail)?)]);
-            self.queue.Signal(&self.copied, self.copied_value).map_err(fail)?;
+        {
+            let q = hal_queue()?;
+            // SAFETY: `ID3D12CommandQueue::Signal` 线程安全，只排在当前已提交命令之后
+            unsafe { q.as_raw().Signal(&self.gpu().idle, self.idle_value) }
+                .map_err(|e| format!("在主队列登记同步点失败（{e}）"))?;
         }
-        *used = self.copied_value;
-        hal_queue()?.add_wait_fence(self.copied.clone(), self.copied_value);
-        if self.strict && !self.wait(self.copied_value, limit) {
+        let next_value = self.copied_value + 1;
+        let idle_value = self.idle_value;
+        let res = {
+            let g = self.gpu_mut();
+            let (allocator, list, used) = &mut g.ring[slot];
+            // SAFETY: 这一套命令上次的复制做完了（上面等过），分配器、列表可以重用；资源都在这个设备上
+            unsafe {
+                let fail = |e: windows::core::Error| format!("录不了复制的命令（{e}）");
+                allocator.Reset().map_err(fail)?;
+                list.Reset(&*allocator, None).map_err(fail)?;
+                record(list);
+                list.Close().map_err(fail)?;
+                g.queue.Wait(&g.idle, idle_value).map_err(fail)?;
+                g.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().map_err(fail)?)]);
+                g.queue.Signal(&g.copied, next_value).map_err(fail)?;
+            }
+            *used = next_value;
+            g.copied.clone()
+        };
+        self.copied_value = next_value;
+        {
+            let q = hal_queue()?;
+            // 覆盖尚未消费的旧等待点，避免离屏高频提交时挂起列表堆积
+            q.remove_wait_fence(&res);
+            q.add_wait_fence(res, self.copied_value);
+        }
+        if self.strict && !self.gpu().wait(self.copied_value, limit) {
             tracing::warn!("等 CEF 视图的一帧复制完没等到（{} 毫秒）", limit.as_millis());
         }
         Ok(self.copied_value)
-    }
-
-    /// 在 CPU 上等编号 `value` 的复制做完，最多 `limit`。等到了（或者早就做完了）是 `true`
-    fn wait(&self, value: u64, limit: Duration) -> bool {
-        // SAFETY: 只读 fence 的值、等自己的事件
-        unsafe {
-            self.copied.GetCompletedValue() >= value
-                || (self.copied.SetEventOnCompletion(value, self.event.0).is_ok()
-                    && WaitForSingleObject(self.event.0, limit.as_millis().min(u128::from(u32::MAX)) as u32) == WAIT_OBJECT_0)
-        }
     }
 
     /// 建目标纹理：自己的 D3D12 资源（`SAMPLED` 状态），包成 wgpu 的纹理（wgpu 按 `RESOURCE` 记着它）
@@ -459,7 +502,7 @@ impl Copier {
         };
         let mut resource: Option<ID3D12Resource> = None;
         // SAFETY: 描述合法（2D、一层、一级、单采样，大小没超过上限）
-        unsafe { self.raw.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource) }
+        unsafe { self.gpu().raw.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource) }
             .map_err(|e| format!("建不了纹理（{e}）"))?;
         resource.ok_or_else(|| "纹理建好以后是空的".to_owned())
     }
@@ -491,13 +534,28 @@ unsafe fn copy_region(list: &ID3D12GraphicsCommandList, target: &ID3D12Resource,
 }
 
 impl Drop for Copier {
-    /// 放掉之前等最后一次复制做完（最多一会儿）：命令还在 GPU 上时不能放掉队列和分配器
+    /// 放掉之前等最后一次复制做完：若超时且设备仍存活，不强释 GPU 仍在使用的队列与分配器，
+    /// 改为移交后台回收线程继续等待直至完成或设备移除，彻底避免驱动未定义行为
     fn drop(&mut self) {
-        // SAFETY: 只读 fence 的值、等自己的事件
-        unsafe {
-            if self.copied.GetCompletedValue() < self.copied_value && self.copied.SetEventOnCompletion(self.copied_value, self.event.0).is_ok() {
-                WaitForSingleObject(self.event.0, 1000);
-            }
+        let Some(gpu) = self.gpu.take() else { return };
+        let target = self.copied_value;
+        if target == 0 || gpu.wait(target, DROP_WAIT) {
+            return;
+        }
+        tracing::warn!("CEF D3D12 复制队列析构等待超过 1 秒仍未空闲，移交后台线程延迟释放");
+        // 用 `ManuallyDrop` 包装：若极端情况下连回收线程都建不出来，随 `Err` 丢弃闭包时也不会释放 GPU 仍在执行的资源
+        let gpu = ManuallyDrop::new(gpu);
+        if std::thread::Builder::new()
+            .name("aureole-d3d12-retire".into())
+            .spawn(move || {
+                while !gpu.is_done_or_lost(target) {
+                    let _ = gpu.wait(target, Duration::from_millis(200));
+                }
+                drop(ManuallyDrop::into_inner(gpu));
+            })
+            .is_err()
+        {
+            tracing::error!("无法创建 D3D12 延迟回收线程，跳过释放以避免 GPU 使用已释放资源");
         }
     }
 }

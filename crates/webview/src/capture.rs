@@ -63,6 +63,7 @@ impl Default for CaptureOptions {
 
 /// 截好的图片
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capture {
     /// 编码好的图片
     pub bytes: Vec<u8>,

@@ -240,8 +240,14 @@ struct QueuedNotification {
 const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 
-/// 等用户点的通知：服务给的编号 → 回调。关掉（`NotificationClosed`）时删掉
-static WAITING: Mutex<Option<HashMap<u32, OnNotificationResponse>>> = Mutex::new(None);
+/// 等用户点的通知：服务给的编号 → 回调。关掉（`NotificationClosed`）时删掉，超过上限时淘汰最旧项
+static WAITING: Mutex<Option<portable::BoundedWaiters<u32, OnNotificationResponse>>> = Mutex::new(None);
+
+fn waiting_table(
+    slot: &mut Option<portable::BoundedWaiters<u32, OnNotificationResponse>>,
+) -> &mut portable::BoundedWaiters<u32, OnNotificationResponse> {
+    slot.get_or_insert_with(|| portable::BoundedWaiters::new(portable::MAX_WAITING_NOTIFICATIONS))
+}
 
 /// "通知"线程的队列：第一次发通知时开线程，线程上连总线、调用 `Notify`
 fn notification_queue() -> Option<&'static Sender<QueuedNotification>> {
@@ -290,7 +296,7 @@ fn send_notification(queued: QueuedNotification) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     if let Some(on_response) = on_response {
         let id: u32 = reply.body().deserialize().map_err(|error| error.to_string())?;
-        lock(&WAITING).get_or_insert_default().insert(id, on_response);
+        waiting_table(&mut lock(&WAITING)).insert(id, on_response);
     }
     Ok(())
 }
@@ -317,14 +323,14 @@ fn start_notification_listener() {
                 match member.as_deref() {
                     Some("ActionInvoked") => {
                         let Ok((id, key)) = message.body().deserialize::<(u32, String)>() else { continue };
-                        let on_response = lock(&WAITING).get_or_insert_default().get(&id).cloned();
+                        let on_response = waiting_table(&mut lock(&WAITING)).get(&id).cloned();
                         if let (Some(on_response), Some(response)) = (on_response, portable::notification_response(&key)) {
                             on_response(response);
                         }
                     }
                     Some("NotificationClosed") => {
                         let Ok((id, _reason)) = message.body().deserialize::<(u32, u32)>() else { continue };
-                        lock(&WAITING).get_or_insert_default().remove(&id);
+                        waiting_table(&mut lock(&WAITING)).remove(&id);
                     }
                     _ => {}
                 }

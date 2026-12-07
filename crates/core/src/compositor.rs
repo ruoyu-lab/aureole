@@ -251,6 +251,7 @@ impl LayerTarget {
 
 /// 自上一帧以来合成层的变化，随每帧消息交给渲染线程
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct LayerUpdates {
     pub(crate) tracks: Vec<LayerTrack>,
     /// 时间线的轨道和播放头（见 [`LayerTimeline`]）
@@ -760,6 +761,9 @@ impl Compositor {
             }
         }
         let now = self.animated.unwrap_or(f64::NEG_INFINITY);
+        // 换了轨道就要重画：在动的轨道下一帧照样推进，直接跳到新值的（拖动时每帧跳到指针下的元素）不在动，
+        // 不在这里记下的话要等别的原因重画才看得到，画面就一顿一顿的
+        let mut moved = !updates.tracks.is_empty() || !updates.flights.is_empty();
         for update in updates.tracks {
             let Some(index) = PROPERTIES.iter().position(|&p| p == update.property) else { continue };
             let slot = self.slot(update.key);
@@ -810,7 +814,6 @@ impl Compositor {
             let slot = self.slot(key);
             self.set_track(slot, FLAT + FLIGHT, track, now);
         }
-        let mut moved = false;
         for (key, offset) in updates.offsets {
             let slot = self.slot(key);
             let state = &mut self.states[slot as usize];

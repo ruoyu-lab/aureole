@@ -44,6 +44,7 @@ mod copy_pass;
 mod disk_cache;
 mod encoder;
 mod external;
+mod gpu_surface;
 mod image;
 mod memory;
 mod offscreen;
@@ -58,6 +59,7 @@ mod system_caret;
 mod texture_writer;
 mod timer;
 mod transparent;
+mod ui_texture;
 mod uploads;
 
 // 要画什么的数据在 scene 里，照原来的路径转出：`renderer::Quad`、`renderer::Color` 等照旧能用
@@ -75,7 +77,9 @@ pub use context::{
 };
 pub use disk_cache::set_pipeline_cache_dir;
 pub use external::{ExternalTexture, external_revision};
+pub use gpu_surface::{GpuFrameContext, GpuSurface, GpuSurfaceOptions, GpuSurfaceRenderer, OffscreenSurface, SurfaceFormat};
 pub use image::{IMAGE_FLOAT_FORMAT, IMAGE_FORMAT};
+pub use wgpu;
 pub use memory::{GpuMemory, gpu_memory};
 pub use offscreen::{Offscreen, render_to_extended_image, render_to_image};
 pub use presentation::{flush_surface_transaction, keep_surface_contents_unscaled, set_surface_present_in_transaction};
@@ -85,3 +89,4 @@ pub use system_caret::{caret_overlay_fits, caret_patch_rect, caret_visible};
 #[cfg(target_os = "macos")]
 pub use system_caret::{CaretLayer, begin_transaction, commit_transaction};
 pub use timer::GpuTimer;
+pub use ui_texture::UiTextureTarget;

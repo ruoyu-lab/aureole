@@ -31,7 +31,7 @@ pub(crate) struct FlowProps {
 /// 选中、富文本、链接、对齐、截断都照常工作
 #[track_caller]
 pub fn flow() -> Element {
-    let mut element = column();
+    let mut element = column().tag_name("flow");
     element.flow.get_or_insert_default();
     element
 }

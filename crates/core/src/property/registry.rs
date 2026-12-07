@@ -1,4 +1,4 @@
-//! 属性注册表的类型：属性的编号 [`PropId`]、类型化的键 [`Key`]、元数据 [`PropMetadata`]、不限个数的属性集合 [`PropSet`]、
+//! 属性注册表的类型：属性的编号 [`PropId`]、类型化的键 [`PropKey`]、元数据 [`PropMetadata`]、不限个数的属性集合 [`PropSet`]、
 //! 任意属性的值 [`AnyValue`]，以及定义属性用的 `props!` 宏。
 //!
 //! 属性只在一处定义：`tree/property_table.rs` 里的 `props!`。每条写名字、值的类型、默认值、存在哪、改了要重做什么、
@@ -236,6 +236,7 @@ impl AnimationSpec {
 }
 
 /// 属性的元数据：注册表里的一条（`property::BACKGROUND.metadata()`、`PropId::from_name("gap")`）
+#[non_exhaustive]
 pub struct PropMetadata {
     /// 编号
     pub id: PropId,
@@ -264,21 +265,21 @@ pub struct PropMetadata {
     /// 挂载子元素之后才绑定（绕排的间距、滚动条的颜色：要等子元素、视口建好）
     pub late: bool,
     pub(crate) bind: fn(&crate::tree::TreeRef, crate::tree::NodeId, Slot),
-    #[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
+    #[cfg_attr(not(any(test, feature = "inspect")), allow(dead_code, reason = "属性系统按名字读写与覆盖，供开发工具（inspect 特性）与测试使用"))]
     pub(crate) write: fn(&mut crate::tree::Tree, crate::tree::NodeId, &AnyValue) -> bool,
-    #[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
+    #[cfg_attr(not(any(test, feature = "inspect")), allow(dead_code, reason = "属性系统按名字读写与覆盖，供开发工具（inspect 特性）与测试使用"))]
     pub(crate) read: fn(&crate::tree::Tree, crate::tree::NodeId) -> Option<AnyValue>,
     /// 回到没设的样子：多数是写默认值，继承的属性是去掉自己设的值
-    #[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
     pub(crate) reset: fn(&mut crate::tree::Tree, crate::tree::NodeId),
     pub(crate) default: fn() -> AnyValue,
     pub(crate) default_stored: fn() -> Stored,
     pub(crate) put: fn(&Stored, &mut dyn Any),
     pub(crate) parse: fn(&str) -> Result<AnyValue, ParseError>,
+    pub(crate) parse_stored: fn(&str) -> Result<Stored, ParseError>,
     pub(crate) format: fn(&AnyValue, &mut String) -> bool,
     pub(crate) choices: fn() -> &'static [&'static str],
     /// 存着的值换成值（开发工具显示样式对象里的静态值用）
-    #[allow(dead_code, reason = "开发工具（inspect 特性）用")]
+    #[cfg_attr(not(feature = "inspect"), allow(dead_code, reason = "开发工具（inspect 特性）用"))]
     pub(crate) stored_value: fn(&Stored) -> Option<AnyValue>,
 }
 
@@ -689,6 +690,7 @@ boxed_types!(
     crate::text::TextAlign,
     crate::text::InlineAlign,
     crate::interaction::Cursor,
+    crate::interaction::HitTest,
     crate::interaction::FocusRing,
     crate::image::ImageFit,
     crate::image::ImageSource,
@@ -748,6 +750,7 @@ exact_values!(
     crate::text::TextAlign,
     crate::text::InlineAlign,
     crate::interaction::Cursor,
+    crate::interaction::HitTest,
     crate::interaction::FocusRing,
     crate::image::ImageFit,
     crate::visual_effects::BlendMode,
@@ -851,11 +854,15 @@ impl Format for bool {
     }
 }
 
-/// 长度：`200`、`200px`、`50%`、`1fr`、`auto`、`min-content`、`max-content`
+/// 长度：`200`、`200px`、`50%`、`50vw`、`100vh`、`1.5em`、`1rem`、`1fr`、`auto`、`min-content`、`max-content`、`calc(...)`、`min(...)`、`max(...)`、`clamp(...)`
 impl Parse for Length {
     fn parse(text: &str) -> Result<Self, ParseError> {
         let t = text.trim();
         let number = |s: &str| s.trim().parse::<f32>().map_err(|_| invalid(text, "长度"));
+        let lower = t.to_ascii_lowercase();
+        if lower.starts_with("calc(") || lower.starts_with("min(") || lower.starts_with("max(") || lower.starts_with("clamp(") {
+            return crate::calc::parse_calc(t).map_err(ParseError::Invalid);
+        }
         Ok(match t {
             "auto" => Length::Auto,
             "min-content" => Length::MinContent,
@@ -863,6 +870,10 @@ impl Parse for Length {
             _ if t.ends_with('%') => Length::Pct(number(&t[..t.len() - 1])?),
             _ if t.ends_with("fr") => Length::Fr(number(&t[..t.len() - 2])?),
             _ if t.ends_with("px") => Length::Px(number(&t[..t.len() - 2])?),
+            _ if t.ends_with("vw") => Length::Vw(number(&t[..t.len() - 2])?),
+            _ if t.ends_with("vh") => Length::Vh(number(&t[..t.len() - 2])?),
+            _ if t.ends_with("rem") => Length::Rem(number(&t[..t.len() - 3])?),
+            _ if t.ends_with("em") => Length::Em(number(&t[..t.len() - 2])?),
             _ => Length::Px(number(t)?),
         })
     }
@@ -873,6 +884,14 @@ impl Format for Length {
         let _ = match self {
             Length::Px(v) => write!(out, "{v}"),
             Length::Pct(v) => write!(out, "{v}%"),
+            Length::Vw(v) => write!(out, "{v}vw"),
+            Length::Vh(v) => write!(out, "{v}vh"),
+            Length::Em(v) => write!(out, "{v}em"),
+            Length::Rem(v) => write!(out, "{v}rem"),
+            Length::Calc(id) => {
+                crate::calc::format_id(*id, out);
+                Ok(())
+            }
             Length::Fr(v) => write!(out, "{v}fr"),
             Length::Auto => write!(out, "auto"),
             Length::MinContent => write!(out, "min-content"),
@@ -922,7 +941,10 @@ impl Format for Color {
 impl Parse for Fill {
     fn parse(text: &str) -> Result<Self, ParseError> {
         let t = text.trim_start();
-        if t.starts_with('#') || t.get(..3).is_some_and(|head| head.eq_ignore_ascii_case("rgb")) {
+        if t.starts_with('#')
+            || t.trim_end().eq_ignore_ascii_case("transparent")
+            || t.get(..3).is_some_and(|head| head.eq_ignore_ascii_case("rgb"))
+        {
             return <Color as Parse>::parse(text).map(Fill::Color);
         }
         crate::gradient::Gradient::read_text(text).map(Fill::Gradient).map_err(ParseError::Invalid)
@@ -1071,6 +1093,11 @@ named!(crate::interaction::Cursor {
     Alias => "alias",
     Cell => "cell",
     AllScroll => "all_scroll",
+});
+named!(crate::interaction::HitTest {
+    Normal => "normal",
+    ChildrenOnly => "children_only",
+    None => "none",
 });
 named!(crate::drag_drop::DragPreview { Copy => "copy", Lift => "lift", None => "none" });
 named_open!(crate::visual_effects::BlendMode {
@@ -1504,6 +1531,11 @@ impl Props {
     pub(crate) fn entries(&self) -> &[Entry] {
         &self.0
     }
+
+    /// 保留非 `span`（直接行内调用）的属性，把 `Style::apply` / `Part::style()` 写入的条目标记剔除。
+    pub(crate) fn retain_inline(&mut self) {
+        self.0.retain(|e| !e.span);
+    }
 }
 
 /// 一个值拆给几个属性（四边的外边距）：静态值复制，绑定共用同一个闭包
@@ -1531,10 +1563,13 @@ pub(crate) fn bind_typed<T: PropType>(
     write: fn(&mut crate::tree::Tree, crate::tree::NodeId, T),
 ) {
     match slot {
-        // 挂载时：刚建的节点不会被覆盖着
+        // 挂载时：刚建的节点不会被覆盖着（用 batch 延迟下游状态副作用至 tree 借用释放后再刷新，避免 sync_disabled_state 重入借用）
         Slot::Static(stored) => {
             if let Some(value) = T::unstore(stored) {
-                write(&mut tree.borrow_mut(), id, value);
+                reactive::batch(|| {
+                    let mut tree = tree.borrow_mut();
+                    write(&mut tree, id, value);
+                });
             }
         }
         Slot::Bound(f) => bind_effect(tree, id, prop, move || eval::<T>(&*f), write),
@@ -1553,10 +1588,12 @@ fn bind_effect<T: PropType>(
     reactive::Effect::new(move || {
         let Some(value) = get() else { return };
         if let Some(tree) = tree.upgrade() {
-            let mut tree = tree.borrow_mut();
-            if let Some(value) = tree.hold_back(id, prop, value) {
-                write(&mut tree, id, value);
-            }
+            reactive::batch(|| {
+                let mut tree = tree.borrow_mut();
+                if let Some(value) = tree.hold_back(id, prop, value) {
+                    write(&mut tree, id, value);
+                }
+            });
         }
     });
 }
@@ -1579,7 +1616,7 @@ pub(crate) fn identity<T>(value: T) -> T {
 ///     applies: 适用于哪些元素（KindMask 的常量，| 连起来）,
 ///     inherited: 子孙继承,
 ///     anim: [插值方式, 停稳的误差, compositor 或 depth] 或者 [],
-///     method: exact（收这个类型）| into（收能转成它的）| editor、editor_into（多行输入框转给里面的编辑区）| manual（没有生成的链式方法）,
+///     method: exact（收这个类型）| into（收能转成它的）| manual（没有生成的链式方法）,
 ///     style: 样式对象能设它,
 ///     late: 挂载子元素之后才绑定,
 ///     bind: typed（静态值直接写，绑定建副作用）| custom(自己的绑定函数),
@@ -1749,6 +1786,7 @@ macro_rules! props {
                         }
                     },
                     parse: |text| <$ty as PropType>::parse(text).map(AnyValue::new),
+                    parse_stored: |text| <$ty as PropType>::parse(text).map(<$ty as PropType>::store),
                     choices: <$ty as PropType>::choices,
                     stored_value: |stored| <$ty as PropType>::peek(stored).map(AnyValue::new),
                     format: |value, out| match value.get::<$ty>() {
@@ -1842,20 +1880,6 @@ macro_rules! prop_method {
             self.set(keys::$key, value)
         }
     };
-    (editor; $name:ident; $ty:ty; $key:ident; $($doc:literal)*) => {
-        $(#[doc = $doc])*
-        pub fn $name(mut self, value: impl IntoProp<$ty>) -> Self {
-            self.put(keys::$key.id(), value.into_slot(identity));
-            self
-        }
-    };
-    (editor_into; $name:ident; $ty:ty; $key:ident; $($doc:literal)*) => {
-        $(#[doc = $doc])*
-        pub fn $name<V: Into<$ty> + 'static>(mut self, value: impl IntoProp<V>) -> Self {
-            self.put(keys::$key.id(), value.into_slot(V::into));
-            self
-        }
-    };
 }
 
 /// 控件构建器上的同名方法：记下来，建好元素以后调用（见 `element/methods.rs`）
@@ -1873,8 +1897,6 @@ macro_rules! forward_method {
             self.element(move |el| el.$name(value))
         }
     };
-    (editor; $($rest:tt)*) => { forward_method!(exact; $($rest)*); };
-    (editor_into; $($rest:tt)*) => { forward_method!(into; $($rest)*); };
 }
 
 /// 样式对象上的同名方法：由同一条属性定义生成
@@ -1893,8 +1915,6 @@ macro_rules! style_method {
             self.set(keys::$key, value)
         }
     };
-    (true; editor; $($rest:tt)*) => {};
-    (true; editor_into; $($rest:tt)*) => {};
 }
 
 pub(crate) use {anim_spec, bind_fn, forward_method, has_method, prop_method, property_doc, props, reset_fn, style_method};

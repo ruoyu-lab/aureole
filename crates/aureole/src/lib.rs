@@ -23,7 +23,7 @@
 //!
 //! - **元素和链式 API**：[`Element`] 是唯一的元素类型，[`rect`]、[`row`]、[`column()`]、[`text()`]、[`path`]、
 //!   [`image()`] 创建它，再链式设置样式和事件。自己的部件就是返回 `impl View` 的普通函数
-//! - **基础控件**（[`controls`]）：日期、时间、颜色、文件选择，按钮、输入框（单行、多行、密码）、复选框、单选组、开关、下拉选择、滑块、进度条、
+//! - **基础控件**（[`controls`]）：日期、时间、颜色、文件选择，表格，按钮、输入框（单行、多行、密码）、复选框、单选组、分段控件、开关、下拉选择、滑块、进度条、
 //!   数字输入、标签。行为完整（键盘、焦点、无障碍、拖动、弹出列表），默认的样子朴素（浅色、深色两套，跟着应用的外观），没有内置动画
 //! - **样式对象**：[`Style`] 是一组可以共用、合起来、带状态（悬停、按下、焦点、禁用，控件部位的勾选、选中、打开）的属性，
 //!   [`Element::style`] 用到元素上，控件的每个部位也收样式对象
@@ -70,12 +70,14 @@
 //! | `tokio` | 关 | `spawn_tokio`、`resource_tokio`、`TokioSpawner`、`TokioPlugin` |
 //! | `testing` | 关 | 测试工具 `aureole::testing`。只在开发依赖里打开 |
 //! | `devtools` | 关 | 开发工具 `aureole::devtools`（工具窗口连得上的插件、热加载）、`App::restarts_on_rebuild`。发布的应用不开 |
+//! | `markup` | 关 | 声明式视图（`.aur`）与样式表（`.aurs`）：`#[aureole::view]`、`#[aureole::view_methods]`、`aureole::aur!`、`aureole::style_sheet!` |
+//! | `gpu` | 关 | 零拷贝 GPU 渲染表面与低层 `wgpu` 接入：`aureole::gpu`（`gpu_surface`、`GpuSurfaceHandle`、`GpuFrameContext`、`GpuSurfaceRenderer`） |
 //!
 //! 特性关着时对应的 API 不存在。测试里用测试工具：
 //!
 //! ```toml
 //! [dev-dependencies]
-//! aureole = { version = "0.0.1-beta.4", features = ["testing"] }
+//! aureole = { version = "0.0.1-beta.5", features = ["testing"] }
 //! ```
 //!
 //! 这个 crate 是门面：只重新导出，加上特性开关。元素树、布局、文字、输入、动画在 `aureole-core`，应用、窗口、
@@ -97,12 +99,12 @@ pub use aureole_core::{
     Live, RangeValue, Role, Toggled, Property, PropertyValue, Curve, Easing, Spring, Tween,
     // 日期和时间、文件对话框的类型
     Date, ParseDateError, Time, Weekday, local_date_time, today, FileDialogKind, FileDialogRequest, FileFilter,
-    // 样式对象、效果
-    State, States, Style, SubmitKey, BlendMode, Filter, FilterChain, Mask,
+    // 样式对象、样式表、外观、效果
+    Combinator, CompoundSelector, Selector, State, States, Style, StyleRule, StyleSheet, SubmitKey, BlendMode, Filter, FilterChain, Mask, theme::Theme,
     // 元素
-    Element, Shader, View, column, path, rect, row, text, text_area, text_field, TextAlign, InlineAlign, IntoInline, Span, SpanInfo, rich_text, span, flow,
+    Element, ElementMethods, ElementProps, Shader, View, column, path, rect, row, text, text_area, text_field, TextAlign, InlineAlign, IntoInline, Span, SpanInfo, rich_text, span, flow,
     // 布局
-    Length, Number, Place, Track, Tracks, auto, auto_fill, auto_fit, fr, grid, max_content, min_content, pct, px,
+    CalcId, Length, Number, Place, Track, Tracks, auto, auto_fill, auto_fit, calc, em, fr, grid, max_content, min_content, pct, px, rem, vh, vw,
     // 角度
     Angle, deg, rad, turns,
     // 时长
@@ -125,7 +127,7 @@ pub use aureole_core::{
     ClickSource, Builtin, ChangeEvent, ChangeSource, ClickEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropData, ExternalDropEffect, ExternalDropEvent,
     FieldChangeEvent, FieldHandle, FieldValue, FileDropEvent, IntoChangeHandler,
     IntoHandler, PropagationPhase, PointerEventKind, ScrollEvent, WheelEvent,
-    Cursor, DragEvent, FocusHandle, FocusRing, GesturePhase, IntoStackOrder, KeyEvent, MouseButton, PinchEvent, PointerEvent,
+    Cursor, DragEvent, FocusHandle, FocusRing, GesturePhase, HitTest, IntoStackOrder, KeyEvent, MouseButton, PinchEvent, PointerEvent,
     RotateEvent, Shortcut, shortcut, Dismiss, Overlay, Placement, Side, DragOut, DragPreview, DropEvent, Reorderable, reorderable,
     KeyUpListener, is_key_down, key_up_listener,
     // 按键、修饰键，窗口交给元素树的输入事件（测试工具、录制回放也用它们）
@@ -154,16 +156,54 @@ pub use runtime::TokioPlugin;
 #[cfg(feature = "devtools")]
 pub use devtools::{watch_file, watch_file_with, set_image_watching};
 
+// 声明式标记写法（.aur / .aurs）
+#[cfg(feature = "markup")]
+pub use markup_macros::{ViewData, live_style_sheet, style_sheet, view, view_macro as aur, view_methods};
+
+#[cfg(feature = "markup")]
+pub mod markup {
+    //! 声明式视图（`.aur`）与样式表（`.aurs`）的运行期引擎、绑定表与调试热重载（`markup` 特性）。
+    //!
+    //! 两种入口可并存使用：
+    //! - `#[aureole::view]` + `#[aureole::view_methods]`：把结构体关联到同目录同名或指定 `.aur` 文件并自动实现 [`crate::View`]；
+    //! - `aureole::aur!("./panel.aur", { a, b, on_save })`：函数内轻量局部视图宏；
+    //! - `aureole::style_sheet!("./panel.aurs")` / `aureole::live_style_sheet!("./panel.aurs")`：供链式 API 直接复用 `.aurs` 样式表；
+    //! - `#[derive(aureole::ViewData)]`：为 `for` 循环数据结构体自动生成运行期绑定映射。
+
+    pub use markup::*;
+    pub use markup_macros::{ViewData, live_style_sheet, style_sheet, view_macro as aur};
+}
+
+// 零拷贝 GPU 渲染表面与低层 wgpu 接入
+#[cfg(feature = "gpu")]
+pub mod gpu {
+    //! 零拷贝 GPU 渲染表面（[`gpu_surface`]）与同版本 `wgpu` 导出。
+    //!
+    //! 3D 场景、自定义渲染管线与计算着色器直接编码在渲染线程当帧的同一个 `wgpu::CommandEncoder` 中，
+    //! 由界面通道原地采样合成，支持圆角裁剪、阴影、透明度、浮层遮罩、停靠拆栏与无头 `Harness::screenshot()` 像素测试。
+    //!
+    //! 不进窗口画（缩略图、导出图片、命令行或服务端出图）：[`OffscreenSurface`] 包住同一个渲染器，
+    //! 用 [`offscreen_gpu`] 的设备画一帧、读回像素。
+
+    pub use runtime::gpu_surface::{
+        Gpu, GpuFrameContext, GpuSurface, GpuSurfaceOptions, GpuSurfaceHandle, GpuSurfaceRenderer, GpuSurfaceView, OffscreenSurface, SurfaceFormat,
+        SurfaceTextInput, UiTexture, UiTextureTarget, gpu_surface, offscreen_gpu, wgpu,
+    };
+}
+
 // 基础控件
 pub use controls::{
-    Checkbox, Label, NumberField, ProgressBar, RadioGroup, Segmented, Select, Slider, Switch, button, checkbox, label, number_field, progress_bar,
-    radio_group, segmented, select, slider, switch,
+    Calendar, CalendarState, CalendarTexts, Checkbox, CheckboxState, ColorFormat, ColorPanel, ColorPicker, ColorState, ColorTexts, DatePicker, FilePicker,
+    FileState, FileTexts, FileValue, Label, NumberField, NumberState, PickerValue, ProgressBar, RadioGroup, RadioState, Segmented, Select, SelectState,
+    Slider, SliderState, SortOrder, Switch, SwitchState, Table, TableColumn, TableSelection, TableSort, TableState, TimePicker, TimeState, TimeTexts, button,
+    calendar, checkbox, color_panel_view, color_picker, date_picker, file_picker, label, number_field, progress_bar, radio_group, segmented, select, slider,
+    switch, table, time_picker,
 };
 
 pub use runtime::{
     App, Capabilities, CloseRequest, ColorOutput, DisplayColor, FileDialog, FrameClockKind, GpuError, GpuPreference, GroupCacheStats, Notification, OpenRequest, OpenSource, accept_drop_format,
     PageSetup, PlatformError, PrintJob, PrintOutcome, SingleInstance, TitleBar, Window, WindowHandle, WindowMaterial, beep, capabilities, clipboard, current_window, display_color, displays, group_cache_stats, notify,
-    open_path, open_url, quit, is_low_power_mode, is_motion_reduced, reveal_path, set_group_cache_budget, system_accent_color, system_appearance, appearance,
+    open_path, open_url, quit, is_low_power_mode, is_motion_reduced, reveal_path, set_group_cache_budget, system_accent_color, system_appearance, appearance, windows,
 };
 // 菜单栏和托盘
 #[cfg(feature = "menus")]

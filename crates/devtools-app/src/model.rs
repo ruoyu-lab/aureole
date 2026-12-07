@@ -31,6 +31,8 @@ pub const MAX_CONSOLE: usize = 5000;
 const PERF_KEEP: f64 = 310.0;
 /// 盯着的值每个留这么多次变化
 const MAX_WATCH_HISTORY: usize = 200;
+/// 盯着的值最多保留这么多条（与服务端上限对齐）
+const MAX_WATCHES: usize = 256;
 /// 动态的一组子元素默认先显示这么多个，别的折成一行"还有几行"
 pub const GROUP_PREVIEW: usize = 3;
 /// 动态的一组那一行的 key：最高位置 1，和元素的编号分开
@@ -53,7 +55,7 @@ pub struct Connected {
     pub cwd: String,
 }
 
-/// 看哪一页：结构、信号、控制台是独立的页（标题栏的页签切换），各有各的左栏、选中的和左栏的宽
+/// 看哪一页：结构、信号、控制台、性能是独立的页（标题栏的页签切换），结构/信号页各有各的选中的和左栏的宽
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Left {
     /// 元素的结构：左栏是结构，检查器看元素、事件、帧、动画
@@ -61,7 +63,7 @@ pub enum Left {
     Tree,
     /// 信号：左栏是信号，检查器看信号
     Signals,
-    /// 控制台：左栏是应用打印的，检查器看一条打印、一个盯着的值
+    /// 控制台：全宽日志列表（可选左侧观察栏），没有独立检查器
     Console,
     /// 性能：CPU、内存、GPU、显存的曲线，左边是模拟慢的机器（没有检查器）
     Performance,
@@ -113,17 +115,19 @@ pub enum Selection {
     Console(u64),
 }
 
-/// 要应用发哪些数据（时间线、控制台一直要）
+/// 要应用发哪些数据（按当前页签与时间线开关动态决定）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Subscription {
     tree: bool,
     signals: bool,
+    timeline: bool,
+    console: bool,
     performance: bool,
 }
 
 impl Subscription {
     fn request(self) -> Request {
-        Request::Subscribe { tree: self.tree, signals: self.signals, timeline: true, console: true, performance: self.performance }
+        Request::Subscribe { tree: self.tree, signals: self.signals, timeline: self.timeline, console: self.console, performance: self.performance }
     }
 }
 
@@ -189,6 +193,15 @@ pub enum PaletteAction {
     CopyCode,
 }
 
+/// 单个信号的行级细粒度响应式槽位（仅该信号变更或写入时通知对应行，不牵连其他行）
+#[derive(Clone, Copy)]
+pub struct SignalSlot {
+    /// 信号最新概况
+    pub info: Signal<SignalInfo>,
+    /// 该信号最近一次写入脉冲（每次写入加一）
+    pub write_pulse: Signal<u64>,
+}
+
 /// 发请求的地方：连接换了就换一个
 type Sink = Rc<dyn Fn(&Request)>;
 
@@ -242,7 +255,7 @@ pub struct Model {
     pub timeline_shown: Signal<bool>,
 
     // ---- 页 ----
-    /// 结构还是信号
+    /// 当前所在的页（结构、信号、控制台或性能）
     pub left: Signal<Left>,
     /// 结构页左栏的宽（拖中间的分界线改；结构页左栏宽、检查器窄，信号页反过来，两页分开记）
     pub left_width: Signal<f32>,
@@ -330,10 +343,14 @@ pub struct Model {
     pub why_open: Signal<Option<(String, u64)>>,
     /// 时间线跟着此刻走时隔一小会儿变一次：画时间线、曲线上此刻的竖线的读它
     pub tick: Signal<u64>,
+    /// 1Hz 低频节拍：供“多久前”等相对时间文字刷新，避免 30Hz 频繁重算
+    pub slow_tick: Signal<u64>,
 
     // ---- 信号 ----
     /// 信号
     pub signals: Signal<Rc<Vec<SignalInfo>>>,
+    /// 按信号编号索引的行级细粒度槽位（供信号列表原地更新值与写入闪动，避免整表重建）
+    signal_slots: StoredValue<HashMap<u64, SignalSlot>>,
     /// 一共有几个（框架内部的没发时也算上）
     pub signal_total: Signal<u32>,
     /// 显示框架内部的
@@ -342,6 +359,8 @@ pub struct Model {
     pub last_writes: Signal<Rc<HashMap<u64, f64>>>,
     /// 选中的信号的详细信息
     pub signal_detail: Signal<Option<Rc<SignalDetail>>>,
+    /// 收到当前 `signal_detail` 的本地统一时钟时刻（秒），配合 `slow_tick` 推算相对时间
+    pub signal_detail_at: Signal<Option<f64>>,
     /// 正在改信号的值
     pub signal_editing: Signal<bool>,
     /// 改值的输入框里的字
@@ -358,14 +377,12 @@ pub struct Model {
     pub console_levels: Signal<[bool; 4]>,
     /// 按文字筛
     pub console_filter: Signal<String>,
-    /// 展开着的值：`第几条:第几个值.路径`（检查器里的前面多一个 `i`）
+    /// 展开着的值：`第几条:第几个值.路径`
     pub console_open: Signal<Rc<HashSet<String>>>,
     /// 不在控制台页时新来的错误几条（页签上标红色的数）
     pub console_unseen: Signal<u32>,
     /// 时间线上点了一条打印：列表滚到它（在列表里点的不滚）
     pub console_reveal: Signal<Option<u64>>,
-    /// 控制台页左栏的宽
-    pub console_left_width: Signal<f32>,
     /// 控制台左边（盯着的值）开着
     pub console_sidebar: Signal<bool>,
 
@@ -438,7 +455,6 @@ impl Model {
             console_open: signal(Rc::default()),
             console_unseen: signal(0),
             console_reveal: signal(None),
-            console_left_width: signal(crate::ui::CONSOLE_LEFT_WIDTH),
             console_sidebar: signal(false),
             perf: signal(Rc::default()),
             perf_range: signal(60.0),
@@ -487,11 +503,14 @@ impl Model {
             write_effects: signal(None),
             why_open: signal(None),
             tick: signal(0),
+            slow_tick: signal(0),
             signals: signal(Rc::default()),
+            signal_slots: stored_value(HashMap::new()),
             signal_total: signal(0),
             internals: signal(false),
             last_writes: signal(Rc::default()),
             signal_detail: signal(None),
+            signal_detail_at: signal(None),
             signal_editing: signal(false),
             signal_draft: signal(String::new()),
             palette: signal(false),
@@ -525,6 +544,12 @@ impl Model {
                 model.tick.update(|t| *t = t.wrapping_add(1));
             }
         });
+        // 1Hz 低频节拍：仅在查看信号详情时刷新“多久前”相对时间
+        aureole::every(std::time::Duration::from_secs(1), move || {
+            if matches!(model.selection.get_untracked(), Selection::Signal(_)) && model.signal_detail.with_untracked(Option::is_some) {
+                model.slow_tick.update(|t| *t = t.wrapping_add(1));
+            }
+        });
         Effect::new(move || {
             let wanted = model.window.get().is_some().then(|| model.subscription());
             if let Some(wanted) = wanted
@@ -543,11 +568,18 @@ impl Model {
         });
     }
 
-    /// 要哪些数据：左栏看的那一种，⌘K 开着时两种都要；时间线、控制台一直要，性能只在那一页开着时要
+    /// 要哪些数据：左栏看的那一种，⌘K 开着时两种都要；时间线在显示着时要，控制台在控制台页或时间线显示着时要，性能只在那一页开着时要
     fn subscription(&self) -> Subscription {
         let left = self.left.get();
         let palette = self.palette.get();
-        Subscription { tree: left == Left::Tree || palette, signals: left == Left::Signals || palette, performance: left == Left::Performance }
+        let timeline = self.timeline_shown.get();
+        Subscription {
+            tree: left == Left::Tree || palette,
+            signals: left == Left::Signals || palette,
+            timeline,
+            console: left == Left::Console || timeline,
+            performance: left == Left::Performance,
+        }
     }
 
     /// 连接断了：回到还没连上的样子，用户的设置（左栏看什么、筛选、时间线的长度）留着
@@ -559,7 +591,9 @@ impl Model {
             self.window.set(None);
             self.clear_window_state();
             self.signals.set(Rc::default());
+            self.clear_signal_slots();
             self.signal_detail.set(None);
+            self.signal_detail_at.set(None);
             self.clock.set(ClockInfo { time: 0.0, speed: 1.0, paused: false });
             self.app_clock.set(None);
         });
@@ -663,10 +697,14 @@ impl Model {
             }
             Message::Curve { curve } => self.curve.set(curve.map(Rc::from)),
             Message::Signals { nodes, total } => {
+                self.sync_signal_slots(&nodes);
                 self.signals.set(Rc::new(nodes));
                 self.signal_total.set(total);
             }
-            Message::SignalDetail { detail } => self.signal_detail.set(detail.map(Rc::from)),
+            Message::SignalDetail { detail } => {
+                self.signal_detail_at.set(detail.as_ref().map(|_| aureole::host::clock::now()));
+                self.signal_detail.set(detail.map(Rc::from));
+            }
             Message::Failed { message, edit: Some(edit) } => self.value_failed(edit, message),
             Message::Failed { message, edit: None } => self.notice.set(Some(message)),
         }
@@ -780,7 +818,12 @@ impl Model {
                             }
                             x.info = w;
                         }
-                        None => all.push(Watch { history: vec![(w.time, w.value.clone())], info: w }),
+                        None => {
+                            if all.len() >= MAX_WATCHES {
+                                all.remove(0);
+                            }
+                            all.push(Watch { history: vec![(w.time, w.value.clone())], info: w });
+                        }
                     }
                 }
             });
@@ -857,9 +900,8 @@ impl Model {
     /// 这一页左栏的宽（控制台、性能没有检查器，用不到）
     pub fn page_left_width(&self) -> Signal<f32> {
         match self.left.get() {
-            Left::Tree => self.left_width,
             Left::Signals => self.signals_left_width,
-            Left::Console | Left::Performance => self.console_left_width,
+            Left::Tree | Left::Console | Left::Performance => self.left_width,
         }
     }
 
@@ -1479,6 +1521,13 @@ impl Model {
                 last.insert(write.signal, write.time);
             }
         });
+        self.signal_slots.with(|slots| {
+            for write in &writes {
+                if let Some(slot) = slots.get(&write.signal) {
+                    slot.write_pulse.update(|n| *n = n.wrapping_add(1));
+                }
+            }
+        });
         self.writes.update(|all| {
             let all = Rc::make_mut(all);
             all.extend(writes);
@@ -1736,6 +1785,47 @@ impl Model {
     /// 信号显示的名字：读到的名字，读不到时是类型
     pub fn signal_title(&self, info: &SignalInfo) -> String {
         self.signal_name(info.location.as_ref()).unwrap_or_else(|| short_type(info.type_name.as_deref().unwrap_or("副作用")))
+    }
+
+    /// 同步信号行级槽位：仅在单条信号变化时更新对应槽位，移除已消失信号并释放其槽位信号
+    fn sync_signal_slots(&self, nodes: &[SignalInfo]) {
+        let live: HashSet<u64> = nodes.iter().map(|n| n.id).collect();
+        self.signal_slots.update(|slots| {
+            slots.retain(|id, slot| {
+                let keep = live.contains(id);
+                if !keep {
+                    slot.info.dispose();
+                    slot.write_pulse.dispose();
+                }
+                keep
+            });
+            for info in nodes {
+                match slots.get(&info.id) {
+                    Some(slot) => {
+                        if slot.info.with_untracked(|cur| cur != info) {
+                            slot.info.set(info.clone());
+                        }
+                    }
+                    None => {
+                        slots.insert(info.id, SignalSlot { info: signal(info.clone()), write_pulse: signal(0) });
+                    }
+                }
+            }
+        });
+    }
+
+    fn clear_signal_slots(&self) {
+        self.signal_slots.update(|slots| {
+            for (_, slot) in slots.drain() {
+                slot.info.dispose();
+                slot.write_pulse.dispose();
+            }
+        });
+    }
+
+    /// 取单个信号的行级细粒度槽位
+    pub fn signal_slot(&self, id: u64) -> Option<SignalSlot> {
+        self.signal_slots.with(|slots| slots.get(&id).copied())
     }
 
     /// 一个信号的概况（列表里的）

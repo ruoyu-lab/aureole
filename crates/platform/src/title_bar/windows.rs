@@ -29,16 +29,14 @@
 
 use std::cell::Cell;
 use std::ffi::c_void;
-use std::sync::OnceLock;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice2, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual};
 use windows::core::Interface;
 use windows_sys::core::{PCWSTR, w};
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect, ScreenToClient};
-use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_F4};
@@ -65,33 +63,14 @@ const MK_LBUTTON: WPARAM = 1;
 /// 外壳要窗口在这个屏幕位置弹窗口菜单（任务栏上 Shift+右键）。系统的头文件里没有这个名字
 const WM_POPUPSYSTEMMENU: u32 = 0x0313;
 
-/// 这台机器的系统版本号（`CurrentBuildNumber`），读不到时是 0
-fn build_number() -> u32 {
-    static BUILD: OnceLock<u32> = OnceLock::new();
-    *BUILD.get_or_init(|| {
-        let key: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\0".encode_utf16().collect();
-        let name: Vec<u16> = "CurrentBuildNumber\0".encode_utf16().collect();
-        let mut buffer = [0u16; 16];
-        let mut size = std::mem::size_of_val(&buffer) as u32;
-        // SAFETY: 键名和值名以 0 结尾；缓冲区的大小写在 `size` 里，系统不会写出界
-        let status = unsafe {
-            RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buffer.as_mut_ptr().cast(), &mut size)
-        };
-        if status != ERROR_SUCCESS {
-            return 0;
-        }
-        String::from_utf16_lossy(&buffer).trim_end_matches('\0').trim().parse().unwrap_or(0)
-    })
-}
-
 /// 有 `DWMWA_SYSTEMBACKDROP_TYPE`（Windows 11 22H2 起）
 pub(crate) fn supports_backdrop() -> bool {
-    build_number() >= 22621
+    crate::system::windows::os_build() >= 22621
 }
 
 /// 有贴靠布局（Windows 11 起）
 pub(crate) fn supports_snap_layouts() -> bool {
-    build_number() >= 22000
+    crate::system::windows::os_build() >= 22000
 }
 
 fn hwnd_of(window: &dyn HasWindowHandle) -> Result<HWND, PlatformError> {
@@ -118,9 +97,15 @@ struct Subclass {
 }
 
 /// 窗口上的子类的状态，没挂时是空指针。指针是 [`attach`] 里 `Box::into_raw` 的，在 `WM_NCDESTROY` 之前一直有效
-fn state_of(hwnd: HWND) -> *const Subclass {
+fn state_of(hwnd: HWND) -> *mut Subclass {
     // SAFETY: 只读这个线程上的窗口的属性，名字以 0 结尾
-    unsafe { GetPropW(hwnd, STATE_PROPERTY) }.cast_const().cast()
+    unsafe { GetPropW(hwnd, STATE_PROPERTY) }.cast()
+}
+
+/// 在不跨越系统调用或重入的前提下短暂借用子类状态
+fn with_state<R>(hwnd: HWND, f: impl FnOnce(&Subclass) -> R) -> Option<R> {
+    // SAFETY: 见 `state_of`；窗口消息都在窗口的线程上，闭包只读写轻量字段且立即返回，不保留引用
+    unsafe { state_of(hwnd).as_ref() }.map(f)
 }
 
 /// 窗口隐藏了标题栏：挂上子类，系统按它重新算内容区；没有最大化、全屏时窗口放大一圈边框，内容区还是窗口库建窗口时的大小
@@ -172,10 +157,7 @@ pub(crate) fn frame_extra(window: &dyn HasWindowHandle) -> Option<[u32; 2]> {
 /// 应用自己画的最大化按钮的范围变了（逻辑像素）
 pub(crate) fn set_maximize_button_area(window: &dyn HasWindowHandle, area: Option<[f32; 4]>) {
     let Ok(hwnd) = hwnd_of(window) else { return };
-    // SAFETY: 见 `state_of`；窗口消息都在这个线程上，`Cell` 不跨线程
-    if let Some(state) = unsafe { state_of(hwnd).as_ref() } {
-        state.maximize_button.set(area);
-    }
+    with_state(hwnd, |state| state.maximize_button.set(area));
 }
 
 fn dpi_of(hwnd: HWND) -> u32 {
@@ -269,9 +251,7 @@ fn show_system_menu(hwnd: HWND, at: POINT) {
 
 /// 有材质时不让系统画窗口按钮（去掉 `WS_SYSMENU`），没有时还原。只管挂着子类（隐藏了标题栏）的窗口
 fn hide_system_buttons(hwnd: HWND, hide: bool) {
-    // SAFETY: 见 `state_of`
-    let Some(state) = (unsafe { state_of(hwnd).as_ref() }) else { return };
-    if state.no_system_menu.replace(hide) == hide {
+    if !with_state(hwnd, |state| state.no_system_menu.replace(hide) != hide).unwrap_or(false) {
         return;
     }
     let (style, _) = styles_of(hwnd);
@@ -343,13 +323,15 @@ fn client_lparam(point: POINT) -> LPARAM {
 }
 
 /// 内容区里的点（物理像素）算哪一块
-fn hit_at(hwnd: HWND, state: &Subclass, point: POINT) -> WindowHit {
+fn hit_at(hwnd: HWND, point: POINT) -> WindowHit {
     let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: 写进栈上的结构；`hwnd` 是活着的窗口
     unsafe { GetClientRect(hwnd, &mut client) };
     let (style, _) = styles_of(hwnd);
     let scale = dpi_of(hwnd) as f32 / 96.0;
-    let button = state.maximize_button.get().map(|[x, y, w, h]| [x * scale, y * scale, w * scale, h * scale]);
+    let button = with_state(hwnd, |state| state.maximize_button.get())
+        .flatten()
+        .map(|[x, y, w, h]| [x * scale, y * scale, w * scale, h * scale]);
     // 全屏（窗口库去掉了边框的样式）、不能改大小的窗口没有边框；最大化的窗口也不能拖着边改
     let framed = style & WS_THICKFRAME != 0 && !is_zoomed(hwnd);
     // 上边改大小的那一条和下边的边框一样宽
@@ -358,13 +340,13 @@ fn hit_at(hwnd: HWND, state: &Subclass, point: POINT) -> WindowHit {
 }
 
 /// 指针此刻在这个窗口的内容区里的哪一块。不在内容区里（窗口外面、系统的边框上、被别的窗口挡着，比如贴靠布局的浮层）时是 `None`
-fn pointer_hit(hwnd: HWND, state: &Subclass) -> Option<WindowHit> {
+fn pointer_hit(hwnd: HWND) -> Option<WindowHit> {
     let mut point = POINT { x: 0, y: 0 };
     let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: 写进栈上的结构；`hwnd` 是活着的窗口。`WindowFromPoint` 可能给这个窗口发 `WM_NCHITTEST`，子类照常回答
     let on_window = unsafe { GetCursorPos(&mut point) != 0 && WindowFromPoint(point) == hwnd && ScreenToClient(hwnd, &mut point) != 0 && GetClientRect(hwnd, &mut client) != 0 };
     let inside = point.x >= 0 && point.y >= 0 && point.x < client.right && point.y < client.bottom;
-    (on_window && inside).then(|| hit_at(hwnd, state, point))
+    (on_window && inside).then(|| hit_at(hwnd, point))
 }
 
 fn hit_code(hit: WindowHit) -> u32 {
@@ -383,12 +365,12 @@ fn hit_code(hit: WindowHit) -> u32 {
 }
 
 /// `WM_NCHITTEST`：系统先按窗口矩形和内容区回答（左、右、下的边框上是改大小），内容区里按 [`hit_at`]
-fn nc_hit_test(hwnd: HWND, state: &Subclass, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+fn nc_hit_test(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // 窗口库不处理这条消息，直接问系统
     // SAFETY: 参数都是系统交来的
     let hit = unsafe { DefWindowProcW(hwnd, WM_NCHITTEST, wparam, lparam) };
     if hit == HTCLIENT as LRESULT {
-        return hit_code(hit_at(hwnd, state, client_point(hwnd, lparam))) as LRESULT;
+        return hit_code(hit_at(hwnd, client_point(hwnd, lparam))) as LRESULT;
     }
     // 最大化时内容区外面只剩自动隐藏的任务栏那边让出的一条：不是改大小的地方
     if (HTLEFT as LRESULT..=HTBOTTOMRIGHT as LRESULT).contains(&hit) && is_zoomed(hwnd) {
@@ -409,30 +391,49 @@ fn track_leave(hwnd: HWND, flags: u32) {
 /// # Safety
 /// 由系统调用；窗口属性里的 `Subclass` 是 [`attach`] 里挂的，`WM_NCDESTROY` 时放掉
 unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let raw = state_of(hwnd);
-    // SAFETY: 见 `state_of`；窗口消息都在窗口的线程上
-    let Some(state) = (unsafe { raw.as_ref() }) else {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_message(hwnd, msg, wparam, lparam))) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::error!("标题栏窗口过程发生 panic（消息 {msg:#x}），已拦下防止跨 FFI 展开");
+            // SAFETY: 参数都是系统交来的；出错时交给系统默认处理
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let Some(previous) = with_state(hwnd, |state| state.previous) else {
         // 属性已经摘了：窗口要没了，这里不该再有消息，有的话交给系统的默认处理
         // SAFETY: 参数都是系统交来的
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
-    let previous = state.previous;
     let forward = |msg: u32, wparam: WPARAM, lparam: LPARAM| {
         // SAFETY: 交给挂上之前的窗口过程（窗口库的）
         unsafe { CallWindowProcW(previous, hwnd, msg, wparam, lparam) }
     };
+    let no_system_menu = || with_state(hwnd, |state| state.no_system_menu.get()).unwrap_or(false);
+    let over_button = || with_state(hwnd, |state| state.over_button.get()).unwrap_or(false);
     match msg {
         WM_NCCALCSIZE => {
-            // SAFETY: `wparam` 为 0 时 `lparam` 指向窗口矩形，不为 0 时指向 `NCCALCSIZE_PARAMS`，它的第一项也是窗口矩形；
+            let rect = lparam as *mut RECT;
+            if rect.is_null() {
+                return forward(msg, wparam, lparam);
+            }
+            // SAFETY: `rect` 非空；`wparam` 为 0 时指向窗口矩形，不为 0 时指向 `NCCALCSIZE_PARAMS`，它的第一项也是窗口矩形；
             // 都在这次消息处理完之前有效。改成内容区，返回 0：系统照常保留原来的内容
-            let rect = unsafe { &mut *(lparam as *mut RECT) };
-            *rect = rect_of(client_edges(hwnd, edges_of(*rect)));
+            let current = unsafe { *rect };
+            let next = rect_of(client_edges(hwnd, edges_of(current)));
+            // SAFETY: 同上；不跨系统调用保留可变引用
+            unsafe { *rect = next };
             return 0;
         }
-        WM_NCHITTEST => return nc_hit_test(hwnd, state, wparam, lparam),
+        WM_NCHITTEST => return nc_hit_test(hwnd, wparam, lparam),
         WM_GETMINMAXINFO => {
             let info = lparam as *mut MINMAXINFO;
-            // SAFETY: `lparam` 指向系统交来的 `MINMAXINFO`，这次消息处理完之前一直有效
+            if info.is_null() {
+                return forward(msg, wparam, lparam);
+            }
+            // SAFETY: `info` 非空，指向系统交来的 `MINMAXINFO`，这次消息处理完之前一直有效
             let (min, max) = unsafe { ((*info).ptMinTrackSize, (*info).ptMaxTrackSize) };
             let result = forward(msg, wparam, lparam);
             // 窗口库改了的（应用设了最小、最大的内容区大小）是按"内容区就是整个窗口"算的：补上边框
@@ -451,20 +452,22 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             return result;
         }
         // 窗口库重设样式（进出全屏、改能不能缩放）时不把 `WS_SYSMENU` 加回来
-        WM_STYLECHANGING if state.no_system_menu.get() && wparam as i32 == GWL_STYLE => {
-            // SAFETY: 改的是样式时 `lparam` 指向系统交来的 `STYLESTRUCT`，这次消息处理完之前有效
-            let change = unsafe { &mut *(lparam as *mut STYLESTRUCT) };
-            change.styleNew &= !WS_SYSMENU;
+        WM_STYLECHANGING if no_system_menu() && wparam as i32 == GWL_STYLE => {
+            let change = lparam as *mut STYLESTRUCT;
+            if !change.is_null() {
+                // SAFETY: `change` 非空，改的是样式时指向系统交来的 `STYLESTRUCT`，这次消息处理完之前有效
+                unsafe { (*change).styleNew &= !WS_SYSMENU };
+            }
         }
         // 没有 `WS_SYSMENU` 时系统不管 Alt+F4：窗口库照常收到按键，之后发关闭（和系统做的一样，应用的关闭询问照常）
-        WM_SYSKEYDOWN if state.no_system_menu.get() && wparam == WPARAM::from(VK_F4) => {
+        WM_SYSKEYDOWN if no_system_menu() && wparam == WPARAM::from(VK_F4) => {
             let result = forward(msg, wparam, lparam);
             // SAFETY: 往这个窗口自己的消息队列放一条系统命令
             unsafe { PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE as WPARAM, 0) };
             return result;
         }
         // Alt+空格：系统要弹窗口菜单，没有 `WS_SYSMENU` 时它不弹，自己弹在内容区左上角、标题栏下面
-        WM_SYSCOMMAND if state.no_system_menu.get() && wparam & 0xFFF0 == SC_KEYMENU as WPARAM && lparam == LPARAM::from(b' ') => {
+        WM_SYSCOMMAND if no_system_menu() && wparam & 0xFFF0 == SC_KEYMENU as WPARAM && lparam == LPARAM::from(b' ') => {
             let mut point = POINT { x: 0, y: caption_height(dpi_of(hwnd)) };
             // SAFETY: `hwnd` 是活着的窗口，`point` 在栈上
             unsafe { ClientToScreen(hwnd, &mut point) };
@@ -472,34 +475,37 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             return 0;
         }
         // 任务栏上 Shift+右键：`lparam` 是屏幕坐标
-        WM_POPUPSYSTEMMENU if state.no_system_menu.get() => {
+        WM_POPUPSYSTEMMENU if no_system_menu() => {
             show_system_menu(hwnd, POINT { x: i32::from(lparam as i16), y: i32::from((lparam >> 16) as i16) });
             return 0;
         }
         WM_DPICHANGED => {
-            state.dpi_changing.set(true);
+            with_state(hwnd, |state| state.dpi_changing.set(true));
             let result = forward(msg, wparam, lparam);
             // 窗口库处理的时候窗口可能没了：重新取
-            // SAFETY: 见 `state_of`
-            if let Some(state) = unsafe { state_of(hwnd).as_ref() } {
-                state.dpi_changing.set(false);
-            }
+            with_state(hwnd, |state| state.dpi_changing.set(false));
             return result;
         }
         // 窗口库换 DPI 时按内容区定了新的窗口大小（保持逻辑大小）：放大一圈边框（新 DPI 下的），内容区才是它要的大小。只补这一次
-        WM_WINDOWPOSCHANGING if state.dpi_changing.get() => {
-            // SAFETY: `lparam` 指向系统交来的 `WINDOWPOS`，这次消息处理完之前一直有效
-            let pos = unsafe { &mut *(lparam as *mut WINDOWPOS) };
-            if pos.flags & SWP_NOSIZE == 0 {
-                state.dpi_changing.set(false);
-                if let Some([width, height]) = extra_of(hwnd) {
-                    pos.cx += width;
-                    pos.cy += height;
+        WM_WINDOWPOSCHANGING if with_state(hwnd, |state| state.dpi_changing.get()).unwrap_or(false) => {
+            let pos = lparam as *mut WINDOWPOS;
+            if !pos.is_null() {
+                // SAFETY: `pos` 非空，指向系统交来的 `WINDOWPOS`，这次消息处理完之前一直有效
+                let resized = unsafe { (*pos).flags } & SWP_NOSIZE == 0;
+                if resized {
+                    with_state(hwnd, |state| state.dpi_changing.set(false));
+                    if let Some([width, height]) = extra_of(hwnd) {
+                        // SAFETY: 同上；不跨系统调用保留可变引用
+                        unsafe {
+                            (*pos).cx += width;
+                            (*pos).cy += height;
+                        }
+                    }
                 }
             }
         }
         WM_NCMOUSEMOVE if wparam == HTMAXBUTTON as WPARAM => {
-            state.over_button.set(true);
+            with_state(hwnd, |state| state.over_button.set(true));
             forward(WM_MOUSEMOVE, 0, client_lparam(client_point(hwnd, lparam)));
             // 每次都重新要，而且在转给窗口库之后：指针从窗口外面直接进到按钮上时，窗口库会改成盯着客户区
             // （一个线程只有一份），之后要的才算数
@@ -508,8 +514,8 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             return forward(msg, wparam, lparam);
         }
         // 从按钮移到别的非客户区（上边改大小的那一条、系统的边框）：按钮上的悬停该收起
-        WM_NCMOUSEMOVE if state.over_button.get() => {
-            state.over_button.set(false);
+        WM_NCMOUSEMOVE if over_button() => {
+            with_state(hwnd, |state| state.over_button.set(false));
             forward(WM_MOUSELEAVE, 0, 0);
         }
         // 第二下按下也算按下：双击由元素的处理器决定，不让系统按它的最大化按钮处理
@@ -522,31 +528,33 @@ unsafe extern "system" fn subclass_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             return 0;
         }
         // 指针从内容移到按钮上：客户区算离开了，但窗口库该以为指针还在窗口里
-        WM_MOUSELEAVE if pointer_hit(hwnd, state) == Some(WindowHit::MaximizeButton) => return 0,
-        WM_NCMOUSELEAVE if state.over_button.get() => {
-            match pointer_hit(hwnd, state) {
+        WM_MOUSELEAVE if pointer_hit(hwnd) == Some(WindowHit::MaximizeButton) => return 0,
+        WM_NCMOUSELEAVE if over_button() => {
+            match pointer_hit(hwnd) {
                 // 还在按钮上：下一次移动会接着盯着
                 Some(WindowHit::MaximizeButton) => {}
                 // 从按钮移回内容：接着盯着客户区
                 Some(WindowHit::Client) => {
-                    state.over_button.set(false);
+                    with_state(hwnd, |state| state.over_button.set(false));
                     track_leave(hwnd, TME_LEAVE);
                 }
                 // 移出了窗口、到了改大小的地方、被别的窗口挡住（贴靠布局的浮层）：告诉窗口库
                 _ => {
-                    state.over_button.set(false);
+                    with_state(hwnd, |state| state.over_button.set(false));
                     forward(WM_MOUSELEAVE, 0, 0);
                 }
             }
             return 0;
         }
         WM_NCDESTROY => {
-            // SAFETY: 窗口要没了：换回原来的窗口过程，之后不再有这个子类的消息；`raw` 是 `attach` 里 `Box::into_raw` 的指针，
-            // 从它放掉，下面不再用 `state`（`forward` 只拿着原来的窗口过程）
+            // SAFETY: 窗口要没了：先摘掉属性再换回原来的窗口过程，此时没有任何活跃的 `&Subclass` 引用；
+            // `RemovePropW` 返回的是 `attach` 里 `Box::into_raw` 存进去的指针，非空时只释放一次
             unsafe {
+                let raw = RemovePropW(hwnd, STATE_PROPERTY).cast::<Subclass>();
                 SetWindowLongPtrW(hwnd, GWLP_WNDPROC, previous.map_or(0, |proc| proc as *const () as isize));
-                RemovePropW(hwnd, STATE_PROPERTY);
-                drop(Box::from_raw(raw.cast_mut()));
+                if !raw.is_null() {
+                    drop(Box::from_raw(raw));
+                }
             }
             return forward(msg, wparam, lparam);
         }

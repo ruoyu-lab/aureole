@@ -64,7 +64,6 @@ pub enum AppearanceMode {
 /// 运行时从平台层读（[`SystemBackend::conventions`]）；测试工具固定成 macOS 的一套（测试按 Command 写快捷键，
 /// 在哪个系统上跑结果都一样），也可以换成别的平台的。没有装实现时是编译目标的系统的（[`Conventions::current`]）
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct Conventions {
     /// 快捷键的主修饰键（快捷键写法里的 `CmdOrCtrl`）：macOS 是 Command（[`Modifiers::SUPER`]），其他平台是 Control
     pub primary_modifier: Modifiers,

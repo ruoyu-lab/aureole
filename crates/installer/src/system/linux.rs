@@ -2,19 +2,10 @@
 
 use std::path::Path;
 
-use super::Registered;
+use super::{Registered, desktop_quote};
 use crate::Error;
 use crate::engine::InstallOptions;
 use crate::manifest::Manifest;
-
-/// `.desktop` 里的路径：有特殊字符时加引号，反斜杠、引号转义
-fn desktop_quote(text: &str) -> String {
-    if text.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '`' | '&' | ';' | '(' | ')')) {
-        format!("\"{}\"", text.replace('\\', "\\\\\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
-    } else {
-        text.to_owned()
-    }
-}
 
 /// `.desktop` 的内容
 fn desktop_entry(manifest: &Manifest, directory: &Path) -> String {
@@ -49,9 +40,8 @@ fn mime_info(manifest: &Manifest) -> Option<String> {
     (!types.is_empty()).then(|| format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n{types}</mime-info>\n"))
 }
 
-/// 登记到 `data`（一般是 `~/.local/share`）
-pub(super) fn register(data: &Path, manifest: &Manifest, options: &InstallOptions) -> Result<Registered, Error> {
-    let mut registered = Registered::default();
+/// 登记到 `data`（一般是 `~/.local/share`）；每写完一个文件即记入 `registered`，中途失败时由调用方回滚撤销
+pub(super) fn register(data: &Path, manifest: &Manifest, options: &InstallOptions, registered: &mut Registered) -> Result<(), Error> {
     let mut write = |path: std::path::PathBuf, bytes: &[u8]| -> Result<(), Error> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
@@ -70,8 +60,8 @@ pub(super) fn register(data: &Path, manifest: &Manifest, options: &InstallOption
     if let Some(info) = mime_info(manifest) {
         write(data.join("mime/packages").join(format!("{}.xml", manifest.identifier)), info.as_bytes())?;
     }
-    refresh_databases(&registered);
-    Ok(registered)
+    refresh_databases(registered);
+    Ok(())
 }
 
 /// 让桌面知道变了。这两个工具不一定有，没有也不算失败：下次登录时桌面会重新扫描

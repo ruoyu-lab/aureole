@@ -55,6 +55,7 @@ pub(crate) fn line_icon(shape: VectorPath) -> Element {
 pub(crate) struct Shell {
     pub style: Style,
     pub input: Style,
+    pub field_width: f32,
     pub button: Style,
     pub disabled: Flag,
     pub focus: FocusHandle,
@@ -77,7 +78,7 @@ pub(crate) struct Shell {
 
 /// 外框里一个输入框、右边一个按钮，下面弹出内容。↓ 打开（焦点进弹出层），Esc 关上（焦点回输入框）
 pub(crate) fn field_with_popup(shell: Shell) -> Element {
-    let Shell { style, input, button, disabled, focus, open, draft, placeholder, commit, icon, icon_name, report, popup, on_dismiss } = shell;
+    let Shell { style, input, field_width, button, disabled, focus, open, draft, placeholder, commit, icon, icon_name, report, popup, on_dismiss } = shell;
     let field = {
         let (blur, submit) = (commit.clone(), commit);
         let el = text_field(draft)
@@ -91,6 +92,7 @@ pub(crate) fn field_with_popup(shell: Shell) -> Element {
             })
             .on_submit(move |_| submit());
         let el = if let Flag::Off = disabled { el } else { disabled.apply(el) };
+        let el = el.style(&Style::new().width(field_width));
         part(el, &parts::picker::FIELD_TEXT.style(), &input, &States::new())
     };
     let trigger = {

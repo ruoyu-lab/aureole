@@ -333,7 +333,7 @@ pub(super) fn click(tree: &TreeRef, target: NodeId, kind: EventType, button: Mou
 }
 
 /// 把造好的点击从 `target` 冒泡出去，见 [`click`]
-pub(super) fn send_click(tree: &TreeRef, target: NodeId, kind: EventType, mut event: ClickEvent) -> Builtin {
+pub(in crate::tree) fn send_click(tree: &TreeRef, target: NodeId, kind: EventType, mut event: ClickEvent) -> Builtin {
     let path = tree.borrow().route_path(target);
     dispatch(tree, &path, kind, &mut event, POINTER, |tree, id, phase, event: &ClickEvent| {
         if phase != PropagationPhase::Capture && tree.borrow().wants_text_input(id) {
@@ -698,6 +698,25 @@ fn end_drag(tree: &TreeRef, phase: GesturePhase) {
     };
     let (owner, at, mut event) = call;
     deliver(tree, owner, EventType::Drag, at, &mut event);
+}
+
+/// 子树 `root` 要移走了（它的作用域马上释放，节点随后退场或卸载）：拿着拖动、捏合、旋转的元素在里面的话，
+/// 趁它的处理器和信号还在，先照常给它发 `Cancel`（元素之间的拖放同时取消、影子飞回去），手势就此结束。
+/// 指针仍被按着：之后的移动不再算拖动，松开也不算点击
+pub(crate) fn cancel_gestures_within(tree: &TreeRef, root: NodeId) {
+    let (inside, drag_drop) = {
+        let t = tree.borrow();
+        let inside = t.router.drag().and_then(Drag::owner).is_some_and(|owner| t.nodes.is_within(owner, root));
+        (inside, t.drag_drop.dragging())
+    };
+    if inside {
+        if drag_drop {
+            finish_drag_drop(tree, Finish::Cancel);
+        } else {
+            end_drag(tree, GesturePhase::Cancel);
+        }
+    }
+    super::gesture::cancel_pads_within(tree, root);
 }
 
 /// 元素之间拖放时按了 Esc：取消，影子飞回去（指针仍被按着，之后的移动不再算拖动，松开也不算点击）

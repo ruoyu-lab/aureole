@@ -15,7 +15,7 @@ pub fn spinner() -> Element {
     row()
         .style(&part::SPINNER.style())
         .accessibility_role(Role::ProgressIndicator)
-        .accessibility_name("正在加载")
+        .accessibility_name(|| crate::texts::with_kit_texts(|t| t.loading.clone()))
         .child(crate::glyphs::arc())
         .rotation(move || rad(if spinning.get() { TAU } else { 0.0 }))
         .transition(Property::Rotation, Tween::new(Duration::from_millis(period)).linear().forever())
@@ -24,7 +24,15 @@ pub fn spinner() -> Element {
 
 /// 整块的"正在加载"：转圈加一行字，在页面、列表的位置上居中
 pub fn loading<S: Into<String> + 'static>(label: impl IntoProp<S>) -> Element {
-    column().style(&part::ROOT.style()).child(spinner()).child(text(label).style(&part::LABEL.style()))
+    let spoken = crate::shared_text(label);
+    let shown = spoken.clone();
+    column()
+        .style(&part::ROOT.style())
+        .accessibility_role(Role::Status)
+        .accessibility_live(Live::Polite)
+        .accessibility_name(move || spoken())
+        .child(spinner().accessibility_hidden(true))
+        .child(text(move || shown()).style(&part::LABEL.style()))
 }
 
 /// 骨架的一块：内容还没来时占好位置（默认占满一行、高一行字），轻轻地呼吸。用 `.width(..)`、`.height(..)` 改大小
@@ -41,5 +49,7 @@ pub fn skeleton() -> Element {
 
 /// 几行字的骨架：最后一行短一些
 pub fn skeleton_text(lines: usize) -> Element {
-    (0..lines).fold(column().gap(8).accessibility_name("正在加载"), |el, i| el.child(skeleton().width(pct(if i + 1 == lines && lines > 1 { 60.0 } else { 100.0 }))))
+    (0..lines).fold(column().gap(8).accessibility_name(|| crate::texts::with_kit_texts(|t| t.loading.clone())), |el, i| {
+        el.child(skeleton().width(pct(if i + 1 == lines && lines > 1 { 60.0 } else { 100.0 })))
+    })
 }

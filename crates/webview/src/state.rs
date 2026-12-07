@@ -20,16 +20,13 @@ use aureole::{Signal, signal};
 use aureole_core::{MainThreadSender, main_thread_sender};
 use aureole_render::Gpu;
 
-/// 网页在窗口里的位置和大小：CEF 要逻辑大小（`view_rect`）、缩放（`screen_info`）、
-/// 屏幕坐标（`screen_point`，输入法的候选框、弹出层用）
+/// 网页在窗口里的大小和缩放：CEF 要逻辑大小（`view_rect`）与缩放（`screen_info`）
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Geometry {
     /// 内容区的大小，逻辑像素
     pub size: [f32; 2],
     /// 窗口缩放（逻辑像素 -> 物理像素）
     pub scale: f32,
-    /// 内容区左上角在窗口里的位置，逻辑像素
-    pub origin: [f32; 2],
 }
 
 pub(crate) struct Shared {
@@ -98,7 +95,7 @@ pub(crate) struct Shared {
     /// 用户脚本经 DevTools 协议注册过的（`scripts` 管）
     pub scripts_registered: RefCell<Vec<crate::scripts::Registered>>,
     /// DevTools 协议：等结果的命令、事件的监听（`devtools` 管）
-    pub devtools: RefCell<crate::devtools::DevToolsState>,
+    pub devtools: RefCell<crate::devtools::DevtoolsState>,
     /// 页面和应用互相说话：哪些框架算数、收消息的、登记的函数（`bridge` 管）
     pub bridge: RefCell<crate::bridge::BridgeState>,
     /// 还在等结果的脚本（`script` 管）
@@ -129,12 +126,13 @@ pub(crate) struct Hooks {
     pub context_menu: Option<Rc<dyn Fn(crate::ContextMenu)>>,
     pub auth: Option<Rc<dyn Fn(crate::AuthRequest)>>,
     pub certificate_error: Option<Rc<dyn Fn(crate::CertificateError)>>,
-    pub close_requested: Option<Rc<dyn Fn()>>,
+    pub close_request: Option<Rc<dyn Fn()>>,
     pub console: Option<Rc<dyn Fn(crate::ConsoleMessage)>>,
 }
 
 /// 页面要去的一个地址（[`WebController::on_navigate`]）
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Navigation {
     /// 要去的地址
     pub url: String,
@@ -325,7 +323,6 @@ impl Page {
         self.texture.store(id.unwrap_or(0), Ordering::Release);
     }
 
-    /// 窗口共用的 GPU 设备；还没开过窗口时为 `None`
     /// 换上了一帧新画面（复制进了元素引用的纹理）
     pub(crate) fn note_arrival(&self) {
         self.arrived.fetch_add(1, Ordering::Relaxed);
@@ -563,7 +560,7 @@ impl WebController {
     }
 
     /// 页面要弹对话框（`alert`、`confirm`、`prompt`、离开页面前的确认）时交给 `handler`，应用用自己的界面问，
-    /// 答复 [`crate::Dialog`]。不设时 Windows 上用系统的对话框
+    /// 答复 [`crate::Dialog`]。不设时在 macOS 与 Windows 上用系统的对话框
     pub fn on_dialog(&self, handler: impl Fn(crate::Dialog) + 'static) {
         self.shared.hooks.borrow_mut().dialog = Some(Rc::new(handler));
     }
@@ -687,7 +684,7 @@ impl WebController {
     }
 
     /// 页面里点了右键时交给 `handler`：点在哪、链接、图片、选中的文字、能不能编辑（[`crate::ContextMenu`]）。菜单由应用画，
-    /// 菜单项用这里的编辑命令（[`WebController::copy`] 这些）、[`WebController::download`]、[`crate::DevTools::inspect`] 实现。
+    /// 菜单项用这里的编辑命令（[`WebController::copy`] 这些）、[`WebController::download`]、[`crate::Devtools::inspect`] 实现。
     /// 不设时不弹菜单
     pub fn on_context_menu(&self, handler: impl Fn(crate::ContextMenu) + 'static) {
         self.shared.hooks.borrow_mut().context_menu = Some(Rc::new(handler));
@@ -804,8 +801,8 @@ impl WebController {
 
     /// 页面关掉了自己（脚本里的 `window.close()`，一般是脚本开的新窗口）时调用 `handler`，应用把标签、窗口收起来。
     /// 之后元素不再按地址重新打开它，[`WebController::load`] 时才打开
-    pub fn on_close_requested(&self, handler: impl Fn() + 'static) {
-        self.shared.hooks.borrow_mut().close_requested = Some(Rc::new(handler));
+    pub fn on_close_request(&self, handler: impl Fn() + 'static) {
+        self.shared.hooks.borrow_mut().close_request = Some(Rc::new(handler));
     }
 
     /// 静音了

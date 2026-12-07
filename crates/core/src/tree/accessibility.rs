@@ -29,7 +29,7 @@ use reactive::batch;
 use slotmap::{Key as _, KeyData, SecondaryMap};
 
 use super::interaction::KeyScroll;
-use super::route::finish_edit;
+use super::route::{finish_edit, send_click};
 use super::{Node, NodeId, NodeStore, Tree, TreeRef, bind, run_focus_callbacks};
 use crate::accessibility::{AccessibilityProps, RangeValue};
 use crate::property::PropId;
@@ -154,6 +154,9 @@ impl Accessibility {
     pub fn forget(&mut self, id: NodeId) {
         if !self.labels.is_empty() {
             self.labels.retain(|(label, _)| *label != id);
+        }
+        if !self.actives.is_empty() {
+            self.actives.retain(|&active| active != id);
         }
         if let Some(props) = self.props.remove(id)
             && props.live.is_some()
@@ -593,7 +596,7 @@ impl Tree {
         if let Some(scroll) = &node.scroll
             && scroll.surface.is_none()
         {
-            // 多行输入框外面的视口只是外观
+            // 带独立裁剪表面的（如浮层）不按滚动视图报，其余滚动视口报 ScrollView
             return Role::ScrollView;
         }
         if self.listens(id, EventType::Click) {
@@ -789,10 +792,10 @@ impl Tree {
         let focused = self.router.focused() == Some(id);
         let sent = mem::take(&mut self.accessibility.sent[id].virtuals);
         let Some(provider) = self.nodes.element_kind(id).and_then(|k| k.accessibility_provider()) else { return };
-        let mut cx = AccessibilityContext { base, size, content, disabled, focused, sent: &sent, children: Vec::new(), out, inline_order: Vec::new() };
+        let mut cx = AccessibilityContext { base, size, content, disabled, focused, sent: &sent, children: Vec::new(), descendants: Vec::new(), out, inline_order: Vec::new() };
         provider.virtual_children(&mut cx);
         provider.write_node(ax, &cx);
-        let (virtuals, inline_order) = (cx.children, cx.inline_order);
+        let (mut virtuals, descendants, inline_order) = (cx.children, cx.descendants, cx.inline_order);
         if !virtuals.is_empty() {
             let mut children: Vec<AxId> = self.accessibility.sent[id].children.iter().map(|&c| accessibility_id(c)).collect();
             let ids = virtuals.iter().map(|&(key, _)| child_id(base, key));
@@ -831,6 +834,7 @@ impl Tree {
             }
             ax.set_children(children);
         }
+        virtuals.extend(descendants);
         self.accessibility.sent[id].virtuals = virtuals;
     }
 
@@ -1066,9 +1070,9 @@ fn provided(tree: &TreeRef, id: NodeId, child: Option<u32>, request: &ActionRequ
     true
 }
 
-/// 点击：输入框、可选中的文字获得焦点；其他的调用自己（或者最近的祖先）的 `on_click`
+/// 点击：输入框、可选中的文字获得焦点；其他的按捕获 → 目标 → 冒泡分发 `Click`
 fn click(tree: &TreeRef, id: NodeId) {
-    let handlers = {
+    let event = {
         let t = tree.borrow();
         if let Some(target) = t.press_target(id, None) {
             drop(t);
@@ -1082,21 +1086,15 @@ fn click(tree: &TreeRef, id: NodeId) {
             run_focus_callbacks(callbacks);
             return;
         }
-        let mut current = Some(id);
-        let mut found = None;
-        while let Some(n) = current {
-            let Some(node) = t.nodes.get(n) else { break };
-            if t.listens(n, EventType::Click) {
-                found = (!t.disabled(n)).then(|| (t.handlers_of(n, EventType::Click, Handler::click), t.click_event(n, ClickSource::Accessibility, MouseButton::Left, 1)));
-                break;
-            }
-            current = node.parent;
+        if t.disabled(id) {
+            return;
         }
-        found
+        if !t.route_path(id).iter().any(|&n| t.listens(n, EventType::Click) && !t.disabled(n)) {
+            return;
+        }
+        t.click_event(id, ClickSource::Accessibility, MouseButton::Left, 1)
     };
-    if let Some((handlers, event)) = handlers {
-        batch(|| handlers.iter().for_each(|h| h(&event)));
-    }
+    send_click(tree, id, EventType::Click, event);
 }
 
 /// 设置文字：有文字输入客户端的（输入框）整段换掉，按编辑记进撤销（[`crate::kinds::TextInputClient::replace_range`]），
@@ -1142,19 +1140,17 @@ fn set_number(tree: &TreeRef, id: NodeId, f: impl FnOnce(&RangeValue) -> f64) {
     batch(|| handlers.iter().for_each(|h| h(value)));
 }
 
-/// 右键菜单：像在元素正中点了右键
+/// 右键菜单：像在元素正中点了右键，按捕获 → 目标 → 冒泡分发 `SecondaryClick`
 fn context_menu(tree: &TreeRef, id: NodeId) {
-    let call = {
+    let event = {
         let t = tree.borrow();
-        if t.disabled(id) {
+        if t.disabled(id) || t.screen_rect(id).is_none() {
             return;
         }
-        if !t.listens(id, EventType::SecondaryClick) || t.screen_rect(id).is_none() {
+        if !t.route_path(id).iter().any(|&n| t.listens(n, EventType::SecondaryClick) && !t.disabled(n)) {
             return;
         }
-        let event = t.click_event(id, ClickSource::Accessibility, MouseButton::Right, 1);
-        (t.handlers_of(id, EventType::SecondaryClick, Handler::click), event)
+        t.click_event(id, ClickSource::Accessibility, MouseButton::Right, 1)
     };
-    let (handlers, event) = call;
-    batch(|| handlers.iter().for_each(|h| h(&event)));
+    send_click(tree, id, EventType::SecondaryClick, event);
 }

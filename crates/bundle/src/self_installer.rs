@@ -75,7 +75,10 @@ pub fn package(options: &BundleOptions, exe: &Path, webview: Option<&Runtime>, s
             builder.add(name, helper, true);
         }
         for (path, source) in &runtime.files {
-            builder.add(path, source, false);
+            // Linux 上子进程程序和沙箱程序在 runtime.files 里，解压后必须保留可执行权限位
+            let executable = os == "linux"
+                && matches!(Path::new(path).file_name().and_then(|n| n.to_str()), Some(crate::webview::HELPER | "chrome-sandbox"));
+            builder.add(path, source, executable);
         }
     }
     if icon.is_some() {

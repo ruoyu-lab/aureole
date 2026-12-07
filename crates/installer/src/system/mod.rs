@@ -15,6 +15,19 @@ use crate::Error;
 
 pub use clsid::notification_activator_clsid;
 
+/// Linux `.desktop` 文件 `Exec=` 里的路径参数转义（按 Desktop Entry 规范）：
+/// 含空白或保留符号时用双引号包裹，对 `"`、`` ` ``、`$`、`\` 先按参数转义再按字符串值二次转义反斜杠。
+/// 打包工具与安装程序共用此实现，确保生成的 `.desktop` 完全一致。
+pub fn desktop_quote(arg: &str) -> String {
+    if arg.chars().any(|c| c.is_whitespace() || "\"'\\><~|&;$*?#()`".contains(c)) {
+        let escaped: String = arg.chars().flat_map(|c| if "\"`$\\".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
+        // .desktop 字符串值里反斜杠本身还要再转义一次
+        format!("\"{}\"", escaped.replace('\\', "\\\\"))
+    } else {
+        arg.to_owned()
+    }
+}
+
 mod clsid;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -76,24 +89,24 @@ fn default_directory_on(os: &str, manifest: &Manifest, env: &dyn Fn(&str) -> Opt
     }
 }
 
-/// 登记
-pub(crate) fn register(manifest: &Manifest, options: &InstallOptions) -> Result<Registered, Error> {
+/// 登记；每完成一项就记入 `registered`，中途失败时调用方按同一份记录回滚撤销
+pub(crate) fn register(manifest: &Manifest, options: &InstallOptions, registered: &mut Registered) -> Result<(), Error> {
     #[cfg(windows)]
     {
-        windows::register(manifest, options)
+        windows::register(manifest, options, registered)
     }
     #[cfg(target_os = "linux")]
     {
         let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
         match data {
-            Some(data) => linux::register(&data, manifest, options),
+            Some(data) => linux::register(&data, manifest, options, registered),
             None => Err(Error::System("找不到用户目录（HOME）".into())),
         }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (manifest, options);
-        Ok(Registered::default())
+        let _ = (manifest, options, registered);
+        Ok(())
     }
 }
 

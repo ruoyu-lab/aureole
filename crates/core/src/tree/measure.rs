@@ -7,16 +7,27 @@ use reactive::{Signal, batch};
 use super::{NodeId, Tree, TreeRef, without_animation};
 use crate::geometry::Rect;
 
+#[cfg(feature = "char-grid")]
+type CellSizeSignal = Signal<Option<[f32; 2]>>;
+
 /// 登记了测量的元素
 #[derive(Default)]
 pub(super) struct Measures {
     list: Vec<Measured>,
+    #[cfg(feature = "char-grid")]
+    char_grids: Vec<MeasuredCell>,
 }
 
 impl Measures {
     /// 登记一个元素：之后每次重新布局都把它的位置和大小写进信号
     pub(super) fn add(&mut self, id: NodeId, signal: Signal<Rect>) {
         self.list.push(Measured { id, signal, last: None });
+    }
+
+    /// 登记一个字符网格元素：每次重新布局后把精确的物理像素对齐格尺寸写回信号
+    #[cfg(feature = "char-grid")]
+    pub(super) fn add_char_grid(&mut self, id: NodeId, signal: CellSizeSignal) {
+        self.char_grids.push(MeasuredCell { id, signal, last: None });
     }
 }
 
@@ -26,6 +37,13 @@ struct Measured {
     signal: Signal<Rect>,
     /// 上次写进去的值；`None` 表示还没写过
     last: Option<Rect>,
+}
+
+#[cfg(feature = "char-grid")]
+struct MeasuredCell {
+    id: NodeId,
+    signal: CellSizeSignal,
+    last: Option<[f32; 2]>,
 }
 
 impl Tree {
@@ -66,23 +84,63 @@ impl Tree {
         self.measures.list = measured;
         changes
     }
+
+    #[cfg(feature = "char-grid")]
+    fn char_grid_cell_changes(&mut self) -> Vec<(CellSizeSignal, [f32; 2])> {
+        let mut grids = std::mem::take(&mut self.measures.char_grids);
+        grids.retain(|m| self.nodes.contains_key(m.id));
+        let mut changes = Vec::new();
+        for m in &mut grids {
+            let Some(size) = self.nodes.kind::<crate::char_grid::CharGridBlock>(m.id).and_then(|b| b.measured_cell_size()) else {
+                continue;
+            };
+            if m.last != Some(size) {
+                changes.push((m.signal, size));
+                m.last = Some(size);
+            }
+        }
+        grids.append(&mut self.measures.char_grids);
+        self.measures.char_grids = grids;
+        changes
+    }
 }
 
 /// 布局之后（已释放树的借用）写回测量结果，返回有没有写
 pub(super) fn flush(tree: &TreeRef) -> bool {
-    let changes = {
+    #[cfg(feature = "char-grid")]
+    type CellChange = (CellSizeSignal, [f32; 2]);
+    #[cfg(not(feature = "char-grid"))]
+    type CellChange = ();
+
+    let (changes, cell_changes): (Vec<_>, Vec<CellChange>) = {
         let mut t = tree.borrow_mut();
-        if t.measures.list.is_empty() {
+        let rect_empty = t.measures.list.is_empty();
+        #[cfg(feature = "char-grid")]
+        let grid_empty = t.measures.char_grids.is_empty();
+        #[cfg(not(feature = "char-grid"))]
+        let grid_empty = true;
+        if rect_empty && grid_empty {
             return false;
         }
-        t.measure_changes()
+        let rect_changes = if rect_empty { Vec::new() } else { t.measure_changes() };
+        #[cfg(feature = "char-grid")]
+        let cell_changes = if grid_empty { Vec::new() } else { t.char_grid_cell_changes() };
+        #[cfg(not(feature = "char-grid"))]
+        let cell_changes = Vec::new();
+        (rect_changes, cell_changes)
     };
-    if changes.is_empty() {
+    if changes.is_empty() && cell_changes.is_empty() {
         return false;
     }
     let (first, later): (Vec<_>, Vec<_>) = changes.into_iter().partition(|(_, _, first)| *first);
-    if !first.is_empty() {
-        without_animation(|| batch(|| first.iter().for_each(|(signal, rect, _)| signal.set(*rect))));
+    if !first.is_empty() || !cell_changes.is_empty() {
+        without_animation(|| {
+            batch(|| {
+                first.iter().for_each(|(signal, rect, _)| signal.set(*rect));
+                #[cfg(feature = "char-grid")]
+                cell_changes.iter().for_each(|(signal, size)| signal.set(Some(*size)));
+            })
+        });
     }
     if !later.is_empty() {
         batch(|| later.iter().for_each(|(signal, rect, _)| signal.set(*rect)));

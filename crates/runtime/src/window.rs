@@ -17,7 +17,7 @@ use reactive::{Scope, Signal, signal};
 use platform::{TitleBar, TitleBarOptions, WindowMaterial};
 use scene::{Color, Number};
 use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::window::{Fullscreen, WindowLevel};
+use winit::window::{CursorGrabMode, Fullscreen, WindowLevel};
 
 use crate::display_color::{ColorOutput, DisplayColor};
 use aureole_core::host::{WindowId, current_window_id, run_in_window};
@@ -63,6 +63,7 @@ pub struct Window {
     pub(crate) min_size: Option<[f32; 2]>,
     pub(crate) resizable: bool,
     pub(crate) always_on_top: bool,
+    pub(crate) active: bool,
     pub(crate) fullscreen: bool,
     pub(crate) decorations: bool,
     pub(crate) background: Option<Color>,
@@ -105,6 +106,7 @@ impl Window {
             min_size: None,
             resizable: true,
             always_on_top: false,
+            active: true,
             fullscreen: false,
             decorations: true,
             background: None,
@@ -150,6 +152,13 @@ impl Window {
     /// 置顶：总在其他窗口上面
     pub fn always_on_top(mut self, on_top: bool) -> Self {
         self.always_on_top = on_top;
+        self
+    }
+
+    /// 打开时是否成为前台窗口、拿到键盘（默认是）。`false` 时显示出来但不抢焦点：
+    /// 正在别的窗口里拖动时打开窗口要这样，焦点被抢走那边的拖动就取消了。之后要它到前面用 [`WindowHandle::focus`]
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
         self
     }
 
@@ -245,7 +254,8 @@ impl Window {
         let handle = with_registry(|r| {
             r.next += 1;
             let handle = WindowHandle(r.next);
-            let scope = r.scope.get_or_insert_with(Scope::new);
+            // 每个窗口有独立作用域（脱离调用方的当前作用域），关窗时随条目一起释放
+            let scope = reactive::detached(Scope::new);
             let [w, h] = self.size;
             let state = scope.run(|| State {
                 open: signal(true),
@@ -258,8 +268,9 @@ impl Window {
                 display: signal(DisplayColor::SDR),
                 title_bar: signal(TitleBarInfo::default()),
                 backdrop: signal(self.backdrop),
+                cursor_locked: signal(false),
             });
-            r.windows.insert(handle.0, Entry { window: None, state, pending: Vec::new() });
+            r.windows.insert(handle.0, Entry { window: None, state, scope, pending: Vec::new(), raw_motion: Vec::new() });
             r.requests.push(Request::Open(handle, self));
             handle
         });
@@ -289,40 +300,65 @@ impl WindowHandle {
         with_registry(|r| r.windows.get(&self.0).map(|entry| entry.state))
     }
 
+    /// 开着时读信号（响应式），关了以后读关窗那一刻留下的值
+    fn read<T>(self, live: impl FnOnce(State) -> Option<T>, last: impl FnOnce(&Last) -> T) -> Option<T> {
+        match self.state() {
+            Some(state) => live(state),
+            None => with_registry(|r| r.closed.get(&self.0).map(last)),
+        }
+    }
+
     /// 还开着（关掉以后变成 `false`）
     pub fn is_open(self) -> bool {
-        self.state().is_some_and(|s| s.open.get())
+        self.state().and_then(|s| s.open.try_get()).unwrap_or(false)
     }
 
     /// 内容区大小，逻辑像素
     pub fn size(self) -> [f32; 2] {
-        self.state().map_or([0.0; 2], |s| s.size.get())
+        self.read(|s| s.size.try_get(), |l| l.size).unwrap_or([0.0; 2])
     }
 
     /// 窗口左上角在屏幕上的位置，逻辑像素
     pub fn position(self) -> [f32; 2] {
-        self.state().map_or([0.0; 2], |s| s.position.get())
+        self.read(|s| s.position.try_get(), |l| l.position).unwrap_or([0.0; 2])
+    }
+
+    /// 内容区左上角此刻在屏幕上的位置，逻辑像素（不含系统标题栏，和事件的窗口坐标同一个原点）。
+    /// 直接问系统、不是响应式的；窗口还没建好、问不到时为 `None`
+    pub fn content_position(self) -> Option<[f32; 2]> {
+        let window = native(self)?;
+        let position = window.inner_position().ok()?.to_logical::<f32>(window.scale_factor());
+        Some([position.x, position.y])
+    }
+
+    /// 指针此刻相对内容区左上角的位置，逻辑像素，可能在窗口外。直接问系统，不等事件：
+    /// 拖着窗口自己移动时事件里的窗口坐标可能还是移动前的，用它才跟手。平台问不到时为 `None`
+    pub fn pointer_position(self) -> Option<[f32; 2]> {
+        let window = native(self)?;
+        crate::system::backend().window().pointer_position(&*window)
     }
 
     /// 是否是当前接收键盘输入的窗口
     pub fn is_focused(self) -> bool {
-        self.state().is_some_and(|s| s.focused.get())
+        self.state().and_then(|s| s.focused.try_get()).unwrap_or(false)
     }
 
     /// 是否全屏
     pub fn is_fullscreen(self) -> bool {
-        self.state().is_some_and(|s| s.fullscreen.get())
+        self.read(|s| s.fullscreen.try_get(), |l| l.fullscreen).unwrap_or(false)
     }
 
-    /// 是否最小化了：[`WindowHandle::set_minimized`] 马上反映出来，用户从系统里最小化、还原时跟着窗口事件更新。
+    /// 是否最小化了：[`WindowHandle::set_minimized`] 马上反映出来，用户从系统里最小化、还原时跟着窗口事件更新；
+    /// 平台支持直接查询时以系统实时状态为准（最小化动画结束后即使没有紧跟着新事件也不滞后）。
     /// Wayland 不告诉应用窗口最小化了没有，那里一直是最后一次 `set_minimized` 的值
     pub fn is_minimized(self) -> bool {
-        self.state().is_some_and(|s| s.minimized.get())
+        let cached = self.read(|s| s.minimized.try_get(), |l| l.minimized).unwrap_or(false);
+        native(self).and_then(|w| w.is_minimized()).unwrap_or(cached)
     }
 
     /// 是否最大化了：[`WindowHandle::set_maximized`] 马上反映出来，用户从系统里最大化、还原时跟着窗口事件更新
     pub fn is_maximized(self) -> bool {
-        self.state().is_some_and(|s| s.maximized.get())
+        self.read(|s| s.maximized.try_get(), |l| l.maximized).unwrap_or(false)
     }
 
     /// 窗口所在显示器的刷新率，赫兹（刷新率可变的屏幕是系统报的那一档，一般是上限，比如 120）。
@@ -337,18 +373,18 @@ impl WindowHandle {
     /// 窗口所在显示器的颜色能力（广色域、HDR 的余量）和窗口此刻的输出方式。
     /// 窗口挪到别的显示器、调亮度、开始显示 HDR 内容时会变（每 0.5 秒问一次显示器）
     pub fn display_color(self) -> DisplayColor {
-        self.state().map_or(DisplayColor::SDR, |s| s.display.get())
+        self.read(|s| s.display.try_get(), |l| l.display).unwrap_or(DisplayColor::SDR)
     }
 
     /// 隐藏了的标题栏（[`Window::title_bar`]）占了多少：高度、系统窗口按钮在哪、标题栏的内容要让开多少。
     /// 窗口缩放、进出全屏、挪了按钮时变。在窗口自己的视图里用 `aureole::title_bar_info()` 更方便（测试工具里也有）
     pub fn title_bar_info(self) -> TitleBarInfo {
-        self.state().map_or_else(TitleBarInfo::default, |s| s.title_bar.get())
+        self.read(|s| s.title_bar.try_get(), |l| l.title_bar).unwrap_or_default()
     }
 
     /// 窗口此刻的材质（[`Window::backdrop`]）。平台不支持、设不上时是 [`WindowMaterial::Opaque`]
     pub fn backdrop(self) -> WindowMaterial {
-        self.state().map_or(WindowMaterial::Opaque, |s| s.backdrop.get())
+        self.read(|s| s.backdrop.try_get(), |l| l.backdrop).unwrap_or(WindowMaterial::Opaque)
     }
 
     /// 换窗口的材质。透明和不透明之间切换时窗口换清屏的颜色，下一帧生效。平台不支持、设不上时记一条警告，窗口保持原样。
@@ -375,11 +411,30 @@ impl WindowHandle {
 
     /// 把窗口带到最前面并获得焦点；最小化了先还原（macOS 上隐藏了的应用也先显示出来）
     pub fn focus(self) {
-        self.with_window(|w| {
+        self.with_window(move |w| {
             if crate::system::backend().window().bring_to_front(w).is_err() {
                 w.set_minimized(false);
                 w.focus_window();
             }
+            move_to_front(self);
+        });
+    }
+
+    /// 放到最前面，但不抢焦点、不激活应用、不还原最小化（拖动中让目标窗口盖住被拖着的窗口：焦点被抢走那边的拖动就取消了）。
+    /// 要拿到焦点用 [`WindowHandle::focus`]；平台做不到或窗口已最小化时什么也不做
+    pub fn raise(self) {
+        self.with_window(move |w| {
+            if w.is_minimized() != Some(true) && crate::system::backend().window().raise_inactive(w) {
+                move_to_front(self);
+            }
+        });
+    }
+
+    /// 暂时藏起窗口：看不见、不挡别的窗口，但窗口还在原处、不关、不丢焦点，正在进行的拖动照常收到移动和松开
+    /// （拖着窗口停到别的窗口的落点上时用）。`false` 原样出现。平台做不到时什么也不做
+    pub fn set_cloaked(self, cloaked: bool) {
+        self.with_window(move |w| {
+            crate::system::backend().window().set_cloaked(w, cloaked);
         });
     }
 
@@ -453,6 +508,52 @@ impl WindowHandle {
         }
     }
 
+    /// 是否处于指针锁定模式（[`WindowHandle::set_cursor_locked`]），失去窗口焦点或关窗时自动释放为 `false`
+    pub fn is_cursor_locked(self) -> bool {
+        self.state().and_then(|s| s.cursor_locked.try_get()).unwrap_or(false)
+    }
+
+    /// 锁定或释放系统鼠标指针（适用于 3D 自由飞行、第一人称视角等相对位移操控）。
+    /// 锁定时优先使用系统硬件指针锁定并隐藏光标（不支持时退回窗口内限位），窗口失焦或关闭时自动解锁并恢复光标
+    pub fn set_cursor_locked(self, locked: bool) {
+        self.with_window(move |w| {
+            if locked {
+                let grabbed = w.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined));
+                if let Err(error) = grabbed {
+                    tracing::debug!("无法锁定系统指针：{error}");
+                }
+                w.set_cursor_visible(false);
+            } else {
+                let _ = w.set_cursor_grab(CursorGrabMode::None);
+                w.set_cursor_visible(true);
+            }
+        });
+        if let Some(state) = self.state() {
+            state.cursor_locked.set_if_changed(locked);
+        }
+    }
+
+    /// 注册硬件相对鼠标位移监听（仅在窗口获焦时触发，单位为设备原始位移 `[dx, dy]`），
+    /// 自动绑定到当前响应式作用域并在作用域释放时自动退订；常与 [`WindowHandle::set_cursor_locked`] 配合驱动 3D 自由漫游视角
+    pub fn on_raw_mouse_delta(self, handler: impl Fn([f64; 2]) + 'static) {
+        let cb: Rc<dyn Fn([f64; 2])> = Rc::new(handler);
+        let token = with_registry(|r| {
+            r.next_motion += 1;
+            let token = r.next_motion;
+            if let Some(entry) = r.windows.get_mut(&self.0) {
+                entry.raw_motion.push((token, cb));
+            }
+            token
+        });
+        reactive::on_cleanup(move || {
+            with_registry(|r| {
+                if let Some(entry) = r.windows.get_mut(&self.0) {
+                    entry.raw_motion.retain(|(id, _)| *id != token);
+                }
+            });
+        });
+    }
+
     /// 窗口已经创建就马上执行；还在排队就等创建后执行。
     /// 不在借用登记表的时候调用，闭包里可以再用窗口的方法
     fn with_window(self, f: impl FnOnce(&winit::window::Window) + 'static) {
@@ -478,13 +579,35 @@ pub fn current_window() -> Option<WindowHandle> {
     current_window_id().map(|id| WindowHandle(id.0))
 }
 
+/// 当前所有已打开的窗口，按屏幕上从前到后的叠放顺序排列（最前面的窗口排在最前）。
+///
+/// 直接向系统查询实时叠放次序（非响应式）；平台问不到全局叠放顺序时（如 Wayland）按最近获得焦点或置前的次序返回。
+/// 无头测试环境里没有真实窗口时返回空列表
+pub fn windows() -> Vec<WindowHandle> {
+    use winit::raw_window_handle::HasWindowHandle;
+    let list: Vec<(WindowHandle, Arc<winit::window::Window>)> = with_registry(|r| {
+        r.z_order
+            .iter()
+            .filter_map(|&h| r.windows.get(&h.0).and_then(|e| e.window.clone()).map(|w| (h, w)))
+            .collect()
+    });
+    if list.len() <= 1 {
+        return list.into_iter().map(|(h, _)| h).collect();
+    }
+    let refs: Vec<&dyn HasWindowHandle> = list.iter().map(|(_, w)| &**w as &dyn HasWindowHandle).collect();
+    match crate::system::backend().window().sort_windows_front_to_back(&refs) {
+        Some(order) if order.len() == list.len() => order.into_iter().map(|i| list[i].0).collect(),
+        _ => list.into_iter().map(|(h, _)| h).collect(),
+    }
+}
+
 /// 关闭所有窗口，退出应用
 pub fn quit() {
     with_registry(|r| r.requests.push(Request::Quit));
     wake();
 }
 
-/// 窗口的响应式状态，信号放在登记表自己的作用域里，窗口关了也能读（读到最后的值）
+/// 窗口的响应式状态，信号放在该窗口自己的作用域里，关窗时释放；旧句柄读到关窗那一刻的值（见 `Last`）
 #[derive(Clone, Copy)]
 pub(crate) struct State {
     pub open: Signal<bool>,
@@ -497,6 +620,35 @@ pub(crate) struct State {
     pub display: Signal<DisplayColor>,
     pub title_bar: Signal<TitleBarInfo>,
     pub backdrop: Signal<WindowMaterial>,
+    pub cursor_locked: Signal<bool>,
+}
+
+/// 关窗那一刻的状态：信号释放了，旧句柄从这里读（开着、焦点关了以后总是 `false`，不用记）
+#[derive(Clone, Copy)]
+struct Last {
+    size: [f32; 2],
+    position: [f32; 2],
+    fullscreen: bool,
+    minimized: bool,
+    maximized: bool,
+    display: DisplayColor,
+    title_bar: TitleBarInfo,
+    backdrop: WindowMaterial,
+}
+
+impl Last {
+    fn of(state: &State) -> Self {
+        Self {
+            size: state.size.get_untracked(),
+            position: state.position.get_untracked(),
+            fullscreen: state.fullscreen.get_untracked(),
+            minimized: state.minimized.get_untracked(),
+            maximized: state.maximized.get_untracked(),
+            display: state.display.get_untracked(),
+            title_bar: state.title_bar.get_untracked(),
+            backdrop: state.backdrop.get_untracked(),
+        }
+    }
 }
 
 pub(crate) enum Request {
@@ -516,22 +668,30 @@ pub(crate) fn request(request: Request) {
 }
 
 type Pending = Vec<Box<dyn FnOnce(&winit::window::Window)>>;
+type RawMotionHandler = Rc<dyn Fn([f64; 2])>;
 
 struct Entry {
     window: Option<Arc<winit::window::Window>>,
     state: State,
+    scope: Scope,
     /// 窗口创建前调用的设置，创建后补上
     pending: Pending,
+    /// 硬件相对鼠标位移订阅表
+    raw_motion: Vec<(u64, RawMotionHandler)>,
 }
 
 #[derive(Default)]
 struct Registry {
     next: u64,
+    next_motion: u64,
     windows: HashMap<u64, Entry>,
+    /// 关了的窗口最后的状态（几十个字节一个，不含信号）
+    closed: HashMap<u64, Last>,
+    /// 已打开窗口的兜底从前到后次序（打开、获焦、置前时移到最前，平台不支持查询叠放次序时直接用它）
+    z_order: Vec<WindowHandle>,
     requests: Vec<Request>,
     /// 最近获得焦点的窗口
     last_focused: Option<WindowHandle>,
-    scope: Option<Scope>,
 }
 
 thread_local! {
@@ -592,13 +752,54 @@ pub(crate) fn app_window_at(handle: WindowHandle, point: [f32; 2]) -> bool {
     })
 }
 
+fn move_to_front(handle: WindowHandle) {
+    with_registry(|r| {
+        if r.windows.get(&handle.0).is_some_and(|e| e.window.is_some()) {
+            r.z_order.retain(|&h| h != handle);
+            r.z_order.insert(0, handle);
+        }
+    });
+}
+
 /// 窗口获得或失去焦点
 pub(crate) fn set_focused(handle: WindowHandle, focused: bool) {
     if focused {
-        with_registry(|r| r.last_focused = Some(handle));
+        with_registry(|r| {
+            r.last_focused = Some(handle);
+            if r.windows.get(&handle.0).is_some_and(|e| e.window.is_some()) {
+                r.z_order.retain(|&h| h != handle);
+                r.z_order.insert(0, handle);
+            }
+        });
     }
     if let Some(state) = handle.state() {
         state.focused.set(focused);
+        if !focused && state.cursor_locked.get_untracked() {
+            handle.set_cursor_locked(false);
+        }
+    }
+}
+
+/// 将系统原始相对鼠标位移分发给当前获焦窗口的订阅者
+pub(crate) fn dispatch_raw_mouse_delta(delta: [f64; 2]) {
+    let listeners: Vec<(WindowHandle, Vec<RawMotionHandler>)> = with_registry(|r| {
+        r.windows
+            .iter()
+            .filter_map(|(&id, entry)| {
+                if !entry.raw_motion.is_empty() && entry.state.focused.get_untracked() {
+                    Some((WindowHandle(id), entry.raw_motion.iter().map(|(_, cb)| Rc::clone(cb)).collect()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    });
+    for (handle, cbs) in listeners {
+        with_current(handle, || {
+            for cb in &cbs {
+                cb(delta);
+            }
+        });
     }
 }
 
@@ -614,6 +815,8 @@ pub(crate) fn front_window() -> Option<WindowHandle> {
 /// 窗口创建好了：记下它，补上排队的设置
 pub(crate) fn attach(handle: WindowHandle, window: Arc<winit::window::Window>) {
     let pending = with_registry(|r| {
+        r.z_order.retain(|&h| h != handle);
+        r.z_order.insert(0, handle);
         r.windows.get_mut(&handle.0).map(|entry| {
             entry.window = Some(window.clone());
             std::mem::take(&mut entry.pending)
@@ -624,18 +827,31 @@ pub(crate) fn attach(handle: WindowHandle, window: Arc<winit::window::Window>) {
     }
 }
 
-/// 窗口关了：之后读到的是最后的状态，`is_open` 变成 `false`
+/// 窗口关了：从登记表移除，通知订阅者 `is_open` 和 `is_focused` 变成 `false`，然后释放该窗口的状态信号作用域；
+/// 之后用旧句柄读到的是关窗那一刻的值（开着、焦点是 `false`）
 pub(crate) fn detach(handle: WindowHandle) {
-    let state = with_registry(|r| {
-        r.windows.get_mut(&handle.0).map(|entry| {
-            entry.window = None;
-            entry.pending.clear();
-            entry.state
-        })
+    let removed = with_registry(|r| {
+        r.z_order.retain(|&h| h != handle);
+        if r.last_focused == Some(handle) {
+            r.last_focused = None;
+        }
+        r.windows.remove(&handle.0)
     });
-    if let Some(state) = state {
-        state.open.set(false);
-        state.focused.set(false);
+    if let Some(entry) = removed {
+        if entry.state.cursor_locked.get_untracked()
+            && let Some(w) = entry.window.as_ref()
+        {
+            let _ = w.set_cursor_grab(CursorGrabMode::None);
+            w.set_cursor_visible(true);
+        }
+        let last = Last::of(&entry.state);
+        with_registry(|r| r.closed.insert(handle.0, last));
+        reactive::batch(|| {
+            entry.state.open.set(false);
+            entry.state.focused.set(false);
+            entry.state.cursor_locked.set(false);
+        });
+        entry.scope.dispose();
     }
 }
 

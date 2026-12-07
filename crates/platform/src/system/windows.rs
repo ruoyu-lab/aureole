@@ -968,6 +968,55 @@ fn client_logical(hwnd: windows_sys::Win32::Foundation::HWND, mut point: windows
     ok.then(|| [point.x as f32 / scale, point.y as f32 / scale])
 }
 
+/// 暂时藏起窗口（合成器不画它，`DWMWA_CLOAK`）：窗口还在、还是可见状态，鼠标捕获和交换链都不受影响
+pub fn set_cloaked(window: &dyn HasWindowHandle, cloaked: bool) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let Some(hwnd) = hwnd(window).map(|h| h as windows_sys::Win32::Foundation::HWND) else { return false };
+    let value: windows_sys::core::BOOL = i32::from(cloaked);
+    // SAFETY: `hwnd` 是活着的窗口；`value` 在栈上，大小按 BOOL 传
+    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK as u32, (&raw const value).cast(), std::mem::size_of_val(&value) as u32) >= 0 }
+}
+
+/// 把窗口放到同层窗口的最前面，不激活、不抢焦点；已最小化的窗口不动
+pub fn raise_inactive(window: &dyn HasWindowHandle) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{HWND_TOP, IsIconic, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos};
+    let Some(hwnd) = hwnd(window).map(|h| h as windows_sys::Win32::Foundation::HWND) else { return false };
+    // SAFETY: `hwnd` 是活着的窗口；只读最小化状态并改同层前后次序，不动位置、大小、激活状态
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            return false;
+        }
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != 0
+    }
+}
+
+/// 按屏幕上从前到后的叠放顺序重排 `windows` 的下标（最前面的窗口排在最前）
+pub fn sort_windows_front_to_back(windows: &[&dyn HasWindowHandle]) -> Option<Vec<usize>> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GW_HWNDNEXT, GetTopWindow, GetWindow};
+    let targets: Vec<Option<isize>> = windows.iter().map(|w| hwnd(*w)).collect();
+    let mut ranks = vec![usize::MAX; targets.len()];
+    let mut remaining = targets.iter().filter(|h| h.is_some()).count();
+    let mut rank = 0usize;
+    // SAFETY: `GetTopWindow(null)` 与 `GetWindow(cur, GW_HWNDNEXT)` 仅遍历顶层窗口句柄链，不修改窗口状态
+    unsafe {
+        let mut cur = GetTopWindow(std::ptr::null_mut());
+        while !cur.is_null() && remaining > 0 {
+            let raw = cur as isize;
+            for (i, target) in targets.iter().enumerate() {
+                if *target == Some(raw) && ranks[i] == usize::MAX {
+                    ranks[i] = rank;
+                    remaining -= 1;
+                }
+            }
+            rank += 1;
+            cur = GetWindow(cur, GW_HWNDNEXT);
+        }
+    }
+    let mut indices: Vec<usize> = (0..windows.len()).collect();
+    indices.sort_by_key(|&i| ranks[i]);
+    Some(indices)
+}
+
 /// 指针此刻在窗口内容区里的位置（逻辑像素）：`GetCursorPos` 换到窗口里
 pub fn pointer_position(window: &dyn HasWindowHandle) -> Option<[f32; 2]> {
     use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;

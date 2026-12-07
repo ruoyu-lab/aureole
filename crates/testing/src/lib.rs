@@ -56,12 +56,11 @@ impl Platform {
         let mut caps = HeadlessBackend::new().capabilities();
         match self {
             Self::Macos => {
-                caps.supports_settings_watch = false;
+                caps.supports_open_events = true;
                 caps.supports_snap_layouts = false;
             }
             Self::Windows => {
                 caps.supports_title_bar_controls = false;
-                caps.supports_display_color = false;
                 caps.supports_open_events = false;
             }
             Self::Linux => {
@@ -1338,13 +1337,23 @@ impl ExtendedScreenshot {
         self.pixels[i..i + 4].try_into().expect("每个像素 4 个分量")
     }
 
-    /// 截断到 sRGB 再编码成 8 位（色域外的分量截掉、比白亮的截到 1），和 [`Screenshot`] 比较用
+    /// 截断到 sRGB 再编码成 8 位（先解预乘，色域外的分量截掉、比白亮的截到 1），和 [`Screenshot`] 比较用
     pub fn to_srgb(&self) -> Screenshot {
         let pixels = self
             .pixels
+            .as_chunks::<4>()
+            .0
             .iter()
-            .enumerate()
-            .map(|(i, &v)| if i % 4 == 3 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 } else { (scene::encode_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8 })
+            .flat_map(|&[r, g, b, a]| {
+                let a = a.clamp(0.0, 1.0);
+                let rgb = if a > 0.0 { [r / a, g / a, b / a] } else { [0.0; 3] };
+                [
+                    (scene::encode_srgb(rgb[0].clamp(0.0, 1.0)) * 255.0).round() as u8,
+                    (scene::encode_srgb(rgb[1].clamp(0.0, 1.0)) * 255.0).round() as u8,
+                    (scene::encode_srgb(rgb[2].clamp(0.0, 1.0)) * 255.0).round() as u8,
+                    (a * 255.0).round() as u8,
+                ]
+            })
             .collect();
         Screenshot { width: self.width, height: self.height, pixels }
     }

@@ -8,16 +8,14 @@
 //!
 //! 不调用系统的纯逻辑（过滤器、网址编码、通知的 XML、读回来的值怎么解释）在 `portable` 里，各平台都能测试。
 
-use std::path::{Path, PathBuf};
-
-use raw_window_handle::HasWindowHandle;
-
-use crate::{PlatformBackend, native};
+use std::path::PathBuf;
 
 #[doc(hidden)]
 pub mod portable;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
@@ -30,67 +28,6 @@ pub(crate) use linux as imp;
 pub(crate) use windows as imp;
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub(crate) use fallback as imp;
-
-/// 弹出文件对话框，马上返回；用户选好或取消后调用 `done`（取消时是空列表）。
-/// macOS：有 `parent` 时作为它的表单弹出，否则是独立的面板；只能在主线程打开（不在主线程时直接以空列表调用 `done`），
-/// 在主线程完成。Windows、Linux：对话框在自己的线程里，`done` 也在那个线程里调用
-pub fn file_dialog(options: DialogOptions, parent: Option<&dyn HasWindowHandle>, done: DialogDone) {
-    native().dialog().file_dialog(options, parent, done);
-}
-
-/// 像用户点"取消"一样关掉所有开着的文件对话框，返回关掉了几个。测试用
-#[doc(hidden)]
-pub fn cancel_file_dialogs() -> usize {
-    native().dialog().cancel_file_dialogs()
-}
-
-/// 用系统默认的应用打开网址，返回是否交给了系统。Windows：要有协议名（`https:`、`mailto:`、自定义协议……），
-/// 本机路径、共享路径、`file:` 都不收（外壳会直接运行它们；打开文件用 [`open_path`]），在后台线程上交给外壳
-pub fn open_url(url: &str) -> bool {
-    native().shell().open_url(url).is_ok()
-}
-
-/// 用默认应用打开文件或文件夹；不存在时返回 `false`，不调用系统
-pub fn open_path(path: &Path) -> bool {
-    native().shell().open_path(path).is_ok()
-}
-
-/// 在文件管理器里显示并选中；不存在时返回 `false`，不调用系统
-pub fn reveal_path(path: &Path) -> bool {
-    native().shell().reveal_path(path).is_ok()
-}
-
-/// 系统现在是不是深色外观；不知道时是 `None`。macOS 读用户默认设置（窗口创建后以窗口报告的为准），
-/// Windows 读注册表，Linux 读 XDG 门户（在后台线程上读，第一次最多等一小会儿，没读到时先按不知道算，读到后通知 [`watch_settings`] 的回调）
-pub fn is_dark_mode() -> Option<bool> {
-    native().appearance().is_dark_mode()
-}
-
-/// 托盘所在的任务栏、面板是不是深色：托盘图标按它选颜色。macOS 的模板图标由系统着色，是 `None`
-pub fn is_panel_dark() -> Option<bool> {
-    native().appearance().is_panel_dark()
-}
-
-/// 系统打开了"减少动态效果"
-pub fn is_motion_reduced() -> bool {
-    native().appearance().is_motion_reduced()
-}
-
-/// 系统的强调色，换算到 sRGB
-pub fn accent_color() -> Option<[u8; 3]> {
-    native().appearance().accent_color()
-}
-
-/// 发系统通知，返回是否交给了系统。macOS 要打包成 .app，Windows 要有应用标识，Linux 要有会话总线；
-/// Windows、Linux 在后台线程上发送，发送失败时把通知的内容记在日志里
-pub fn notify(title: &str, body: &str) -> bool {
-    native().notification().notify(title, body).is_ok()
-}
-
-/// 通知里显示的应用名（Linux 用；macOS 读 Info.plist，Windows 按应用标识）
-pub fn set_app_name(name: &str) {
-    native().notification().set_app_name(name);
-}
 
 /// 声明进程的应用标识（Windows 的 AppUserModelID），用打包时的包标识符（安装程序建的开始菜单快捷方式上写的就是它）。
 /// 要在建第一个窗口之前调用：任务栏按它分组，系统通知按它显示，不管应用是怎么启动的（快捷方式、双击文档、协议链接、命令行）。
@@ -114,12 +51,6 @@ pub fn embedded_app_id() -> Option<String> {
     return windows::embedded_app_id();
     #[cfg(not(target_os = "windows"))]
     None
-}
-
-/// 在后台监视系统设置，深浅色、减少动态效果、强调色变了时调用 `on_change`（在后台线程里）。
-/// macOS 上外观变化由窗口报告，这里什么都不做
-pub fn watch_settings(on_change: SettingsChanged) {
-    native().appearance().watch_settings(on_change);
 }
 
 /// 本地的日期和时间：年、月、日、时、分、秒。系统问不到时是 `None`
@@ -203,9 +134,9 @@ pub type DialogDone = Box<dyn FnOnce(Vec<PathBuf>) + Send>;
 pub type SettingsChanged = Box<dyn Fn() + Send + Sync>;
 
 /// 用户界面是不是中文：系统自带文字（对话框默认标题、"所有支持的文件"）按它写
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg(not(target_os = "macos"))]
 fn chinese() -> bool {
-    crate::preferred_language().is_some_and(|l| l.starts_with("zh"))
+    crate::PlatformBackend::environment(crate::native()).preferred_language().is_some_and(|l| l.starts_with("zh"))
 }
 
 #[cfg(target_os = "macos")]
@@ -213,17 +144,22 @@ pub(crate) mod macos {
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::path::Path;
+    use std::ptr::NonNull;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, Once};
+    use std::sync::{Arc, Mutex, Once};
 
     use block2::{DynBlock, RcBlock};
     use objc2::rc::Retained;
     use objc2::runtime::{Bool, ProtocolObject};
     use objc2::{AllocAnyThread, MainThreadMarker, define_class, msg_send};
     use objc2_app_kit::{
-        NSColor, NSColorSpace, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSView, NSWindow, NSWorkspace,
+        NSColor, NSColorSpace, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSSavePanel, NSSystemColorsDidChangeNotification, NSView, NSWindow,
+        NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification,
     };
-    use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSSet, NSString, NSURL, NSUserDefaults, ns_string};
+    use objc2_foundation::{
+        NSArray, NSBundle, NSDistributedNotificationCenter, NSError, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSSet, NSString,
+        NSURL, NSUserDefaults, ns_string,
+    };
     use objc2_uniform_type_identifiers::UTType;
     use objc2_user_notifications::{
         UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationAction, UNNotificationActionOptions, UNNotificationCategory,
@@ -561,11 +497,104 @@ pub(crate) mod macos {
         None
     }
 
-    /// 应用名只在 Windows、Linux 上用到（macOS 读 Info.plist）
+    /// 应用名只在 Linux 上用到（macOS 读 Info.plist，Windows 按应用标识显示）
     pub fn set_app_name(_name: &str) {}
 
-    /// macOS 上外观变化由窗口报告，"减少动态效果"在窗口获得焦点时重新读：不用另外监视
-    pub fn watch_settings(_on_change: SettingsChanged) {}
+    /// 跨线程持有的通知观察者令牌：`NSNotificationCenter` / `NSDistributedNotificationCenter` 在 macOS 10.6 起线程安全，
+    /// 令牌本身仅用于向对应通知中心注销观察者
+    struct ObserverToken(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+    // SAFETY: 观察者令牌只传给线程安全的 NSNotificationCenter::removeObserver，不在 Rust 侧解引用内部状态
+    unsafe impl Send for ObserverToken {}
+
+    /// 进程级设置监听的 RAII 守卫：释放时从各个通知中心摘掉观察者，避免悬空或泄漏
+    struct SettingsObserverGuard {
+        default: Vec<ObserverToken>,
+        distributed: Vec<ObserverToken>,
+        workspace: Vec<ObserverToken>,
+    }
+
+    impl Drop for SettingsObserverGuard {
+        fn drop(&mut self) {
+            let default = NSNotificationCenter::defaultCenter();
+            for token in &self.default {
+                // SAFETY: 令牌由 defaultCenter 的 addObserverForName_object_queue_usingBlock 返回
+                unsafe { default.removeObserver(token.0.as_ref()) };
+            }
+            let distributed = NSDistributedNotificationCenter::defaultCenter();
+            for token in &self.distributed {
+                // SAFETY: 令牌由 NSDistributedNotificationCenter 的 addObserverForName_object_queue_usingBlock 返回
+                unsafe { distributed.removeObserver(token.0.as_ref()) };
+            }
+            let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
+            for token in &self.workspace {
+                // SAFETY: 令牌由 NSWorkspace::notificationCenter 的 addObserverForName_object_queue_usingBlock 返回
+                unsafe { workspace.removeObserver(token.0.as_ref()) };
+            }
+        }
+    }
+
+    /// 订阅系统强调色、外观主题与减少动态效果的系统通知；返回守卫在释放时自动注销观察者
+    fn subscribe_settings_notifications(notify: Arc<dyn Fn() + Send + Sync>) -> SettingsObserverGuard {
+        let make_block = || {
+            let notify = Arc::clone(&notify);
+            RcBlock::new(move |_: NonNull<NSNotification>| {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(&*notify)).is_err() {
+                    tracing::error!("系统设置变化回调里发生了 panic，已拦截");
+                }
+            })
+        };
+
+        let default = NSNotificationCenter::defaultCenter();
+        let default_block = make_block();
+        // SAFETY: `NSSystemColorsDidChangeNotification` 是 AppKit 导出的全局常量，进程生命周期内有效；
+        // 观察者令牌交由 SettingsObserverGuard 持有并在 Drop 时注销
+        let default_tokens = vec![ObserverToken(unsafe {
+            default.addObserverForName_object_queue_usingBlock(Some(NSSystemColorsDidChangeNotification), None, None, &default_block)
+        })];
+
+        let distributed = NSDistributedNotificationCenter::defaultCenter();
+        let distributed_names = [ns_string!("AppleColorPreferencesChangedNotification"), ns_string!("AppleInterfaceThemeChangedNotification")];
+        let distributed_tokens = distributed_names
+            .into_iter()
+            .map(|name| {
+                let block = make_block();
+                // SAFETY: 静态 NSString 常量在进程生命周期内有效；令牌由 SettingsObserverGuard 持有并在 Drop 时注销
+                ObserverToken(unsafe { distributed.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) })
+            })
+            .collect();
+
+        let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
+        let workspace_block = make_block();
+        // SAFETY: `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` 是 AppKit 导出的全局常量；
+        // 令牌由 SettingsObserverGuard 持有并在 Drop 时注销
+        let workspace_tokens = vec![ObserverToken(unsafe {
+            workspace.addObserverForName_object_queue_usingBlock(Some(NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification), None, None, &workspace_block)
+        })];
+
+        SettingsObserverGuard { default: default_tokens, distributed: distributed_tokens, workspace: workspace_tokens }
+    }
+
+    /// 登记的系统设置变化回调
+    static SETTINGS_WATCHERS: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(Vec::new());
+    /// 进程里只装一份系统通知观察者，由所有回调共享
+    static SETTINGS_OBSERVER: Mutex<Option<SettingsObserverGuard>> = Mutex::new(None);
+
+    /// 监听系统强调色（`AppleColorPreferencesChangedNotification` / `NSSystemColorsDidChangeNotification`）、
+    /// 深浅色外观（`AppleInterfaceThemeChangedNotification`）与减少动态效果通知
+    pub fn watch_settings(on_change: SettingsChanged) {
+        lock(&SETTINGS_WATCHERS).push(Arc::from(on_change));
+        let mut guard = lock(&SETTINGS_OBSERVER);
+        if guard.is_none() {
+            *guard = Some(subscribe_settings_notifications(Arc::new(|| {
+                let watchers = lock(&SETTINGS_WATCHERS).clone();
+                for watcher in watchers {
+                    watcher();
+                }
+            })));
+        }
+    }
+
 }
 
 /// 其他系统：什么都没有

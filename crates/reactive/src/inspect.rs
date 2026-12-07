@@ -338,12 +338,18 @@ fn short(text: &str) -> String {
     cut
 }
 
-/// 接下来在 `f` 里创建的第一个节点是绑在 `element` 的 `what` 上的（界面的属性绑定用）
+/// 接下来在 `f` 里创建的第一个节点是绑在 `element` 的 `what` 上的（界面的属性绑定用）；
+/// 若 `f` 发生 panic，RAII 守卫确保线程局部标记仍会清空，不污染后续创建的节点
 pub fn labeled<R>(element: u64, what: &'static str, f: impl FnOnce() -> R) -> R {
+    struct ClearLabel;
+    impl Drop for ClearLabel {
+        fn drop(&mut self) {
+            NEXT_LABEL.with(|l| l.set(None));
+        }
+    }
     NEXT_LABEL.with(|l| l.set(Some(Label { element, what })));
-    let result = f();
-    NEXT_LABEL.with(|l| l.set(None));
-    result
+    let _guard = ClearLabel;
+    f()
 }
 
 /// 接下来创建的第一个节点是绑在 `element` 的 `what` 上的（创建节点的地方离这里远、不好包成闭包时用）

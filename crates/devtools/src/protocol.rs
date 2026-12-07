@@ -12,10 +12,50 @@
 //! 性能：工具要了（`Subscribe` 的 `performance`）代理在后台线程上每 0.5 秒读一次本进程的资源用量，
 //! 发一条 [`Message::Performance`]；[`Request::Simulate`] 让应用像在慢的机器上跑，工具断开时还原。
 
+use std::io;
+
 use serde::{Deserialize, Serialize};
 
 /// 协议的版本：改了消息的样子就加一
 pub const VERSION: u32 = 13;
+
+/// 单条工具发往应用的请求允许的最大字节长度（防止异常或恶意超大单行耗尽内存）
+pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
+
+/// 单条应用发往工具的消息允许的最大字节长度（容纳大型树/信号快照的同时防止无限增长）
+pub const MAX_MESSAGE_LINE: usize = 32 * 1024 * 1024;
+
+/// 按行读取且严格限制单行最大字节数（含换行符），超过 `max_bytes` 立即返回 `InvalidData` 而不继续分配。
+/// 返回 `Ok(true)` 表示读到一行（已去掉末尾 `\n` / `\r\n`），`Ok(false)` 表示到达流末尾（EOF）。
+pub fn read_line_limited<R: io::BufRead>(reader: &mut R, out: &mut Vec<u8>, max_bytes: usize) -> io::Result<bool> {
+    out.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(!out.is_empty());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                reader.consume(take);
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("协议单行长度超过上限（{max_bytes} 字节）")));
+            }
+            out.extend_from_slice(&available[..pos]);
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            reader.consume(take);
+            return Ok(true);
+        }
+        let len = available.len();
+        if out.len().saturating_add(len) > max_bytes {
+            reader.consume(len);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("协议单行长度超过上限（{max_bytes} 字节）")));
+        }
+        out.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
 
 /// 动画时钟的操作
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -269,7 +309,7 @@ pub enum Message {
         /// 元素的编号
         node: u64,
     },
-    /// 用户在应用里按 Esc 结束了点选
+    /// 点选结束了（用户在应用里按 Esc 或点击空白未命中元素）
     PickCancelled,
     /// 时间线的一批：上一批以后的帧、事件、信号的写，和变了的动画
     Timeline {

@@ -3,6 +3,7 @@
 //! 某个平台用不到的函数在那个平台上不报"没用到"。
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use super::{DialogKind, DialogOptions, FileFilter};
@@ -372,6 +373,107 @@ fn sha1(data: &[u8]) -> [u8; 20] {
         *bytes = value.to_be_bytes();
     }
     out
+}
+
+/// 等用户点的通知回调表最多保留多少条（三端一致，防止服务未回发关闭事件时无限增长）
+pub const MAX_WAITING_NOTIFICATIONS: usize = 256;
+
+/// 带上限的先进先出通知回调表：超过 `limit` 时淘汰最旧的一项，避免长时运行无限占用内存
+pub struct BoundedWaiters<K, V> {
+    entries: VecDeque<(K, V)>,
+    limit: usize,
+}
+
+impl<K: Eq, V> BoundedWaiters<K, V> {
+    /// 创建上限为 `limit` 的回调表
+    pub fn new(limit: usize) -> Self {
+        Self { entries: VecDeque::new(), limit }
+    }
+
+    /// 登记一条回调；若 `key` 已存在则先替换旧条目并移到队尾，超过上限时淘汰最旧的条目
+    pub fn insert(&mut self, key: K, value: V) {
+        if self.limit == 0 {
+            self.entries.clear();
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= self.limit {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, value));
+    }
+
+    /// 按键查询回调引用
+    pub fn get(&self, key: &K) -> Option<&V> {
+        self.entries.iter().find(|(k, _)| *k == *key).map(|(_, v)| v)
+    }
+
+    /// 按键移除并返回回调
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _)| *k == *key)?;
+        self.entries.remove(pos).map(|(_, v)| v)
+    }
+
+    /// 当前登记的条目数
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 回调表是否为空
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Linux 下错误提示框外部工具的尝试顺序：KDE 优先 `kdialog`，其余桌面优先 `zenity`
+pub fn linux_alert_tool_order(current_desktop: &str) -> [&'static str; 2] {
+    if current_desktop.split(':').any(|d| d.eq_ignore_ascii_case("kde")) {
+        ["kdialog", "zenity"]
+    } else {
+        ["zenity", "kdialog"]
+    }
+}
+
+/// 用 `zenity` 弹错误提示框的参数（禁标记解析、参数带 `=` 避免消息以 `-` 开头被当作选项）
+pub fn zenity_alert_args(title: &str, message: &str) -> Vec<String> {
+    vec!["--error".into(), "--no-markup".into(), format!("--title={title}"), format!("--text={message}")]
+}
+
+/// 用 `kdialog` 弹错误提示框的参数
+pub fn kdialog_alert_args(title: &str, message: &str) -> Vec<String> {
+    vec!["--title".into(), title.to_owned(), "--error".into(), message.to_owned()]
+}
+
+/// 按 X11 根窗口 `_NET_CLIENT_LIST_STACKING`（规范约定为从后到前）把窗口下标重排为从前到后；
+/// 未出现在叠放列表或没有 XID 的窗口保持原有相对顺序排在最后
+pub fn sort_x11_windows_front_to_back(window_ids: &[Option<u64>], stacking_bottom_to_top: &[u64]) -> Vec<usize> {
+    let top = stacking_bottom_to_top.len();
+    let ranks: Vec<usize> = window_ids
+        .iter()
+        .map(|id| {
+            id.and_then(|xid| stacking_bottom_to_top.iter().rposition(|&item| item == xid))
+                .map(|pos| top - 1 - pos)
+                .unwrap_or(usize::MAX)
+        })
+        .collect();
+    let mut indices: Vec<usize> = (0..window_ids.len()).collect();
+    indices.sort_by_key(|&i| ranks[i]);
+    indices
+}
+
+/// X11 的 `WM_STATE` 最小化态常量（`IconicState`）
+pub const X11_ICONIC_STATE: u64 = 3;
+
+/// 判断 X11 窗口是否处于最小化/隐藏态（`_NET_WM_STATE_HIDDEN` 或 `WM_STATE == IconicState`）
+pub fn x11_is_window_hidden(net_wm_states: &[u64], hidden_atom: u64, wm_state: Option<u64>) -> bool {
+    (hidden_atom != 0 && net_wm_states.contains(&hidden_atom)) || wm_state == Some(X11_ICONIC_STATE)
+}
+
+/// X11 屏幕合成器选择原子名（`_NET_WM_CM_S<screen>`）
+pub fn x11_cm_selection_name(screen: i32) -> String {
+    format!("_NET_WM_CM_S{screen}")
 }
 
 /// Linux 通知（`org.freedesktop.Notifications.Notify`）的动作：两两一组（键、文字），`default` 是点通知本身

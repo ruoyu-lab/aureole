@@ -54,9 +54,9 @@ impl UserScript {
         self
     }
 
-    /// 嵌进来的框架里也跑
-    pub fn in_all_frames(mut self) -> Self {
-        self.all_frames = true;
+    /// 嵌进来的框架里也跑（`true` 时所有框架都跑，`false` 时只在主框架里跑）
+    pub fn all_frames(mut self, all: bool) -> Self {
+        self.all_frames = all;
         self
     }
 
@@ -76,7 +76,7 @@ impl UserScript {
     }
 
     /// 嵌进来的框架里也跑
-    pub fn all_frames(&self) -> bool {
+    pub fn is_all_frames(&self) -> bool {
         self.all_frames
     }
 }
@@ -237,7 +237,7 @@ impl WebProfile {
     pub fn set_languages(&self, languages: &[&str]) {
         *lock(&self.inner.languages) = languages.iter().map(|l| (*l).to_owned()).collect();
         for shared in self.pages() {
-            apply_overrides(&shared);
+            sync_overrides(&shared);
         }
     }
 
@@ -260,7 +260,7 @@ impl WebProfile {
     pub fn set_user_agent(&self, user_agent: Option<&str>) {
         *lock(&self.inner.user_agent) = user_agent.map(str::to_owned);
         for shared in self.pages() {
-            apply_overrides(&shared);
+            sync_overrides(&shared);
         }
     }
 
@@ -451,20 +451,31 @@ fn proxy_value(proxy: &Proxy) -> Option<cef::Value> {
 
 // ---------- User-Agent、语言交给打开着的页面 ----------
 
-/// 打开着的页面：页面里的 `navigator.userAgent`、`navigator.language` 换成这一套的（经 DevTools 协议；
-/// 请求头在拦截的地方换）。都没设时不动
-pub(crate) fn apply_overrides(shared: &Shared) {
-    let profile = shared.page.profile();
+/// 构造 `Emulation.setUserAgentOverride` 参数：新建页面且未设覆盖时跳过；
+/// 运行时清空覆盖时（`force_clear`）下发空字符串以撤销已打开页面上的 CDP 覆盖
+fn override_params(profile: &WebProfile, force_clear: bool) -> Option<serde_json::Value> {
     let (user_agent, languages) = (profile.user_agent(), profile.accept_languages());
-    if user_agent.is_none() && languages.is_none() {
-        return;
+    if user_agent.is_none() && languages.is_none() && !force_clear {
+        return None;
     }
-    // 空的 User-Agent 是不改它
-    let mut params = serde_json::json!({ "userAgent": user_agent.unwrap_or_default() });
-    if let Some(languages) = languages {
-        params["acceptLanguage"] = languages.into();
+    Some(serde_json::json!({
+        "userAgent": user_agent.unwrap_or_default(),
+        "acceptLanguage": languages.unwrap_or_default(),
+    }))
+}
+
+/// 刚建好的页面：若配置里设置了 User-Agent 或语言，经 DevTools 协议同步过去
+pub(crate) fn apply_overrides(shared: &Shared) {
+    if let Some(params) = override_params(shared.page.profile(), false) {
+        crate::devtools::command(shared, "Emulation.setUserAgentOverride", params);
     }
-    crate::devtools::command(shared, "Emulation.setUserAgentOverride", params);
+}
+
+/// 已打开的页面在运行期变更 User-Agent 或语言：即使清空为 `None` / `&[]` 也下发空覆盖以撤销旧状态
+fn sync_overrides(shared: &Shared) {
+    if let Some(params) = override_params(shared.page.profile(), true) {
+        crate::devtools::command(shared, "Emulation.setUserAgentOverride", params);
+    }
 }
 
 /// 页面要注入的用户脚本：这一套的，加上页面自己的

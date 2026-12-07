@@ -144,6 +144,21 @@ impl Color {
         let [r, g, b] = oklab_to_linear([l, a, b]);
         Self([linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b), unorm8(alpha)])
     }
+
+    /// 往 `other` 走 `t`（0 到 1，超出截断）：在 OKLab 里混，深浅变化均匀、色相不漂；透明度也按比例走。
+    /// `background.mix(Color::BLACK, 0.2)` 是背景压暗两成
+    pub fn mix(self, other: Color, t: f32) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        let (a, b) = (self.to_oklab(), other.to_oklab());
+        Self::from_oklab(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t))
+    }
+
+    /// 按 sRGB 感知亮度（`0.299 R + 0.587 G + 0.114 B`）判断是否为深色（亮度低于中点 `128`），与透明度无关
+    #[inline]
+    pub const fn is_dark(self) -> bool {
+        let [r, g, b, _] = self.0;
+        (r as u32) * 299 + (g as u32) * 587 + (b as u32) * 114 < 128_000
+    }
 }
 
 const fn unorm8(x: f32) -> u8 {

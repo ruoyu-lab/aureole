@@ -13,7 +13,7 @@ use std::rc::{Rc, Weak};
 use reactive::Effect;
 use smallvec::SmallVec;
 
-use super::{ChildSlot, NodeId, Tree, TreeRef, accessibility, flow, inline, interaction, links, overlays, scrolling};
+use super::{ChildSlot, NodeId, Tree, TreeRef, accessibility, flow, inline, interaction, links, overlays, scrolling, stylesheet};
 use crate::editor::EditorBlock;
 use crate::element::{Child, Element};
 use crate::property::Prop;
@@ -39,6 +39,29 @@ pub fn mount_root(tree: &TreeRef, mut element: Element) {
     t.nodes.add_root(id);
 }
 
+/// 在已知已挂载父节点（动态子元素、浮层、虚拟列表行）下挂载元素：精确继承父节点的样式表上下文。
+pub(crate) fn mount_in(tree: &TreeRef, parent: NodeId, element: Element) -> NodeId {
+    let in_sheet = stylesheet::has_ancestor_sheet(&tree.borrow(), parent);
+    let _guard = in_sheet.then(|| SheetMountGuard::enter(tree));
+    mount(tree, element)
+}
+
+struct SheetMountGuard<'a>(&'a TreeRef);
+
+impl<'a> SheetMountGuard<'a> {
+    fn enter(tree: &'a TreeRef) -> Self {
+        tree.borrow_mut().stylesheets.mounting_depth += 1;
+        Self(tree)
+    }
+}
+
+impl Drop for SheetMountGuard<'_> {
+    fn drop(&mut self) {
+        let mut t = self.0.borrow_mut();
+        t.stylesheets.mounting_depth = t.stylesheets.mounting_depth.saturating_sub(1);
+    }
+}
+
 /// 挂载一个元素及其子树，返回还没挂到父节点上的节点。
 /// 绑定建立在当前作用域里；动态子元素各自有作用域，卸载时一起释放
 pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
@@ -55,9 +78,32 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
     }
     let accessibility = element.accessibility.take();
     let flow = element.flow.take();
-    // 字符网格：数据改了下一帧重画（行数列数变了重新布局）
+    let sheet_props = element.sheet.take();
+    let part = element.part.take();
+    let applied_styles = std::mem::take(&mut element.applied_styles);
+    let default_direction = element.default_direction.take();
+    let own_states = interaction.as_deref().and_then(|i| i.states);
+    let _sheet_guard = sheet_props.as_ref().is_some_and(|p| p.stylesheet.is_some()).then(|| SheetMountGuard::enter(tree));
+    let has_sheet_context = tree.borrow().stylesheets.mounting_depth > 0;
+    let inline_props = {
+        let mut set = crate::property::registry::PropSet::EMPTY;
+        for entry in element.props.entries() {
+            if !entry.span && !(entry.id == PropId::DIRECTION && default_direction.is_some()) {
+                set.insert(entry.id);
+            }
+        }
+        set
+    };
+    // 处于样式表子树中且通过 `.style` / `Part::style` 设过默认样式的元素：把 `span == true` 的样式属性交给
+    // 样式表层叠引擎统一与 `.aurs` 规则合并，杜绝 `Part::style` 与 `.aurs` 两个 Effect 竞态，并支持热更新后干净回退到 `Part::style`
+    if has_sheet_context && !applied_styles.is_empty() {
+        element.props.retain_inline();
+    }
+    // 字符网格：数据改了下一帧重画（行数列数变了重新布局），并同步物理像素对齐后的精确格尺寸
     #[cfg(feature = "char-grid")]
-    let grid = element.kind::<crate::char_grid::CharGridBlock>().map(|block| block.grid.version_signal());
+    let grid = element
+        .kind::<crate::char_grid::CharGridBlock>()
+        .map(|block| (block.grid.version_signal(), block.grid.cell_size_signal()));
     let id = tree.borrow_mut().insert(&mut element);
     // 建节点时按它们定内容的种类，建好以后再取走
     let rich = element.rich.take();
@@ -98,15 +144,17 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
         }
     }
     let arrangement = Arrangement { scroll: scroll.is_some(), flow: flow.is_some(), grid: element.grid_layout };
+    let node_kind_mask = kind_of(&tree.borrow(), id, arrangement);
     #[cfg(feature = "inspect")]
     {
         let mut t = tree.borrow_mut();
-        let mask = kind_of(&t, id, arrangement);
-        t.note_mount(id, mask, element.location, interaction.as_deref().and_then(|i| i.states), std::mem::take(&mut element.styles));
+        t.note_mount(id, node_kind_mask, element.location, own_states, std::mem::take(&mut element.styles));
     }
+    stylesheet::attach(tree, id, part, sheet_props, applied_styles, inline_props, default_direction, node_kind_mask, own_states);
     let late = bind_props(tree, id, element.props, arrangement);
     #[cfg(feature = "char-grid")]
-    if let Some(version) = grid {
+    if let Some((version, cell_size)) = grid {
+        tree.borrow_mut().measures.add_char_grid(id, cell_size);
         bind(tree, Some(Prop::Dynamic(Box::new(move || version.get()))), move |tree, _: u64| tree.char_grid_changed(id));
     }
     let overlays = interaction.map(|i| interaction::attach(tree, id, *i)).unwrap_or_default();

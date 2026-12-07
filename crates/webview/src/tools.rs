@@ -19,6 +19,7 @@ use crate::state::{Page, Shared};
 
 /// 页内查找的结果（[`crate::WebController::find_result`]）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FindResult {
     /// 一共几处匹配
     pub matches: u32,

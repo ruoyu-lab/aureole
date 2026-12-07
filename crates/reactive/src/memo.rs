@@ -108,6 +108,15 @@ impl<T: PartialEq + 'static> Memo<T> {
     }
 }
 
+impl<T> Memo<T> {
+    /// 释放派生值。用于随数据创建的派生值，在删除数据时调用；平时交给作用域。
+    ///
+    /// 在批量更新或副作用执行期间调用时，等这一轮更新跑完才真正释放
+    pub fn dispose(self) {
+        with_runtime(|rt| rt.dispose_later(self.id));
+    }
+}
+
 impl<T> Clone for Memo<T> {
     fn clone(&self) -> Self {
         *self
@@ -115,6 +124,14 @@ impl<T> Clone for Memo<T> {
 }
 
 impl<T> Copy for Memo<T> {}
+
+impl<T> PartialEq for Memo<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl<T> Eq for Memo<T> {}
 
 impl<T> fmt::Debug for Memo<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -25,12 +25,14 @@ struct Member {
     data: Vec<u8>,
 }
 
-/// 给 `deb` 加上 `postinst`（装好以后以 root 跑的 sh 脚本）。已经有的换掉
-pub fn add_postinst(deb: &Path, script: &str) -> Result<(), String> {
+/// 给 `deb` 加上维护脚本（`postinst` 装好以后、`postrm` 卸载以后，以 root 跑的 sh 脚本）。已经有的换掉
+pub fn add_scripts(deb: &Path, scripts: &[(&str, &str)]) -> Result<(), String> {
     let bytes = std::fs::read(deb).map_err(|e| format!("读不了 {}：{e}", deb.display()))?;
     let mut members = read_ar(&bytes).ok_or_else(|| format!("{} 不是 .deb（ar 归档）", deb.display()))?;
     let control = members.iter_mut().find(|m| m.name == CONTROL).ok_or_else(|| format!("{} 里没有 {CONTROL}", deb.display()))?;
-    control.data = with_script(&control.data, "postinst", script)?;
+    for (name, script) in scripts {
+        control.data = with_script(&control.data, name, script)?;
+    }
     std::fs::write(deb, write_ar(&members)).map_err(|e| format!("写不了 {}：{e}", deb.display()))
 }
 

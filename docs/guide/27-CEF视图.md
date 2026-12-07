@@ -6,12 +6,12 @@
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.4"
-aureole-webview = "0.0.1-beta.4"
+aureole = "0.0.1-beta.5"
+aureole-webview = "0.0.1-beta.5"
 ```
 
 第一次编译时自动下载内核（约 500 MB，设 `CEF_PATH` 换个固定的地方放），还要 cmake 和 Ninja。各平台怎么运行、怎么打包、
-沙箱怎么开，见 crate 的说明。
+沙箱怎么开，见 crate 的[说明](../../crates/webview/README.md)。
 
 这一章的例子是一个小便签应用（`crates/webview/examples/hybrid.rs`）：左边是框架画的侧栏，右边是应用自带的页面。
 
@@ -124,8 +124,12 @@ let sidebar = column()
 
 - **请求和响应**：配置（`WebProfile`）上的拦截器能拦掉、改、直接答复请求，读请求的内容；看响应、换掉响应的内容。
 - **截图、PDF**：`capture` 截成 PNG、JPEG、WebP（看到的、整页、一块），`print_to_pdf` 按纸张、边距、页码范围、页眉页脚存。
-- **DevTools 协议**：`page.dev_tools().call(..)` 发命令、等结果，`on_event` 收事件；`show` 打开开发者工具的窗口。
+- **DevTools 协议**：`page.devtools().call(..)` 发命令、等结果，`on_event` 收事件；`show` 打开开发者工具的窗口。
 - **页面要应用出面的事**：脚本的对话框、选文件、下载、权限申请、新窗口、右键菜单、认证、证书错误都是控制器上的钩子，
   界面由应用自己画。
 
-完整的清单见 crate 的说明。
+完整的清单见 crate 的[说明](../../crates/webview/README.md)。
+
+---
+
+[目录](README.md) · 上一章：[插件和扩展点](26-插件和扩展点.md) · 下一章：[官方组件与外观速查](28-用官方库搭应用.md)

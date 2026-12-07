@@ -386,7 +386,11 @@ fn writes(model: Model, id: u64) -> Element {
                 return column().child(theme::empty("还没写过。到应用里改一改。"));
             }
             column().children(places.into_iter().enumerate().map(move |(i, at)| {
-                let ago = move || model.signal_detail.with(|d| d.as_ref().and_then(|d| d.recent_writes.get(i)).map(|w| ago_words(w.ago)).unwrap_or_default());
+                let ago = move || {
+                    model.slow_tick.get();
+                    let elapsed = model.signal_detail_at.get().map_or(0.0, |at| (aureole::host::clock::now() - at).max(0.0));
+                    model.signal_detail.with(|d| d.as_ref().and_then(|d| d.recent_writes.get(i)).map(|w| ago_words(w.ago + elapsed)).unwrap_or_default())
+                };
                 let note = if at.framework { "控件写回的".to_owned() } else { String::new() };
                 let short = at.short();
                 activity(format!("write-{i}"), ago, short, note, move || model.open_source(&at)).font_family(mono())

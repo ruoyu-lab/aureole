@@ -62,6 +62,27 @@ pub(crate) fn check() -> Element {
     icons::check().size(12, 12).stroke(Stroke::new(3.0).round())
 }
 
+/// 任务列表勾选的小勾：几何中心对齐 (12, 12)，与基础复选框同形，尺寸由 `parts::markdown::TASK_MARK` 控制
+pub(crate) fn task_check() -> Element {
+    let shape = VectorPath::svg("M5 12.5 L10 17 L19 7").view_box(0.0, 0.0, 24.0, 24.0);
+    path(shape).stroke(Stroke::new(3.0).round())
+}
+
+/// 复制（代码块右上角）
+pub(crate) fn copy(size: f32) -> Element {
+    sized(icons::copy(), size)
+}
+
+/// 轻巧的勾（复制成功反馈）
+pub(crate) fn check_small(size: f32) -> Element {
+    sized(icons::check(), size)
+}
+
+/// 图片占位图标
+pub(crate) fn image(size: f32) -> Element {
+    sized(icons::image(), size)
+}
+
 /// 转圈的弧（加载中）：和外面一样大
 pub(crate) fn arc() -> Element {
     icons::loader_circle().size(pct(100), pct(100)).stroke(Stroke::new(2.4).round())

@@ -1,6 +1,7 @@
 //! macOS 的打印：`NSPrintPanel` 选打印机和纸张，`NSPrintOperation` 印一个只在打印时用的视图，它一页一页画交来的位图。
 
 use std::cell::RefCell;
+use std::sync::Mutex;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -8,7 +9,7 @@ use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, defi
 use objc2_app_kit::{
     NSImage, NSPrintInfo, NSPrintOperation, NSPrintPanel, NSPrintPanelOptions, NSPrintPanelResult, NSResponder, NSView,
 };
-use objc2_foundation::{NSInteger, NSObject, NSPoint, NSRange, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSCopying, NSInteger, NSObject, NSPoint, NSRange, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString};
 use raw_window_handle::HasWindowHandle;
 
 use super::{PrintDialogDone, PrintDone, PrintSetup};
@@ -22,13 +23,57 @@ thread_local! {
     static INFOS: RefCell<Vec<(u64, Retained<NSPrintInfo>)>> = const { RefCell::new(Vec::new()) };
 }
 
+/// 在非主线程被释放的 `PrintSetup` 编号：回到主线程后统一从 [`INFOS`] 清理
+static PENDING_DISCARD: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+fn drain_discarded() {
+    let ids = std::mem::take(&mut *PENDING_DISCARD.lock().unwrap_or_else(|e| e.into_inner()));
+    if ids.is_empty() {
+        return;
+    }
+    INFOS.with(|infos| infos.borrow_mut().retain(|(id, _)| !ids.contains(id)));
+}
+
+/// 释放未消费的打印设置（由 [`PrintSetup::drop`] 调用）
+pub(crate) fn discard(target: u64) {
+    let removed = INFOS.with(|infos| {
+        let mut infos = infos.borrow_mut();
+        let before = infos.len();
+        infos.retain(|(id, _)| *id != target);
+        infos.len() != before
+    });
+    if MainThreadMarker::new().is_some() {
+        drain_discarded();
+        return;
+    }
+    if !removed {
+        PENDING_DISCARD.lock().unwrap_or_else(|e| e.into_inner()).push(target);
+        let block = RcBlock::new(|| {
+            if MainThreadMarker::new().is_some() {
+                drain_discarded();
+            }
+        });
+        // SAFETY: NSRunLoopCommonModes 是 Foundation 导出的不可变常量；向主线程运行循环投递清理块
+        unsafe {
+            let modes = NSArray::from_slice(&[NSRunLoopCommonModes]);
+            NSRunLoop::mainRunLoop().performInModes_block(&modes, &block);
+        }
+    }
+}
+
+/// 复制一份独立的 `NSPrintInfo`，继承全局默认打印机与纸张配置，但后续修改页边距不会污染全局单例
+fn copy_shared_print_info() -> Retained<NSPrintInfo> {
+    NSPrintInfo::sharedPrintInfo().copy()
+}
+
 /// 弹出打印面板：有父窗口时是它的表单，马上返回；没有时是独立的面板，关掉才返回。在主线程调用 `done`
 pub fn print_dialog(parent: Option<&dyn HasWindowHandle>, done: PrintDialogDone) {
     let Some(mtm) = MainThreadMarker::new() else {
         return done(Err(PlatformError::System("打印面板只能在主线程打开".into())));
     };
-    // 共用的设置：上次选的打印机、纸张，和别的 macOS 应用一样记着
-    let info = NSPrintInfo::sharedPrintInfo();
+    drain_discarded();
+    // 拷贝一份独立设置：继承上次选的打印机、纸张，但后续修改页边距不污染全局默认设置
+    let info = copy_shared_print_info();
     let panel = NSPrintPanel::printPanel(mtm);
     panel.setOptions(NSPrintPanelOptions::ShowsCopies | NSPrintPanelOptions::ShowsPaperSize | NSPrintPanelOptions::ShowsOrientation);
     let finish = {
@@ -76,6 +121,7 @@ pub fn print(setup: PrintSetup, title: &str, pages: Vec<RgbaImage>, done: PrintD
     let Some(mtm) = MainThreadMarker::new() else {
         return done(Err(PlatformError::System("只能在主线程打印".into())));
     };
+    drain_discarded();
     let info = INFOS.with(|infos| {
         let mut infos = infos.borrow_mut();
         infos.iter().position(|(id, _)| *id == setup.id).map(|index| infos.remove(index).1)

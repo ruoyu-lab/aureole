@@ -49,7 +49,6 @@ impl FileValue for Vec<PathBuf> {
 
 /// 文件选择上的文字。[`FileTexts::chinese`] 是默认的，[`FileTexts::english`] 是英文的，也可以只改其中几项
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct FileTexts {
     /// 按钮上的字：选文件
     pub choose_file: String,
@@ -517,13 +516,13 @@ impl<V: FileValue> FilePicker<V> {
         let clear_button = {
             move || {
                 let press = Press::new();
-                let states = press.pointer_states();
-                let el = on_activate(press.attach_pointer(row()).accessibility_role(Role::Button).accessibility_name(clear_name.clone()).name(clear_name.clone()), move |source| state.clear(source));
+                let states = press.states();
+                let el = on_activate(press.attach(row()).accessibility_role(Role::Button).accessibility_name(clear_name.clone()).name(clear_name.clone()), move |source| state.clear(source));
                 part(disabled.apply(el), &parts::file::CLEAR.style(), &clear, &states).child(path(cross()).size(12, 12).stroke(Stroke::new(2.0).round()))
             }
         };
         let states = disabled.state(States::new().open(hovering), State::Disabled);
-        let mut el = part(disabled.apply(row()), &parts::file::ROOT.style(), &style, &states).field_handle(report).child(chooser).child(name_label);
+        let mut el = part(disabled.apply(row()), &parts::file::ROOT.style(), &style, &states).tag_name("file_picker").field_handle(report).child(chooser).child(name_label);
         if clearable {
             el = el.child_when(has_value, clear_button);
         }

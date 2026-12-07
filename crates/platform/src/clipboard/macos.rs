@@ -56,6 +56,27 @@ pub(crate) fn image_on(pasteboard: &NSPasteboard) -> Option<RgbaImage> {
     rgba_of(&rep)
 }
 
+/// 校验位图的宽高与行步长：均为正数、不溢出且 `bytes_per_row >= width * 4`。
+/// 返回 `(宽, 高, 每行有效字节数, 行步长, 总字节数)`
+fn checked_bitmap_layout(width: isize, height: isize, bytes_per_row: isize) -> Option<(u32, u32, usize, usize, usize)> {
+    if width <= 0 || height <= 0 || bytes_per_row <= 0 {
+        return None;
+    }
+    let w = u32::try_from(width).ok()?;
+    let h = u32::try_from(height).ok()?;
+    let row_bytes = (w as usize).checked_mul(4)?;
+    let stride = usize::try_from(bytes_per_row).ok()?;
+    if stride < row_bytes {
+        return None;
+    }
+    let total = stride.checked_mul(h as usize)?;
+    // 确保 `from_raw_parts` 的长度上限与紧密排列的 RGBA 缓冲区大小均不溢出
+    if total > isize::MAX as usize || row_bytes.checked_mul(h as usize).is_none() {
+        return None;
+    }
+    Some((w, h, row_bytes, stride, total))
+}
+
 /// 已经是 sRGB、8 位、直通透明度的 RGBA（框架自己写的 PNG 就是）：不用转换，一个字节不差
 fn straight_srgb(rep: &NSBitmapImageRep) -> Option<RgbaImage> {
     let format = rep.bitmapFormat();
@@ -63,16 +84,15 @@ fn straight_srgb(rep: &NSBitmapImageRep) -> Option<RgbaImage> {
     if !plain || rep.bitsPerPixel() != 32 || rep.samplesPerPixel() != 4 || rep.isPlanar() || rep.colorSpace() != NSColorSpace::sRGBColorSpace() {
         return None;
     }
-    let (width, height) = (rep.pixelsWide() as usize, rep.pixelsHigh() as usize);
-    let stride = rep.bytesPerRow() as usize;
+    let (width, height, row_bytes, stride, total) = checked_bitmap_layout(rep.pixelsWide(), rep.pixelsHigh(), rep.bytesPerRow())?;
     let data = rep.bitmapData();
-    if width == 0 || height == 0 || data.is_null() || stride < width * 4 {
+    if data.is_null() {
         return None;
     }
-    // SAFETY: `bitmapData` 指向 `bytesPerRow × 高` 个字节（不是平面格式），`rep` 活着，没有别人在写
-    let source = unsafe { std::slice::from_raw_parts(data, stride * height) };
-    let rgba: Vec<u8> = source.chunks_exact(stride).flat_map(|row| &row[..width * 4]).copied().collect();
-    Some(RgbaImage { width: width as u32, height: height as u32, rgba: Arc::from(rgba) })
+    // SAFETY: `bitmapData` 指向 `bytesPerRow × 高 == total` 个字节（不是平面格式），已校验为正且不溢出，`rep` 活着，没有别人在写
+    let source = unsafe { std::slice::from_raw_parts(data, total) };
+    let rgba: Vec<u8> = source.chunks_exact(stride).flat_map(|row| &row[..row_bytes]).copied().collect();
+    Some(RgbaImage { width, height, rgba: Arc::from(rgba) })
 }
 
 /// 画进一张 sRGB、8 位的位图再读出来：系统按图片自己的色彩配置转换，别的位深、平面格式也一起换好
@@ -81,7 +101,7 @@ fn rgba_of(rep: &NSBitmapImageRep) -> Option<RgbaImage> {
         return Some(image);
     }
     let (width, height) = (rep.pixelsWide(), rep.pixelsHigh());
-    if width <= 0 || height <= 0 {
+    if width <= 0 || height <= 0 || u32::try_from(width).is_err() || u32::try_from(height).is_err() {
         return None;
     }
     // 绘图上下文只接受预乘的位图
@@ -95,27 +115,30 @@ fn rgba_of(rep: &NSBitmapImageRep) -> Option<RgbaImage> {
     if !drawn {
         return None;
     }
-    let (width, height) = (width as usize, height as usize);
-    let stride = target.bytesPerRow() as usize;
+    let (w, h, row_bytes, stride, total) = checked_bitmap_layout(width, height, target.bytesPerRow())?;
     let data = target.bitmapData();
-    if data.is_null() || stride < width * 4 {
+    if data.is_null() {
         return None;
     }
-    // SAFETY: 位图是上面建的 8 位 4 通道，`bitmapData` 指向 `bytesPerRow × 高` 个字节，`target` 活着，没有别人在写
-    let source = unsafe { std::slice::from_raw_parts(data, stride * height) };
-    let mut rgba = Vec::with_capacity(width * height * 4);
+    // SAFETY: 位图是上面建的 8 位 4 通道，`bitmapData` 指向 `bytesPerRow × 高 == total` 个字节，`target` 活着，没有别人在写
+    let source = unsafe { std::slice::from_raw_parts(data, total) };
+    let mut rgba = Vec::with_capacity(row_bytes * h as usize);
     for row in source.chunks_exact(stride) {
-        for [r, g, b, a] in row[..width * 4].as_chunks::<4>().0 {
+        for [r, g, b, a] in row[..row_bytes].as_chunks::<4>().0 {
             let alpha = u32::from(*a);
             let straight = |c: u8| (u32::from(c) * 255 + alpha / 2).checked_div(alpha).map_or(0, |v| v.min(255) as u8);
             rgba.extend_from_slice(&[straight(*r), straight(*g), straight(*b), *a]);
         }
     }
-    Some(RgbaImage { width: width as u32, height: height as u32, rgba: Arc::from(rgba) })
+    Some(RgbaImage { width: w, height: h, rgba: Arc::from(rgba) })
 }
 
 /// 新建一张 8 位 RGBA 的位图，色彩空间标成 sRGB
 fn new_bitmap(width: isize, height: isize, format: NSBitmapFormat) -> Option<Retained<NSBitmapImageRep>> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let bytes_per_row = width.checked_mul(4)?;
     // SAFETY: 平面指针是空：位图自己分配像素；每像素 32 位，每行字节数和宽度一致；色彩空间名是 AppKit 导出的常量
     let rep = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
@@ -129,7 +152,7 @@ fn new_bitmap(width: isize, height: isize, format: NSBitmapFormat) -> Option<Ret
             false,
             NSDeviceRGBColorSpace,
             format,
-            width * 4,
+            bytes_per_row,
             32,
         )
     }?;
@@ -138,15 +161,19 @@ fn new_bitmap(width: isize, height: isize, format: NSBitmapFormat) -> Option<Ret
 
 /// 这张图（像素数要对）的位图，sRGB、不预乘；建不出来时是 `None`
 pub(crate) fn bitmap_of(image: &RgbaImage) -> Option<Retained<NSBitmapImageRep>> {
-    let rep = new_bitmap(image.width as isize, image.height as isize, NSBitmapFormat::AlphaNonpremultiplied)?;
-    let stride = rep.bytesPerRow() as usize;
-    let data = rep.bitmapData();
-    let width = image.width as usize;
-    if data.is_null() || stride < width * 4 || !image.is_valid() {
+    if !image.is_valid() {
         return None;
     }
-    for (y, row) in image.rgba.chunks_exact(width * 4).enumerate() {
-        // SAFETY: 位图是上面建的，有 `bytesPerRow × 高` 个字节，`y` 小于高，一行写 `width × 4 ≤ bytesPerRow` 个字节；`row` 不和它重叠
+    let width = isize::try_from(image.width).ok()?;
+    let height = isize::try_from(image.height).ok()?;
+    let rep = new_bitmap(width, height, NSBitmapFormat::AlphaNonpremultiplied)?;
+    let (_, _, row_bytes, stride, _) = checked_bitmap_layout(width, height, rep.bytesPerRow())?;
+    let data = rep.bitmapData();
+    if data.is_null() {
+        return None;
+    }
+    for (y, row) in image.rgba.chunks_exact(row_bytes).enumerate() {
+        // SAFETY: 位图是上面建的，有 `bytesPerRow × 高` 个字节，`y` 小于高，一行写 `row_bytes ≤ bytesPerRow` 个字节；`row` 不和它重叠
         unsafe { std::ptr::copy_nonoverlapping(row.as_ptr(), data.add(y * stride), row.len()) };
     }
     Some(rep)

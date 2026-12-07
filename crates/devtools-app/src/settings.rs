@@ -25,8 +25,6 @@ pub struct Settings {
     pub left_width: Option<f32>,
     /// 信号页左栏的宽（结构页的是 `left_width`）
     pub signals_left_width: Option<f32>,
-    /// 控制台页左栏的宽
-    pub console_left_width: Option<f32>,
     /// 控制台左边（盯着的值）开着
     pub console_sidebar: Option<bool>,
     /// 时间线显示着（没记过时显示）
@@ -105,7 +103,6 @@ impl Settings {
             last: value.get("last").and_then(Value::as_str).map(str::to_owned),
             left_width: value.get("left_width").and_then(number),
             signals_left_width: value.get("signals_left_width").and_then(number),
-            console_left_width: value.get("console_left_width").and_then(number),
             console_sidebar: value.get("console_sidebar").and_then(Value::as_bool),
             timeline: value.get("timeline").and_then(Value::as_bool),
         }
@@ -119,14 +116,13 @@ impl Settings {
             "last": self.last,
             "left_width": self.left_width,
             "signals_left_width": self.signals_left_width,
-            "console_left_width": self.console_left_width,
             "console_sidebar": self.console_sidebar,
             "timeline": self.timeline,
         });
         serde_json::to_string_pretty(&value).unwrap_or_default()
     }
 
-    /// 存起来（写不了时记一条日志，不打扰用户）
+    /// 存起来（写不了时静默忽略，不打扰用户）
     pub fn save(&self) {
         let Some(path) = path() else { return };
         if let Some(dir) = path.parent() {

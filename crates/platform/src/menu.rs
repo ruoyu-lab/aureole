@@ -32,7 +32,7 @@ pub(crate) fn icon_format() -> TrayIconFormat {
     if cfg!(target_os = "macos") {
         return TrayIconFormat { sizes: vec![36], rgb: [0, 0, 0], template: true };
     }
-    let rgb = if crate::system::is_panel_dark().unwrap_or(true) { [255, 255, 255] } else { [0x1c, 0x1c, 0x1e] };
+    let rgb = if crate::PlatformBackend::appearance(crate::native()).is_panel_dark().unwrap_or(true) { [255, 255, 255] } else { [0x1c, 0x1c, 0x1e] };
     let sizes = if cfg!(target_os = "linux") { vec![32, 64] } else { vec![32] };
     TrayIconFormat { sizes, rgb, template: false }
 }
@@ -40,5 +40,5 @@ pub(crate) fn icon_format() -> TrayIconFormat {
 /// 系统自带的菜单项（关于、隐藏、退出……）按用户的语言写
 #[cfg(all(feature = "menus", any(target_os = "macos", target_os = "windows")))]
 fn chinese() -> bool {
-    crate::preferred_language().is_some_and(|l| l.starts_with("zh"))
+    crate::PlatformBackend::environment(crate::native()).preferred_language().is_some_and(|l| l.starts_with("zh"))
 }

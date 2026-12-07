@@ -17,13 +17,13 @@ pub(crate) use address::fix as fix_url;
 
 /// 给 `shared` 的网页建 CEF 的客户端（各种回调的集合）。离屏绘制的回调由 [`crate::render::handler`] 提供，
 /// 还没有时照样建。回调只拿着能跨线程的那一半（`shared.page`），不和网页形成环
-pub(crate) fn build(shared: &Rc<Shared>) -> Option<cef::Client> {
+pub(crate) fn build(shared: &Rc<Shared>) -> cef::Client {
     build_for_page(&shared.page)
 }
 
 /// 给只有能跨线程的那一半的网页建客户端（内核替页面开的新窗口，在 CEF 的界面线程上）
-pub(crate) fn build_for_page(page: &Arc<Page>) -> Option<cef::Client> {
-    Some(handlers::client(page, crate::render::handler(page)))
+pub(crate) fn build_for_page(page: &Arc<Page>) -> cef::Client {
+    handlers::client(page, crate::render::handler(page))
 }
 
 /// 打开 `url`（先按 [`fix_url`] 整理）。网页打开着时让主框架跳过去，`shared.url` 等 CEF 报来新地址再变；

@@ -91,6 +91,10 @@ pub(super) struct Cold {
     /// 元素设了哪些属性、哪些是绑定、哪些是样式对象设的（属性的来源，见 `tree/sources.rs`）
     pub(super) sources: super::sources::Sources,
     pub(super) name: Option<Box<str>>,
+    /// 语义种类名（供样式表种类选择器匹配）
+    pub(super) tag: Option<&'static str>,
+    /// 样式类名与样式表层叠状态（仅用到类名或样式表的节点才分配）
+    pub(super) sheet: Option<Box<super::stylesheet::NodeSheetState>>,
     /// 子元素的位置（静态的和动态的），展开后是节点的 `children`
     pub(super) slots: Vec<ChildSlot>,
     /// 被移除时要过渡到的属性值
@@ -220,6 +224,14 @@ impl NodeStore {
     #[inline]
     pub(super) fn get_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         self.hot.get_mut(id)
+    }
+
+    /// 树上所有存活节点（可排除正在替换着色器的 `skip`）正在引用的自定义着色器编号（非 0）
+    pub(super) fn referenced_shaders(&self, skip: Option<NodeId>) -> Vec<u16> {
+        self.hot
+            .iter()
+            .filter_map(|(id, node)| (Some(id) != skip && node.paint.shader > 0).then_some(node.paint.shader))
+            .collect()
     }
 
     /// 节点的种类对象（容器没有）

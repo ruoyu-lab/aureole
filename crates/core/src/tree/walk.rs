@@ -507,16 +507,25 @@ impl Tree {
         let first_content = w.list.quads.len();
         // 文字、输入框、路径、字符网格、图片、链接的焦点环
         let has_content = node.has_kind || marks.link_ring.is_some_and(|(f, _)| f == id);
-        let (node, placed) = if opacity > 0.0 && has_content {
+        let (node, placed, border_over_content) = if opacity > 0.0 && has_content {
             // 内容区：去掉内边距和边框（定位时记下的）
             let [left, top, right, bottom] = self.nodes.insets(id);
             let content = Rect { x: bounds.x + left, y: bounds.y + top, width: bounds.width - left - right, height: bounds.height - top - bottom };
             let area = ContentArea { bounds, content, local, opacity, layer, inner, link_ring: marks.link_ring, focused_selection_root: marks.focused_selection_root };
-            let placed = self.paint_content(id, area, &mut w.layers, &mut w.list);
-            (&self.nodes[id], placed)
+            let (placed, border_over_content) = self.paint_content(id, area, &mut w.layers, &mut w.list);
+            (&self.nodes[id], placed, border_over_content)
         } else {
-            (node, w.list.quads.len())
+            (node, w.list.quads.len(), false)
         };
+        if border_over_content && first < first_content {
+            for quad in &mut w.list.quads[first..first_content] {
+                if quad.kind == Quad::SHAPE {
+                    quad.border_width = 0.0;
+                    quad.border_color = scene::Color::TRANSPARENT;
+                    quad.uv[0] = 0.0;
+                }
+            }
+        }
         let paint = &node.paint;
         // 画布的图元自己设好了层和裁剪（画布里有自己的裁剪）
         for quad in &mut w.list.quads[first_content..placed] {
@@ -547,10 +556,11 @@ impl Tree {
     /// 键盘焦点在链接上时的焦点环（绘制遍历里有种类对象或者链接焦点环的元素才调用）。
     /// 返回从哪里开始的图元已经自己设好了层和裁剪（用 `Drawing` 画的），其余的由调用方设
     #[inline(never)]
-    pub(super) fn paint_content(&mut self, id: NodeId, area: ContentArea, layers: &mut Vec<LayerInfo>, list: &mut DisplayList) -> usize {
+    pub(super) fn paint_content(&mut self, id: NodeId, area: ContentArea, layers: &mut Vec<LayerInfo>, list: &mut DisplayList) -> (usize, bool) {
         let ContentArea { bounds, local, opacity, layer, inner, link_ring, .. } = area;
         // 从这里开始的图元自己设好了层和裁剪
         let mut placed = None;
+        let mut border_over_content = false;
         // 种类对象先取下来（画的时候要读别的节点），画完放回去
         if let Some(mut kind) = self.nodes.take_kind(id) {
             // 继承的文字颜色；渐变铺满元素自己的框
@@ -559,9 +569,10 @@ impl Tree {
             if let Fill::Gradient(gradient) = color {
                 ink.gradient = gradient.push(list, bounds, &local);
             }
-            let mut cx = PaintContext { tree: self, id, area: &area, layers, list, ink, placed: None };
+            let mut cx = PaintContext { tree: self, id, area: &area, layers, list, ink, placed: None, border_over_content: false };
             kind.paint(&mut cx);
             placed = cx.placed;
+            border_over_content = cx.border_over_content;
             self.nodes.put_kind(id, kind);
         }
         if let Some((focused, k)) = link_ring
@@ -569,7 +580,7 @@ impl Tree {
         {
             self.paint_link_ring(id, k, layer, inner, &local, opacity, list);
         }
-        placed.unwrap_or(list.quads.len())
+        (placed.unwrap_or(list.quads.len()), border_over_content)
     }
 
     /// 绘制遍历进入一个有 3D 设置、变换中心或者共享标签的元素：返回父元素给的透视。

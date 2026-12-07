@@ -6,7 +6,7 @@ use reactive::Signal;
 
 use super::parts;
 use super::{Changes, Flag, Press, Stored, caption, on_activate, on_key, part, reader, share};
-use aureole_core::{ChangeSource, Color, Direction, Element, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, KeyEvent, Prop, Role, State, Style, View, column, rect, row};
+use aureole_core::{ChangeSource, Direction, Element, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, KeyEvent, Prop, Role, State, Style, View, column, rect, row};
 
 /// 单选组的构建器；[`radio_group`] 是简写。
 ///
@@ -301,12 +301,12 @@ impl<V: Clone + PartialEq + 'static> RadioGroup<V> {
             group = group.focus_handle(handle);
         }
         let horizontal = direction == Direction::Row;
-        group = part(group, &if horizontal { parts::radio::ROW.style() } else { parts::radio::GROUP.style() }, &style, &group_states);
+        group = part(group, &if horizontal { parts::radio::ROW.style() } else { parts::radio::GROUP.style() }, &style, &group_states).tag_name("radio_group");
         for (index, (_, label)) in options.into_iter().enumerate() {
             let is = move || state.is_selected(index);
             let own = Press::new();
             let states = disabled.state(own.pointer_states(), State::Disabled).checked(is);
-            let dot = part(rect().size(6, 6).radius(3).background(Color::WHITE), &parts::radio::MARK.style(), &mark, &states);
+            let dot = part(rect(), &parts::radio::MARK.style(), &mark, &states);
             let circle = part(row(), &parts::radio::CIRCLE.style(), &indicator, &states).child(dot);
             let (shown, name) = share(label);
             let row = own.attach_pointer(row()).accessibility_role(Role::RadioButton).accessibility_name(name).accessibility_checked(is);

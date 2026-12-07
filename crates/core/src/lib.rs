@@ -13,6 +13,7 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod accessibility;
+mod calc;
 mod cancel;
 mod canvas;
 #[cfg(feature = "char-grid")]
@@ -57,6 +58,7 @@ mod shadow;
 #[cfg(feature = "inspect")]
 mod simulate;
 mod style;
+mod stylesheet;
 mod system;
 mod task;
 pub mod testing;
@@ -75,6 +77,7 @@ pub use file_dialog::{FileDialog, FileDialogDone, FileDialogKind, FileDialogRequ
 pub use property::{Property, PropertyValue};
 pub use animation::{Curve, Easing, Spring, Tween};
 pub use style::{State, States, Style};
+pub use stylesheet::{Combinator, CompoundSelector, Selector, StyleRule, StyleSheet};
 pub use editor::SubmitKey;
 pub use visual_effects::{BlendMode, Filter, FilterChain, Mask};
 pub use element::{Element, ElementMethods, Shader, View, column, path, rect, row, text, text_area, text_field};
@@ -84,7 +87,7 @@ pub use rich_text::{IntoInline, Span, SpanInfo, rich_text, span};
 pub use flow::flow;
 #[cfg(feature = "char-grid")]
 pub use char_grid::{CaretShape, CharCell, CharCellContent, CharCellStyle, CharGrid, CharGridCaret, CharGridPosition, CharGridStats, char_grid};
-pub use layout::{Length, Number, Place, Track, Tracks, auto, auto_fill, auto_fit, fr, grid, max_content, min_content, pct, px};
+pub use layout::{CalcId, Length, Number, Place, Track, Tracks, auto, auto_fill, auto_fit, calc, em, fr, grid, max_content, min_content, pct, px, rem, vh, vw};
 pub use image::{ImageCacheStats, ImageFit, PlaybackHandle, ImageSource, ImageState, RgbaImage, image, image_cache_stats, set_image_cache_budget};
 pub use gradient::{Fill, Gradient, StopColor};
 pub use scene::ColorSpace;
@@ -106,7 +109,7 @@ pub use resource::resource_tokio;
 pub use timer::{Timer, after, every};
 pub use cancel::{Cancel, CancelGuard};
 pub use timeline::{Finished, Keyframes, Motion, MotionHandle, Timeline, parallel, sequence};
-pub use interaction::{Cursor, FocusHandle, FocusRing, IntoStackOrder, Shortcut, shortcut};
+pub use interaction::{Cursor, FocusHandle, FocusRing, HitTest, IntoStackOrder, Shortcut, shortcut};
 pub use event::{
     ClickSource, Builtin, ChangeEvent, ChangeSource, ClickEvent, DragEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropData, ExternalDropEffect, ExternalDropEvent,
     FieldChangeEvent, FieldValue, FileDropEvent, IntoChangeHandler, IntoHandler,
@@ -203,17 +206,17 @@ pub mod prelude {
     pub use crate::{BlendMode, Filter, FilterChain, Mask};
     // 关键帧时间线
     pub use crate::{Keyframes, Motion, MotionHandle, Timeline, parallel, sequence};
-    // 样式对象
-    pub use crate::{State, States, Style};
+    // 样式对象与样式表
+    pub use crate::{State, States, Style, StyleSheet};
     // 输入：指针形状、手势、焦点、按键、浮层
     pub use crate::{
-        Builtin, ChangeEvent, ChangeSource, ClickEvent, Cursor, Dismiss, DragEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropEvent, FieldChangeEvent, FileDropEvent, FocusHandle, FocusRing, GesturePhase, Key, KeyEvent, Modifiers,
+        Builtin, ChangeEvent, ChangeSource, ClickEvent, Cursor, Dismiss, DragEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropEvent, FieldChangeEvent, FileDropEvent, FocusHandle, FocusRing, GesturePhase, HitTest, Key, KeyEvent, Modifiers,
         MouseButton, NamedKey, Overlay, PinchEvent, Placement, PointerEvent, PointerEventKind, PointerKind, RotateEvent, ScrollEvent, Side, WheelDelta, WheelEvent,
     };
     // 拖放
     pub use crate::{DragOut, DragPreview, DropEvent, Reorderable, reorderable};
     // 布局：长度、网格
-    pub use crate::{Length, Place, Track, Tracks, auto, auto_fill, auto_fit, fr, grid, pct, px};
+    pub use crate::{CalcId, Length, Place, Track, Tracks, auto, auto_fill, auto_fit, calc, em, fr, grid, pct, px, rem, vh, vw};
     // 角度
     pub use crate::{Angle, deg, rad, turns};
     // 时长

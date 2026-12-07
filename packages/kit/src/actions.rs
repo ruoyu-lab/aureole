@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use aureole::Prop;
 use aureole::prelude::*;
 
 use crate::ButtonVariant;
@@ -13,19 +14,26 @@ pub struct Actions {
     extra: Vec<Element>,
     confirm: Option<ConfirmButton>,
     cancel: Option<CancelButton>,
+    bar_style: Style,
+    line_style: Style,
+    confirm_style: Style,
+    cancel_style: Style,
+    after: crate::ElementCalls,
 }
 
 /// 确认按钮：字、处理器，是不是危险的确认
 pub(crate) struct ConfirmButton {
-    pub label: String,
+    pub label: Prop<String>,
     pub on_click: Rc<dyn Fn()>,
     pub danger: bool,
+    pub style: Style,
 }
 
 /// 取消按钮：字、处理器
 pub(crate) struct CancelButton {
-    pub label: String,
+    pub label: Prop<String>,
     pub on_click: Rc<dyn Fn()>,
+    pub style: Style,
 }
 
 /// 空的动作条
@@ -40,21 +48,45 @@ impl Actions {
         self
     }
 
-    /// 确认：主要按钮，按平台的习惯摆
-    pub fn confirm(mut self, label: impl Into<String>, on_click: impl Fn() + 'static) -> Self {
-        self.confirm = Some(ConfirmButton { label: label.into(), on_click: Rc::new(on_click), danger: false });
+    /// 确认：主要按钮，按平台的习惯摆（文字支持静态或响应式信号/闭包）
+    pub fn confirm<S: Into<String> + 'static>(mut self, label: impl IntoProp<S>, on_click: impl Fn() + 'static) -> Self {
+        self.confirm = Some(ConfirmButton { label: crate::text_prop(label), on_click: Rc::new(on_click), danger: false, style: Style::new() });
         self
     }
 
-    /// 危险的确认（删除、退出）：危险色实底
-    pub fn confirm_danger(mut self, label: impl Into<String>, on_click: impl Fn() + 'static) -> Self {
-        self.confirm = Some(ConfirmButton { label: label.into(), on_click: Rc::new(on_click), danger: true });
+    /// 危险的确认（删除、退出）：危险色实底（文字支持静态或响应式信号/闭包）
+    pub fn confirm_danger<S: Into<String> + 'static>(mut self, label: impl IntoProp<S>, on_click: impl Fn() + 'static) -> Self {
+        self.confirm = Some(ConfirmButton { label: crate::text_prop(label), on_click: Rc::new(on_click), danger: true, style: Style::new() });
         self
     }
 
-    /// 取消：次要按钮，按平台的习惯摆
-    pub fn cancel(mut self, label: impl Into<String>, on_click: impl Fn() + 'static) -> Self {
-        self.cancel = Some(CancelButton { label: label.into(), on_click: Rc::new(on_click) });
+    /// 取消：次要按钮，按平台的习惯摆（文字支持静态或响应式信号/闭包）
+    pub fn cancel<S: Into<String> + 'static>(mut self, label: impl IntoProp<S>, on_click: impl Fn() + 'static) -> Self {
+        self.cancel = Some(CancelButton { label: crate::text_prop(label), on_click: Rc::new(on_click), style: Style::new() });
+        self
+    }
+
+    /// 覆写动作条容器样式
+    pub fn bar_style(mut self, style: &Style) -> Self {
+        self.bar_style = self.bar_style.extend(style);
+        self
+    }
+
+    /// 覆写动作条顶部分隔线样式
+    pub fn line_style(mut self, style: &Style) -> Self {
+        self.line_style = self.line_style.extend(style);
+        self
+    }
+
+    /// 覆写确认按钮样式
+    pub fn confirm_style(mut self, style: &Style) -> Self {
+        self.confirm_style = self.confirm_style.extend(style);
+        self
+    }
+
+    /// 覆写取消按钮样式
+    pub fn cancel_style(mut self, style: &Style) -> Self {
+        self.cancel_style = self.cancel_style.extend(style);
         self
     }
 
@@ -65,9 +97,15 @@ impl Actions {
 
     /// 动作条上再叠一层样子（抽屉里的）
     pub(crate) fn build_with(self, style: &Style) -> Element {
-        let Actions { extra, confirm, cancel } = self;
-        let bar = extra.into_iter().fold(row().style(&parts::actions::ROOT.style()).style(style), Element::child).child(rect().grow(1));
-        column().child(rect().style(&parts::actions::LINE.style())).child(buttons(bar, "actions", confirm, cancel))
+        let Actions { extra, mut confirm, mut cancel, bar_style, line_style, confirm_style, cancel_style, after } = self;
+        if let Some(c) = &mut confirm {
+            c.style = c.style.clone().extend(&confirm_style);
+        }
+        if let Some(c) = &mut cancel {
+            c.style = c.style.clone().extend(&cancel_style);
+        }
+        let bar = extra.into_iter().fold(row().style(&parts::actions::ROOT.style()).style(style).style(&bar_style), Element::child).child(rect().grow(1));
+        crate::apply_after(column().child(rect().style(&parts::actions::LINE.style()).style(&line_style)).child(buttons(bar, "actions", confirm, cancel)), after)
     }
 }
 
@@ -77,18 +115,22 @@ impl View for Actions {
     }
 }
 
-/// 确认在前（Windows）还是取消在前（macOS、Linux）
+element_methods!([] Actions);
+
+/// 确认在前（Windows）还是取消在前（macOS、Linux）：按运行时 [`aureole::conventions`] 判断
 pub(crate) fn confirm_first() -> bool {
-    cfg!(target_os = "windows")
+    let c = aureole::conventions();
+    c.primary_modifier != aureole::Modifiers::SUPER && c.accepts_y_for_redo
 }
 
 /// 确认、取消按平台的顺序接在 `el` 后面。两个按钮的名字是 `{scope}:confirm`、`{scope}:cancel`（测试、开发工具里认它们）
 pub(crate) fn buttons(el: Element, scope: &str, confirm: Option<ConfirmButton>, cancel: Option<CancelButton>) -> Element {
-    let confirm = confirm.map(|ConfirmButton { label, on_click, danger }| {
-        let b = button(label).name(format!("{scope}:confirm")).on_click(move || on_click());
-        if danger { b.danger_primary() } else { b.primary() }
+    let confirm = confirm.map(|ConfirmButton { label, on_click, danger, style }| {
+        let b = button(text(label)).name(format!("{scope}:confirm")).on_click(move || on_click());
+        let b = if danger { b.danger_primary() } else { b.primary() };
+        b.style(&style)
     });
-    let cancel = cancel.map(|CancelButton { label, on_click }| button(label).name(format!("{scope}:cancel")).on_click(move || on_click()));
+    let cancel = cancel.map(|CancelButton { label, on_click, style }| button(text(label)).name(format!("{scope}:cancel")).on_click(move || on_click()).style(&style));
     let (first, second) = if confirm_first() { (confirm, cancel) } else { (cancel, confirm) };
     [first, second].into_iter().flatten().fold(el, Element::child)
 }

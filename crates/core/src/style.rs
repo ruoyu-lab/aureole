@@ -20,6 +20,12 @@ use crate::layout::{Length, pct};
 use crate::property::registry::{Eval, FromPropValue, PropKey, PropId, PropSet, PropType, Props, Slot, Stored, eval, split};
 use crate::property::{IntoProp, Prop, Property};
 
+/// 元素用上的一个样式对象：样式、状态、`style_when` 的条件
+pub(crate) type AppliedStyle = (Style, States, Option<Memo<bool>>);
+
+/// 元素用上的样式对象，按用的顺序（一个以内不分配）
+pub(crate) type AppliedStyles = SmallVec<[AppliedStyle; 1]>;
+
 // ---- 状态 ----
 
 /// 样式对象按哪种状态换值。几个状态同时成立时，**排在后面的优先**：
@@ -235,7 +241,7 @@ impl States {
     }
 
     /// 两组状态合起来：`top` 给出了的盖过这里的。条件只在这里加（`top` 是使用的人给的 `States`，没有条件）
-    fn overlay(&self, top: &States) -> States {
+    pub(crate) fn overlay(&self, top: &States) -> States {
         let Some(t) = &top.0 else { return self.clone() };
         debug_assert!(t.conditions.is_empty(), "条件只加在元素记下的状态上");
         if self.0.is_none() {
@@ -258,6 +264,18 @@ impl States {
     /// 给出了的状态
     fn provided(&self) -> u16 {
         self.0.as_ref().map_or(0, |s| s.provided)
+    }
+
+    pub(crate) fn provided_bits(&self) -> u16 {
+        self.provided()
+    }
+
+    pub(crate) fn with_own_bits(self, bits: Signal<u16>, mask: u16) -> Self {
+        self.with_bits(bits, mask)
+    }
+
+    pub(crate) fn with_cond_memo(self, on: Memo<bool>) -> (Self, u32) {
+        self.with_condition(on)
     }
 
     /// 可能成立的状态
@@ -488,6 +506,8 @@ struct Inner {
     /// 在源码哪一行建的：`Style::new()` 的那一行；`a + &b` 是 `a` 的
     #[cfg(feature = "inspect")]
     origin: Option<&'static std::panic::Location<'static>>,
+    /// 来自 [`crate::theme::Part::style`] 的部位全名（如 `"slider.thumb"`、`"button"`），供样式表 `::part` 自动标注
+    part_name: Option<&'static str>,
     /// 平时的值，每种属性一个
     base: Vec<Decl>,
     /// 各状态（掩码）下的值，按状态的优先级从高到低排；`style_when` 合进来的层还带着条件
@@ -623,7 +643,9 @@ impl Style {
     }
 
     fn inner(&mut self) -> &mut Inner {
-        Rc::make_mut(self.0.get_or_insert_with(Default::default))
+        let inner = Rc::make_mut(self.0.get_or_insert_with(Default::default));
+        inner.part_name = None;
+        inner
     }
 
     fn decl(mut self, id: PropId, slot: Slot) -> Self {
@@ -635,6 +657,12 @@ impl Style {
     /// 能转换的和链式方法一样转换（[`FromPropValue`]）
     pub fn set<T: FromPropValue<V>, V: 'static>(self, key: PropKey<T>, value: impl IntoProp<V>) -> Self {
         self.decl(key.id(), value.into_slot(T::from_prop_value))
+    }
+
+    /// 按属性编号与文字值解析并设置静态值（与 [`PropMetadata::parse`](crate::property::PropMetadata::parse) 同源，供 `.aurs` 样式表与调试工具共用）
+    pub fn set_parsed(self, id: PropId, text: &str) -> Result<Self, crate::property::registry::ParseError> {
+        let stored = (id.metadata().parse_stored)(text)?;
+        Ok(self.decl(id, Slot::Static(stored)))
     }
 
     /// 其他元素方法：用到元素上时调用（在属性之后）。只能放在平时的值里，不能放进状态
@@ -702,17 +730,32 @@ impl Style {
 
     // ---- 合起来 ----
 
+    /// 标注该样式对象来自某个主题部位（如 `"slider.thumb"` 或 `"button"`），应用到元素时自动挂接 `::part` 与默认种类名
+    pub(crate) fn with_part_name(mut self, name: &'static str) -> Self {
+        self.inner().part_name = Some(name);
+        self
+    }
+
+    /// 是否直接来自主题部位（[`crate::theme::Part::style`]，含外观对部位的改写），在样式表层叠中排在样式表规则之下
+    pub(crate) fn is_part(&self) -> bool {
+        self.0.as_ref().is_some_and(|s| s.part_name.is_some())
+    }
+
     /// 合进 `other`：按属性、按状态逐个合。`other` 在某个状态下（平时也算）设了的属性，这里同一个状态、
     /// 以及这个状态再加上悬停、焦点、按下的组合下的值都让给它：`other` 写了"勾选"，这里的"勾选并且悬停"不再生效；
     /// `other` 只写了平时的值，这里悬停、按下时的值也让掉。勾选、选中、展开、禁用是别的样子，这里写了的留着。
     /// 过渡和 `.chain(..)` 接在后面
     pub fn extend(mut self, other: &Style) -> Self {
-        let Some(other) = &other.0 else { return self };
-        if self.0.is_none() {
-            self.0 = Some(other.clone());
+        let Some(other_inner) = &other.0 else { return self };
+        if other.is_empty() {
             return self;
         }
-        self.inner().merge(other, 0);
+        if self.is_empty() {
+            self.0 = Some(other_inner.clone());
+            return self;
+        }
+        let inner = self.inner();
+        inner.merge(other_inner, 0);
         self
     }
 
@@ -721,8 +764,51 @@ impl Style {
     }
 
     /// 设了的属性（平时的值和各状态下的）
-    fn touches(&self, id: PropId) -> bool {
+    pub(crate) fn touches(&self, id: PropId) -> bool {
         self.0.as_ref().is_some_and(|s| s.base.iter().any(|d| d.id == id) || s.layers.iter().any(|l| l.decls.iter().any(|d| d.id == id)))
+    }
+
+    /// 将本样式对象的所有声明附加指定状态位掩码（用于样式表选择器如 `.btn:hover`）
+    pub(crate) fn with_state_mask(&self, mask: u16) -> Style {
+        let Some(inner) = &self.0 else { return Style::default() };
+        if mask == 0 {
+            return self.clone();
+        }
+        let mut out = Inner::default();
+        if !inner.base.is_empty() || !inner.animations.is_empty() {
+            out.merge_layer(Gate::of(mask), &inner.base, &inner.animations);
+        }
+        for layer in &inner.layers {
+            let mut gate = layer.gate;
+            gate.mask |= mask;
+            out.merge_layer(gate, &layer.decls, &layer.animations);
+        }
+        Style(Some(Rc::new(out)))
+    }
+
+    /// 本样式对象在所有状态层中使用到的状态位掩码之并
+    pub(crate) fn used_states(&self) -> u16 {
+        self.0.as_ref().map_or(0, |inner| inner.used())
+    }
+
+    /// 以指定条件位将 `other` 合并进来（用于祖先状态依赖的选择器如 `.card:hover > .title`）
+    pub(crate) fn extend_with_cond(mut self, other: &Style, cond: u32) -> Style {
+        let Some(other) = &other.0 else { return self };
+        self.inner().merge(other, cond);
+        self
+    }
+
+    /// 在给定 `states` 下解析出本样式对象要写入节点的属性槽与过渡动画列表（供样式表层叠绑定）
+    pub(crate) fn resolve_for_node(&self, states: &States) -> (Props, Vec<(PropId, Curve)>) {
+        let Some(inner) = &self.0 else { return (Props::default(), Vec::new()) };
+        let mut scratch = Element::default();
+        if inner.layers.is_empty() {
+            scratch = self.apply_plain(scratch);
+        } else {
+            let mut applied = Vec::new();
+            scratch = inner.apply_layers(scratch, states, &mut applied);
+        }
+        (scratch.props, scratch.animations)
     }
 
     /// 没有状态：设上平时的值
@@ -1076,11 +1162,25 @@ impl Element {
     /// 用样式对象；`on` 是 `style_when` 的条件
     fn apply_style(mut self, style: &Style, states: &States, on: Option<Memo<bool>>) -> Self {
         let Some(other) = &style.0 else { return self };
+        let external_states = states;
+        // 自动标注主题部位名（如 `"slider.thumb"` -> `::thumb`；`"slider"` -> 种类 `"slider"`）
+        if let Some(full) = other.part_name {
+            if let Some((_, tail)) = full.rsplit_once('.') {
+                if self.part.is_none() {
+                    self.part = Some(std::borrow::Cow::Borrowed(tail));
+                }
+            } else if self.tag.is_none() || matches!(self.tag, Some("row" | "column" | "rect")) {
+                self.tag = Some(full);
+            }
+        }
         // 开发工具：记下按什么顺序用了哪些样式对象
         #[cfg(feature = "inspect")]
         self.styles.push(style.clone());
         let memo = self.input.as_mut().and_then(|i| i.memo.take());
         if memo.is_none() && on.is_none() && !style.has_layers() {
+            if !other.base.is_empty() || !other.animations.is_empty() {
+                self.applied_styles.push((style.clone(), states.clone(), None));
+            }
             return style.apply_plain(self);
         }
         let (prev, states, mut applied) = match memo {
@@ -1102,12 +1202,15 @@ impl Element {
             Rc::new(prev)
         };
         let own = inner.used() & TRACKABLE & !states.provided();
-        let (el, states) = if own != 0 {
+        let (mut el, states) = if own != 0 {
             let (el, bits) = self.track_states(own);
             (el, states.with_bits(bits, own))
         } else {
             (self, states)
         };
+        if !other.base.is_empty() || !other.layers.is_empty() || !other.animations.is_empty() {
+            el.applied_styles.push((style.clone(), external_states.clone(), on));
+        }
         let mut el = inner.apply_layers(el, &states, &mut applied);
         // 记下用的状态（控件给的勾选、选中这些）：构建出来的元素上后面再用样式对象时照样有
         el.interaction().memo = Some(Box::new(StyleMemo { applied, states }));

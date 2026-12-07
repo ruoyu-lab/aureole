@@ -97,6 +97,8 @@ pub(crate) enum RenderMsg {
     /// `atlas` 是这一帧新放进字形图集的内容，必须在绘制前上传
     /// `caret` 是插入点交给系统闪烁、收回来
     Frame { scene: Option<Scene>, layers: Box<LayerUpdates>, atlas: Vec<AtlasUpdate>, caret: Option<aureole_core::host::CaretHandoff> },
+    /// 只有外部纹理或零拷贝 GPU 表面更新、2D 显示列表未变化时的轻量合成唤醒（零堆分配、不重建 2D 图元）
+    ExternalFrame(f64),
     Resize(Viewport),
     /// 改大小之后这一帧的消息发完了（[`RenderMsg::Resize`] 之后到这条之前不画：新布局还没到，旧布局画在新尺寸上位置是错的）。
     /// 带着 [`ResizeSync`] 时，这一帧按它和窗口的新大小对上
@@ -122,11 +124,20 @@ fn window_renderer(gpu: &Gpu, format: wgpu::TextureFormat, transparent: bool) ->
 }
 
 /// 表面的透明度模式：透明的窗口（有窗口材质）用预乘透明度，别的窗口不透明（有的话；系统合成的对象上的表面默认的第一种是"自动"，
-/// 交换链按未指定建），没有时用表面默认的第一种
+/// 交换链按未指定建），没有时用表面默认的第一种（空表时回退 `Auto`）
 fn alpha_mode(caps: &wgpu::SurfaceCapabilities, transparent: bool) -> wgpu::CompositeAlphaMode {
     let transparent = transparent.then(|| render::transparent_alpha_mode(caps)).flatten();
     let opaque = caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque).then_some(wgpu::CompositeAlphaMode::Opaque);
-    transparent.or(opaque).unwrap_or(caps.alpha_modes[0])
+    transparent.or(opaque).or_else(|| caps.alpha_modes.first().copied()).unwrap_or(wgpu::CompositeAlphaMode::Auto)
+}
+
+/// 表面重建时按当前是否开启扩展范围输出（HDR / 广色域）与透明状态更新配置，保留 HDR 格式与色彩空间
+fn apply_rebuild_capabilities(config: &mut wgpu::SurfaceConfiguration, caps: &wgpu::SurfaceCapabilities, extended: bool, transparent: bool) {
+    if let Some((format, color_space, _)) = render::surface_format(caps, extended) {
+        config.format = format;
+        config.color_space = color_space;
+    }
+    config.alpha_mode = alpha_mode(caps, transparent);
 }
 
 /// 积压的消息里要上传的显示列表：整份新的，或者只修补过（改过的几段，几帧的合在一起）
@@ -198,6 +209,8 @@ pub(crate) struct RenderThread {
     host: f64,
     /// 窗口标题：提示里分得清是哪个窗口
     label: String,
+    /// 当前是否开启扩展范围输出（HDR / 广色域）：重建表面与渲染器时保持一致
+    extended: bool,
     /// 显示器此刻的余量：换了新设备后交给新的渲染器
     headroom: f32,
     /// 换了新设备、在等主线程交来图集的完整内容：这期间不画，帧消息里的增量图集更新丢掉
@@ -260,9 +273,9 @@ impl RenderThread {
         refill: Arc<AtomicBool>,
         feedback: Option<PresentFeedback>,
         main: MainThreadSender,
-    ) -> Self {
+    ) -> Result<Self, String> {
         // 先用 8 位 sRGB；要扩展范围的输出时主线程会发 `RenderMsg::Output`
-        let (format, color_space, _) = render::surface_format(&caps, false).expect("表面没有可用的格式");
+        let (format, color_space, _) = render::surface_format(&caps, false).ok_or_else(|| "表面没有可用的格式".to_owned())?;
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -279,7 +292,7 @@ impl RenderThread {
         // 测试恢复用的开关：只在调试构建里读，发布的应用没有这条路
         let simulate_loss = cfg!(debug_assertions).then(|| std::env::var("AUREOLE_SIMULATE_DEVICE_LOSS").ok().and_then(|s| s.parse::<f64>().ok())).flatten();
         let simulate_panic = cfg!(debug_assertions).then(|| std::env::var("AUREOLE_SIMULATE_RENDER_PANIC").ok().and_then(|s| SimulatedPanic::parse(&s))).flatten();
-        Self {
+        Ok(Self {
             renderer: window_renderer(&gpu, format, transparent),
             surface,
             caps,
@@ -303,6 +316,7 @@ impl RenderThread {
             anchor: None,
             host: f64::NEG_INFINITY,
             label,
+            extended: false,
             headroom: 1.0,
             awaiting_refill: false,
             awaiting_resize_frame: false,
@@ -316,12 +330,12 @@ impl RenderThread {
             main,
             #[cfg(feature = "devtools")]
             timing: Timing::default(),
-        }
+        })
     }
 
     /// 在新的线程上运行。`rebuild`：出错后重建的，先重建 GPU 那一侧（[`Self::rebuild`]）。
     /// 线程里出错（panic）时接住：记一条错误，把渲染线程连同收消息的一端交回主线程（[`take_crashed`]），线程结束
-    pub(crate) fn spawn(mut self, window: WindowHandle, receiver: Receiver<RenderMsg>, rebuild: bool) -> JoinHandle<()> {
+    pub(crate) fn spawn(mut self, window: WindowHandle, receiver: Receiver<RenderMsg>, rebuild: bool) -> Result<JoinHandle<()>, String> {
         #[cfg(feature = "devtools")]
         {
             self.timing.window = window.raw();
@@ -346,7 +360,7 @@ impl RenderThread {
                     main.send(move || crash::keep(crashed));
                 }
             })
-            .expect("启动渲染线程失败")
+            .map_err(|error| format!("启动渲染线程失败：{error}"))
     }
 
     fn run(&mut self, receiver: &Receiver<RenderMsg>) {
@@ -452,6 +466,13 @@ impl RenderThread {
                         }
                         self.needs_composite |= self.compositor.apply(*layers);
                     }
+                    RenderMsg::ExternalFrame(time) => {
+                        from_main = true;
+                        let external = render::external_revision();
+                        self.needs_composite |= external != self.external;
+                        self.external = external;
+                        self.anchor = Some((time, Instant::now()));
+                    }
                     RenderMsg::Resize(viewport) => {
                         resized = Some(viewport);
                         self.awaiting_resize_frame = true;
@@ -512,18 +533,19 @@ impl RenderThread {
                 return;
             }
             // 合成层动画推进到这个宿主时刻，按主线程交来的动画时钟换算成动画时间。不截断：渲染线程被耽误后，
-            // 进行中的动画按真实时间追上
+            // 进行中的动画按真实时间追上。凡是本帧实际要重画（包含仅零拷贝外部 GPU 表面更新的帧），也同步推进
+            // 动画时间，避免无 2D 过渡动画时 `GpuFrameContext::time` / `dt` 停滞为 0。
             let start = Instant::now();
             let animating = self.compositor.has_moving_layers() || self.shaders_animating();
-            if animating {
+            // 刚停下的动画也要把终值画出来，之后回到等主线程的节奏。滚动变了的帧由 `needs_composite` 标出来
+            let drawing = (animating || self.needs_redraw || self.needs_composite) && !self.awaiting_refill && !self.awaiting_resize_frame;
+            if animating || drawing {
                 self.compositor.advance(self.host);
             }
             #[cfg(feature = "devtools")]
             {
                 self.timing.composite = start.elapsed();
             }
-            // 刚停下的动画也要把终值画出来，之后回到等主线程的节奏。滚动变了的帧由 `needs_composite` 标出来
-            let drawing = (animating || self.needs_redraw || self.needs_composite) && !self.awaiting_refill && !self.awaiting_resize_frame;
             // 插入点的交接：这一帧做（交出、收回）；不画时交出的退回、收回的马上藏起来。渲染线程自己要画的一帧收回交给系统的
             self.caret_work = self.caret.take_work(self.host, drawing && !from_main);
             if drawing {
@@ -572,6 +594,7 @@ impl RenderThread {
 
     /// 换表面的格式和色彩空间（扩展范围 / 8 位 sRGB），记下显示器的余量。sRGB 的内容在两种表面上一样
     fn set_output(&mut self, extended: bool, headroom: f32) {
+        self.extended = extended;
         self.headroom = headroom;
         self.renderer.set_headroom(headroom);
         if let Some((format, color_space, _)) = render::surface_format(&self.caps, extended)
@@ -614,13 +637,15 @@ impl RenderThread {
         self.surface_blocked = false;
     }
 
-    /// 重新配置表面、重建渲染器，之后在等主线程交来图集和显示列表的完整内容（设备丢失、出错后的重建共用）
+    /// 重新配置表面、重建渲染器，之后在等主线程交来图集和显示列表的完整内容（设备丢失、出错后的重建共用）。
+    /// 保留当前扩展范围输出（HDR / 广色域）的像素格式与色彩空间，不意外回退到 SDR
     fn rebuild_renderer(&mut self) {
+        self.caps = self.surface.get_capabilities(&self.gpu.adapter);
+        apply_rebuild_capabilities(&mut self.config, &self.caps, self.extended, self.transparent);
         // 换了设备时，第一次配置还想在旧设备的交换链上改大小（DX12），失败后丢掉它；再配置一次才在新设备上建交换链
         configure(&self.surface, &self.gpu.device, &self.config);
         configure(&self.surface, &self.gpu.device, &self.config);
-        let format = render::surface_format(&self.caps, false).map_or(self.config.format, |(format, ..)| format);
-        self.renderer = window_renderer(&self.gpu, format, self.transparent);
+        self.renderer = window_renderer(&self.gpu, self.config.format, self.transparent);
         self.renderer.set_headroom(self.headroom);
         self.awaiting_refill = true;
         // 计时器的查询属于旧设备；新渲染器用全局的缓存预算

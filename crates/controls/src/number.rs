@@ -323,12 +323,14 @@ impl NumberField {
                     }
                 })
                 .on_submit(move |_| state.commit_text(ChangeSource::Keyboard));
+            let el = disabled.apply(el);
             part(el, &parts::number::FIELD_TEXT.style(), &input, &States::new())
         };
         let (down, up) = (side(minus(), "减少", can_down, -1.0), side(plus(), "增加", can_up, 1.0));
         let states = disabled.state(States::new().focused(move || focus.is_focused()), State::Disabled);
         // 表单级的改值汇总：只报告数字输入自己的值（夹进范围之后），中间的输入框打的每个字在捕获阶段截下来
         let el = part(disabled.apply(row()), &parts::number::ROOT.style(), &style, &states)
+            .tag_name("number_field")
             .clip(true)
             .field_handle(report)
             .on_field_change_capture(|e: &FieldChangeEvent| {

@@ -157,7 +157,7 @@ pub struct DescribedRegion {
     pub bounds: [f32; 4],
 }
 
-/// 画布是输入目标：指针下是哪个登记过的区域（[`Canvas::hit_circle`]、[`Canvas::hit_rect`]，交给了 [`Element::hits`] 时）。
+/// 画布是输入目标：指针下是哪个登记过的区域（[`Canvas::hit_circle`]、[`Canvas::hit_rect`]，交给了 [`Element::canvas_hits`] 时）。
 /// 它不拿焦点，事件照常交给元素上的处理器（`.focusable(true)` 之后 Tab 走得到）
 impl InputTarget for CanvasKind {
     fn hit(&self, position: [f32; 2], _: Rect) -> Option<SubTarget> {
@@ -290,17 +290,74 @@ pub struct Drawing {
     pub(crate) style: TextStyle,
     /// 每条路径在路径图集里预留的一块，按画的顺序
     pub(crate) rasters: Vec<CanvasRaster>,
-    /// 排好的文字。每次生成显示列表时只留下这一次用到的
-    pub(crate) texts: HashMap<TextKey, parley::Layout<SpanId>>,
+    /// 排好的文字。每次生成显示列表时按帧戳淘汰没用到的条目
+    pub(crate) texts: HashMap<TextKey, CachedText>,
+    /// 文字排版缓存的帧戳：每次 `paint_into` 递增，用于零分配淘汰
+    pub(crate) text_stamp: u64,
 }
 
-/// 文字排版的缓存键：内容、字号、字重、字体、等宽数字、斜体、字距
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct TextKey {
-    pub text: String,
+/// 文字排版缓存里除文本内容外的样式键
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TextKeyStyle {
     pub numbers: [u32; 3],
     pub family: u32,
     pub flags: u8,
+}
+
+/// 文字排版的缓存键：内容、字号、字重、字体、等宽数字、斜体、字距
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TextKey {
+    pub text: String,
+    pub style: TextKeyStyle,
+}
+
+impl Hash for TextKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.text.as_str(), self.style).hash(state);
+    }
+}
+
+/// 供 `HashMap<TextKey, CachedText>` 借用查找，缓存命中时不克隆 `String`
+pub(crate) trait TextKeyLookup {
+    fn key_parts(&self) -> (&str, TextKeyStyle);
+}
+
+impl TextKeyLookup for TextKey {
+    fn key_parts(&self) -> (&str, TextKeyStyle) {
+        (self.text.as_str(), self.style)
+    }
+}
+
+impl TextKeyLookup for (&str, TextKeyStyle) {
+    fn key_parts(&self) -> (&str, TextKeyStyle) {
+        *self
+    }
+}
+
+impl PartialEq for dyn TextKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn TextKeyLookup + '_ {}
+
+impl Hash for dyn TextKeyLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn TextKeyLookup + 'a> for TextKey {
+    fn borrow(&self) -> &(dyn TextKeyLookup + 'a) {
+        self
+    }
+}
+
+/// 缓存的文字排版及最近命中的帧戳
+pub(crate) struct CachedText {
+    pub layout: parley::Layout<SpanId>,
+    pub stamp: u64,
 }
 
 impl Drawing {

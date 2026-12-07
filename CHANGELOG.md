@@ -1,5 +1,38 @@
 # 更新记录
 
+## 0.0.1-beta.5
+
+第五个测试版：新增停靠布局 `aureole-dock`、数据图表 `aureole-charts`、语法高亮 `aureole-highlight`、三维场景 `aureole-3d` 四个官方包，`aureole-kit` 补齐一批高频桌面组件；门面新增试验性的 GPU 视口（`gpu` 特性）和标记写法与样式表（`markup` 特性，配套语言服务器 `aureole-lsp`）；样式改成五级优先级，官方包统一三层定制；发布前统一了配置类型、根样式和布尔查询的命名。
+
+### 新增
+
+- **官方包**（版本跟着框架走，只用门面公开接口，都支持三层定制：部位、实例样式与插槽、无头状态 `*State` 与交互层）：
+  - `aureole-dock`（试验性）：工作台停靠布局——多面板拖拽拆分与合并、上下左右四向标签栏、面板 `min/max_width/height` 与 `keeps_size` 约束、布局锁定 `locked`、标签滑行重排、外部拖入、浮动窗八向缩放、拖出即成独立系统窗口并能停回、面板挪动时不重建、撤销重做、命名多工作区、JSON 存取，以及无头交互层 `aureole_dock::interaction`。
+  - `aureole-charts`（试验性）：数据图表——折线/面积、柱状/条形、散点/气泡、K 线、箱线、饼/环形、雷达、热力、仪表盘、漏斗、矩形树、旭日、桑基、瀑布、玫瑰、迷你趋势图，可选 `3d` 特性下的三维图型；数据层与悬停层分开画、LTTB 降采样、框选缩放、多图联动、导出 SVG。
+  - `aureole-highlight`（试验性）：语法高亮——按行增量、带跨行状态，支持 Rust、TypeScript、JavaScript、JSON、TOML、Python、SQL、Markdown、YAML、Shell、XML、样式表、差异和通用类 C 语言，配色跟着深浅色外观；`aureole-kit` 的 Markdown 代码块也用它。
+  - `aureole-3d`（试验性，基于 `gpu` 特性）：三维场景——基于物理的材质、环境光、级联阴影、泛光、环境光遮蔽、色调映射、轨道和自由相机、射线与按像素拾取和框选、线和点（`LineSet` / `PointSet`）、双精度原点的大坐标、自定义表面着色器和每顶点自定义数据、离屏出图（`OffscreenRenderer3D`）、贴在三维表面上能点能打字的界面（`UiTexture`）、会被遮挡和互相避让的标注；动画、粒子、glTF 2.0 加载、变换手柄、碰撞漫游、屏幕空间反射是可选特性（`animation`、`particles`、`gltf`、`gizmo`、`collision`、`reflections`，默认全开）。
+- **`aureole-kit` 新组件**：窗口三键 `window_controls`、底部状态栏 `status_bar`、面包屑 `breadcrumb`、可拖动分栏 `split`、Markdown 视图 `markdown`（流式增量）与代码块 `code_block`、步骤条 `stepper`、可搜索组合框 `combobox`、多选下拉 `multi_select`、标签输入 `tag_input`、贴底虚拟消息流 `message_feed`、自适应多行输入栏 `composer`、居中模态框 `dialog`、气泡面板 `popover`、富轻提示 `Toast`（语义色、图标、动作、时长、句柄）、多级菜单 `MenuItem`（图标、子菜单、勾选、禁用、分组标题）、快捷键胶囊 `kbd` 与快捷键录入 `shortcut_field`、文案覆写 `KitTexts`；`top_bar` 加一体模式 `.integrated()`；`list` / `check_list` / `tree` 改为虚拟滚动。
+- **`aureole-theme`**：疏密大小 `Size::{Small, Medium, Large}`；工作台（`dock` 特性，默认开）和图表（`charts` 特性）跟着外观换样子。
+- **GPU 视口（`gpu` 特性，试验性）**：`aureole::gpu` 提供 `gpu_surface`、`GpuSurfaceOptions`、`GpuSurfaceHandle`、`GpuFrameContext`、`GpuSurfaceRenderer`、`SurfaceFormat::{Srgb8, Hdr16}`，自己的 `wgpu` 通道和界面编进同一个 `CommandEncoder`、同一次提交，照样受圆角裁剪、透明度、浮层、停靠拆分管；另有离屏渲染 `OffscreenSurface` / `offscreen_gpu`、GPU 表面接文字输入的 `SurfaceTextInput`，窗口加了指针锁定 `WindowHandle::set_cursor_locked` 和原始鼠标位移 `on_raw_mouse_delta`。
+- **标记写法与样式表（`markup` 特性，试验性）**：`.aur`（花括号、尖括号两种写法）写界面、`.aurs` 写样式；门面导出 `#[aureole::view]`、`#[aureole::view_methods]`、`#[derive(aureole::ViewData)]`、`aur!`、`style_sheet!`、`live_style_sheet!`。发布构建由宏展开成链式代码，调试构建开 `devtools` 时改文件原地热重载；写错时编译期报 `.aur` / `.aurs` 的行列。核心加了混合单位 `calc()` 和 `vw`、`vh`、`em`、`rem`，样式表引擎 `StyleSheet`，`Element` 的 `class`、`class_when`、`part`、`stylesheet`。语言服务器 `aureole-lsp`（`aureole-lsp --stdio`）：诊断、快速修复、补全、悬停、跳转定义、大纲、取色、格式化、语义高亮、折叠。
+- **样式与颜色**：`ElementMethods` 补齐 `.style(&样式)`、`.style_with(&样式, 状态)`、`.style_when(条件, &样式)`，基础控件、官方包组件和 `Element` 一致；`HitTest` 命中测试控制；`Color::mix`（在 OKLab 里混色）、`Color::is_dark`（按感知亮度判断深浅）。
+- **窗口和响应式**：`Window::active(false)` 打开时不抢焦点；`WindowHandle::content_position()`、`WindowHandle::pointer_position()`；`tagged_writes(f)` 和 `is_tagged_update()`。
+
+### 改变
+
+- **`#[non_exhaustive]` 按用途区分**：框架交给你读的信息、统计、事件、快照照旧标；开发者自己构造的配置、文案、样式与输入结构体（如 `KeyInput`、`Tween`、`Shadow`、`Stroke`、`FocusRing`、`*Texts`、`Look`）不再标，可以写字面量或 `..Default::default()`。
+- **五级样式优先级**：部位默认 < 外观改部位 < 样式表规则 < 实例的 `*_style` / `.style(&Style)` < 元素直接设的属性。
+- **`aureole-theme` 的特性**：默认只开 `dock`；图表跟着外观换样子要打开 `charts`（`aureole-theme = { version = "0.0.1-beta.5", features = ["charts"] }`）。
+- 新加的官方包和 GPU 视口的配置类型统一用 `*Options` 后缀，组件根样式统一用 `.style(&Style)`，布尔查询统一带 `is_`。
+
+### 修正
+
+- 外部纹理的复制只由画它的窗口做：以前多窗口里有 CEF 视图时，画这块内容的窗口可能读到上一帧。
+- 拿着拖动、捏合、旋转的元素被移走时（`each` 去掉、`child_keyed` 换内容、浮层关闭、虚拟列表滚出去）先收到 `Cancel`，手势正常收尾。
+- `without_animation`：在副作用里调用也不做动画；隔着派生值时不再让下一次无关的修改也直接跳。
+- 拖动时每帧跳到指针下的元素不再一顿一顿（收到新轨道的那一帧一定重画）。
+- 多行输入框在测量阶段按 `max_height` 截断，嵌套的弹性容器底部不再多出空白。
+
 ## 0.0.1-beta.4
 
 第四个测试版：官方库 `aureole-kit`、`aureole-theme`、`aureole-icons` 和独立开发工具窗口 `aureole-devtools-app`（`cargo devtools`）一起发布；外观体系拆成调色板、尺寸、部位三层；模糊与滤镜的过渡交给渲染线程，Apple 芯片上共用内存优化和系统光标大幅降低动画与输入静置的内存占用；补齐 CEF 视图的完整能力与 Linux 支持，新增 Windows 通知激活、`style_when`、`child_keyed`、`segmented` 等能力并完成发布前接口审查。

@@ -249,7 +249,6 @@ impl Queued {
         }
     }
 
-    #[allow(clippy::too_many_arguments, reason = "显示列表的三样和修补的范围")]
     fn list(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ledger: &Arc<Ledger>, quads: &[Quad], clips: &[Clip], gradients: &[[f32; 4]], patch: Option<&[Range<u32>]>) {
         if let Some(ranges) = patch {
             let size = size_of::<Quad>() as u64;
@@ -302,12 +301,27 @@ impl Queued {
     }
 }
 
-/// 修补的几段：段很多时（一次改了很多元素）合成一段
+/// 修补的几段：按起点排序并合并重叠或相邻区间（多帧累积的修补区段未必有序）；
+/// 合并后仍超过 [`PATCH_SPANS`] 段时合为全局最小起点到最大终点的一段
 fn spans(ranges: &[Range<u32>]) -> Vec<Range<u32>> {
-    match (ranges.first(), ranges.last()) {
-        (Some(first), Some(last)) if ranges.len() > PATCH_SPANS => std::iter::once(first.start..last.end).collect(),
-        _ => ranges.to_vec(),
+    let mut sorted: Vec<Range<u32>> = ranges.iter().filter(|r| r.start < r.end).cloned().collect();
+    if sorted.is_empty() {
+        return Vec::new();
     }
+    sorted.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<u32>> = Vec::with_capacity(sorted.len().min(PATCH_SPANS + 1));
+    for r in sorted {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    if merged.len() > PATCH_SPANS {
+        let start = merged.first().unwrap().start;
+        let end = merged.last().unwrap().end;
+        return std::iter::once(start..end).collect();
+    }
+    merged
 }
 
 // ---------- 直接写 ----------

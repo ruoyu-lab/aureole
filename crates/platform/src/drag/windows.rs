@@ -35,7 +35,7 @@ use windows_core::implement;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree};
-use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, PostThreadMessageW, SetTimer, WM_NULL};
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, KillTimer, PostThreadMessageW, SetTimer, WM_NULL};
 
 use crate::clipboard::windows::{Global, custom_format, encode_png, png_format, rtf_format, to_crlf};
 use crate::clipboard::dib;
@@ -96,17 +96,26 @@ pub fn begin_drag_out(window: &dyn HasWindowHandle, content: &ClipboardContent, 
     let Some(hwnd) = hwnd.filter(|_| !SESSION.get()) else { return false };
     let files: Vec<PathBuf> = content.files.iter().filter(|path| path.exists()).filter_map(|path| std::path::absolute(path).ok()).map(|path| shell_path(&path)).collect();
     let text = content.text.as_deref().filter(|text| !text.is_empty()).map(|text| to_crlf(text).into_owned());
-    let content = ClipboardContent { files, text, image: content.image.clone().filter(RgbaImage::is_valid), ..content.clone() };
+    let image = content.image.clone().filter(RgbaImage::is_valid);
+    // 调用方显式传入了文件列表但全部已失效且没有其他有效载荷时，不退化为空的进程内拖出
+    if !content.files.is_empty() && files.is_empty() && text.is_none() && content.rich_text.is_none() && image.is_none() && content.custom.is_empty() {
+        return false;
+    }
+    let content = ClipboardContent { files, text, image, ..content.clone() };
     if !left_button_down() {
         return false;
     }
     SESSION.set(true);
     CANCEL.set(false);
     run_outside_event_callback(Box::new(move || {
-        // 投递出去的这一小会儿里松开了左键、或者被取消了：不开始（不然会在原地放下）
-        let dropped = left_button_down()
+        let hwnd = HWND(hwnd as *mut _);
+        // 投递出去的这一小会儿里窗口关了、松开了左键、或者被取消了：不开始（不然会在原地放下或访问失效句柄）
+        // SAFETY: `IsWindow` 对任意句柄值都安全，只查询窗口是否仍然有效
+        let alive = unsafe { IsWindow(hwnd.0) != 0 };
+        let dropped = alive
+            && left_button_down()
             && !CANCEL.get()
-            && drag(HWND(hwnd as *mut _), &content).unwrap_or_else(|error| {
+            && drag(hwnd, &content).unwrap_or_else(|error| {
                 tracing::warn!("拖不到应用外面：{error}");
                 false
             });
@@ -258,10 +267,17 @@ fn shrink(image: &RgbaImage, [w, h]: [u32; 2]) -> Vec<u8> {
 
 /// 直通透明度的 RGBA 做成从上到下的 32 位位图（BGRA，预乘透明度：拖动图像要这样的）
 fn premultiplied_bitmap(rgba: &[u8], [w, h]: [u32; 2]) -> windows::core::Result<HBITMAP> {
+    let expected = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4));
+    let (Ok(bi_width), Ok(bi_height)) = (i32::try_from(w), i32::try_from(h)) else {
+        return Err(E_INVALIDARG.into());
+    };
+    if w == 0 || h == 0 || expected != Some(rgba.len()) {
+        return Err(E_INVALIDARG.into());
+    }
     let header = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: w as i32,
-        biHeight: -(h as i32),
+        biWidth: bi_width,
+        biHeight: -bi_height,
         biPlanes: 1,
         biBitCount: 32,
         biCompression: BI_RGB.0,
@@ -271,7 +287,12 @@ fn premultiplied_bitmap(rgba: &[u8], [w, h]: [u32; 2]) -> windows::core::Result<
     let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
     // SAFETY: 描述在栈上、活到调用结束；成功时 `bits` 指向 `w × h × 4` 字节、归位图所有
     let bitmap = unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0)? };
-    // SAFETY: 位图刚建好，`bits` 有 `w × h × 4` 字节，只在这里写
+    if bits.is_null() {
+        // SAFETY: 位图刚建好，还没有交给别人
+        let _ = unsafe { DeleteObject(bitmap.into()) };
+        return Err(E_FAIL.into());
+    }
+    // SAFETY: 位图刚建好，`bits` 非空且容量等于 `w × h × 4 == rgba.len()` 字节，只在这里写
     let pixels = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), rgba.len()) };
     for (to, from) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(rgba.as_chunks::<4>().0) {
         let a = u16::from(from[3]);

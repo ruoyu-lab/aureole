@@ -27,7 +27,7 @@ use aureole::prelude::*;
 use aureole::theme::Part;
 
 /// 图标的样子：大小 16，24 的画布上 2 粗的线，圆头
-pub static ICON: Part = Part::new("icon", |_| Style::new().size(16, 16).shrink(0).stroke(Stroke::new(2.0).round()));
+pub static ICON: Part = Part::new("icons.icon", |_| Style::new().size(16, 16).shrink(0).stroke(Stroke::new(2.0).round()));
 
 /// 一个图标：名字、按什么词能找到它。给让用户挑图标的界面用；写死的图标直接调用它的函数
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -74,11 +74,53 @@ impl Icon {
     pub fn keywords(self) -> &'static str {
         self.keywords
     }
+
+    /// 建成元素：和直接调用图标函数（如 [`bell`]）一样，后面可直接链式设 `.size(..)`、`.color(..)`、`.name(..)`
+    pub fn build(self) -> Element {
+        element(self.path)
+    }
+
+    /// 转成带 [`ElementMethods`] 的图标视图构建器，便于先链式配置元素属性再放入 `.child(..)` 或 `.build()`
+    pub fn view(self) -> IconView {
+        IconView { icon: self, after: Vec::new() }
+    }
 }
 
 impl View for Icon {
     fn into_element(self) -> Element {
-        element(self.path)
+        self.build()
+    }
+}
+
+/// 图标视图构建器，[`Icon::view`] 建；支持 [`ElementMethods`] 链式调用并保持 [`Icon`] 自身轻量 `Copy` 与目录查找能力
+pub struct IconView {
+    icon: Icon,
+    after: Vec<Box<dyn FnOnce(Element) -> Element>>,
+}
+
+impl IconView {
+    /// 覆写图标元素的样式对象（叠在默认 [`ICON`] 部位样式之后）
+    pub fn style(self, style: &Style) -> Self {
+        let style = style.clone();
+        self.element(move |el| el.style(&style))
+    }
+
+    /// 建成元素
+    pub fn build(self) -> Element {
+        self.after.into_iter().fold(self.icon.build(), |el, f| f(el))
+    }
+}
+
+impl View for IconView {
+    fn into_element(self) -> Element {
+        self.build()
+    }
+}
+
+impl ElementMethods for IconView {
+    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
+        self.after.push(Box::new(f));
+        self
     }
 }
 

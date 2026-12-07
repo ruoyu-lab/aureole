@@ -194,8 +194,6 @@ pub mod icon {
     pub const PLAY: &str = "M8 5 V19 L19 12 Z";
     /// 指针：在应用里选取
     pub const POINTER: &str = "M6 4 L18 10.5 L12.5 12 L10.5 17.5 Z M12.5 12 L18 17.5";
-    /// 四个角和中间的方块：轮廓
-    pub const OUTLINES: &str = "M4 8 V4 H8 M16 4 H20 V8 M20 16 V20 H16 M8 20 H4 V16 M9 9 H15 V15 H9 Z";
     /// 说明：圈里一个问号（指着看说明）
     pub const HELP: &str = "M20.5 12 A8.5 8.5 0 1 1 3.5 12 A8.5 8.5 0 1 1 20.5 12 M9.6 9.6 C9.6 8.2 10.7 7.2 12 7.2 C13.4 7.2 14.4 8.2 14.4 9.4 C14.4 10.7 13.3 11.2 12.6 11.7 C12.1 12.1 12 12.5 12 13.4 M12 16.4 V16.6";
     /// 在应用里画什么：两层叠着的框
@@ -242,6 +240,8 @@ pub fn button(name: impl Into<String>, label: impl IntoProp<String>, on: impl Fn
     let hovered = signal(false);
     row()
         .name(name.into())
+        .focusable(true)
+        .accessibility_role(Role::Button)
         .shrink(0)
         .height(30)
         .padding_x(11)
@@ -262,6 +262,9 @@ pub fn icon_button(name: impl Into<String>, glyph: &'static str, tip: &'static s
     let hovered = signal(false);
     rect()
         .name(name.into())
+        .focusable(true)
+        .accessibility_role(Role::Button)
+        .accessibility_name(tip)
         .size(24, 24)
         .shrink(0)
         .radius(6)
@@ -342,6 +345,8 @@ pub fn link(name: impl Into<String>, label: impl IntoProp<String>, click: impl F
     let hovered = signal(false);
     text(label)
         .name(name.into())
+        .focusable(true)
+        .accessibility_role(Role::Link)
         .max_lines(1)
         .underline(true)
         .cursor(aureole::Cursor::Pointer)
@@ -393,6 +398,21 @@ pub fn chip(label: impl IntoProp<String>, warn: bool) -> Element {
         .shrink(0)
         .background(move || if warn { warn_soft() } else { hover() })
         .color(move || if warn { self::warn() } else { ink2() })
+}
+
+/// 下拉菜单容器：外圆角 10、内边距 4 与子项圆角 6 严格同心；保留合理最小宽度防止切换抖动，内容更宽自然撑开
+pub fn menu_panel(name: &'static str, min_width: f32) -> Element {
+    column()
+        .name(name)
+        .accessibility_role(Role::Menu)
+        .min_width(min_width)
+        .width(aureole::max_content())
+        .padding(4)
+        .radius(10)
+        .background(float)
+        .shadow(float_shadow)
+        .font_size(12.5)
+        .color(ink)
 }
 
 /// 淡色的一句话（没东西时）
@@ -455,6 +475,10 @@ pub fn tab_with(name: impl Into<String>, label: &'static str, bar: f32, selected
     );
     row()
         .name(name.into())
+        .focusable(true)
+        .accessibility_role(Role::Tab)
+        .accessibility_selected(selected)
+        .accessibility_name(label)
         .align(Align::End)
         .shrink(0)
         .margin_x(-radius)

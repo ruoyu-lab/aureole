@@ -19,6 +19,9 @@ use crate::handlers::{EventType, Handler, On};
 /// 传播的路径：从目标往外
 pub(in crate::tree) type RoutePath = SmallVec<[NodeId; 16]>;
 
+/// 单节点单阶段处理器缓冲：常规节点 1~4 个处理器，放在栈上消除常规事件派发堆分配
+type HandlerBuf<E> = SmallVec<[On<E>; 4]>;
+
 /// 会传播的事件：处理器表里的哪一类处理器，传到一个元素时怎么换算成它的坐标
 pub(in crate::tree) trait Routed: Sized + 'static {
     fn flow(&self) -> &Flow;
@@ -371,7 +374,6 @@ pub(in crate::tree) fn dispatch<E: Routed>(
     outcome
 }
 
-#[allow(clippy::too_many_arguments, reason = "dispatch 的身体，拆出来是为了提前返回之后照样记完分发")]
 fn walk<E: Routed>(
     tree: &TreeRef,
     path: &[NodeId],
@@ -384,7 +386,7 @@ fn walk<E: Routed>(
 ) {
     let disabled = if options.skip_disabled { tree.borrow().disabled_along(path) } else { SmallVec::new() };
     let skip = |i: usize| options.skip_disabled && disabled[i];
-    let mut handlers: Vec<On<E>> = Vec::new();
+    let mut handlers: HandlerBuf<E> = SmallVec::new();
     // 内置行为停止了传播：开发工具记下是谁
     let mut run_after = |tree: &TreeRef, id: NodeId, phase: PropagationPhase, event: &E, trace: &mut Trace| {
         let was = trace.on() && event.flow().stopped();
@@ -432,7 +434,7 @@ fn walk<E: Routed>(
 /// 只走捕获的处理器：从外往里，目标自己的也算（事件的阶段是目标）。之后可以带上 [`Options::captured`] 接着 [`dispatch`]。
 /// 内置行为要排在所有捕获的处理器之后、目标上其余的处理器之前时用（焦点在浮层外面时 Esc 关浮层）
 pub(in crate::tree) fn dispatch_capture<E: Routed>(tree: &TreeRef, path: &[NodeId], kind: EventType, event: &mut E) {
-    let mut handlers: Vec<On<E>> = Vec::new();
+    let mut handlers: HandlerBuf<E> = SmallVec::new();
     let mut trace = Trace::begin(tree, kind, path, &*event, false);
     for (i, &id) in path.iter().enumerate().rev() {
         if event.flow().stopped() {
@@ -448,8 +450,7 @@ pub(in crate::tree) fn dispatch_capture<E: Routed>(tree: &TreeRef, path: &[NodeI
 }
 
 /// 准备交给 `id`：借着树取出 `stage` 那一段的处理器、换算坐标，事件的阶段记成 `phase`；没有处理器或者节点不在了返回 `false`
-#[allow(clippy::too_many_arguments, reason = "分发的每一跳都要这些")]
-fn visit<E: Routed>(tree: &TreeRef, id: NodeId, kind: EventType, phase: PropagationPhase, stage: PropagationPhase, event: &mut E, out: &mut Vec<On<E>>, trace: &mut Trace) -> bool {
+fn visit<E: Routed>(tree: &TreeRef, id: NodeId, kind: EventType, phase: PropagationPhase, stage: PropagationPhase, event: &mut E, out: &mut HandlerBuf<E>, trace: &mut Trace) -> bool {
     out.clear();
     let t = tree.borrow();
     let Some(cold) = t.nodes.cold(id) else { return false };
@@ -468,7 +469,7 @@ fn visit<E: Routed>(tree: &TreeRef, id: NodeId, kind: EventType, phase: Propagat
 /// 只交给 `id` 一个元素（不传播）：它在 `phase` 那一段的处理器。手势的 `Move`、`End` 交给拿到手势的元素（目标阶段）、
 /// `Cancel` 交给收到过 `Start` 的元素（按当时的那一段）用它
 pub(in crate::tree) fn deliver<E: Routed>(tree: &TreeRef, id: NodeId, kind: EventType, phase: PropagationPhase, event: &mut E) {
-    let mut handlers = Vec::new();
+    let mut handlers: HandlerBuf<E> = SmallVec::new();
     let mut trace = Trace::begin(tree, kind, &[id], &*event, false);
     if visit(tree, id, kind, phase, phase, event, &mut handlers, &mut trace) {
         call(&handlers, event, &mut trace);

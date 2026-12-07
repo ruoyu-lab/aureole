@@ -1,0 +1,20 @@
+[package]
+name = "aureole-dock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Aureole 的工作台停靠布局包：面板拆分、标签合并、浮动窗口、弹出独立窗口、撤销重做、多工作区与 JSON 持久化"
+
+[lints]
+workspace = true
+
+[dependencies]
+aureole.workspace = true
+aureole-icons.workspace = true
+aureole-kit.workspace = true
+tracing = { version = "0.1", default-features = false, features = ["std"] }

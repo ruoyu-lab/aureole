@@ -261,7 +261,6 @@ pub enum LineJoin {
 
 /// 描边：画路径的轮廓线而不是填充。宽度是路径坐标里的（和 SVG 的 `stroke-width` 一样随画布缩放）
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct Stroke {
     /// 线宽，路径坐标
     pub width: f32,
@@ -521,7 +520,21 @@ impl Raster<'_> {
         if trim[1] <= trim[0] {
             return;
         }
-        let scale = fit * self.scale;
+        let raster_scale = if world.is_translation() {
+            self.scale
+        } else {
+            let [a, b, c, d] = world.linear;
+            let t_scale = a.hypot(b).max(c.hypot(d));
+            if t_scale > 1.01 {
+                let max_dim = content.width.max(content.height).max(1.0);
+                let cap = (512.0 / (max_dim * self.scale)).clamp(1.0, 4.0);
+                let boost = ((t_scale * 4.0).ceil() * 0.25).clamp(1.0, cap);
+                self.scale * boost
+            } else {
+                self.scale
+            }
+        };
+        let scale = fit * raster_scale;
         let key = PathKey {
             id: path.0.id,
             scale: scale.to_bits(),
@@ -529,7 +542,7 @@ impl Raster<'_> {
             trim: trim.map(f32::to_bits),
         };
         let Some(entry) = self.entry(key, path, block.stroke, scale, trim) else { return };
-        quads.push(self.quad(entry, origin, world, ink));
+        quads.push(self.quad_at_scale(entry, origin, world, ink, raster_scale));
     }
 
     /// 字符网格里画成路径的字（弧线、斜线）：`id` 是缓存键（内容一样时一样），`make` 第一次见到时才调，
@@ -550,7 +563,11 @@ impl Raster<'_> {
 
     /// 栅格化的结果放到布局坐标的 `origin`（路径坐标原点所在的位置），再经过元素的变换
     fn quad(&self, entry: PathEntry, origin: [f32; 2], world: &Affine, ink: Ink) -> Quad {
-        let (w, h) = (entry.width as f32 / self.scale, entry.height as f32 / self.scale);
+        self.quad_at_scale(entry, origin, world, ink, self.scale)
+    }
+
+    fn quad_at_scale(&self, entry: PathEntry, origin: [f32; 2], world: &Affine, ink: Ink, raster_scale: f32) -> Quad {
+        let (w, h) = (entry.width as f32 / raster_scale, entry.height as f32 / raster_scale);
         let mut quad = if world.is_translation() {
             // 路径原点对齐到物理像素，栅格化的结果原样贴上去才清晰
             let [x, y] = world.apply(origin);
@@ -558,8 +575,8 @@ impl Raster<'_> {
             Quad::path((x + entry.left as f32) / self.scale, (y + entry.top as f32) / self.scale, w, h, entry.uv, ink.color)
         } else {
             // 有缩放旋转：在布局坐标里放好，再整体变换（中心变换，矩阵绕中心）
-            let x = origin[0] + entry.left as f32 / self.scale;
-            let y = origin[1] + entry.top as f32 / self.scale;
+            let x = origin[0] + entry.left as f32 / raster_scale;
+            let y = origin[1] + entry.top as f32 / raster_scale;
             let [cx, cy] = world.apply([x + w * 0.5, y + h * 0.5]);
             let mut quad = Quad::path(cx - w * 0.5, cy - h * 0.5, w, h, entry.uv, ink.color);
             quad.transform = world.linear;

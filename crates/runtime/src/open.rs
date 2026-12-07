@@ -56,6 +56,7 @@ impl OpenRequest {
 
 /// 打开请求从哪里来
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OpenSource {
     /// 启动这个进程时：命令行参数，或者系统为了打开它们而启动了应用（macOS 打包后的启动事件）
     #[default]

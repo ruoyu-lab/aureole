@@ -32,7 +32,6 @@ impl SpringStep {
         }
     }
 
-    /// 输入相对目标的位移和速度，返回 dt 之后的位移和速度
     /// 从相对目标的位移、速度出发，经过这段时长以后的位移写回 `x`（只要位置时用，每个分量少算速度）
     #[inline]
     pub(crate) fn positions(&self, x: &mut [f32], v: &[f32]) {

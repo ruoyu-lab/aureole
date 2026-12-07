@@ -43,10 +43,17 @@ pub(crate) struct Images {
     /// 单独的纹理，各自一个绑定组（图集 + 这张纹理 + 它的参数）
     textures: HashMap<u32, Single>,
     /// 外部纹理（`external.rs`），各自一个绑定组；纹理归登记它的代码，不记显存账
-    externals: HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
+    externals: HashMap<u32, ExternalSingle>,
     ledger: Arc<Ledger>,
     /// 共用内存的设备：纹理能当渲染目标（像素经渲染通道写），参数缓冲区建的时候写好
     direct: bool,
+}
+
+/// 一张外部纹理及其可选的 HDR 参数缓冲
+struct ExternalSingle {
+    texture: wgpu::Texture,
+    params: Option<Tracked<wgpu::Buffer>>,
+    group: wgpu::BindGroup,
 }
 
 /// 一张单独的纹理（显存按格式记账：半精度浮点的每像素 8 字节）
@@ -132,14 +139,18 @@ impl Images {
     pub fn texture_group(&self, id: u32) -> Option<&wgpu::BindGroup> {
         match self.textures.get(&id) {
             Some(single) => Some(&single.group),
-            None => self.externals.get(&id).map(|(_, group)| group),
+            None => self.externals.get(&id).map(|ext| &ext.group),
         }
     }
 
-    /// 外部纹理 `id` 换成 `texture`：建它的绑定组
-    pub fn set_external(&mut self, device: &wgpu::Device, id: u32, texture: &wgpu::Texture) {
-        let group = bind_group(device, &self.layout, &self.sampler, &self.atlas, texture, &self.plain);
-        self.externals.insert(id, (texture.clone(), group));
+    /// 外部纹理 `id` 换成 `texture`：建它的绑定组；浮点 HDR 纹理传 `Some(peak)` 绑定峰值参数供色调映射
+    pub fn set_external(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u32, texture: &wgpu::Texture, hdr_peak: Option<f32>) {
+        let params = hdr_peak.map(|peak| {
+            let bytes = params_bytes(ImageEncoding::Float16 { peak });
+            params_buffer(device, &self.ledger, Some(queue), bytes, self.direct)
+        });
+        let group = bind_group(device, &self.layout, &self.sampler, &self.atlas, texture, params.as_deref().unwrap_or(&self.plain));
+        self.externals.insert(id, ExternalSingle { texture: texture.clone(), params, group });
     }
 
     /// 外部纹理 `id` 撤销了
@@ -163,8 +174,8 @@ impl Images {
                     let params = single.params.as_ref().map_or(&*self.plain, |(buffer, _)| buffer);
                     single.group = bind_group(device, &self.layout, &self.sampler, &self.atlas, &single.texture, params);
                 }
-                for (texture, group) in self.externals.values_mut() {
-                    *group = bind_group(device, &self.layout, &self.sampler, &self.atlas, texture, &self.plain);
+                for ext in self.externals.values_mut() {
+                    ext.group = bind_group(device, &self.layout, &self.sampler, &self.atlas, &ext.texture, ext.params.as_deref().unwrap_or(&self.plain));
                 }
             }
             ImageUpdate::Atlas { x, y, image } => {

@@ -22,6 +22,7 @@ impl FrameId {
 
 /// 一个框架此刻的样子
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WebFrame {
     /// 编号
     pub id: FrameId,

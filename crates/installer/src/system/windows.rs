@@ -13,7 +13,7 @@ use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW};
 use windows_sys::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 
-use super::windows_plan::{RegistryPlan, RegistryValue, plan};
+use super::windows_plan::{RegistryPlan, RegistryValue, plan, record_written};
 use super::{Registered, notification_activator_clsid, safe_file_name};
 use crate::Error;
 use crate::engine::InstallOptions;
@@ -27,7 +27,7 @@ fn system_error(what: &str, code: u32) -> Error {
     Error::System(format!("{what}失败：{}", std::io::Error::from_raw_os_error(code as i32)))
 }
 
-fn write_registry(plan: &RegistryPlan) -> Result<(), Error> {
+fn write_registry(plan: &RegistryPlan, registered: &mut Registered) -> Result<(), Error> {
     for write in &plan.writes {
         let (key, name) = (wide(&write.key), wide(&write.name));
         let mut handle: HKEY = std::ptr::null_mut();
@@ -38,6 +38,8 @@ fn write_registry(plan: &RegistryPlan) -> Result<(), Error> {
         if status != ERROR_SUCCESS {
             return Err(system_error(&format!("写注册表 {}", write.key), status));
         }
+        // 自有注册表项已创建：即使下面设值失败，回滚也要把它撤掉
+        record_written(plan, write, false, registered);
         // SAFETY: 句柄是上面打开的；数据的长度按字节算，文字带结尾的 0
         let status = unsafe {
             match &write.value {
@@ -53,6 +55,7 @@ fn write_registry(plan: &RegistryPlan) -> Result<(), Error> {
         if status != ERROR_SUCCESS {
             return Err(system_error(&format!("写注册表 {}", write.key), status));
         }
+        record_written(plan, write, true, registered);
     }
     Ok(())
 }
@@ -103,12 +106,24 @@ impl Drop for Com {
     }
 }
 
+/// COM 任务分配的内存守卫：确保错误和正常路径都会调用 `CoTaskMemFree`
+struct CoTaskMem(*const std::ffi::c_void);
+
+impl Drop for CoTaskMem {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: 指针由 COM 任务分配器分配且归本守卫独占，只释放一次
+            unsafe { CoTaskMemFree(Some(self.0)) };
+        }
+    }
+}
+
 fn known_folder(id: &GUID) -> Result<PathBuf, Error> {
-    // SAFETY: 返回的字符串用 CoTaskMemFree 释放
+    // SAFETY: 返回的字符串交给 `CoTaskMem` 守卫，保证无论转换成功还是失败都会调用 `CoTaskMemFree`
     unsafe {
         let text = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).map_err(|e| Error::System(format!("找不到系统文件夹：{e}")))?;
+        let _guard = CoTaskMem(text.0.cast());
         let path = text.to_string().map_err(|e| Error::System(format!("系统文件夹的路径不对：{e}")))?;
-        CoTaskMemFree(Some(text.0 as *const _));
         Ok(PathBuf::from(path))
     }
 }
@@ -137,11 +152,10 @@ fn create_shortcut(link: &Path, exe: &Path, directory: &Path, icon: &Path, manif
     Ok(())
 }
 
-pub(super) fn register(manifest: &Manifest, options: &InstallOptions) -> Result<Registered, Error> {
+pub(super) fn register(manifest: &Manifest, options: &InstallOptions, registered: &mut Registered) -> Result<(), Error> {
     let directory = &options.directory;
     let plan = plan(manifest, directory);
-    let mut registered = Registered { registry_keys: plan.keys.clone(), registry_values: plan.values.clone(), ..Registered::default() };
-    write_registry(&plan)?;
+    write_registry(&plan, registered)?;
     notify_associations_changed();
 
     let _com = Com::init();
@@ -160,5 +174,5 @@ pub(super) fn register(manifest: &Manifest, options: &InstallOptions) -> Result<
         create_shortcut(&link, &exe, directory, &icon, manifest)?;
         registered.files.push(link);
     }
-    Ok(registered)
+    Ok(())
 }

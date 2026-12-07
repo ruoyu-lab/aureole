@@ -101,6 +101,17 @@ impl Offscreen {
         })
     }
 
+    /// 画一帧到内部纹理但不做 CPU 读回，直接借出目标纹理供零拷贝 GPU 采样（如 3D 表面嵌入 2D UI）
+    pub fn render_to_texture(&mut self, gpu: &Gpu, layers: &[LayerTransform], clear: Color, time: Duration) -> &wgpu::Texture {
+        self.renderer.render(gpu, &self.texture, self.viewport, layers, time, clear, None);
+        &self.texture
+    }
+
+    /// 内部目标纹理句柄
+    pub fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+
     /// 上一帧的绘制统计
     pub fn stats(&self) -> RenderStats {
         self.renderer.stats()
@@ -115,13 +126,13 @@ fn target(gpu: &Gpu, viewport: Viewport, format: wgpu::TextureFormat) -> wgpu::T
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
 
 /// 读回目标纹理的像素。失败时给出原因和本该有的字节数
-fn read_pixels(gpu: &Gpu, texture: &wgpu::Texture, viewport: Viewport) -> Result<Vec<u8>, (String, usize)> {
+pub(crate) fn read_pixels(gpu: &Gpu, texture: &wgpu::Texture, viewport: Viewport) -> Result<Vec<u8>, (String, usize)> {
     let Viewport { width, height, .. } = viewport;
     let pixel = texture.format().block_copy_size(None).unwrap_or(4);
     let row = width * pixel;

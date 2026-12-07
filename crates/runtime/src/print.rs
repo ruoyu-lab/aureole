@@ -31,6 +31,7 @@ thread_local! {
 /// 窗口选好、换了 GPU 设备时记下来，打印时用它画
 pub(crate) fn set_gpu(gpu: &Arc<Gpu>) {
     GPU.with(|slot| *slot.borrow_mut() = Arc::downgrade(gpu));
+    crate::gpu_surface::remember_window_gpu(gpu);
 }
 
 /// 窗口共用的 GPU 设备：第一个窗口打开以后才有；设备丢失、换了新设备以后是新的那个。只在主线程上有。
@@ -120,7 +121,7 @@ impl PrintJob {
         let parent = crate::window::current_window().or_else(crate::window::front_window).and_then(crate::window::native);
         let title = if self.title.is_empty() { parent.as_ref().map(|w| w.title()).unwrap_or_default() } else { self.title };
         let (done, chosen) = callback();
-        crate::system::backend().dialog().print_dialog(parent.as_deref().map(|w| w as &dyn HasWindowHandle), done);
+        platform::with_backend(|backend| backend.dialog().print_dialog(parent.as_deref().map(|w| w as &dyn HasWindowHandle), done));
         let setup = match chosen.await {
             Ok(Some(setup)) => setup,
             Ok(None) => return PrintOutcome::Cancelled,
@@ -139,7 +140,7 @@ impl PrintJob {
             return PrintOutcome::Cancelled;
         }
         let (done, printed) = callback();
-        crate::system::backend().dialog().print(setup, &title, pages, done);
+        platform::with_backend(|backend| backend.dialog().print(setup, &title, pages, done));
         match printed.await {
             Ok(true) => PrintOutcome::Printed,
             Ok(false) => PrintOutcome::Cancelled,
@@ -150,7 +151,7 @@ impl PrintJob {
 
 /// 不印了：交空的页，平台释放对话框给的打印机
 fn release(setup: platform::PrintSetup) {
-    crate::system::backend().dialog().print(setup, "", Vec::new(), Box::new(|_| {}));
+    platform::with_backend(|backend| backend.dialog().print(setup, "", Vec::new(), Box::new(|_| {})));
 }
 
 /// 对话框选好的纸张（点）换成逻辑像素

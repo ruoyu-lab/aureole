@@ -26,8 +26,8 @@ pub(super) struct PaintState {
     list: Arc<DisplayList>,
     /// 显示列表里的合成层，和 `list` 一起生成
     layers: Arc<Vec<LayerInfo>>,
-    /// 用到过的自定义着色器，元素用下标引用
-    shaders: Vec<Shader>,
+    /// 用到过的自定义着色器，元素用下标（+1）引用；被回收的槽位记为 `None` 供复用
+    shaders: Vec<Option<Shader>>,
     /// 要重新生成显示列表
     dirty: bool,
     /// 合成层的动画值在主线程推进了、滚动了（没有重建图元），命中测试前要刷新屏幕变换
@@ -367,31 +367,69 @@ impl PaintState {
         true
     }
 
-    /// 登记一个自定义着色器，返回给 `Paint::shader` 用的编号（同一份源码只登记一次）
-    pub(super) fn register_shader(&mut self, shader: &Shader) -> u32 {
-        let index = match self.shaders.iter().position(|s| Arc::ptr_eq(&s.source, &shader.source) || s.source == shader.source) {
-            Some(index) => index,
-            None => {
-                self.shaders.push(shader.clone());
-                self.shaders.len() - 1
+    /// 登记一个自定义着色器，返回给 `Paint::shader` 用的编号（0 表示无或已满安全降级；同一份源码只登记一次）。
+    /// 表满时按 `live_indices` 回收不再被引用的旧槽位；若所有槽位均被存活节点引用则打警告并回退 0，绝不崩溃
+    pub(super) fn register_shader(&mut self, shader: &Shader, live_indices: impl FnOnce() -> Vec<u16>) -> u16 {
+        self.register_shader_with_limit(shader, live_indices, u16::MAX)
+    }
+
+    fn register_shader_with_limit(&mut self, shader: &Shader, live_indices: impl FnOnce() -> Vec<u16>, max_slots: u16) -> u16 {
+        let limit = usize::from(max_slots);
+        if let Some(index) = self
+            .shaders
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|s| Arc::ptr_eq(&s.source, &shader.source) || s.source == shader.source))
+        {
+            return index as u16 + 1;
+        }
+        if let Some(free) = self.shaders.iter().take(limit).position(Option::is_none) {
+            self.shaders[free] = Some(shader.clone());
+            return free as u16 + 1;
+        }
+        if self.shaders.len() < limit {
+            self.shaders.push(Some(shader.clone()));
+            return self.shaders.len() as u16;
+        }
+        // 达到上限：扫描活跃引用并回收未引用的旧着色器槽位
+        let mut referenced = vec![false; self.shaders.len()];
+        for index in live_indices() {
+            if let Some(slot) = usize::from(index).checked_sub(1).and_then(|i| referenced.get_mut(i)) {
+                *slot = true;
             }
-        };
-        index as u32 + 1
+        }
+        for (slot, &used) in self.shaders.iter_mut().zip(&referenced) {
+            if !used {
+                *slot = None;
+            }
+        }
+        while self.shaders.last().is_some_and(Option::is_none) {
+            self.shaders.pop();
+        }
+        if let Some(free) = self.shaders.iter().take(limit).position(Option::is_none) {
+            self.shaders[free] = Some(shader.clone());
+            return free as u16 + 1;
+        }
+        if self.shaders.len() < limit {
+            self.shaders.push(Some(shader.clone()));
+            return self.shaders.len() as u16;
+        }
+        tracing::warn!(limit = max_slots, "自定义着色器表已满且所有槽位仍在被引用，已安全降级忽略新着色器");
+        0
     }
 
     /// 编号对应的着色器（0 是没有）
     pub(super) fn shader(&self, index: u16) -> Option<Shader> {
-        self.shaders.get(usize::from(index).checked_sub(1)?).cloned()
+        self.shaders.get(usize::from(index).checked_sub(1)?)?.clone()
     }
 
     /// 编号对应的着色器随时间变化（画面里有它时每帧重画）
     pub(super) fn shader_animated(&self, index: u16) -> bool {
-        usize::from(index).checked_sub(1).and_then(|i| self.shaders.get(i)).is_some_and(|s| s.animated)
+        usize::from(index).checked_sub(1).and_then(|i| self.shaders.get(i)).and_then(Option::as_ref).is_some_and(|s| s.animated)
     }
 
-    /// 全部着色器的源码（显示列表里按下标引用）
+    /// 全部着色器的源码（显示列表里按下标引用；已回收的空槽位不会被图元引用）
     pub(super) fn shader_sources(&self) -> Vec<Arc<str>> {
-        self.shaders.iter().map(|shader| shader.source.clone()).collect()
+        self.shaders.iter().map(|slot| slot.as_ref().map_or_else(|| Arc::from(""), |shader| shader.source.clone())).collect()
     }
 }
 

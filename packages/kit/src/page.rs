@@ -16,11 +16,31 @@ pub struct Page {
     actions: Option<Actions>,
     banners: Vec<Banner>,
     selection: Option<SelectionBar>,
+    header_style: Style,
+    title_style: Style,
+    note_style: Style,
+    body_style: Style,
+    banner_style: Style,
+    after: crate::ElementCalls,
 }
 
 /// 标题是 `title` 的一页（文字或者绑定）
 pub fn page<S: Into<String> + 'static>(title: impl IntoProp<S>) -> Page {
-    Page { title: crate::text_prop(title), note: None, actions_top: Vec::new(), children: Vec::new(), actions: None, banners: Vec::new(), selection: None }
+    Page {
+        title: crate::text_prop(title),
+        note: None,
+        actions_top: Vec::new(),
+        children: Vec::new(),
+        actions: None,
+        banners: Vec::new(),
+        selection: None,
+        header_style: Style::new(),
+        title_style: Style::new(),
+        note_style: Style::new(),
+        body_style: Style::new(),
+        banner_style: Style::new(),
+        after: Vec::new(),
+    }
 }
 
 impl Page {
@@ -60,23 +80,54 @@ impl Page {
         self
     }
 
+    /// 覆写页面头部区域样式
+    pub fn header_style(mut self, style: &Style) -> Self {
+        self.header_style = self.header_style.extend(style);
+        self
+    }
+
+    /// 覆写页面主标题样式
+    pub fn title_style(mut self, style: &Style) -> Self {
+        self.title_style = self.title_style.extend(style);
+        self
+    }
+
+    /// 覆写页面副标题说明样式
+    pub fn note_style(mut self, style: &Style) -> Self {
+        self.note_style = self.note_style.extend(style);
+        self
+    }
+
+    /// 覆写滚动主体区域样式
+    pub fn body_style(mut self, style: &Style) -> Self {
+        self.body_style = self.body_style.extend(style);
+        self
+    }
+
+    /// 覆写顶部提示横幅外框样式
+    pub fn banner_style(mut self, style: &Style) -> Self {
+        self.banner_style = self.banner_style.extend(style);
+        self
+    }
+
     /// 建成元素。一般不用调用：直接放进 `.child(..)`、从 `shell(..).content(..)` 里返回
     pub fn build(self) -> Element {
-        let Page { title, note, actions_top, children, actions, banners, selection } = self;
-        let mut texts = column().gap(2).grow(1).min_width(0).child(text(title).style(&part::TITLE.style()).accessibility_role(Role::Heading));
+        let Page { title, note, actions_top, children, actions, banners, selection, header_style, title_style, note_style, body_style, banner_style, after } = self;
+        let mut texts = column().gap(2).grow(1).min_width(0).child(text(title).style(&part::TITLE.style()).style(&title_style).accessibility_role(Role::Heading));
         if let Some(note) = note {
-            texts = texts.child(text(note).style(&part::NOTE.style()));
+            texts = texts.child(text(note).style(&part::NOTE.style()).style(&note_style));
         }
-        let header = actions_top.into_iter().fold(row().style(&part::HEADER.style()).window_drag_area(crate::window::is_full).child(texts), Element::child);
-        let body = children.into_iter().fold(column().style(&part::BODY.style()).child(header), Element::child);
-        let mut root = banners.into_iter().fold(column().style(&part::ROOT.style()), |root, b| root.child(b.build_in(part::BANNER.style()))).child(scroll_y(body).grow(1).min_height(0));
+        let header = actions_top.into_iter().fold(row().style(&part::HEADER.style()).style(&header_style).window_drag_area(crate::window::is_full).child(texts), Element::child);
+        let body = children.into_iter().fold(column().style(&part::BODY.style()).style(&body_style).child(header), Element::child);
+        let banner_frame = part::BANNER.style().extend(&banner_style);
+        let mut root = banners.into_iter().fold(column().style(&part::ROOT.style()), |root, b| root.child(b.build_in(banner_frame.clone()))).child(scroll_y(body).grow(1).min_height(0));
         if let Some(selection) = selection {
             root = root.child(selection);
         }
         if let Some(actions) = actions {
             root = root.child(actions);
         }
-        root
+        crate::apply_after(root, after)
     }
 }
 
@@ -85,3 +136,5 @@ impl View for Page {
         self.build()
     }
 }
+
+element_methods!([] Page);

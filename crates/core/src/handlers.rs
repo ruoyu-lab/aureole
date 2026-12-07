@@ -295,7 +295,7 @@ impl HandlerList {
 
     /// 传到这个元素时要调用的处理器：捕获阶段是捕获的那些；目标阶段先捕获的、再冒泡的；冒泡阶段是冒泡的那些。
     /// 每一段里用户的处理器在前，内置处理器（[`crate::Element::builtin_handlers`]）在后
-    pub fn in_phase<T: ?Sized>(&self, kind: EventType, phase: PropagationPhase, pick: impl Fn(&Handler) -> Option<&Rc<T>>, out: &mut Vec<Rc<T>>) {
+    pub fn in_phase<T: ?Sized>(&self, kind: EventType, phase: PropagationPhase, pick: impl Fn(&Handler) -> Option<&Rc<T>>, out: &mut impl Extend<Rc<T>>) {
         if !self.listens_in(kind, phase) {
             return;
         }

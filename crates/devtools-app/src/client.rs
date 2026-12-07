@@ -1,14 +1,17 @@
-//! 连接：隔一秒看一眼有哪些应用，没连着就连上。读消息在后台线程，投递回主线程写进 [`Model`]。
+//! 连接：后台线程隔一秒扫发现目录并尝试建连（主线程零文件/网络阻塞 I/O），读消息与写请求均在后台线程，
+//! 经 `MainThreadSender` 投递回主线程更新 [`Model`]。
 
 use std::cell::{Cell, RefCell};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use aureole::prelude::*;
 use devtools::discovery::{self, AppEntry};
-use devtools::protocol::{Message, Request, VERSION};
+use devtools::protocol::{MAX_MESSAGE_LINE, Message, Request, VERSION, read_line_limited};
 
 use crate::model::Model;
 
@@ -16,64 +19,305 @@ use crate::model::Model;
 const SCAN: Duration = Duration::from_secs(1);
 /// 连本机很快；连不上的是崩溃后留下的发现文件
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+/// 发往应用请求的待发队列上限，避免应用卡住时积压内存
+const SEND_QUEUE: usize = 256;
 
 thread_local! {
-    /// 主线程上现在的模型（消息从后台线程投递回来时找到它）和连接的代数（旧连接的消息不要了）
+    /// 主线程上现在的模型（消息从后台线程投递回来时找到它）、连接代数（旧连接的消息不要了）与后台协调器句柄
     static CURRENT: RefCell<Option<Model>> = const { RefCell::new(None) };
     static GENERATION: Cell<u64> = const { Cell::new(0) };
-    static STREAM: RefCell<Option<TcpStream>> = const { RefCell::new(None) };
+    static COORD: RefCell<Option<Arc<Coordinator>>> = const { RefCell::new(None) };
 }
 
-/// 一直保持连着：隔一秒看一眼，没连着就连第一个（或者用户选的那个）。在主线程上调用
+/// 扫描后选出的连接目标
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PickOutcome {
+    /// 协议兼容，可直接尝试连接
+    Connect(AppEntry),
+    /// 选中的或仅剩的应用协议版本不兼容
+    VersionMismatch(Vec<AppEntry>),
+    /// 暂无可连接的应用
+    Idle,
+}
+
+/// 后台发现与连接协调状态
+struct CoordState {
+    wanted: Option<u32>,
+    generation: u64,
+    active: Option<(u64, TcpStream)>,
+    scan_now: bool,
+    stopped: bool,
+}
+
+struct Coordinator {
+    state: Mutex<CoordState>,
+    wake: Condvar,
+}
+
+impl Coordinator {
+    fn new(wanted: Option<u32>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(CoordState { wanted, generation: 0, active: None, scan_now: true, stopped: false }),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn trigger_scan(&self) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.scan_now = true;
+        self.wake.notify_all();
+    }
+
+    fn set_wanted(&self, wanted: Option<u32>, disconnect_current: bool) {
+        let old = {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.wanted = wanted;
+            state.scan_now = true;
+            let old = if disconnect_current {
+                state.generation = state.generation.wrapping_add(1);
+                state.active.take().map(|(_, s)| s)
+            } else {
+                None
+            };
+            self.wake.notify_all();
+            old
+        };
+        if let Some(stream) = old {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn mark_closed(&self, generation: u64) {
+        let old = {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let old = if state.active.as_ref().is_some_and(|(g, _)| *g == generation) {
+                state.active.take().map(|(_, s)| s)
+            } else {
+                None
+            };
+            state.scan_now = true;
+            self.wake.notify_all();
+            old
+        };
+        if let Some(stream) = old {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn stop(&self) {
+        let old = {
+            let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.stopped = true;
+            let old = state.active.take().map(|(_, s)| s);
+            self.wake.notify_all();
+            old
+        };
+        if let Some(stream) = old {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// 过滤掉工具进程自身
+fn filter_apps(apps: Vec<AppEntry>, self_pid: u32) -> Vec<AppEntry> {
+    apps.into_iter().filter(|app| app.pid != self_pid).collect()
+}
+
+/// 从已发现的应用列表中选出连接目标
+fn choose_target(apps: &[AppEntry], wanted: Option<u32>, protocol: u32) -> PickOutcome {
+    if apps.is_empty() {
+        return PickOutcome::Idle;
+    }
+    if let Some(pid) = wanted
+        && let Some(app) = apps.iter().find(|a| a.pid == pid)
+    {
+        return if app.protocol == protocol { PickOutcome::Connect(app.clone()) } else { PickOutcome::VersionMismatch(vec![app.clone()]) };
+    }
+    if let Some(app) = apps.iter().find(|a| a.protocol == protocol) {
+        return PickOutcome::Connect(app.clone());
+    }
+    PickOutcome::VersionMismatch(apps.to_vec())
+}
+
+fn version_mismatch_notice(app: &AppEntry, protocol: u32) -> String {
+    format!("{} 的协议版本是 {}，这个工具是 {protocol}。用同一个版本的框架编译工具", app.app, app.protocol)
+}
+
+/// 一直保持连着：后台线程周期扫描发现目录并建连，不阻塞主线程。在主线程上调用
 pub fn keep_connected(model: Model) {
-    connect_if_needed(model);
-    aureole::every(SCAN, move || connect_if_needed(model));
-    // 用户换了要连的应用：断开现在的，下一轮连上
+    CURRENT.with(|current| *current.borrow_mut() = Some(model));
+    let coord = Coordinator::new(model.wanted_app.get_untracked());
+    COORD.with(|slot| {
+        if let Some(prev) = slot.borrow_mut().replace(coord.clone()) {
+            prev.stop();
+        }
+    });
+    let main = aureole::main_thread_sender();
+    let worker = coord.clone();
+    let _ = thread::Builder::new().name("devtools-discovery".into()).spawn(move || discovery_loop(worker, main));
+    // 用户换了要连的应用：通知后台断开当前连接并立即重连，主线程不做阻塞 I/O
     Effect::new(move || {
         let wanted = model.wanted_app.get();
         let current = model.connected.with_untracked(|c| c.as_ref().map(|c| c.pid));
-        if wanted.is_some() && wanted != current && current.is_some() {
-            close();
+        let switch = wanted.is_some() && wanted != current && current.is_some();
+        coord.set_wanted(wanted, switch);
+        if switch {
+            GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
             model.disconnected();
         }
     });
 }
 
-/// 看一眼有哪些应用；没连着时连上一个。在主线程上调用
+/// 触发一次异步发现与连接检查（不阻塞主线程）。在主线程上调用
 pub fn connect_if_needed(model: Model) {
     CURRENT.with(|current| *current.borrow_mut() = Some(model));
-    let apps: Vec<AppEntry> = discovery::list().into_iter().filter(|app| app.pid != std::process::id()).collect();
-    if model.apps.with_untracked(|known| *known != apps) {
-        model.apps.set(apps.clone());
-    }
-    if model.connected.with_untracked(Option::is_some) || STREAM.with(|s| s.borrow().is_some()) {
+    let existing = COORD.with(|slot| slot.borrow().clone());
+    if let Some(coord) = existing {
+        coord.trigger_scan();
         return;
     }
-    // 用户选的那个；没选时是协议版本一样的里面第一个（版本不一样的多半是别的版本编译的、或者早就退出了的）
-    let wanted = model.wanted_app.get_untracked();
-    let target = apps.iter().find(|app| Some(app.pid) == wanted).or_else(|| apps.iter().find(|app| app.protocol == VERSION));
-    let Some(app) = target else {
-        // 只有版本不一样的：连不上的是被强行结束的进程留下的发现文件，删掉；还开着的说清楚
-        let live = apps.iter().find(|app| {
-            let reachable = reachable(app);
-            if !reachable {
-                discovery::remove(app.pid);
+    let coord = Coordinator::new(model.wanted_app.get_untracked());
+    let main = aureole::main_thread_sender();
+    let _ = thread::Builder::new().name("devtools-scan-once".into()).spawn(move || {
+        scan_once(&coord, &main, std::process::id());
+    });
+}
+
+fn discovery_loop(coord: Arc<Coordinator>, main: aureole::MainThreadSender) {
+    let self_pid = std::process::id();
+    loop {
+        {
+            let mut state = coord.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.stopped {
+                return;
             }
-            reachable
-        });
-        if let Some(app) = live {
-            model.notice.set(Some(format!("{} 的协议版本是 {}，这个工具是 {VERSION}。用同一个版本的框架编译工具", app.app, app.protocol)));
+            if !state.scan_now {
+                let (next, _) = coord.wake.wait_timeout(state, SCAN).unwrap_or_else(std::sync::PoisonError::into_inner);
+                state = next;
+                if state.stopped {
+                    return;
+                }
+            }
+            state.scan_now = false;
         }
-        return;
+        scan_once(&coord, &main, self_pid);
+    }
+}
+
+fn scan_once(coord: &Arc<Coordinator>, main: &aureole::MainThreadSender, self_pid: u32) {
+    let apps = filter_apps(discovery::list(), self_pid);
+    let apps_for_ui = apps.clone();
+    main.send(move || update_apps(apps_for_ui));
+
+    let (wanted, has_active, stopped) = {
+        let state = coord.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.wanted, state.active.is_some(), state.stopped)
     };
-    // 用户选了版本不一样的：不用连，说清楚
-    if app.protocol != VERSION {
-        model.notice.set(Some(format!("{} 的协议版本是 {}，这个工具是 {VERSION}。用同一个版本的框架编译工具", app.app, app.protocol)));
+    if stopped || has_active {
         return;
     }
-    // 连不上：崩溃后留下的发现文件
-    if connect(model, app).is_err() {
-        discovery::remove(app.pid);
+
+    match choose_target(&apps, wanted, VERSION) {
+        PickOutcome::Idle => {}
+        PickOutcome::VersionMismatch(candidates) => {
+            if let Some(pid) = wanted
+                && let Some(app) = candidates.iter().find(|a| a.pid == pid)
+            {
+                let msg = version_mismatch_notice(app, VERSION);
+                main.send(move || show_notice(msg));
+                return;
+            }
+            let live = candidates.iter().find(|app| {
+                let ok = reachable(app);
+                if !ok {
+                    discovery::remove(app.pid);
+                }
+                ok
+            });
+            if let Some(app) = live {
+                let msg = version_mismatch_notice(app, VERSION);
+                main.send(move || show_notice(msg));
+            }
+        }
+        PickOutcome::Connect(app) => {
+            match dial_and_handshake(&app) {
+                Ok((stream, reader, writer)) => {
+                    let accepted = {
+                        let mut state = coord.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if state.stopped || state.active.is_some() || (state.wanted.is_some() && state.wanted != Some(app.pid)) {
+                            None
+                        } else {
+                            state.generation = state.generation.wrapping_add(1);
+                            let generation = state.generation;
+                            state.active = Some((generation, stream));
+                            Some(generation)
+                        }
+                    };
+                    let Some(generation) = accepted else { return };
+                    let (tx, rx) = mpsc::sync_channel::<String>(SEND_QUEUE);
+                    if thread::Builder::new().name("devtools-send".into()).spawn(move || send_loop(writer, rx)).is_err() {
+                        coord.mark_closed(generation);
+                        return;
+                    }
+                    let coord_for_read = coord.clone();
+                    let main_for_read = main.clone();
+                    if thread::Builder::new()
+                        .name("devtools-read".into())
+                        .spawn(move || {
+                            read_loop(reader, MAX_MESSAGE_LINE, |message| {
+                                main_for_read.send(move || deliver(generation, message));
+                            });
+                            coord_for_read.mark_closed(generation);
+                            main_for_read.send(move || closed(generation));
+                        })
+                        .is_err()
+                    {
+                        coord.mark_closed(generation);
+                        return;
+                    }
+                    main.send(move || attach_connection(generation, tx));
+                }
+                Err(_) => {
+                    // 连不上：崩溃后留下的发现文件
+                    discovery::remove(app.pid);
+                }
+            }
+        }
+    }
+}
+
+/// 建立本机连接并发送第一行握手令牌（在后台线程上运行）
+fn dial_and_handshake(app: &AppEntry) -> io::Result<(TcpStream, TcpStream, TcpStream)> {
+    let address = ("127.0.0.1", app.port);
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(&address)?.next().ok_or_else(|| io::Error::other("没有地址"))?;
+    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
+    let _ = stream.set_nodelay(true);
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    let mut writer = stream.try_clone()?;
+    let hello = serde_json::to_string(&Request::Hello { token: app.token.clone(), protocol: VERSION }).map_err(io::Error::other)?;
+    writeln!(writer, "{hello}")?;
+    let reader = stream.try_clone()?;
+    Ok((stream, reader, writer))
+}
+
+fn send_loop(mut writer: TcpStream, rx: mpsc::Receiver<String>) {
+    while let Ok(mut line) = rx.recv() {
+        line.push('\n');
+        if writer.write_all(line.as_bytes()).is_err() {
+            let _ = writer.shutdown(Shutdown::Both);
+            return;
+        }
+    }
+    let _ = writer.shutdown(Shutdown::Write);
+}
+
+fn read_loop(reader: TcpStream, max_line_bytes: usize, mut on_message: impl FnMut(Message)) {
+    let mut reader = BufReader::new(reader);
+    let mut raw = Vec::new();
+    while let Ok(true) = read_line_limited(&mut reader, &mut raw, max_line_bytes) {
+        if let Ok(message) = serde_json::from_slice::<Message>(&raw) {
+            on_message(message);
+        }
     }
 }
 
@@ -89,45 +333,32 @@ fn reachable(app: &AppEntry) -> bool {
         .is_some()
 }
 
-/// 断开现在的连接
-fn close() {
-    GENERATION.with(|g| g.set(g.get() + 1));
-    STREAM.with(|stream| {
-        if let Some(stream) = stream.borrow_mut().take() {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-    });
+fn update_apps(apps: Vec<AppEntry>) {
+    if let Some(model) = CURRENT.with(|c| *c.borrow())
+        && model.apps.with_untracked(|known| *known != apps)
+    {
+        model.apps.set(apps);
+    }
 }
 
-fn connect(model: Model, app: &AppEntry) -> io::Result<()> {
-    close();
-    let address = ("127.0.0.1", app.port);
-    let stream = std::net::ToSocketAddrs::to_socket_addrs(&address)?.next().ok_or_else(|| io::Error::other("没有地址"))?;
-    let stream = TcpStream::connect_timeout(&stream, CONNECT_TIMEOUT)?;
-    let _ = stream.set_nodelay(true);
-    // 发请求在主线程上：应用卡住、连接满了也不能让工具跟着卡
-    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
-    let writer = stream.try_clone()?;
-    let hello = serde_json::to_string(&Request::Hello { token: app.token.clone(), protocol: VERSION }).map_err(io::Error::other)?;
-    writeln!(&writer, "{hello}")?;
-    let reader = stream.try_clone()?;
-    STREAM.with(|s| *s.borrow_mut() = Some(stream));
-    let generation = GENERATION.with(Cell::get);
-    let main = aureole::main_thread_sender();
-    thread::Builder::new().name("devtools-read".into()).spawn(move || {
-        for line in BufReader::new(reader).lines() {
-            let Ok(line) = line else { break };
-            let Ok(message) = serde_json::from_str::<Message>(&line) else { continue };
-            main.send(move || deliver(generation, message));
-        }
-        main.send(move || closed(generation));
-    })?;
-    model.set_sink(move |request| {
-        if let Ok(line) = serde_json::to_string(request) {
-            let _ = writeln!(&writer, "{line}");
-        }
-    });
-    Ok(())
+fn show_notice(message: String) {
+    if let Some(model) = CURRENT.with(|c| *c.borrow()) {
+        model.notice.set(Some(message));
+    }
+}
+
+fn attach_connection(generation: u64, tx: SyncSender<String>) {
+    if generation < GENERATION.with(Cell::get) {
+        return;
+    }
+    GENERATION.with(|g| g.set(generation));
+    if let Some(model) = CURRENT.with(|c| *c.borrow()) {
+        model.set_sink(move |request| {
+            if let Ok(line) = serde_json::to_string(request) {
+                let _ = tx.try_send(line);
+            }
+        });
+    }
 }
 
 /// 消息回到主线程
@@ -142,7 +373,7 @@ fn deliver(generation: u64, message: Message) {
 /// 连接断了（应用退出、换成新程序）：下一轮再连
 fn closed(generation: u64) {
     if generation == GENERATION.with(Cell::get) {
-        close();
+        GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
         if let Some(model) = CURRENT.with(|c| *c.borrow()) {
             model.disconnected();
         }

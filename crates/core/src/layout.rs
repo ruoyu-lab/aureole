@@ -2,20 +2,23 @@
 //!
 //! 布局属性本身（尺寸、内外边距、网格、换行、定位……）定义在属性表（`tree/property_table.rs`）。
 
-use std::ops::{Range, RangeFrom, RangeFull};
+use std::ops::{Add, Div, Mul, Range, RangeFrom, RangeFull, Sub};
 
 use taffy::{
     Dimension, GridPlacement, GridTemplateComponent, LengthPercentage, LengthPercentageAuto, Line, MaxTrackSizingFunction, MinTrackSizingFunction,
     RepetitionCount, Style, TrackSizingFunction,
 };
 
+use crate::calc::{self, CalcExpr};
+pub use crate::calc::CalcId;
 use crate::element::Element;
 use crate::property::registry::{PropId, split};
 use crate::property::{IntoProp, Prop};
 
 /// 长度：宽高、最小最大尺寸、外边距、定位、网格轨道都用它。
 ///
-/// 数字直接当像素：`.width(200)`；其他用 [`px`]、[`pct`]、[`auto`]、[`fr`] 构造
+/// 数字直接当像素：`.width(200)`；其他用 [`px`]、[`pct`]、[`vw`]、[`vh`]、[`em`]、[`rem`]、[`calc`]、[`auto`]、[`fr`] 构造，
+/// 也支持直接用 `+` / `-` / `*` / `/` 组合混合单位（例如 `pct(100) - px(24)`）
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Length {
@@ -23,6 +26,16 @@ pub enum Length {
     Px(f32),
     /// 父元素的百分比，0～100（宽、左右边距和定位按父元素宽度，高、上下按高度）
     Pct(f32),
+    /// 窗口视口宽度的百分比，0～100（`vw(50)` 是窗口宽的一半）
+    Vw(f32),
+    /// 窗口视口高度的百分比，0～100（`vh(100)` 是整个窗口高）
+    Vh(f32),
+    /// 当前节点继承字号的倍数（`em(1.5)` 是当前字号的 1.5 倍）
+    Em(f32),
+    /// 根节点默认字号的倍数（`rem(1.0)` 是根字号）
+    Rem(f32),
+    /// 混合单位计算表达式（布局求解阶段按实时父尺寸、视口与字号求值）
+    Calc(CalcId),
     /// 由内容和布局决定；外边距是 auto 时吃掉剩余空间，用来把元素推到一边
     Auto,
     /// 网格里剩余空间的份数，只对网格轨道有效，用在别处等同于 auto
@@ -59,6 +72,31 @@ pub fn pct(percent: impl Number) -> Length {
     Length::Pct(percent.to_f32())
 }
 
+/// 窗口视口宽度的百分比，`vw(50)` 是窗口宽的一半
+pub fn vw(percent: impl Number) -> Length {
+    Length::Vw(percent.to_f32())
+}
+
+/// 窗口视口高度的百分比，`vh(100)` 是整个窗口高
+pub fn vh(percent: impl Number) -> Length {
+    Length::Vh(percent.to_f32())
+}
+
+/// 当前节点继承字号的倍数，`em(1.5)` 是当前字号的 1.5 倍
+pub fn em(factor: impl Number) -> Length {
+    Length::Em(factor.to_f32())
+}
+
+/// 根节点字号的倍数，`rem(2)` 是根字号的 2 倍
+pub fn rem(factor: impl Number) -> Length {
+    Length::Rem(factor.to_f32())
+}
+
+/// 解析混合单位计算表达式：`calc("100% - 24px")`、`calc("min(100% - 32px, 800px)")`、`calc("50vw + 1rem")`
+pub fn calc(expr: &str) -> Result<Length, String> {
+    calc::parse_calc(expr)
+}
+
 /// 由内容和布局决定，见 [`Length::Auto`]
 pub fn auto() -> Length {
     Length::Auto
@@ -79,6 +117,61 @@ pub fn max_content() -> Length {
     Length::MaxContent
 }
 
+impl Add for Length {
+    type Output = Length;
+
+    fn add(self, rhs: Length) -> Length {
+        match (calc::length_to_expr(self), calc::length_to_expr(rhs)) {
+            (Some(a), Some(b)) => CalcExpr::Add(Box::new(a), Box::new(b)).into_length(),
+            _ => self,
+        }
+    }
+}
+
+impl Sub for Length {
+    type Output = Length;
+
+    fn sub(self, rhs: Length) -> Length {
+        match (calc::length_to_expr(self), calc::length_to_expr(rhs)) {
+            (Some(a), Some(b)) => CalcExpr::Sub(Box::new(a), Box::new(b)).into_length(),
+            _ => self,
+        }
+    }
+}
+
+impl Mul<f32> for Length {
+    type Output = Length;
+
+    fn mul(self, rhs: f32) -> Length {
+        match calc::length_to_expr(self) {
+            Some(a) => CalcExpr::Mul(Box::new(a), rhs).into_length(),
+            None => self,
+        }
+    }
+}
+
+impl Mul<Length> for f32 {
+    type Output = Length;
+
+    fn mul(self, rhs: Length) -> Length {
+        rhs * self
+    }
+}
+
+impl Div<f32> for Length {
+    type Output = Length;
+
+    fn div(self, rhs: f32) -> Length {
+        if rhs == 0.0 {
+            return self;
+        }
+        match calc::length_to_expr(self) {
+            Some(a) => CalcExpr::Div(Box::new(a), rhs).into_length(),
+            None => self,
+        }
+    }
+}
+
 impl IntoProp<Length> for Length {
     fn into_prop(self) -> Prop<Length> {
         Prop::Static(self)
@@ -86,18 +179,60 @@ impl IntoProp<Length> for Length {
 }
 
 impl Length {
+    /// 取两个长度中较小的那个（布局求解时按实时参考尺寸比较）。
+    pub fn min_of(a: impl Into<Length>, b: impl Into<Length>) -> Length {
+        match (calc::length_to_expr(a.into()), calc::length_to_expr(b.into())) {
+            (Some(x), Some(y)) => CalcExpr::Min(vec![x, y]).into_length(),
+            _ => Length::Auto,
+        }
+    }
+
+    /// 取两个长度中较大的那个（布局求解时按实时参考尺寸比较）。
+    pub fn max_of(a: impl Into<Length>, b: impl Into<Length>) -> Length {
+        match (calc::length_to_expr(a.into()), calc::length_to_expr(b.into())) {
+            (Some(x), Some(y)) => CalcExpr::Max(vec![x, y]).into_length(),
+            _ => Length::Auto,
+        }
+    }
+
+    /// 把 `val` 钳制在 `[min, max]` 之间（布局求解时按实时参考尺寸计算）。
+    pub fn clamp_of(min: impl Into<Length>, val: impl Into<Length>, max: impl Into<Length>) -> Length {
+        match (calc::length_to_expr(min.into()), calc::length_to_expr(val.into()), calc::length_to_expr(max.into())) {
+            (Some(lo), Some(v), Some(hi)) => CalcExpr::Clamp(Box::new(lo), Box::new(v), Box::new(hi)).into_length(),
+            _ => Length::Auto,
+        }
+    }
+
+    fn calc_handle(self) -> Option<taffy::style::CalcHandle> {
+        match self {
+            Length::Vw(v) => Some(calc::intern(CalcExpr::Vw(v)).to_handle()),
+            Length::Vh(v) => Some(calc::intern(CalcExpr::Vh(v)).to_handle()),
+            Length::Em(v) => Some(calc::intern(CalcExpr::Em(v)).to_handle()),
+            Length::Rem(v) => Some(calc::intern(CalcExpr::Rem(v)).to_handle()),
+            Length::Calc(id) => Some(id.to_handle()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn dimension(self) -> Dimension {
+        if let Some(h) = self.calc_handle() {
+            return Dimension::calc(h);
+        }
         match self {
             Length::Px(v) => Dimension::length(v),
             Length::Pct(v) => Dimension::percent(v / 100.0),
             Length::Auto | Length::Fr(_) => Dimension::auto(),
             Length::MinContent => Dimension::min_content(),
             Length::MaxContent => Dimension::max_content(),
+            Length::Vw(_) | Length::Vh(_) | Length::Em(_) | Length::Rem(_) | Length::Calc(_) => Dimension::auto(),
         }
     }
 
-    /// 内边距、间距：像素或百分比；auto 这些对它们没有意义，当作 0
+    /// 内边距、间距：像素、百分比或计算表达式；auto 这些对它们没有意义，当作 0
     pub(crate) fn lp(self) -> LengthPercentage {
+        if let Some(h) = self.calc_handle() {
+            return LengthPercentage::calc(h);
+        }
         match self {
             Length::Px(v) => LengthPercentage::length(v),
             Length::Pct(v) => LengthPercentage::percent(v / 100.0),
@@ -106,6 +241,9 @@ impl Length {
     }
 
     pub(crate) fn lpa(self) -> LengthPercentageAuto {
+        if let Some(h) = self.calc_handle() {
+            return LengthPercentageAuto::calc(h);
+        }
         match self {
             Length::Px(v) => LengthPercentageAuto::length(v),
             Length::Pct(v) => LengthPercentageAuto::percent(v / 100.0),
@@ -114,6 +252,9 @@ impl Length {
     }
 
     fn min_track(self) -> MinTrackSizingFunction {
+        if let Some(h) = self.calc_handle() {
+            return MinTrackSizingFunction::from(LengthPercentage::calc(h));
+        }
         match self {
             Length::Px(v) => MinTrackSizingFunction::length(v),
             Length::Pct(v) => MinTrackSizingFunction::percent(v / 100.0),
@@ -121,10 +262,14 @@ impl Length {
             Length::Auto | Length::Fr(_) => MinTrackSizingFunction::auto(),
             Length::MinContent => MinTrackSizingFunction::min_content(),
             Length::MaxContent => MinTrackSizingFunction::max_content(),
+            Length::Vw(_) | Length::Vh(_) | Length::Em(_) | Length::Rem(_) | Length::Calc(_) => MinTrackSizingFunction::auto(),
         }
     }
 
     fn max_track(self) -> MaxTrackSizingFunction {
+        if let Some(h) = self.calc_handle() {
+            return MaxTrackSizingFunction::from(LengthPercentage::calc(h));
+        }
         match self {
             Length::Px(v) => MaxTrackSizingFunction::length(v),
             Length::Pct(v) => MaxTrackSizingFunction::percent(v / 100.0),
@@ -132,6 +277,7 @@ impl Length {
             Length::Fr(v) => MaxTrackSizingFunction::fr(v),
             Length::MinContent => MaxTrackSizingFunction::min_content(),
             Length::MaxContent => MaxTrackSizingFunction::max_content(),
+            Length::Vw(_) | Length::Vh(_) | Length::Em(_) | Length::Rem(_) | Length::Calc(_) => MaxTrackSizingFunction::auto(),
         }
     }
 }
@@ -372,7 +518,7 @@ impl Place {
 /// 或者用 [`Element::grid_column`] / [`Element::grid_row`] 指定位置
 #[track_caller]
 pub fn grid() -> Element {
-    Element { grid_layout: true, ..Default::default() }
+    Element { grid_layout: true, ..Default::default() }.tag_name("grid")
 }
 
 impl Element {

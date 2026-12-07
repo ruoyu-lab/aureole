@@ -241,13 +241,17 @@ struct Binding<K> {
     multiple: bool,
 }
 
-/// 表格的逻辑：行、选中、键盘走到哪一行。行和键盘的处理器共用
+/// 表格的逻辑：行、列、选中、排序、列宽、键盘走到哪一行。默认界面与 [`TableState`] 共用
 struct Shared<T: 'static, K: 'static> {
     rows: ListReader<T>,
     key: KeyOf<T, K>,
+    columns: Rc<[LiveColumn<T>]>,
     selection: Option<Binding<K>>,
     /// 选中的行（查起来快）
     selected: Signal<Rc<HashSet<K>>>,
+    /// 排序状态
+    sort: Signal<Option<TableSort>>,
+    sort_changes: Changes<Option<TableSort>>,
     /// 键盘走到的一行
     cursor: Signal<Option<K>>,
     /// Shift 选一段时固定的那一头
@@ -262,34 +266,71 @@ struct Shared<T: 'static, K: 'static> {
     keyboard: Signal<bool>,
     changes: Changes<Vec<K>>,
     activate: Vec<OnRow<T>>,
+    resized: Rc<[OnResize]>,
+}
+
+/// 擦除行数据类型 `T` 后的无头表格核心，供 [`TableState`] 驱动
+trait TableCore<K: 'static> {
+    fn row_count(&self) -> usize;
+    fn row_keys(&self) -> Vec<K>;
+    fn row_key(&self, index: usize) -> Option<K>;
+    fn row_index(&self, key: &K) -> Option<usize>;
+    fn row_height(&self) -> f32;
+    fn column_count(&self) -> usize;
+    fn column_title(&self, index: usize) -> String;
+    fn column_align(&self, index: usize) -> TextAlign;
+    fn column_sort_key(&self, index: usize) -> Option<&'static str>;
+    fn is_column_resizable(&self, index: usize) -> bool;
+    fn column_min_width(&self, index: usize) -> f32;
+    fn column_width(&self, index: usize) -> f32;
+    fn set_column_width(&self, index: usize, width: f32);
+    fn commit_column_resize(&self, index: usize);
+    fn cell_text(&self, key: &K, column: usize) -> Option<String>;
+    fn cell_element(&self, key: &K, column: usize) -> Option<Element>;
+    fn is_selectable(&self) -> bool;
+    fn allows_multiple(&self) -> bool;
+    fn selected_keys(&self) -> Vec<K>;
+    fn select(&self, keys: Vec<K>, source: ChangeSource);
+    fn select_all(&self, source: ChangeSource);
+    fn clear_selection(&self, source: ChangeSource);
+    fn click(&self, key: K, modifiers: Modifiers, source: ChangeSource);
+    fn activate_key(&self, key: &K);
+    fn activate_at(&self, index: usize);
+    fn reveal(&self, index: usize);
+    fn handle_key(&self, e: &KeyEvent) -> bool;
+    fn set_sort(&self, sort: Option<TableSort>, source: ChangeSource);
+    fn toggle_sort(&self, key: &'static str, source: ChangeSource);
 }
 
 impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Shared<T, K> {
-    fn len(&self) -> usize {
+    fn len_untracked(&self) -> usize {
         untracked(|| self.rows.with(<[T]>::len))
     }
 
-    fn key_at(&self, index: usize) -> Option<K> {
+    fn key_at_untracked(&self, index: usize) -> Option<K> {
         untracked(|| self.rows.with(|rows| rows.get(index).map(|row| (self.key)(row))))
     }
 
-    /// 这一行现在是第几行
-    fn index_of(&self, key: &K) -> Option<usize> {
-        untracked(|| {
-            self.rows.with(|rows| {
-                let hint = self.hint.get();
-                if rows.get(hint).is_some_and(|row| (self.key)(row) == *key) {
-                    return Some(hint);
-                }
-                let found = rows.iter().position(|row| (self.key)(row) == *key);
-                self.hint.set(found.unwrap_or(0));
-                found
-            })
+    /// 这一行现在是第几行（不订阅）
+    fn index_of_untracked(&self, key: &K) -> Option<usize> {
+        untracked(|| self.index_of_tracked(key))
+    }
+
+    /// 这一行现在是第几行（订阅数据源）
+    fn index_of_tracked(&self, key: &K) -> Option<usize> {
+        self.rows.with(|rows| {
+            let hint = self.hint.get();
+            if rows.get(hint).is_some_and(|row| (self.key)(row) == *key) {
+                return Some(hint);
+            }
+            let found = rows.iter().position(|row| (self.key)(row) == *key);
+            self.hint.set(found.unwrap_or(0));
+            found
         })
     }
 
     fn cursor_index(&self) -> Option<usize> {
-        self.cursor.with_untracked(|cursor| cursor.as_ref().and_then(|key| self.index_of(key)))
+        self.cursor.with_untracked(|cursor| cursor.as_ref().and_then(|key| self.index_of_untracked(key)))
     }
 
     fn multiple(&self) -> bool {
@@ -314,8 +355,8 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Shared<T, K
 
     /// 选到第 `to` 行：按着 Shift 时选从固定的一头到这里的一段，没有时只选这一行
     fn extend_or_replace(&self, to: usize, extend: bool, source: ChangeSource) {
-        let Some(key) = self.key_at(to) else { return };
-        let anchor = self.anchor.borrow().clone().and_then(|a| self.index_of(&a));
+        let Some(key) = self.key_at_untracked(to) else { return };
+        let anchor = self.anchor.borrow().clone().and_then(|a| self.index_of_untracked(&a));
         match anchor.filter(|_| extend && self.multiple()) {
             Some(anchor) => self.select(self.span(anchor, to), source),
             None => {
@@ -328,7 +369,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Shared<T, K
     /// 点了一行：单击只选它，主修饰键加选或取消，Shift 选一段
     fn click(&self, key: K, modifiers: Modifiers, source: ChangeSource) {
         self.cursor.set(Some(key.clone()));
-        let Some(index) = self.index_of(&key) else { return };
+        let Some(index) = self.index_of_untracked(&key) else { return };
         // 按平台惯例（和键盘的 has_primary_modifier 一样），不按编译目标：测试工具在哪都用 macOS 的一套
         let primary = modifiers.intersects(aureole_core::conventions().primary_modifier);
         if primary && self.multiple() {
@@ -366,7 +407,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Shared<T, K
 
     /// 键盘走到第 `to` 行
     fn move_to(&self, to: usize, e: &KeyEvent) {
-        let Some(key) = self.key_at(to) else { return };
+        let Some(key) = self.key_at_untracked(to) else { return };
         self.cursor.set(Some(key));
         self.keyboard.set(true);
         // 主修饰键：只走，不改选中（多选时用来走到别的行再按空格）
@@ -381,7 +422,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Shared<T, K
         if !self.focus.is_focused() || e.modifiers.has_alt() {
             return false;
         }
-        let len = self.len();
+        let len = self.len_untracked();
         let Key::Named(name) = &e.key else {
             let select_all = e.has_primary_modifier() && matches!(&e.key, Key::Character(c) if c.eq_ignore_ascii_case("a"));
             if select_all && self.multiple() && len > 0 {
@@ -450,6 +491,503 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Shared<T, K
     }
 }
 
+impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> TableCore<K> for Shared<T, K> {
+    fn row_count(&self) -> usize {
+        self.rows.with(<[T]>::len)
+    }
+
+    fn row_keys(&self) -> Vec<K> {
+        self.rows.with(|rows| rows.iter().map(|row| (self.key)(row)).collect())
+    }
+
+    fn row_key(&self, index: usize) -> Option<K> {
+        self.rows.with(|rows| rows.get(index).map(|row| (self.key)(row)))
+    }
+
+    fn row_index(&self, key: &K) -> Option<usize> {
+        self.index_of_tracked(key)
+    }
+
+    fn row_height(&self) -> f32 {
+        self.row_height
+    }
+
+    fn column_count(&self) -> usize {
+        self.columns.len()
+    }
+
+    fn column_title(&self, index: usize) -> String {
+        self.columns.get(index).map_or_else(String::new, |c| (c.title)())
+    }
+
+    fn column_align(&self, index: usize) -> TextAlign {
+        self.columns.get(index).map_or(TextAlign::Start, |c| c.align)
+    }
+
+    fn column_sort_key(&self, index: usize) -> Option<&'static str> {
+        self.columns.get(index).and_then(|c| c.sort)
+    }
+
+    fn is_column_resizable(&self, index: usize) -> bool {
+        self.columns.get(index).is_some_and(|c| c.resizable)
+    }
+
+    fn column_min_width(&self, index: usize) -> f32 {
+        self.columns.get(index).map_or(0.0, |c| c.min)
+    }
+
+    fn column_width(&self, index: usize) -> f32 {
+        self.columns.get(index).map_or(0.0, |c| c.width.get())
+    }
+
+    fn set_column_width(&self, index: usize, width: f32) {
+        if let Some(column) = self.columns.get(index) {
+            column.dragged.set(Some(width.max(column.min)));
+        }
+    }
+
+    fn commit_column_resize(&self, index: usize) {
+        if let Some(column) = self.columns.get(index) {
+            let last = column.width.get_untracked();
+            self.resized.iter().for_each(|handler| handler(index, last));
+        }
+    }
+
+    fn cell_text(&self, key: &K, column: usize) -> Option<String> {
+        let column = self.columns.get(column)?;
+        let Content::Text(value) = &column.content else { return None };
+        self.rows.with(|rows| rows.iter().find(|row| (self.key)(row) == *key).map(|row| value(row)))
+    }
+
+    fn cell_element(&self, key: &K, column: usize) -> Option<Element> {
+        let column = self.columns.get(column)?;
+        match &column.content {
+            Content::Text(value) => {
+                let (rows, key_of, key, value) = (self.rows, self.key.clone(), key.clone(), value.clone());
+                Some(text(move || rows.with(|items| items.iter().find(|row| key_of(row) == key).map(&*value).unwrap_or_default())).max_lines(1).text_align(column.align))
+            }
+            Content::View(view) => {
+                let initial = untracked(|| self.rows.with(|items| items.iter().find(|row| (self.key)(row) == *key).cloned()))?;
+                let data = signal(initial);
+                let (rows, key_of, key) = (self.rows, self.key.clone(), key.clone());
+                Effect::new(move || {
+                    let next = rows.with(|items| items.iter().find(|row| key_of(row) == key).cloned());
+                    if let Some(item) = next
+                        && data.with_untracked(|current| *current != item)
+                    {
+                        data.set(item);
+                    }
+                });
+                Some(view(data))
+            }
+        }
+    }
+
+    fn is_selectable(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    fn allows_multiple(&self) -> bool {
+        self.multiple()
+    }
+
+    fn selected_keys(&self) -> Vec<K> {
+        match &self.selection {
+            Some(binding) => (binding.read)(),
+            None => Vec::new(),
+        }
+    }
+
+    fn select(&self, keys: Vec<K>, source: ChangeSource) {
+        Shared::select(self, keys, source);
+    }
+
+    fn select_all(&self, source: ChangeSource) {
+        let len = self.len_untracked();
+        if self.multiple() && len > 0 {
+            Shared::select(self, self.span(0, len - 1), source);
+        }
+    }
+
+    fn clear_selection(&self, source: ChangeSource) {
+        Shared::select(self, Vec::new(), source);
+    }
+
+    fn click(&self, key: K, modifiers: Modifiers, source: ChangeSource) {
+        Shared::click(self, key, modifiers, source);
+    }
+
+    fn activate_key(&self, key: &K) {
+        if let Some(index) = self.index_of_untracked(key) {
+            Shared::activate(self, index);
+        }
+    }
+
+    fn activate_at(&self, index: usize) {
+        Shared::activate(self, index);
+    }
+
+    fn reveal(&self, index: usize) {
+        Shared::reveal(self, index);
+    }
+
+    fn handle_key(&self, e: &KeyEvent) -> bool {
+        Shared::handle_key(self, e)
+    }
+
+    fn set_sort(&self, sort: Option<TableSort>, source: ChangeSource) {
+        if self.sort.get_untracked() != sort {
+            self.sort.set(sort);
+            self.sort_changes.changed(sort, source);
+        }
+    }
+
+    fn toggle_sort(&self, key: &'static str, source: ChangeSource) {
+        let next = match self.sort.get_untracked() {
+            Some(TableSort { key: current, order: SortOrder::Ascending }) if current == key => Some(TableSort { key, order: SortOrder::Descending }),
+            Some(TableSort { key: current, order: SortOrder::Descending }) if current == key => None,
+            _ => Some(TableSort { key, order: SortOrder::Ascending }),
+        };
+        self.sort.set(next);
+        self.sort_changes.changed(next, source);
+    }
+}
+
+/// 表格的逻辑，不带界面：行、列、选中、排序、焦点光标、列宽与键盘操作。默认界面也只通过这里的方法驱动状态，
+/// 自己重做界面（[`Table::view`]）时绑定的数据、选中、排序、列宽与事件（`on_change`、`on_commit`、`on_sort`、
+/// `on_row_activate`、`on_column_resize`）和禁用状态都照常工作。
+///
+/// ```no_run
+/// # use aureole::prelude::*;
+/// #[derive(Clone, PartialEq)]
+/// struct Person { id: u32, name: String }
+/// let people = signal(vec![Person { id: 1, name: "张三".into() }]);
+/// let picked = signal(None::<u32>);
+/// Table::new(people, |p: &Person| p.id)
+///     .column(TableColumn::new("姓名", |p: &Person| p.name.clone()).sort_key("name"))
+///     .selection(picked)
+///     .view(|state: TableState<u32>| {
+///         column()
+///             .focus_handle(state.focus_handle())
+///             .focusable(true)
+///             .on_key_down(move |e: &KeyEvent| {
+///                 if state.handle_key(e) {
+///                     e.stop_propagation();
+///                 }
+///             })
+///             .each(move || state.row_keys(), |k| *k, move |key| {
+///                 row()
+///                     .on_click(move |e: &ClickEvent| state.click_row(key, e.modifiers, e.clicks, e.source.into()))
+///                     .child(text(move || state.cell_text(&key, 0).unwrap_or_default()))
+///             })
+///     });
+/// ```
+pub struct TableState<K: 'static> {
+    core: Signal<Rc<dyn TableCore<K>>>,
+    selected: Signal<Rc<HashSet<K>>>,
+    cursor: Signal<Option<K>>,
+    sort: Signal<Option<TableSort>>,
+    keyboard: Signal<bool>,
+    viewport: Signal<Rect>,
+    widths: Memo<Vec<f32>>,
+    total_width: Memo<f32>,
+    disabled: Flag,
+    focus: FocusHandle,
+    list: ScrollHandle,
+    horizontal: ScrollHandle,
+}
+
+impl<K: 'static> Clone for TableState<K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<K: 'static> Copy for TableState<K> {}
+
+impl<K: Clone + Eq + Hash + 'static> TableState<K> {
+    fn core(self) -> Rc<dyn TableCore<K>> {
+        self.core.with_untracked(Rc::clone)
+    }
+
+    fn is_disabled_untracked(self) -> bool {
+        untracked(|| self.disabled.get())
+    }
+
+    // ---- 行 ----
+
+    /// 当前行数，响应式
+    pub fn row_count(self) -> usize {
+        self.core().row_count()
+    }
+
+    /// 全部行的 key（按当前顺序），响应式
+    pub fn row_keys(self) -> Vec<K> {
+        self.core().row_keys()
+    }
+
+    /// 第 `index` 行的 key，响应式
+    pub fn row_key(self, index: usize) -> Option<K> {
+        self.core().row_key(index)
+    }
+
+    /// `key` 这一行当前是第几行，响应式
+    pub fn row_index(self, key: &K) -> Option<usize> {
+        self.core().row_index(key)
+    }
+
+    /// 配置的行高，逻辑像素
+    pub fn row_height(self) -> f32 {
+        self.core().row_height()
+    }
+
+    /// 激活（打开）`key` 这一行，调用 [`Table::on_row_activate`]。禁用时什么都不做
+    pub fn activate_row(self, key: &K) {
+        if !self.is_disabled_untracked() {
+            self.core().activate_key(key);
+        }
+    }
+
+    /// 激活（打开）第 `index` 行，调用 [`Table::on_row_activate`]。禁用时什么都不做
+    pub fn activate_row_at(self, index: usize) {
+        if !self.is_disabled_untracked() {
+            self.core().activate_at(index);
+        }
+    }
+
+    // ---- 列与列宽 ----
+
+    /// 列数
+    pub fn column_count(self) -> usize {
+        self.core().column_count()
+    }
+
+    /// 第 `index` 列的标题文字，响应式
+    pub fn column_title(self, index: usize) -> String {
+        self.core().column_title(index)
+    }
+
+    /// 第 `index` 列的对齐方式
+    pub fn column_align(self, index: usize) -> TextAlign {
+        self.core().column_align(index)
+    }
+
+    /// 第 `index` 列的排序键
+    pub fn column_sort_key(self, index: usize) -> Option<&'static str> {
+        self.core().column_sort_key(index)
+    }
+
+    /// 第 `index` 列能不能拖动调宽
+    pub fn is_column_resizable(self, index: usize) -> bool {
+        self.core().is_column_resizable(index)
+    }
+
+    /// 第 `index` 列的最小宽度，逻辑像素
+    pub fn column_min_width(self, index: usize) -> f32 {
+        self.core().column_min_width(index)
+    }
+
+    /// 第 `index` 列当前算出来的宽度，响应式（细粒度订阅该列宽度）
+    pub fn column_width(self, index: usize) -> f32 {
+        self.core().column_width(index)
+    }
+
+    /// 所有列当前算出来的宽度，响应式
+    pub fn column_widths(self) -> Vec<f32> {
+        self.widths.get()
+    }
+
+    /// 所有列宽之和，响应式
+    pub fn total_width(self) -> f32 {
+        self.total_width.get()
+    }
+
+    /// 拖动调整第 `index` 列的宽度（自动不小于最小宽度）。禁用时什么都不做
+    pub fn set_column_width(self, index: usize, width: f32) {
+        if !self.is_disabled_untracked() {
+            self.core().set_column_width(index, width);
+        }
+    }
+
+    /// 结束第 `index` 列的拖动调宽，调用 [`Table::on_column_resize`]。禁用时什么都不做
+    pub fn commit_column_resize(self, index: usize) {
+        if !self.is_disabled_untracked() {
+            self.core().commit_column_resize(index);
+        }
+    }
+
+    /// 视口边界信号：挂到自定义视图滚动容器的 `.report_bounds(..)` 上，列宽会随容器宽度自动重算
+    pub fn viewport_signal(self) -> Signal<Rect> {
+        self.viewport
+    }
+
+    /// 读 `key` 这一行第 `column` 列的文字（文字列返回 `Some`，自定义视图列或越界返回 `None`），响应式
+    pub fn cell_text(self, key: &K, column: usize) -> Option<String> {
+        self.core().cell_text(key, column)
+    }
+
+    /// 构造 `key` 这一行第 `column` 列的单元格元素（同时支持文字列与 [`TableColumn::view`] 自定义列）
+    pub fn cell_element(self, key: &K, column: usize) -> Option<Element> {
+        self.core().cell_element(key, column)
+    }
+
+    // ---- 选中 ----
+
+    /// 是否开启了选中（调用了 [`Table::selection`]）
+    pub fn is_selectable(self) -> bool {
+        self.core().is_selectable()
+    }
+
+    /// 是否支持多选（绑定了 `Vec<K>`）
+    pub fn allows_multiple(self) -> bool {
+        self.core().allows_multiple()
+    }
+
+    /// 当前选中的行的 key，响应式
+    pub fn selected_keys(self) -> Vec<K> {
+        self.core().selected_keys()
+    }
+
+    /// 当前选中的行数，响应式
+    pub fn selected_count(self) -> usize {
+        self.selected.with(|s| s.len())
+    }
+
+    /// `key` 这一行是否被选中，响应式
+    pub fn is_selected(self, key: &K) -> bool {
+        self.selected.with(|s| s.contains(key))
+    }
+
+    /// 直接设置选中的行，更新绑定信号并调用 `on_change` / `on_commit`。禁用、未开启选中或未变化时什么都不做
+    pub fn select(self, keys: Vec<K>, source: ChangeSource) {
+        if !self.is_disabled_untracked() {
+            self.core().select(keys, source);
+        }
+    }
+
+    /// 全选所有行（仅多选且非禁用时生效）
+    pub fn select_all(self, source: ChangeSource) {
+        if !self.is_disabled_untracked() {
+            self.core().select_all(source);
+        }
+    }
+
+    /// 清空选中（非禁用且有选中时生效）
+    pub fn clear_selection(self, source: ChangeSource) {
+        if !self.is_disabled_untracked() {
+            self.core().clear_selection(source);
+        }
+    }
+
+    /// 处理点击一行：获得焦点、按修饰键单选/多选/连选，双击时触发 [`Table::on_row_activate`]。禁用时什么都不做
+    pub fn click_row(self, key: K, modifiers: Modifiers, clicks: u32, source: ChangeSource) {
+        if self.is_disabled_untracked() {
+            return;
+        }
+        self.focus.focus();
+        self.keyboard.set(false);
+        let core = self.core();
+        core.click(key.clone(), modifiers, source);
+        if clicks == 2 {
+            core.activate_key(&key);
+        }
+    }
+
+    // ---- 排序 ----
+
+    /// 当前的排序状态，响应式
+    pub fn sort(self) -> Option<TableSort> {
+        self.sort.get()
+    }
+
+    /// 第 `index` 列当前的排序方向（没按这一列排时是 `None`），响应式
+    pub fn column_sort_order(self, index: usize) -> Option<SortOrder> {
+        let key = self.column_sort_key(index)?;
+        self.sort.get().filter(|s| s.key == key).map(|s| s.order)
+    }
+
+    /// 设置排序状态，调用 [`Table::on_sort`]。禁用或值未变时什么都不做
+    pub fn set_sort(self, sort: Option<TableSort>, source: ChangeSource) {
+        if !self.is_disabled_untracked() {
+            self.core().set_sort(sort, source);
+        }
+    }
+
+    /// 切换指定排序键的排序方向（升序 → 降序 → 不排序），调用 [`Table::on_sort`]。禁用时什么都不做
+    pub fn toggle_sort(self, key: &'static str, source: ChangeSource) {
+        if !self.is_disabled_untracked() {
+            self.core().toggle_sort(key, source);
+        }
+    }
+
+    /// 切换第 `index` 列的排序方向（该列配置了 [`TableColumn::sort_key`] 时生效）。禁用时什么都不做
+    pub fn toggle_sort_column(self, index: usize, source: ChangeSource) {
+        if let Some(key) = self.column_sort_key(index) {
+            self.toggle_sort(key, source);
+        }
+    }
+
+    // ---- 焦点、光标、滚动、键盘与禁用 ----
+
+    /// 是否禁用，响应式
+    pub fn is_disabled(self) -> bool {
+        self.disabled.get()
+    }
+
+    /// 表格的焦点句柄：放到自己的元素上（[`Table::focus_handle`] 给了的话就是它）
+    pub fn focus_handle(self) -> FocusHandle {
+        self.focus
+    }
+
+    /// 竖向滚动句柄（[`Table::scroll_handle`] 给了的话就是它）
+    pub fn scroll_handle(self) -> ScrollHandle {
+        self.list
+    }
+
+    /// 横向滚动句柄
+    pub fn horizontal_scroll_handle(self) -> ScrollHandle {
+        self.horizontal
+    }
+
+    /// 键盘光标当前所在行的 key，响应式
+    pub fn cursor(self) -> Option<K> {
+        self.cursor.get()
+    }
+
+    /// `key` 这一行是不是当前键盘光标所在行，响应式
+    pub fn is_cursor(self, key: &K) -> bool {
+        self.cursor.with(|c| c.as_ref() == Some(key))
+    }
+
+    /// 移动光标到指定行
+    pub fn set_cursor(self, key: Option<K>) {
+        self.cursor.set(key);
+    }
+
+    /// 是否正在用键盘导航（用来决定是否画出光标行的焦点边框），响应式
+    pub fn is_keyboard_navigating(self) -> bool {
+        self.keyboard.get()
+    }
+
+    /// 更新是否处于键盘导航状态（配合自定义视图的 `on_keyboard_focus` / `on_focus`）
+    pub fn set_keyboard_navigating(self, active: bool) {
+        self.keyboard.set(active);
+    }
+
+    /// 滚动竖向列表让第 `index` 行露出
+    pub fn reveal_row(self, index: usize) {
+        self.core().reveal(index);
+    }
+
+    /// 处理表格键盘导航（↑↓、翻页、Home/End、←→、空格、回车、全选）。禁用时返回 `false`
+    pub fn handle_key(self, e: &KeyEvent) -> bool {
+        if self.is_disabled_untracked() {
+            return false;
+        }
+        self.core().handle_key(e)
+    }
+}
+
 /// 表格的构建器；[`table`] 是简写。给数据和每行的 key，再加几列。默认铺满父元素的宽度、高 320，
 /// 比这多的行在里面滚动，用 `.height(..)`、`.grow(1)` 改。
 ///
@@ -480,9 +1018,9 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Shared<T, K
 ///     .height(480);
 /// ```
 ///
-/// 部位：外框（`.style`）、表头（[`Table::header_style`]）、表头的一格（[`Table::header_cell_style`]）、一行（[`Table::row_style`]）、
+/// 部位：外框（`.style`）、表头（[`Table::header_style`]）、表头分隔线（[`Table::divider_style`]）、表头的一格（[`Table::header_cell_style`]）、一行（[`Table::row_style`]）、
 /// 一个单元格（[`Table::cell_style`]）、调列宽的把手（[`Table::resizer_style`]）。状态：行有悬停、按下、选中、焦点（键盘走到的那一行）；
-/// 表头的一格有悬停、按下、选中（正按这一列排序）。
+/// 表头的一格有悬停、按下、选中（正按这一列排序）。样式对象换不了的用 [`Table::view`] 完全重做界面，逻辑和事件留着，见 [`TableState`]。
 ///
 /// 键盘（整个表格是一个 Tab 停靠点）：↑ ↓ 走一行，Page Up / Page Down 一屏，Home / End 到两头，走到哪选到哪；
 /// Shift 加这些键选一段；主修饰键（Command、Ctrl）加这些键只走不选，空格切换这一行；主修饰键 + A 全选；← → 横着滚；回车和双击调用 [`Table::on_row_activate`]。
@@ -505,8 +1043,10 @@ pub struct Table<T: 'static, K: 'static> {
     disabled: Option<Prop<bool>>,
     focus: Option<FocusHandle>,
     handle: Option<ScrollHandle>,
+    view: Option<Box<dyn FnOnce(TableState<K>) -> Element>>,
     style: Style,
     header: Style,
+    divider: Style,
     header_cell: Style,
     row: Style,
     cell: Style,
@@ -535,8 +1075,10 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             disabled: None,
             focus: None,
             handle: None,
+            view: None,
             style: Style::new(),
             header: Style::new(),
+            divider: Style::new(),
             header_cell: Style::new(),
             row: Style::new(),
             cell: Style::new(),
@@ -633,6 +1175,13 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
         self
     }
 
+    /// 完全重做界面：不用默认的样子，自己搭，绑定的数据、选中、排序、列宽、键盘和事件都照常工作，逻辑都在 [`TableState`] 上。
+    /// 样式对象的那些方法这时不起作用
+    pub fn view<V: View>(mut self, view: impl FnOnce(TableState<K>) -> V + 'static) -> Self {
+        self.view = Some(Box::new(move |state| view(state).into_element()));
+        self
+    }
+
     /// 改外框的样子（大小、边框、圆角）
     pub fn style(mut self, style: &Style) -> Self {
         self.style = self.style.extend(style);
@@ -642,6 +1191,12 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
     /// 改表头这一行的样子
     pub fn header_style(mut self, style: &Style) -> Self {
         self.header = self.header.extend(style);
+        self
+    }
+
+    /// 改表头下面分隔线的样子
+    pub fn divider_style(mut self, style: &Style) -> Self {
+        self.divider = self.divider.extend(style);
         self
     }
 
@@ -670,13 +1225,36 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
     }
 
     fn construct(self) -> Element {
-        let Table { source, key, columns, selection, sort, sort_changes, changes, activate, resized, row_height, row_element, disabled, focus, handle, style, header, header_cell, row: row_look, cell, resizer, after: _ } = self;
+        let Table {
+            source,
+            key,
+            columns,
+            selection,
+            sort,
+            sort_changes,
+            changes,
+            activate,
+            resized,
+            row_height,
+            row_element,
+            disabled,
+            focus,
+            handle,
+            view,
+            style,
+            header,
+            divider,
+            header_cell,
+            row: row_look,
+            cell,
+            resizer,
+            after: _,
+        } = self;
         let rows = source.reader();
         let focus = focus.unwrap_or_default();
         let (list, horizontal) = (handle.unwrap_or_default(), ScrollHandle::new());
         let disabled = Flag::new(disabled);
         let sort = sort.unwrap_or_else(|| signal(None));
-        let sort_changes = Rc::new(sort_changes);
         let resized: Rc<[_]> = resized.into();
 
         // 列宽：可用的宽度变了、拖动调了都重新算。视口的大小在同一帧的布局之后写回来，改窗口大小时不差一帧
@@ -690,6 +1268,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
                 column_widths(&sizes, viewport.get().width)
             })
         };
+        let total = memo(move || widths.with(|w| w.iter().sum::<f32>()));
         let columns: Rc<[LiveColumn<T>]> = columns
             .into_iter()
             .zip(dragged)
@@ -712,14 +1291,17 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             let read = binding.read.clone();
             Effect::new(move || selected.set(Rc::new(read().into_iter().collect())));
         }
-        let selectable = selection.is_some();
+        let cursor = signal(None);
         let keyboard = signal(false);
         let shared = Rc::new(Shared {
             rows,
             key: key.clone(),
+            columns: columns.clone(),
             selection,
             selected,
-            cursor: signal(None),
+            sort,
+            sort_changes,
+            cursor,
             anchor: RefCell::new(None),
             hint: Cell::new(0),
             row_height,
@@ -729,7 +1311,26 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             keyboard,
             changes,
             activate,
+            resized,
         });
+        let core: Rc<dyn TableCore<K>> = shared;
+        let state = TableState {
+            core: signal(core),
+            selected,
+            cursor,
+            sort,
+            keyboard,
+            viewport,
+            widths,
+            total_width: total,
+            disabled,
+            focus,
+            list,
+            horizontal,
+        };
+        if let Some(custom) = view {
+            return custom(state);
+        }
 
         // 同一个 key 的内容变了：挂载着的行不重建（滚动位置、悬停、单元格里的状态都留着），只更新这一行的信号
         let live: LiveRows<T, K> = Rc::new(RefCell::new(HashMap::new()));
@@ -761,36 +1362,42 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
 
         let row_parts = Rc::new(RowParts { row: parts::table::ROW.style().extend(&row_look), cell: parts::table::CELL.style().extend(&cell) });
         let list_view = {
-            let (shared, columns, key) = (shared.clone(), columns.clone(), key.clone());
-            move |item: T| table_row(&shared, &columns, &row_parts, &row_element, &live, key(&item), item, selectable)
+            let (columns, key) = (columns.clone(), key.clone());
+            move |item: T| table_row(state, &columns, &row_parts, &row_element, &live, key(&item), item)
         };
-        let body = virtual_list(rows, move |item: &T| key(item), row_height, list_view).scroll_handle(list).grow(1).min_height(0.0);
+        let body = virtual_list(rows, move |item: &T| key(item), row_height, list_view).scroll_handle(state.scroll_handle()).grow(1).min_height(0.0);
 
         let header_parts = HeaderParts { cell: parts::table::HEADER_CELL.style().extend(&header_cell), resizer: parts::table::RESIZER.style().extend(&resizer) };
         let header_row = part(row(), &parts::table::HEADER.style(), &header, &States::new())
             .shrink(0)
             .accessibility_role(Role::Row)
-            .children(columns.iter().enumerate().map(|(index, column)| header_cell_element(column, index, &header_parts, sort, &sort_changes, &resized)).collect::<Vec<_>>());
+            .children((0..state.column_count()).map(|index| header_cell_element(state, index, &header_parts)).collect::<Vec<_>>());
+        let divider_line = part(rect(), &parts::table::DIVIDER.style(), &divider, &States::new());
 
-        let total = memo(move || widths.with(|w| w.iter().sum::<f32>()));
-        let content = column().width(move || total.get().max(viewport.get().width)).height(pct(100)).child(header_row).child(rect().style(&parts::table::DIVIDER.style())).child(body);
-        let scroller = scroll_x(content).scroll_handle(horizontal).report_bounds(viewport).grow(1).min_height(0.0);
+        let viewport_signal = state.viewport_signal();
+        let content = column()
+            .width(move || state.total_width().max(viewport_signal.get().width))
+            .height(pct(100))
+            .child(header_row)
+            .child(divider_line)
+            .child(body);
+        let scroller = scroll_x(content).scroll_handle(state.horizontal_scroll_handle()).report_bounds(viewport_signal).grow(1).min_height(0.0);
 
         let states = disabled.state(States::new(), State::Disabled);
         let root = disabled.apply(column());
         let root = part(root, &parts::table::ROOT.style(), &style, &states)
-            .focus_handle(focus)
+            .focus_handle(state.focus_handle())
             .focusable(true)
-            .accessibility_role(if selectable { Role::Grid } else { Role::Table })
-            .on_keyboard_focus(move |focused| keyboard.set(focused))
+            .accessibility_role(if state.is_selectable() { Role::Grid } else { Role::Table })
+            .on_keyboard_focus(move |focused| state.set_keyboard_navigating(focused))
             .on_focus(move |focused| {
                 if !focused {
-                    keyboard.set(false);
+                    state.set_keyboard_navigating(false);
                 }
             })
             .child(scroller);
         on_key(root, move |e| {
-            let handled = shared.handle_key(e);
+            let handled = state.handle_key(e);
             if handled {
                 e.prevent_builtin(Builtin::SCROLL);
             }
@@ -831,16 +1438,14 @@ fn justify_of(align: TextAlign) -> Justify {
 }
 
 /// 一行
-#[allow(clippy::too_many_arguments, reason = "只在这个文件里用，都是挂载一行要的东西")]
 fn table_row<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static>(
-    shared: &Rc<Shared<T, K>>,
+    state: TableState<K>,
     columns: &Rc<[LiveColumn<T>]>,
     parts: &Rc<RowParts>,
     row_element: &Option<RowElement<T>>,
     live: &LiveRows<T, K>,
     key: K,
     item: T,
-    selectable: bool,
 ) -> Element {
     let data = signal(item);
     live.borrow_mut().insert(key.clone(), data);
@@ -852,36 +1457,25 @@ fn table_row<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static>(
     }
     let press = Press::new();
     let at_cursor = {
-        let (cursor, key) = (shared.cursor, key.clone());
-        memo(move || cursor.with(|c| c.as_ref() == Some(&key)))
+        let key = key.clone();
+        memo(move || state.is_cursor(&key))
     };
-    let keyboard = shared.keyboard;
-    let mut states = press.pointer_states().focused(move || at_cursor.get() && keyboard.get());
+    let mut states = press.pointer_states().focused(move || at_cursor.get() && state.is_keyboard_navigating());
     let mut el = press.attach_pointer(row()).accessibility_role(Role::Row).accessibility_active(at_cursor);
-    let is_selected = selectable.then(|| {
-        let (selected, key) = (shared.selected, key.clone());
-        memo(move || selected.with(|s| s.contains(&key)))
+    let is_selected = state.is_selectable().then(|| {
+        let key = key.clone();
+        memo(move || state.is_selected(&key))
     });
     if let Some(is_selected) = is_selected {
         states = states.selected(is_selected);
         el = el.accessibility_selected(is_selected);
     }
-    let cells: Vec<Element> = columns.iter().map(|column| table_cell(column, data, &parts.cell, is_selected)).collect();
-    let click = {
-        let shared = shared.clone();
-        move |e: &ClickEvent| {
-            if !e.is_builtin_prevented(Builtin::ACTIVATE) {
-                shared.focus.focus();
-                shared.keyboard.set(false);
-                shared.click(key.clone(), e.modifiers, e.source.into());
-                if e.clicks == 2
-                    && let Some(index) = shared.index_of(&key)
-                {
-                    shared.activate(index);
-                }
-            }
-            e.stop_propagation();
+    let cells: Vec<Element> = columns.iter().enumerate().map(|(index, column)| table_cell(state, index, column, data, &parts.cell, is_selected)).collect();
+    let click = move |e: &ClickEvent| {
+        if !e.is_builtin_prevented(Builtin::ACTIVATE) {
+            state.click_row(key.clone(), e.modifiers, e.clicks, e.source.into());
         }
+        e.stop_propagation();
     };
     let el = part(el, &parts.row, &Style::new(), &states).align(Align::Center).builtin_handlers(|el| el.on_click(click)).children(cells);
     match row_element {
@@ -893,8 +1487,14 @@ fn table_row<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static>(
 /// 一个单元格：放得下字的元素本身就是格子（少一层元素），自己搭的内容外面包一层。
 /// 能选中的表格（网格）里是网格的格子，带着这一行的选中状态（`selected`）：Windows 的无障碍接口只从格子上报选中，
 /// 行上的不报（AccessKit 还没做表格的行），读屏软件靠它知道哪些行选中了
-fn table_cell<T: Clone + PartialEq + 'static>(column: &LiveColumn<T>, data: Signal<T>, style: &Style, selected: Option<Memo<bool>>) -> Element {
-    let width = column.width;
+fn table_cell<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static>(
+    state: TableState<K>,
+    index: usize,
+    column: &LiveColumn<T>,
+    data: Signal<T>,
+    style: &Style,
+    selected: Option<Memo<bool>>,
+) -> Element {
     let cell = match &column.content {
         Content::Text(value) => {
             let value = value.clone();
@@ -902,7 +1502,7 @@ fn table_cell<T: Clone + PartialEq + 'static>(column: &LiveColumn<T>, data: Sign
         }
         Content::View(view) => row().align(Align::Center).justify(justify_of(column.align)).child(view(data)),
     };
-    let cell = cell.style(style).width(move || width.get()).shrink(0);
+    let cell = cell.style(style).width(move || state.column_width(index)).shrink(0);
     match selected {
         Some(selected) => cell.accessibility_role(Role::GridCell).accessibility_selected(selected),
         None => cell.accessibility_role(Role::Cell),
@@ -910,34 +1510,28 @@ fn table_cell<T: Clone + PartialEq + 'static>(column: &LiveColumn<T>, data: Sign
 }
 
 /// 表头的一格
-fn header_cell_element<T: 'static>(column: &LiveColumn<T>, index: usize, parts: &HeaderParts, sort: Signal<Option<TableSort>>, changes: &Rc<Changes<Option<TableSort>>>, resized: &Rc<[OnResize]>) -> Element {
-    let width = column.width;
+fn header_cell_element<K: Clone + Eq + Hash + 'static>(state: TableState<K>, index: usize, parts: &HeaderParts) -> Element {
     let press = Press::new();
-    let key = column.sort;
-    let order = memo(move || sort.get().filter(|s| Some(s.key) == key).map(|s| s.order));
+    let sortable = state.column_sort_key(index).is_some();
+    let order = memo(move || state.column_sort_order(index));
     let mut states = States::new().selected(move || order.get().is_some());
-    if key.is_some() {
+    if sortable {
         states = press.pointer_states().selected(move || order.get().is_some());
     }
-    let name = column.title.clone();
-    let title = text(move || name()).max_lines(1).shrink(1).min_width(0.0).text_align(column.align);
-    let mut el = part(row().width(move || width.get()).shrink(0).align(Align::Center).justify(justify_of(column.align)), &parts.cell, &Style::new(), &states).accessibility_role(Role::ColumnHeader).child(title);
-    if let Some(key) = key {
-        let changes = changes.clone();
+    let align = state.column_align(index);
+    let title = text(move || state.column_title(index)).max_lines(1).shrink(1).min_width(0.0).text_align(align);
+    let mut el = part(row().width(move || state.column_width(index)).shrink(0).align(Align::Center).justify(justify_of(align)), &parts.cell, &Style::new(), &states)
+        .accessibility_role(Role::ColumnHeader)
+        .child(title);
+    if sortable {
         el = on_activate(press.attach_pointer(el), move |source| {
-            let next = match sort.get_untracked() {
-                Some(TableSort { key: current, order: SortOrder::Ascending }) if current == key => Some(TableSort { key, order: SortOrder::Descending }),
-                Some(TableSort { key: current, order: SortOrder::Descending }) if current == key => None,
-                _ => Some(TableSort { key, order: SortOrder::Ascending }),
-            };
-            sort.set(next);
-            changes.changed(next, source);
+            state.toggle_sort_column(index, source);
         })
         .child_when(move || order.get() == Some(SortOrder::Ascending), || sort_mark("M6 15 L12 9 L18 15"))
         .child_when(move || order.get() == Some(SortOrder::Descending), || sort_mark("M6 9 L12 15 L18 9"));
     }
-    if column.resizable {
-        el = el.child(resize_grip(column, index, parts, resized));
+    if state.is_column_resizable(index) {
+        el = el.child(resize_grip(state, index, parts));
     }
     el
 }
@@ -948,20 +1542,15 @@ fn sort_mark(svg: &str) -> Element {
 }
 
 /// 调列宽的把手：贴着表头这一格的右边
-fn resize_grip<T: 'static>(column: &LiveColumn<T>, index: usize, parts: &HeaderParts, resized: &Rc<[OnResize]>) -> Element {
-    let (width, dragged, min) = (column.width, column.dragged, column.min);
-    let resized = resized.clone();
+fn resize_grip<K: Clone + Eq + Hash + 'static>(state: TableState<K>, index: usize, parts: &HeaderParts) -> Element {
     let press = Press::new();
     let started = Cell::new(0.0f32);
     let grip = press.attach_pointer(rect()).inset_top(0).inset_right(0).height(pct(100)).cursor(Cursor::ColumnResize).accessibility_hidden(true);
     part(grip, &parts.resizer, &Style::new(), &press.pointer_states())
         .on_drag(move |e: &DragEvent| match e.phase {
-            GesturePhase::Start => started.set(width.get_untracked()),
-            GesturePhase::Move => without_animation(|| dragged.set(Some((started.get() + e.translation[0]).max(min)))),
-            GesturePhase::End => {
-                let last = width.get_untracked();
-                resized.iter().for_each(|handler| handler(index, last));
-            }
+            GesturePhase::Start => started.set(untracked(|| state.column_width(index))),
+            GesturePhase::Move => without_animation(|| state.set_column_width(index, started.get() + e.translation[0])),
+            GesturePhase::End => state.commit_column_resize(index),
             _ => {}
         })
         .builtin_handlers(|el| el.on_click(|e: &ClickEvent| e.stop_propagation()))

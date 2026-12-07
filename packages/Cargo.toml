@@ -3,10 +3,10 @@
 # 发布到 crates.io 时路径依赖换成版本号，所以两样都写；1.0 之前版本跟着框架的版本走
 [workspace]
 resolver = "3"
-members = ["icons", "kit", "notes", "theme"]
+members = ["3d", "charts", "dock", "highlight", "icons", "kit", "notes", "theme"]
 
 [workspace.package]
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -15,10 +15,14 @@ keywords = ["gui", "ui", "desktop", "framework", "components"]
 categories = ["gui"]
 
 [workspace.dependencies]
-aureole = { path = "../crates/aureole", version = "0.0.1-beta.4" }
-aureole-icons = { path = "icons", version = "0.0.1-beta.4" }
-aureole-kit = { path = "kit", version = "0.0.1-beta.4" }
-aureole-theme = { path = "theme", version = "0.0.1-beta.4" }
+aureole = { path = "../crates/aureole", version = "0.0.1-beta.5" }
+aureole-charts = { path = "charts", version = "0.0.1-beta.5" }
+aureole-dock = { path = "dock", version = "0.0.1-beta.5" }
+aureole-highlight = { path = "highlight", version = "0.0.1-beta.5" }
+aureole-icons = { path = "icons", version = "0.0.1-beta.5" }
+aureole-kit = { path = "kit", version = "0.0.1-beta.5" }
+aureole-3d = { path = "3d", version = "0.0.1-beta.5", default-features = false }
+aureole-theme = { path = "theme", version = "0.0.1-beta.5" }
 
 [workspace.lints.rust]
 missing_docs = "deny"

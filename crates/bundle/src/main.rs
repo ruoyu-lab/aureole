@@ -298,10 +298,11 @@ fn run(args: Args) -> Result<(), String> {
     }
     installers::package(&options, &exe, webview_files.as_ref(), &formats, args.target.as_deref(), &out_dir)?;
     if os == "linux" && webview_files.is_some() && formats.contains(&Format::Deb) {
-        // 装好以后把 chrome-sandbox 设成 setuid（cargo-packager 设不了）
+        // 装好以后给子进程的沙箱铺路：AppArmor 配置、setuid 的 chrome-sandbox（cargo-packager 设不了），卸载时去掉配置
         for package in built_debs(&out_dir, &options)? {
-            deb::add_postinst(&package, &webview::linux_postinst(&options.bin))?;
-            println!("CEF 视图：{} 装好时把 chrome-sandbox 设成 setuid（子进程的沙箱）", package.display());
+            let (postinst, postrm) = (webview::linux_postinst(&options.bin), webview::linux_postrm(&options.bin));
+            deb::add_scripts(&package, &[("postinst", &postinst), ("postrm", &postrm)])?;
+            println!("CEF 视图：{} 装好时给子进程的沙箱装 AppArmor 配置、把 chrome-sandbox 设成 setuid", package.display());
         }
     }
     if formats.contains(&Format::Installer) {

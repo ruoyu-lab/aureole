@@ -34,8 +34,8 @@ pub struct ElementNode {
     /// 在树里的深度，根元素是 0
     pub depth: usize,
     /// 种类的名字。带内容的元素是它的种类名（[`crate::kinds::ElementKind::name`]：`text`、`text_field`、
-    /// `text_area`（多行输入框里的编辑区）、`path`、`image`、`char_grid`、`canvas`，自己定义的种类是它自己的名字）；
-    /// 没有内容的：浮层的宿主 `overlay`，滚动视口 `scroll`（也包括虚拟列表和多行输入框外面的视口），网格 `grid`，
+    /// `text_area`、`path`、`image`、`char_grid`、`canvas`，自己定义的种类是它自己的名字）；
+    /// 没有内容的：浮层的宿主 `overlay`，滚动视口 `scroll`（也包括虚拟列表），网格 `grid`，
     /// 没有子元素的 `rect`，横排的 `row`，竖排的 `column`
     pub kind: &'static str,
     /// [`crate::Element::name`] 起的名字

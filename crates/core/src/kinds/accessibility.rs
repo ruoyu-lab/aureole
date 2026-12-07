@@ -51,8 +51,10 @@ pub struct AccessibilityContext<'a> {
     pub(crate) focused: bool,
     /// 上次发出去的虚拟子节点：(编号, 版本)
     pub(crate) sent: &'a [(u32, u64)],
-    /// 这次的虚拟子节点：(编号, 版本)
+    /// 这次的直接虚拟子节点：(编号, 版本)
     pub(crate) children: Vec<(u32, u64)>,
+    /// 这次的嵌套虚拟后代节点：(编号, 版本)，由父虚拟节点经 `Node::set_children` 自行挂接
+    pub(crate) descendants: Vec<(u32, u64)>,
     /// 要发出去的节点（变了的）
     pub(crate) out: &'a mut Vec<(NodeId, Node)>,
     /// 富文本里的行内元素排在第几个虚拟子节点前面（读屏时和文字按顺序）：(元素, 虚拟子节点的个数)
@@ -85,7 +87,7 @@ impl AccessibilityContext<'_> {
         child_id(self.base, key)
     }
 
-    /// 加一个虚拟子节点：`key` 是它在这个元素里的编号（下次还是同一个东西就用同一个编号，小于 2^31），
+    /// 加一个直接虚拟子节点：`key` 是它在这个元素里的编号（下次还是同一个东西就用同一个编号，小于 2^31），
     /// `stamp` 是它的版本（内容、位置变了就变）。和上次发出去的版本一样时不调用 `build`，节点不重发
     pub fn push_child(&mut self, key: u32, stamp: u64, build: impl FnOnce() -> Node) {
         let index = self.children.len();
@@ -99,6 +101,16 @@ impl AccessibilityContext<'_> {
         }
         self.children.push((key, stamp));
     }
+
+    /// 加一个嵌套虚拟后代节点：同 [`Self::push_child`] 按版本增量发送并支持动作回传，但不直接挂到宿主元素下，
+    /// 由其父虚拟节点通过 [`Self::child_id`] 显式列入 `Node::set_children` 以保留多层树形结构
+    pub fn push_descendant(&mut self, key: u32, stamp: u64, build: impl FnOnce() -> Node) {
+        let same = self.sent.iter().any(|&(k, s)| k == key && s == stamp);
+        if !same {
+            self.out.push((self.child_id(key), build()));
+        }
+        self.descendants.push((key, stamp));
+    }
 }
 
 /// 虚拟子节点在无障碍树里的编号：最高位是 1，然后是元素的前缀，低 32 位是编号
@@ -107,6 +119,7 @@ pub(crate) fn child_id(base: u64, key: u32) -> NodeId {
 }
 
 /// 辅助技术发来的一个动作（[`AccessibilityProvider::action`]）
+#[non_exhaustive]
 pub struct AccessibilityAction<'a> {
     /// 什么动作
     pub action: Action,

@@ -14,8 +14,9 @@
 //! 写着"模拟中"，工具断开时还原。
 
 use std::cell::{Cell, RefCell};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::thread;
@@ -42,7 +43,7 @@ const SNAPSHOT_BACKOFF: u32 = 20;
 /// 等着发的消息最多这么多条，再多就丢
 const OUTBOX: usize = 256;
 /// 连接的第一行最长这么多字节
-const MAX_HELLO: u64 = 4096;
+const MAX_HELLO: usize = 4096;
 /// 等第一行最多这么久
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 /// 一段曲线取几个点
@@ -61,6 +62,15 @@ const RENDER_WAIT: f64 = 0.05;
 const CONSOLE_CHUNK: usize = 500;
 /// 主线程 panic 时等这么久，让最后一批发出去
 const PANIC_SEND_WAIT: Duration = Duration::from_millis(150);
+/// 动画时钟可跳越的最大秒数（避免极大浮点使 `Duration` 溢出）
+const MAX_SEEK_SECS: f64 = 365.0 * 24.0 * 3600.0 * 100.0;
+
+fn seek_duration(seconds: f64) -> Option<Duration> {
+    if !seconds.is_finite() {
+        return None;
+    }
+    Duration::try_from_secs_f64(seconds.clamp(0.0, MAX_SEEK_SECS)).ok()
+}
 
 /// 窗口系统的指针事件，代理的点选模式用
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -119,6 +129,8 @@ struct Agent {
     windows: Vec<OpenWindow>,
     /// 现在的连接和它发消息的队列
     connection: Option<(u64, SyncSender<String>)>,
+    /// 会话代际：断开、换连接或代理停掉时加一，防止旧定时器在断开后把强制状态写回应用
+    session: Rc<Cell<u64>>,
     window: Option<u64>,
     wanted: Wanted,
     /// 选中的元素
@@ -211,6 +223,7 @@ pub fn start(app: String) -> io::Result<()> {
             app,
             windows: Vec::new(),
             connection: None,
+            session: Rc::new(Cell::new(0)),
             window: None,
             wanted: Wanted::default(),
             node: None,
@@ -337,12 +350,16 @@ fn serve(stream: TcpStream, id: u64, token: &str, main: &MainThreadSender) -> io
     let reading = stream.try_clone()?;
     reading.set_read_timeout(Some(HELLO_TIMEOUT))?;
     let mut reader = BufReader::new(reading);
-    let mut hello = String::new();
-    (&mut reader).take(MAX_HELLO).read_line(&mut hello)?;
-    let refusal = match serde_json::from_str::<Request>(&hello) {
-        Ok(Request::Hello { token: given, protocol }) if given == token && protocol == VERSION => None,
-        Ok(Request::Hello { token: given, protocol }) if given == token => Some(format!("协议版本不一样：应用是 {VERSION}，工具是 {protocol}。用同一个版本的框架编译工具")),
-        _ => Some("令牌不对".to_owned()),
+    let mut raw = Vec::new();
+    let refusal = match read_line_limited(&mut reader, &mut raw, MAX_HELLO) {
+        Ok(true) => match serde_json::from_slice::<Request>(&raw) {
+            Ok(Request::Hello { token: given, protocol }) if given == token && protocol == VERSION => None,
+            Ok(Request::Hello { token: given, protocol }) if given == token => Some(format!("协议版本不一样：应用是 {VERSION}，工具是 {protocol}。用同一个版本的框架编译工具")),
+            _ => Some("令牌不对".to_owned()),
+        },
+        Ok(false) => Some("令牌不对".to_owned()),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => Some("握手消息超过长度上限".to_owned()),
+        Err(err) => return Err(err),
     };
     if let Some(reason) = refusal {
         let mut writer = stream;
@@ -357,9 +374,8 @@ fn serve(stream: TcpStream, id: u64, token: &str, main: &MainThreadSender) -> io
     main.send(move || {
         with_agent(|agent| agent.connected(id, out));
     });
-    for line in reader.lines() {
-        let line = line?;
-        match serde_json::from_str::<Request>(&line) {
+    while read_line_limited(&mut reader, &mut raw, MAX_REQUEST_LINE)? {
+        match serde_json::from_slice::<Request>(&raw) {
             Ok(request) => {
                 main.send(move || {
                     with_agent(|agent| agent.handle(id, request));
@@ -471,7 +487,7 @@ pub(crate) fn curve_info(curve: Curve) -> CurveInfo {
 
 /// 按工具改的参数换一条曲线（给了的才改）
 pub(crate) fn edit_curve(curve: Curve, edit: CurveEdit) -> Curve {
-    let duration = |ms: f64| Duration::from_secs_f64((ms / 1000.0).clamp(0.0, 60.0));
+    let duration = |ms: f64| if ms.is_finite() { Duration::try_from_secs_f64((ms / 1000.0).clamp(0.0, 60.0)).unwrap_or(Duration::ZERO) } else { Duration::ZERO };
     match curve {
         Curve::Spring(mut spring) => {
             if let Some(ms) = edit.response_ms {
@@ -575,7 +591,7 @@ fn detail(e: InspectedElement, speed: f64) -> ElementDetail {
 
 /// 工具给的曲线换成框架的：弹簧的响应时间、阻尼比；补间的时长、缓动（`linear`、`cubic_bezier(a, b, c, d)`）、循环
 pub(crate) fn curve_from_info(info: &CurveInfo) -> Result<Curve, String> {
-    let duration = |ms: f64| Duration::from_secs_f64((ms / 1000.0).clamp(0.0, 60.0));
+    let duration = |ms: f64| if ms.is_finite() { Duration::try_from_secs_f64((ms / 1000.0).clamp(0.0, 60.0)).unwrap_or(Duration::ZERO) } else { Duration::ZERO };
     match info {
         CurveInfo::Spring { response_ms, damping_ratio } => Ok(Curve::Spring(aureole_core::Spring::new(duration(*response_ms), damping_ratio.clamp(0.01, 4.0)))),
         CurveInfo::Tween { duration_ms, easing, repeat } => {
@@ -749,6 +765,27 @@ fn tag_of(inspector: &TreeInspector, node: u64, note: bool) -> HighlightTag {
     HighlightTag { title, size: true, note }
 }
 
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.session.set(self.session.get().wrapping_add(1));
+    }
+}
+
+/// 比较两次信号详情的实质内容（忽略随时间增长的 `ago`，避免每批都全量重发）
+fn signal_detail_same(a: &Option<Box<SignalDetail>>, b: &Option<Box<SignalDetail>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.info == b.info
+                && a.readers == b.readers
+                && a.sources == b.sources
+                && a.recent_writes.len() == b.recent_writes.len()
+                && a.recent_writes.iter().zip(&b.recent_writes).all(|(x, y)| x.location == y.location)
+        }
+        _ => false,
+    }
+}
+
 impl Agent {
     /// 发一条；返回发出去了没有
     fn send(&mut self, message: &Message) -> bool {
@@ -808,6 +845,7 @@ impl Agent {
 
     /// 工具走了：现场改的属性、强制的状态、框、记录、动画时钟都还原
     fn reset_session(&mut self) {
+        self.session.set(self.session.get().wrapping_add(1));
         for window in &self.windows {
             if let Some(inspector) = window.inspector() {
                 inspector.set_highlights(Highlights::default());
@@ -822,14 +860,17 @@ impl Agent {
         render::watch(None);
         if std::mem::take(&mut self.clock_touched) {
             let clock = animation_clock();
-            if let Some(paused) = self.paused.take().filter(|p| p.moved) {
-                clock.seek(Duration::from_secs_f64(paused.time.max(0.0)));
+            if let Some(paused) = self.paused.take().filter(|p| p.moved)
+                && let Some(target) = seek_duration(paused.time)
+            {
+                clock.seek(target);
             }
             clock.set_speed(1.0);
             clock.resume();
         }
         self.paused = None;
         self.window = None;
+        let was_performance = self.wanted.performance;
         self.wanted = Wanted::default();
         self.node = None;
         self.highlight = Highlight::default();
@@ -846,7 +887,10 @@ impl Agent {
         self.console_sent = 0;
         self.watches_sent = 0;
         crate::console::set_wanted(false);
-        crate::perf::stop();
+        crate::console::prune_dead_watches();
+        if was_performance {
+            crate::perf::stop();
+        }
         if !crate::perf::simulation().is_off() {
             crate::perf::simulate(Simulation::default());
         }
@@ -1032,18 +1076,33 @@ impl Agent {
                 clock.pause();
             }
             ClockOp::Resume => {
-                if let Some(paused) = self.paused.take().filter(|p| p.moved) {
-                    clock.seek(Duration::from_secs_f64(paused.time.max(0.0)));
+                if let Some(paused) = self.paused.take().filter(|p| p.moved)
+                    && let Some(target) = seek_duration(paused.time)
+                {
+                    clock.seek(target);
                 }
                 clock.resume();
             }
-            ClockOp::Speed { speed } => clock.set_speed(speed.clamp(0.01, 10.0)),
-            ClockOp::Seek { time } => clock.seek(Duration::from_secs_f64(time.max(0.0))),
+            ClockOp::Speed { speed } => {
+                if speed.is_finite() {
+                    clock.set_speed(speed.clamp(0.01, 10.0));
+                }
+            }
+            ClockOp::Seek { time } => {
+                if let Some(target) = seek_duration(time) {
+                    clock.seek(target);
+                }
+            }
             ClockOp::SeekHost { time } => {
-                if let Some(paused) = &mut self.paused {
-                    let back = (paused.host - time).max(0.0) * paused.speed;
-                    paused.moved = true;
-                    clock.seek(Duration::from_secs_f64((paused.time - back).max(0.0)));
+                if time.is_finite()
+                    && let Some(paused) = &mut self.paused
+                {
+                    let delta = (paused.host - time).max(0.0);
+                    let back = (delta * paused.speed).min(paused.time.max(0.0));
+                    if let Some(target) = seek_duration(paused.time - back) {
+                        paused.moved = true;
+                        clock.seek(target);
+                    }
                 }
             }
         }
@@ -1165,9 +1224,13 @@ impl Agent {
         let mut forced = before.clone();
         forced.extend(state.split('+').map(str::to_owned).filter(|s| !before.contains(s)));
         inspector.force_states(node, &forced)?;
-        // 走过去、停一下、再走回来
+        let session = self.session.clone();
+        let generation = session.get();
+        // 走过去、停一下、再走回来；工具断开或换连接后不再写回
         aureole_core::after(settle_time(curve) + Duration::from_millis(350), move || {
-            let _ = inspector.force_states(node, &before);
+            if session.get() == generation {
+                let _ = inspector.force_states(node, &before);
+            }
         });
         Ok(())
     }
@@ -1302,6 +1365,7 @@ impl Agent {
 
     /// 控制台：新打的、变了的盯着的值，留着的很多时分几条发
     fn send_console(&mut self) {
+        crate::console::prune_dead_watches();
         let (entries, watches, last, revision, dropped) = crate::console::take(self.console_sent, self.watches_sent);
         if entries.is_empty() && watches.is_empty() {
             return;
@@ -1485,10 +1549,9 @@ impl Agent {
             self.last_signals = Some(nodes);
         }
         self.next_snapshot = Instant::now() + MIN_SNAPSHOT_INTERVAL.max(start.elapsed() * SNAPSHOT_BACKOFF);
-        self.last_signal_detail = None;
     }
 
-    /// 选中的信号，变了才发
+    /// 选中的信号，实质内容变了才发
     fn send_signal_detail(&mut self) {
         let Some(id) = self.signal else {
             if self.last_signal_detail.take().is_some_and(|d| d.is_some()) {
@@ -1514,7 +1577,7 @@ impl Agent {
                 recent_writes: n.writes.iter().rev().map(|w| WriteInfo { location: raw_location(w.location), ago: (now - w.time).max(0.0) }).collect(),
             })
         });
-        if self.last_signal_detail.as_ref() != Some(&detail) {
+        if !self.last_signal_detail.as_ref().is_some_and(|last| signal_detail_same(last, &detail)) {
             self.send(&Message::SignalDetail { detail: detail.clone() });
             self.last_signal_detail = Some(detail);
         }
@@ -1555,6 +1618,8 @@ impl Agent {
                     self.last_detail = None;
                     self.send(&Message::Picked { window: at_window, node });
                     self.send_detail();
+                } else {
+                    self.send(&Message::PickCancelled);
                 }
                 self.paint_highlights();
             }

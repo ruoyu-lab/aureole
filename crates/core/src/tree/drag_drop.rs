@@ -225,6 +225,7 @@ struct Lift {
 }
 
 /// 元素要拖到应用外面：窗口交给系统的拖动会话（[`crate::host::HostWindow::begin_drag_out`]）
+#[non_exhaustive]
 pub struct DragOutRequest {
     /// 要拖出去的元素
     pub(crate) node: NodeId,

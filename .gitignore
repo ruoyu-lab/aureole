@@ -1,3 +1,5 @@
 /target
 .DS_Store
 .aureole-export
+/crates/webview/target
+/packages/target

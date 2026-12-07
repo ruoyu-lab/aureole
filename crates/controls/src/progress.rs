@@ -71,7 +71,7 @@ impl ProgressBar {
     fn construct(self) -> Element {
         let ProgressBar { value, style, fill, after: _ } = self;
         let none = States::new();
-        let bar = part(rect().accessibility_role(Role::ProgressIndicator), &parts::progress::ROOT.style(), &style, &none).clip(true);
+        let bar = part(rect().accessibility_role(Role::ProgressIndicator), &parts::progress::ROOT.style(), &style, &none).tag_name("progress_bar").clip(true);
         let filler = part(rect().height(pct(100)), &parts::progress::FILL.style(), &fill, &none);
         match value {
             Some(value) => {

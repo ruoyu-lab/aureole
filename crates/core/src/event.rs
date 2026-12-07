@@ -265,6 +265,7 @@ pub enum PointerEventKind {
 /// 指针事件：按下、松开、移动、进入、离开、取消共用。位置有两份，元素自己的坐标（左上角是 (0, 0)，
 /// 已经去掉了元素和祖先的变换，传播时每一层都换算成那一层元素的坐标）和窗口坐标
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct PointerEvent {
     /// 哪一种
     pub kind: PointerEventKind,
@@ -330,6 +331,7 @@ pub enum ClickSource {
 /// 点击：左键（`on_click`）、右键（`on_secondary_click`）、中键（`on_middle_click`）、双击（`on_double_click`）。
 /// 不是指针来的点击（键盘、辅助技术、标签）位置是元素的正中
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct ClickEvent {
     /// 怎么来的
     pub source: ClickSource,
@@ -343,7 +345,7 @@ pub struct ClickEvent {
     pub modifiers: Modifiers,
     /// 连续点击的次数：1 是单击，2 是双击……
     pub clicks: u32,
-    /// 时间戳，秒
+    /// 时间戳（和定时器同一个时钟，测试工具里是虚拟时间）
     pub time: Duration,
     pub(crate) flow: Flow,
 }
@@ -365,6 +367,7 @@ impl ClickEvent {
 
 /// 按键事件，见 [`crate::Element::on_key_down`]
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct KeyEvent {
     /// 逻辑按键（按当前键盘布局和修饰键）
     pub key: Key,
@@ -380,7 +383,7 @@ pub struct KeyEvent {
     pub repeated: bool,
     /// 焦点上的元素正在输入法组字：这个键是给输入法的，输入框这类的内置编辑不处理它
     pub composing: bool,
-    /// 时间戳，秒
+    /// 时间戳（和定时器同一个时钟，测试工具里是虚拟时间）
     pub time: Duration,
     /// Windows、Linux 上的 AltGr（报成 Ctrl+Alt）：打出来的是字，不是组合键
     altgr: bool,
@@ -424,6 +427,7 @@ impl KeyEvent {
 /// 滚轮、触控板滚动，见 [`crate::Element::on_wheel`]。交给指针下最内层的元素往外冒泡，之后滚动视口才滚
 /// （取消 [`Builtin::SCROLL`] 就不滚）
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct WheelEvent {
     /// 滚动量：鼠标滚轮按格（行），触控板按逻辑像素；正数让偏移变大（向下、向右滚，内容往上、往左走）
     pub delta: WheelDelta,
@@ -437,7 +441,7 @@ pub struct WheelEvent {
     pub window_position: [f32; 2],
     /// 此刻按着的修饰键（按住 Ctrl、Command 滚动常用来缩放）
     pub modifiers: Modifiers,
-    /// 时间戳，秒
+    /// 时间戳（和定时器同一个时钟，测试工具里是虚拟时间）
     pub time: Duration,
     pub(crate) flow: Flow,
 }
@@ -472,6 +476,7 @@ pub struct ScrollEvent {
 /// `Start` 沿按下处的路径走捕获 → 目标 → 冒泡，决定谁拿到这个拖动（[`DragEvent::claim_gesture`]、
 /// [`DragEvent::decline_gesture`]）；之后只交给拿到的元素
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct DragEvent {
     /// 进行到哪一步
     pub phase: GesturePhase,
@@ -496,6 +501,7 @@ pub struct DragEvent {
 
 /// 捏合（触控板、触摸屏上两根手指），见 [`crate::Element::on_pinch`]。`Start` 的传播和争手势同 [`DragEvent`]
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct PinchEvent {
     /// 进行到哪一步
     pub phase: GesturePhase,
@@ -513,6 +519,7 @@ pub struct PinchEvent {
 /// 旋转（触控板、触摸屏上两根手指），见 [`crate::Element::on_rotate`]。正值顺时针（和 [`crate::Element::rotation`] 一致）。
 /// `Start` 的传播和争手势同 [`DragEvent`]
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct RotateEvent {
     /// 进行到哪一步
     pub phase: GesturePhase,
@@ -585,6 +592,7 @@ pub enum ExternalDropEffect {
 
 /// 别的应用拖来的内容经过元素、离开元素，见 [`crate::Element::on_external_drag_over`]
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ExternalDragEvent {
     /// 内容有哪几种。放下之前读不到内容本身
     pub kinds: ExternalDataKinds,
@@ -619,7 +627,6 @@ impl ExternalDragEvent {
 
 /// 别的应用拖来、放下的内容，从哪里来都一样：系统的拖放（见 [`crate::Element::on_external_drop`]），测试工具也用它模拟
 #[derive(Clone, Debug, Default, PartialEq)]
-#[non_exhaustive]
 pub struct ExternalDropData {
     /// 文字
     pub text: Option<String>,
@@ -807,6 +814,7 @@ impl std::fmt::Display for FieldValue {
 ///
 /// 控件自己的 `on_change`、`on_commit` 照旧只发给控件自己；这一个是给表单用的
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct FieldChangeEvent {
     /// 控件的名字（`.name(..)`）；没起名字时是 `None`
     pub name: Option<String>,

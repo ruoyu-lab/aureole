@@ -95,7 +95,6 @@ pub enum InputKind {
 
 /// 指针输入的内容
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct PointerInput {
     /// 指针的位置；离开窗口、不知道时为 `None`
     pub position: Option<[f32; 2]>,
@@ -221,7 +220,6 @@ pub enum GesturePhase {
 
 /// 滚轮、触控板滚动
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct WheelInput {
     /// 位移
     pub delta: WheelDelta,
@@ -254,7 +252,6 @@ impl WheelInput {
 
 /// 触控板捏合、旋转
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct GestureInput {
     /// 这一次的变化：捏合是放大的比例（0.02 是放大 2%），旋转是弧度（正值逆时针，和触控板报告的方向一样）
     pub delta: f32,
@@ -273,7 +270,6 @@ impl GestureInput {
 
 /// 按下、松开一个键
 #[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct KeyInput {
     /// 逻辑按键
     pub key: Key,

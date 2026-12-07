@@ -78,6 +78,18 @@ pub fn flush_effects() {
     with_runtime(|rt| rt.flush_now())
 }
 
+/// `f` 里写信号排进来的副作用都带上一个标记，它们执行期间（连同执行时再写信号排进来的副作用）[`is_tagged_update`] 为真，
+/// 哪怕要等正在执行的副作用跑完才轮到它们。用来让"这次改动引起的更新"做点不同的事：核心的 `without_animation`
+/// 靠它让这些更新里的属性变化不做动画
+pub fn tagged_writes<R>(f: impl FnOnce() -> R) -> R {
+    with_runtime(|rt| rt.tagged_writes(f))
+}
+
+/// 正在 [`tagged_writes`] 里，或者正在执行它的写入排进来的副作用
+pub fn is_tagged_update() -> bool {
+    with_runtime(|rt| rt.is_tagged_update())
+}
+
 /// 在当前作用域上提供一个值（在副作用、派生值里调用时是它所在的作用域）：在这个作用域里创建的节点、子作用域，
 /// 包括以后重新执行的副作用，都能用 [`context`] 找到它。同一个作用域上同一种类型以最后一次为准，
 /// 作用域释放时一起释放；在所有作用域之外调用时什么都不做。

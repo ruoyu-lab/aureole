@@ -4,7 +4,7 @@
 
 重点是**性能和动画**：画面不变时不做工作；变换、透明度、滚动在渲染线程上推进，主线程忙的时候也不掉帧；所有视觉属性都能做可打断的过渡。
 
-**现在是测试版（`0.0.1-beta.4`）**，API 还会改，欢迎试用和反馈。
+**现在是测试版（`0.0.1-beta.5`）**，API 还会改，欢迎试用和反馈。
 
 ## 安装
 
@@ -12,7 +12,7 @@
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.4"
+aureole = "0.0.1-beta.5"
 ```
 
 ## 例子
@@ -48,6 +48,14 @@ fn main() {
 
 运行：`cargo run -p aureole --example hello`。从新建项目讲起见[教程](docs/guide/README.md)。
 
+## 声明式视图与样式表（`markup` 特性）
+
+除链式 Rust 写法外，开启 `markup` 特性后可使用与链式写法并列的声明式视图（`.aur`）与样式表（`.aurs`）：
+
+- `.aur` 提供**花括号块**与**尖括号标签**两种表面语法（单文件不混用、跨文件可并存，编译为同一中间表示），通过 `#[aureole::view]` + `#[aureole::view_methods]`（支持同目录同名自动发现与 `#[derive(aureole::ViewData)]`）或局部宏 `aureole::aur!` 与 Rust 逻辑绑定；
+- `.aurs` 支持选择器、嵌套、开放 `::part` 部位定制、36 个动态主题色板令牌与 6 个尺寸令牌、混合单位 `calc(...)`、`@import` 拆分、`@media` 响应式与 `scoped` 作用域隔离；
+- 自定义组件、官方包的组件直接写成标签；`slot(...)` 能放进任何 Rust 写的视图。发布构建由宏展开成等价的链式代码；调试时打开 `devtools` 特性，改 `.aurs` 原地换样式、元素不重建，改 `.aur` 界面重建、信号的值都留着。`markup` 特性 1.0 之前算试验性的。详见教程[第 31 章](docs/guide/31-声明式视图与样式表.md)。
+
 ## 平台支持
 
 | 平台 | 状态 |
@@ -58,18 +66,25 @@ fn main() {
 
 ## 官方库：一行样式都不写也能搭应用
 
-框架只带基础控件。再加三个官方库，设置、工具、笔记这类应用的界面就不用写样式：
+框架只带基础控件。再加官方库，常规桌面软件和重型工作台都能直接搭起来：
 
-- `aureole-kit`：组件包，侧栏外壳、页面、设置分组、列表、多选、树、对话框、抽屉、表单、命令面板……
-- `aureole-theme`：外观包，三种现成的样子，侧栏、内容区、分组、控件、圆角、强调色各自能换。
+- `aureole-kit`：组件包，侧栏外壳、顶栏与窗口三键、状态栏、面包屑、可拖动分栏、Markdown 视图与独立代码块、步骤条、自定义对话框、富轻提示、气泡面板、多级带图标菜单、快捷键录入、可搜索组合框与多选下拉、标签输入、贴底虚拟消息流与自适应多行输入栏、页面、设置分组、虚拟列表/多选/树、抽屉、表单、命令面板……全部支持三层定制与无头状态。
+- `aureole-dock`：工作台停靠布局包，多面板拖拽拆分与合并、四向标签栏、面板最大/最小尺寸约束、全局锁定、标签滑行重排、外部拖入、浮动和拖出成独立窗口、跨组移动不重建面板、撤销重做、命名多工作区、JSON 持久化与公开无头交互层。
+- `aureole-charts`：数据图表包，折线、柱状、散点、K 线、箱线、饼和环形、雷达、热力、仪表盘、漏斗、矩形树、旭日、桑基、瀑布、玫瑰、迷你趋势图，框选缩放、多图联动、导出 SVG，详见[第 30 章](docs/guide/30-数据图表.md)。
+- `aureole-highlight`：语法高亮包，按行增量词法与深浅色主题配色，Markdown 代码块共用。
+- `aureole-3d`：三维场景包（不依赖第三方库），用门面的 `gpu` 特性（`aureole::gpu`）画：基于物理的材质、玻璃折射、环境光、级联阴影、泛光、环境光遮蔽、glTF 2.0 和骨骼动画、轨道和自由飞行相机、拾取和框选、变换手柄、粒子、贴在三维位置上的界面标注，详见[第 32 章](docs/guide/32-三维场景与GPU视口.md)。
+- 图表、语法高亮、三维场景是第一版，1.0 之前每个版本都可能改。
+- `aureole-theme`：外观包，三种现成预设，侧栏、内容区、分组、控件、工作台（可选 `dock` 特性）、圆角、大小、强调色各自能换。
 - `aureole-icons`：两千多个线条图标，写名字就能用，颜色跟着文字。
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.4"
-aureole-kit = "0.0.1-beta.4"
-aureole-theme = "0.0.1-beta.4"
-aureole-icons = "0.0.1-beta.4"
+aureole = "0.0.1-beta.5"
+aureole-kit = "0.0.1-beta.5"
+aureole-dock = "0.0.1-beta.5"
+aureole-3d = "0.0.1-beta.5"   # 需要 3D 视口与实时三维渲染时加上（需开启 aureole 的 gpu 特性）
+aureole-theme = "0.0.1-beta.5"
+aureole-icons = "0.0.1-beta.5"
 ```
 
 它们只用框架公开的接口写成。示例应用（七页，没写一行样式）和运行方法见[说明](packages/README.md)。
@@ -83,8 +98,8 @@ macOS、Windows、Linux（Wayland、X11）上能用、能用 `cargo bundle` 打�
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.4"
-aureole-webview = "0.0.1-beta.4"
+aureole = "0.0.1-beta.5"
+aureole-webview = "0.0.1-beta.5"
 ```
 
 ## 文档
@@ -98,7 +113,7 @@ aureole-webview = "0.0.1-beta.4"
 装上打包工具，就能把应用打包成 macOS 的 .app 和 .dmg、Windows 的安装程序、Linux 的 .deb 和 AppImage，设置写在应用的 `Cargo.toml` 里，见教程的[打包与发布](docs/guide/23-打包与发布.md)。
 
 ```bash
-cargo install aureole-bundle --version 0.0.1-beta.4
+cargo install aureole-bundle --version 0.0.1-beta.5
 cargo bundle --release
 ```
 
@@ -107,7 +122,7 @@ cargo bundle --release
 应用装上 `DevtoolsPlugin`（`devtools` 特性）后，运行独立工具窗口即可现场查看和修改元素、信号、动画、时间线、控制台与性能：
 
 ```bash
-cargo install aureole-devtools-app --version 0.0.1-beta.4
+cargo install aureole-devtools-app --version 0.0.1-beta.5
 cargo devtools
 ```
 

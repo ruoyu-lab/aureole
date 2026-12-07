@@ -47,7 +47,7 @@ pub fn load(data: impl Into<Vec<u8>>) -> io::Result<Vec<String>> {
     if names.is_empty() {
         return Err(invalid("不是能识别的字体（支持 TTF、OTF、TTC、WOFF2、WOFF）"));
     }
-    LOADED.lock().expect("字体表被污染").push(blob);
+    LOADED.lock().unwrap_or_else(|e| e.into_inner()).push(blob);
     COUNT.fetch_add(1, Ordering::Release);
     Ok(names)
 }
@@ -81,12 +81,12 @@ pub(crate) fn count() -> usize {
 
 /// 第 `from` 份之后加载的字体
 pub(crate) fn loaded_since(from: usize) -> Vec<Blob<u8>> {
-    LOADED.lock().expect("字体表被污染").iter().skip(from).cloned().collect()
+    LOADED.lock().unwrap_or_else(|e| e.into_inner()).iter().skip(from).cloned().collect()
 }
 
 /// 字体族名的编号（0 留给系统界面字体）
 pub(crate) fn family_id(name: &str) -> u32 {
-    let mut families = FAMILIES.lock().expect("字体族表被污染");
+    let mut families = FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
     match families.iter().position(|f| &**f == name) {
         Some(index) => index as u32 + 1,
         None => {
@@ -99,5 +99,5 @@ pub(crate) fn family_id(name: &str) -> u32 {
 /// 编号对应的字体族名；0 是系统界面字体，返回 `None`
 pub(crate) fn family_name(id: u32) -> Option<Arc<str>> {
     let index = id.checked_sub(1)? as usize;
-    FAMILIES.lock().expect("字体族表被污染").get(index).cloned()
+    FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(index).cloned()
 }

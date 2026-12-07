@@ -13,7 +13,7 @@ use super::slider::Slider;
 use super::{Changes, Flag, Press, part};
 use aureole_core::{
     Align, ChangeEvent, ChangeSource, ClickEvent, Color, ColorSpace, Direction, Dismiss, DragEvent, Element, FieldChangeEvent, FieldValue, FocusHandle, GesturePhase, Gradient, IntoChangeHandler,
-    IntoProp, KeyEvent, PointerEvent, Prop, PropagationPhase, RangeValue, Rect, Role, States, Style, View, canvas, column, deg, pct, rect, row, text_field, without_animation,
+    IntoProp, KeyEvent, Number, PointerEvent, Prop, PropagationPhase, RangeValue, Rect, Role, States, Style, View, canvas, column, deg, pct, rect, row, text_field, without_animation,
 };
 
 /// 颜色写成文字的编码类型
@@ -161,7 +161,6 @@ fn unit(text: &str) -> Option<f32> {
 
 /// 颜色选择上的文字。[`ColorTexts::chinese`] 是默认的，[`ColorTexts::english`] 是英文的，也可以只改其中几项
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct ColorTexts {
     /// 色板的名字（辅助技术念的）
     pub area: String,
@@ -270,13 +269,31 @@ impl Default for PanelOptions {
     }
 }
 
-/// 透明的地方画的棋盘格：看得出有多透明
+/// 透明度棋盘格的两格配色（浅色柔和白灰，深色低眩光双深灰）
+fn checkerboard_colors() -> (Color, Color) {
+    if aureole_core::theme::palette().surface.is_dark() {
+        (Color::hex(0x3b3f46), Color::hex(0x282b30))
+    } else {
+        (Color::WHITE, Color::hex(0xcdd2d8))
+    }
+}
+
+/// 色块外圈细描边：浅色用暗线框住白色块，深色用亮线框住深色块
+fn swatch_border_color() -> Color {
+    if aureole_core::theme::palette().surface.is_dark() {
+        Color::rgba(255, 255, 255, 0.22)
+    } else {
+        Color::rgba(0, 0, 0, 0.14)
+    }
+}
+
+/// 透明的地方画的棋盘格：看得出有多透明，浅色/深色自动切换对比度
 fn checkerboard() -> Element {
     const TILE: f32 = 4.0;
     canvas(|cx| {
         let [width, height] = cx.size();
-        cx.fill_rect(0.0, 0.0, width, height, Color::WHITE);
-        let dark = Color::hex(0xcdd2d8);
+        let (light, dark) = checkerboard_colors();
+        cx.fill_rect(0.0, 0.0, width, height, light);
         for y in 0..=(height / TILE) as u32 {
             for x in 0..=(width / TILE) as u32 {
                 if (x + y) % 2 == 1 {
@@ -287,7 +304,7 @@ fn checkerboard() -> Element {
     })
 }
 
-/// 一小块颜色：透明的地方露出棋盘格，最上面一圈半透明的细线，白色、浅色的也看得出边
+/// 一小块颜色：透明的地方露出棋盘格，最上面一圈自适应半透明细线，浅色和深色背景下都看得出边
 fn color_tile(color: impl IntoProp<Color>, radius: f32) -> Element {
     row()
         .size(pct(100), pct(100))
@@ -295,7 +312,7 @@ fn color_tile(color: impl IntoProp<Color>, radius: f32) -> Element {
         .clip(true)
         .child(layer(checkerboard(), 0.0))
         .child(layer(rect().background(color), 0.0))
-        .child(layer(rect().border(1, Color::rgba(0, 0, 0, 0.14)), radius))
+        .child(layer(rect().border(1, swatch_border_color), radius))
 }
 
 /// 铺满父元素的一层
@@ -531,7 +548,15 @@ impl ColorState {
 /// 一个滑块，轨道透明，下面垫着 `below`
 fn track_slider(options: &PanelOptions, slider: Slider, name: String, below: Element, shell: Element) -> Element {
     let clear = Style::new().background(Color::TRANSPARENT);
-    let slider = slider.track_style(&clear).fill_style(&clear).thumb_style(&options.slider_thumb).build().accessibility_name(name.clone()).name(name).size(pct(100), pct(100));
+    let slider = slider
+        .track_style(&clear)
+        .fill_style(&clear)
+        .thumb_style(&parts::color::SLIDER_THUMB.style())
+        .thumb_style(&options.slider_thumb)
+        .build()
+        .accessibility_name(name.clone())
+        .name(name)
+        .size(pct(100), pct(100));
     let below = part(layer(below, 0.0), &parts::color::SLIDER_TRACK.style(), &options.slider_track, &States::new());
     shell.child(below).child(slider)
 }
@@ -562,8 +587,9 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
         state.set_saturation_brightness(s + saturation, b + brightness, ChangeSource::Keyboard);
         state.commit(ChangeSource::Keyboard);
     };
-    let white = layer(rect().background(Gradient::linear(deg(90.0), [(0.0, Color::WHITE), (1.0, Color::WHITE.with_alpha(0.0))]).color_space(ColorSpace::Srgb)), 4.0);
-    let black = layer(rect().background(Gradient::linear(deg(180.0), [(0.0, Color::BLACK.with_alpha(0.0)), (1.0, Color::BLACK)]).color_space(ColorSpace::Srgb)), 4.0);
+    let area_radius = aureole_core::theme::metrics().radius;
+    let white = layer(rect().background(Gradient::linear(deg(90.0), [(0.0, Color::WHITE), (1.0, Color::WHITE.with_alpha(0.0))]).color_space(ColorSpace::Srgb)), area_radius);
+    let black = layer(rect().background(Gradient::linear(deg(180.0), [(0.0, Color::BLACK.with_alpha(0.0)), (1.0, Color::BLACK)]).color_space(ColorSpace::Srgb)), area_radius);
     let knob = signal(Rect::default());
     let thumb = part(rect(), &parts::color::THUMB.style(), &options.thumb, &states)
         .position(0, 0)
@@ -686,23 +712,19 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
         });
         let (blur, submit) = (apply.clone(), apply);
         let tile_radius = options.tile_radius;
-        let preview = part(row().size(30, 30).shrink(0), &Style::new(), &options.preview, &States::new()).child(color_tile(move || state.color(), tile_radius));
+        let preview = part(row(), &parts::color::PREVIEW.style(), &options.preview, &States::new()).child(color_tile(move || state.color(), tile_radius));
         let field = text_field(draft)
             .accepted_chars(value_char)
             .tabular_numbers(true)
             .accessibility_name(options.texts.value.clone())
             .name("color-value")
-            // 不按输入框默认的宽度：面板多宽都对齐
-            .width(0)
-            .grow(1)
-            .min_width(0)
             .on_focus(move |focused| {
                 if !focused {
                     blur();
                 }
             })
             .on_submit(move |_| submit());
-        let field = part(field, &Style::new(), &options.value, &States::new());
+        let field = part(field, &parts::color::VALUE_FIELD.style(), &options.value, &States::new());
         let mut line = row().gap(6).align(Align::Center).child(preview);
         let formats = state.formats();
         if formats.len() > 1 {
@@ -794,8 +816,8 @@ macro_rules! panel_options {
         }
 
         /// 色块的圆角：常用颜色、预览（默认 3）。色块里面是几层叠起来的，圆角要一起改，所以单独一个设置
-        pub fn tile_radius(mut self, radius: f32) -> Self {
-            self.options.tile_radius = radius;
+        pub fn tile_radius(mut self, radius: impl Number) -> Self {
+            self.options.tile_radius = radius.to_f32().max(0.0);
             self
         }
 
@@ -1094,7 +1116,8 @@ impl ColorPicker {
         let swatch = row().size(16, 16).child(color_tile(move || value.get(), tile_radius));
         field_with_popup(Shell {
             style,
-            input: Style::new().width(136).extend(&input),
+            input,
+            field_width: 136.0,
             button,
             disabled,
             focus,
@@ -1113,6 +1136,7 @@ impl ColorPicker {
                 }
             }),
         })
+        .tag_name("color_picker")
     }
 }
 

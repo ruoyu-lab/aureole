@@ -1,0 +1,29 @@
+[package]
+name = "aureole-lsp"
+description = "Aureole 声明式视图（.aur）与样式表（.aurs）语言服务器"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[lib]
+name = "aureole_lsp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aureole-lsp"
+path = "src/main.rs"
+
+[dependencies]
+aureole-core.workspace = true
+markup-syntax.workspace = true
+markup.workspace = true
+serde.workspace = true
+serde_json.workspace = true

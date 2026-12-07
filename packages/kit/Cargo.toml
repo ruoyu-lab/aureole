@@ -15,5 +15,6 @@ workspace = true
 
 [dependencies]
 aureole.workspace = true
+aureole-highlight.workspace = true
 aureole-icons.workspace = true
 tracing = { version = "0.1", default-features = false, features = ["std"] }

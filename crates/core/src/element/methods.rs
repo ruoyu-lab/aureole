@@ -209,4 +209,51 @@ pub trait ElementMethods: Sized {
     fn overlay(self, show: impl IntoProp<bool> + 'static, overlay: Overlay) -> Self {
         self.element(move |el| el.overlay(show, overlay))
     }
+
+    // ---- 样式类名与样式表 ----
+
+    /// 同 [`Element::style`]
+    fn style(self, style: &crate::Style) -> Self {
+        let style = style.clone();
+        self.element(move |el| el.style(&style))
+    }
+
+    /// 同 [`Element::style_with`]
+    fn style_with(self, style: &crate::Style, states: &crate::States) -> Self {
+        let (style, states) = (style.clone(), states.clone());
+        self.element(move |el| el.style_with(&style, &states))
+    }
+
+    /// 同 [`Element::style_when`]
+    fn style_when(self, condition: impl IntoProp<bool> + 'static, style: &crate::Style) -> Self {
+        let style = style.clone();
+        self.element(move |el| el.style_when(condition, &style))
+    }
+
+    /// 同 [`Element::tag_name`]
+    fn tag_name(self, tag: &'static str) -> Self {
+        self.element(move |el| el.tag_name(tag))
+    }
+
+    /// 同 [`Element::part`]
+    fn part(self, name: impl Into<Box<str>>) -> Self {
+        let name = name.into();
+        self.element(move |el| el.part(name))
+    }
+
+    /// 同 [`Element::class`]
+    fn class<S: Into<String> + 'static>(self, names: impl IntoProp<S> + 'static) -> Self {
+        self.element(move |el| el.class(names))
+    }
+
+    /// 同 [`Element::class_when`]
+    fn class_when(self, name: impl Into<Box<str>>, on: impl IntoProp<bool> + 'static) -> Self {
+        let name = name.into();
+        self.element(move |el| el.class_when(name, on))
+    }
+
+    /// 同 [`Element::stylesheet`]
+    fn stylesheet(self, sheet: impl IntoProp<crate::StyleSheet> + 'static) -> Self {
+        self.element(move |el| el.stylesheet(sheet))
+    }
 }

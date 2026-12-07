@@ -1,6 +1,6 @@
 //! 按需启动 CEF：第一个网页视图挂载时加载内核、初始化，接进框架的事件循环；子进程的入口；退出时关掉。
 //!
-//! 负责：启动参数（缓存目录、不开沙箱、子进程程序的路径）、消息泵（CEF 在任意线程上要求"过多久跑一次"，
+//! 负责：启动参数（缓存目录、沙箱配置、子进程程序的路径）、消息泵（CEF 在任意线程上要求"过多久跑一次"，
 //! 投递到主线程执行）、macOS 上加载内核的框架、应用类要实现的接口、应用退出时关掉所有网页再关 CEF。
 //!
 //! CEF 的界面线程：
@@ -77,7 +77,7 @@ const HELPER: &str = "aureole-webview-helper";
 /// 建不出共享纹理要的资源，在别的显卡上建的又打不开
 fn shared_texture() -> bool {
     #[cfg(target_os = "windows")]
-    return aureole_runtime::shared_gpu().is_none_or(|gpu| gpu.info.backend == wgpu::Backend::Dx12 && gpu.info.kind != aureole_render::GpuKind::Software);
+    return aureole_runtime::shared_gpu().is_none_or(|gpu| gpu.info.backend == aureole_render::GpuBackend::Dx12 && gpu.info.kind != aureole_render::GpuKind::Software);
     #[cfg(not(target_os = "windows"))]
     cfg!(target_os = "macos")
 }
@@ -181,19 +181,11 @@ fn start() -> Result<(ProcessArgs, MainThreadSender), EngineError> {
     #[cfg(target_os = "linux")]
     let runtime = linux::runtime_dir();
     #[cfg(target_os = "linux")]
-    if let Some(dir) = &runtime {
-        match linux::sandbox(dir) {
-            linux::Sandbox::Namespaces => LINUX_SANDBOX.store(true, Ordering::Release),
-            linux::Sandbox::Setuid(path) => {
-                // 内核按这个环境变量找 setuid 的沙箱程序（不在可执行文件旁边时）
-                // SAFETY: 还没启动内核、没开别的线程读环境变量（内核的线程在初始化时才开）
-                unsafe { std::env::set_var("CHROME_DEVEL_SANDBOX", &path) };
-                LINUX_SANDBOX.store(true, Ordering::Release);
-            }
-            linux::Sandbox::Unavailable(reason) => {
-                if std::env::var_os("AUREOLE_WEBVIEW_NO_SANDBOX").is_none() {
-                    tracing::warn!("CEF 视图的子进程不开沙箱：{reason}");
-                }
+    match linux::sandbox(runtime.as_deref()) {
+        linux::Sandbox::Namespaces | linux::Sandbox::Setuid => LINUX_SANDBOX.store(true, Ordering::Release),
+        linux::Sandbox::Unavailable(reason) => {
+            if std::env::var_os("AUREOLE_WEBVIEW_NO_SANDBOX").is_none() {
+                tracing::warn!("CEF 视图的子进程不开沙箱：{reason}");
             }
         }
     }
@@ -326,7 +318,7 @@ pub(crate) fn pacing() -> Pacing {
 fn create(shared: &Rc<Shared>) -> Result<(), EngineError> {
     let window = window_info();
     let settings = browser_settings(shared.frame_rate.get(), shared.page.background());
-    let mut client = crate::client::build(shared).unwrap_or_else(|| fallback::client(shared));
+    let mut client = crate::client::build(shared);
     // 用哪一套数据（默认的是全局的，不用给）
     let profile = shared.page.profile();
     let mut context = (profile.name() != Some("")).then(|| profile.context()).flatten();
@@ -1034,98 +1026,8 @@ fn debug_port() -> std::os::raw::c_int {
     std::env::var("AUREOLE_WEBVIEW_DEBUG_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok()).map_or(0, |p| p as _)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(unix)))]
 mod linux;
-
-// ---------- 退路的客户端 ----------
-
-/// [`crate::client::build`] 还没给出客户端时用的最小客户端：离屏绘制要的大小和缩放（按 `shared.geometry`），
-/// 加载的结果记日志，画好的帧丢掉
-mod fallback {
-    use std::rc::Rc;
-    use std::sync::Arc;
-
-    use cef::{
-        Browser, CefString, Client, Errorcode, Frame, ImplClient, ImplFrame, ImplLoadHandler, ImplRenderHandler, LoadHandler, Rect, RenderHandler, ScreenInfo,
-        WrapClient, WrapLoadHandler, WrapRenderHandler, wrap_client, wrap_load_handler, wrap_render_handler,
-    };
-    use cef::rc::Rc as _;
-
-    use crate::state::{Page, Shared};
-
-    pub(super) fn client(shared: &Rc<Shared>) -> Client {
-        FallbackClient::new(ViewSize::new(shared.page.clone()), LoadLog::new())
-    }
-
-    wrap_render_handler! {
-        struct ViewSize {
-            page: Arc<Page>,
-        }
-
-        impl RenderHandler {
-            fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
-                let Some(rect) = rect else { return };
-                let size = self.page.geometry().size;
-                // CEF 要不是空的大小
-                rect.x = 0;
-                rect.y = 0;
-                rect.width = (size[0].round() as i32).max(1);
-                rect.height = (size[1].round() as i32).max(1);
-            }
-
-            fn screen_info(&self, _browser: Option<&mut Browser>, screen_info: Option<&mut ScreenInfo>) -> ::std::os::raw::c_int {
-                let Some(info) = screen_info else { return 0 };
-                let scale = self.page.geometry().scale;
-                info.device_scale_factor = if scale > 0.0 { scale } else { 1.0 };
-                1
-            }
-        }
-    }
-
-    wrap_load_handler! {
-        struct LoadLog;
-
-        impl LoadHandler {
-            fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, http_status_code: ::std::os::raw::c_int) {
-                if let Some(frame) = frame.filter(|f| f.is_main() == 1) {
-                    tracing::info!("网页加载完了：{}（状态码 {http_status_code}）", CefString::from(&frame.url()));
-                }
-            }
-
-            fn on_load_error(
-                &self,
-                _browser: Option<&mut Browser>,
-                frame: Option<&mut Frame>,
-                error_code: Errorcode,
-                error_text: Option<&CefString>,
-                failed_url: Option<&CefString>,
-            ) {
-                if frame.is_some_and(|f| f.is_main() == 1) {
-                    let text = error_text.map(ToString::to_string).unwrap_or_default();
-                    let url = failed_url.map(ToString::to_string).unwrap_or_default();
-                    tracing::warn!("网页加载失败：{url}（{error_code:?} {text}）");
-                }
-            }
-        }
-    }
-
-    wrap_client! {
-        struct FallbackClient {
-            render: RenderHandler,
-            load: LoadHandler,
-        }
-
-        impl Client {
-            fn render_handler(&self) -> Option<RenderHandler> {
-                Some(self.render.clone())
-            }
-
-            fn load_handler(&self) -> Option<LoadHandler> {
-                Some(self.load.clone())
-            }
-        }
-    }
-}
 
 // ---------- macOS ----------
 

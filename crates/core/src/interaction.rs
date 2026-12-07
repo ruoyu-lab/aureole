@@ -85,6 +85,30 @@ impl IntoProp<Cursor> for Cursor {
     }
 }
 
+/// 元素参与指针命中测试的方式。
+///
+/// 由 [`Element::hit_test`] 或 [`crate::Style::hit_test`] 设置，决定点击、悬停、滚轮、拖放等
+/// 指针命中测试是否命中本元素及其子元素：
+/// - [`HitTest::Normal`]（默认）：自身与子元素按几何形状与叠放次序正常命中；
+/// - [`HitTest::ChildrenOnly`]：自身空白区透明穿透到下层元素，但子元素（及后代）照常参与命中；
+/// - [`HitTest::None`]：自身与整棵子树全部跳过命中，指针直接穿透到下层元素。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HitTest {
+    /// 正常参与指针命中测试（默认）
+    #[default]
+    Normal,
+    /// 仅子元素参与命中，自身区域穿透（适合铺满视口但局部含按钮的浮层容器）
+    ChildrenOnly,
+    /// 自身与整棵子树均不参与指针命中（适合纯展示 2D 锚点标签、悬浮提示卡、水印、遮罩与隐藏保活层）
+    None,
+}
+
+impl IntoProp<HitTest> for HitTest {
+    fn into_prop(self) -> Prop<HitTest> {
+        Prop::Static(self)
+    }
+}
+
 /// 叠放次序的值：整数、返回整数的闭包、`Signal<i32>`、`Memo<i32>`。
 /// 单独一个 trait 而不是 `IntoProp<i32>`：整数字面量已经是 `IntoProp<f32>`（长度），再加一个会让 `.width(200)` 有歧义
 pub trait IntoStackOrder {
@@ -119,7 +143,6 @@ impl IntoStackOrder for Memo<i32> {
 /// 焦点环：元素用键盘（Tab）得到焦点时画在它外面的一圈，用指针点的不画。
 /// 默认是 1.5 像素的强调色细线，离元素 2 像素，圆角是元素的圆角加上间距，所以紧贴形状；不发光
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct FocusRing {
     /// 颜色
     pub color: Color,

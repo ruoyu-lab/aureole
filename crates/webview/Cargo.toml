@@ -1,6 +1,6 @@
 [package]
 name = "aureole-webview"
-version = "0.0.1-beta.4"
+version = "0.0.1-beta.5"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -22,10 +22,10 @@ targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-lin
 [dependencies]
 # 读屏：页面的无障碍节点交给框架（和 aureole-core 用的同一版）
 accesskit = "0.25"
-aureole = { path = "../aureole", version = "0.0.1-beta.4" }
-aureole-core = { path = "../core", version = "0.0.1-beta.4" }
-aureole-render = { path = "../render", version = "0.0.1-beta.4" }
-aureole-runtime = { path = "../runtime", version = "0.0.1-beta.4" }
+aureole = { path = "../aureole", version = "0.0.1-beta.5" }
+aureole-core = { path = "../core", version = "0.0.1-beta.5" }
+aureole-render = { path = "../render", version = "0.0.1-beta.5" }
+aureole-runtime = { path = "../runtime", version = "0.0.1-beta.5" }
 # DevTools 协议返回的截图是 base64
 base64 = "0.23"
 cef = { version = "158.0", default-features = false, features = ["accelerated_osr"] }

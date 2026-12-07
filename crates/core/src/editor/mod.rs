@@ -1358,12 +1358,12 @@ pub(crate) fn selection_quad(origin: [f32; 2], rect: BoundingBox, world: &Affine
     rect_quad(origin, rect, world, color, opacity)
 }
 
-/// 行内代码的底（`rect` 相对文字原点，上下只到字的上伸、下伸部分）：左右各留出一点，圆角
+/// 行内代码的底（`rect` 已是相对文字原点的最终矩形，见 `TextBlock::code_boxes`），不再外扩，仅绘制圆角矩形
 pub(crate) fn code_quad(origin: [f32; 2], rect: crate::geometry::Rect, size: f32, world: &Affine, color: Color, opacity: f32) -> Quad {
-    let (pad_x, pad_y) = ((size * 0.25).round().max(2.0), 1.0);
-    let (w, h) = (rect.width + pad_x * 2.0, rect.height + pad_y * 2.0);
-    let [cx, cy] = world.apply([origin[0] + rect.x - pad_x + w * 0.5, origin[1] + rect.y - pad_y + h * 0.5]);
-    let mut quad = Quad::new(cx - w * 0.5, cy - h * 0.5, w, h).radius(4.0).fill(color).opacity(opacity);
+    let (w, h) = (rect.width, rect.height);
+    let [cx, cy] = world.apply([origin[0] + rect.x + w * 0.5, origin[1] + rect.y + h * 0.5]);
+    let radius = if crate::theme::metrics().radius <= 0.0 { 0.0 } else { (size * 0.3).round().clamp(2.0, 8.0) };
+    let mut quad = Quad::new(cx - w * 0.5, cy - h * 0.5, w, h).radius(radius).fill(color).opacity(opacity);
     quad.transform = world.linear;
     quad
 }

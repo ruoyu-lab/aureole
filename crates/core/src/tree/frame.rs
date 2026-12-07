@@ -30,7 +30,7 @@
 use std::cell::Cell;
 use std::time::Instant;
 
-use super::{FrameStats, Tree, TreeRef, anim, animated, interaction, kinds, measure, overlays, refresh_hover, scrolling, timeline};
+use super::{FrameStats, Tree, TreeRef, anim, animated, interaction, kinds, measure, overlays, refresh_hover, scrolling, stylesheet, timeline};
 
 /// 一遍帧里，第一次布局之后最多再布局几遍（量出来的行高、绕排让开的区域写回后又要布局；
 /// 行高不随位置变，一般一次就够，绕排一般第二遍就稳定）
@@ -63,6 +63,7 @@ fn warn_once(which: usize, message: impl FnOnce() -> String) {
 pub(crate) fn advance(tree: &TreeRef, now: f64) -> FrameStats {
     write_viewport(tree);
     let scrolled = scroll(tree, now);
+    stylesheet::flush(tree);
     update_kinds(tree);
     let mut stats = tree.borrow_mut().frame(now);
     let mut last = stats.laid_out;
@@ -93,8 +94,9 @@ pub(crate) fn advance(tree: &TreeRef, now: f64) -> FrameStats {
     }
     // 视口的偏移变了：一帧发一次 on_scroll
     scrolling::emit_scroll_events(tree);
-    // 重新布局或滚动之后按新位置刷新悬停：只发进入和离开，不发移动（指针没动）
-    if stats.laid_out || scrolled {
+    // 重新布局、滚动或命中测试属性变化之后按新位置刷新悬停：只发进入和离开，不发移动（指针没动）
+    let hover_dirty = tree.borrow_mut().router.take_hover_dirty();
+    if stats.laid_out || scrolled || hover_dirty {
         refresh_hover(tree);
     }
     stats
@@ -190,9 +192,9 @@ impl Tree {
         stats
     }
 
-    /// 还有没做的布局、样式继承或绘制（包括等着原地修补的）
+    /// 还有没做的布局、样式表重算、样式继承或绘制（包括等着原地修补的）
     pub(super) fn is_dirty(&self) -> bool {
-        self.layout.is_dirty() || self.paint.is_dirty() || self.paint.has_patches()
+        self.layout.is_dirty() || self.stylesheets.is_dirty() || self.paint.is_dirty() || self.paint.has_patches()
     }
 
     /// 动画：属性动画、共享元素的飞行、时间线在这一帧的动画时间 `time` 采样，动画停下的退场节点和关闭的浮层卸载，

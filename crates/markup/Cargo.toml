@@ -1,0 +1,29 @@
+[package]
+name = "aureole-markup"
+description = "Aureole 声明式视图（.aur）与样式表（.aurs）的运行期编译、绑定表与调试期热重载引擎"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# 启用文件监视热重载（编辑 .aurs 原地热换样式表，编辑 .aur 保留全部状态无感更新）
+devtools = ["dep:devtools"]
+
+[dependencies]
+markup-syntax.workspace = true
+aureole-core.workspace = true
+controls.workspace = true
+reactive.workspace = true
+animation.workspace = true
+scene.workspace = true
+tracing.workspace = true
+devtools = { workspace = true, optional = true }

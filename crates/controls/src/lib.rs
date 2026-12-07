@@ -1,4 +1,4 @@
-//! 基础控件：按钮、输入框（单行、多行、密码）、复选框、单选组、开关、下拉选择、滑块、进度条、数字输入、标签，
+//! 基础控件：按钮、输入框（单行、多行、密码）、复选框、单选组、分段控件、开关、下拉选择、滑块、进度条、数字输入、标签，
 //! 日历和日期选择、时间选择、颜色选择、文件选择，表格。
 //!
 //! - **行为是完整的**：点击、键盘（空格、回车、方向键、翻页键、打字跳转）、焦点和焦点环、禁用、拖动、弹出的列表、
@@ -18,9 +18,8 @@
 //!   数字输入夹进范围之后；复选框、开关、单选组、下拉框每次改都是改完了）。代码里改绑定的信号时都不调用。
 //!   处理器也可以收整个 [`aureole_core::ChangeEvent`]（`|e: &ChangeEvent<bool>| ..`），里面还有是怎么改的（指针、键盘、
 //!   辅助技术、标签）。基础控件处理完自己的点击、按键都停止传播，外面的可点击元素不会再收到。
-//! - **表格**（[`table`]）的界面就是单元格，单元格能自己搭（[`TableColumn::view`]），没有 `.view`，别的有值的控件都有：
 //! - **有值的控件都能完全重做界面**：逻辑和界面分开，逻辑在状态类型上（[`CheckboxState`]、[`SwitchState`]、[`RadioState`]、[`SelectState`]、
-//!   [`SliderState`]、[`NumberState`]、[`CalendarState`]、[`TimeState`]、[`ColorState`]、[`FileState`]），默认的界面也只用它们。
+//!   [`SliderState`]、[`NumberState`]、[`CalendarState`]、[`TimeState`]、[`ColorState`]、[`FileState`]、[`TableState`]），默认的界面也只用它们。
 //!   `.view(|state| ..)` 换掉界面，绑定的信号、`on_change`、`on_commit`、范围、禁用都留着；样式对象只作用于默认的界面。
 //!   弹出的控件（日期、时间、颜色选择）换的是弹出的内容。角色、键盘、焦点是界面的事，自己重做时要自己写。
 //! - `on_change` 只发给控件自己；表单要一处收到所有控件的改动，在外面的容器上用
@@ -109,13 +108,13 @@ pub use segmented::{Segmented, segmented};
 pub use select::{Select, SelectState, select};
 pub use slider::{Slider, SliderState, slider};
 pub use switch::{Switch, SwitchState, switch};
-pub use table::{SortOrder, Table, TableColumn, TableSelection, TableSort, table};
+pub use table::{SortOrder, Table, TableColumn, TableSelection, TableSort, TableState, table};
 pub use time_picker::{TimePicker, TimeState, TimeTexts, time_picker};
 
 /// 基础控件一次导入（也在 `aureole::prelude` 里）
 pub mod prelude {
     pub use super::{
-        SortOrder, Table, TableColumn, TableSelection, TableSort, table,
+        FileValue, PickerValue, SortOrder, Table, TableColumn, TableSelection, TableSort, TableState, table,
         Calendar, CalendarState, CalendarTexts, Checkbox, CheckboxState, ColorFormat, ColorPanel, ColorPicker, ColorState, ColorTexts, DatePicker, FilePicker, FileState, FileTexts, Label, NumberField, NumberState, ProgressBar, RadioGroup, RadioState, Segmented, Select, SelectState, Slider, SliderState, Switch, SwitchState, TimePicker, TimeState, TimeTexts, button, calendar, checkbox, color_panel_view, color_picker, date_picker, file_picker,
         label, number_field, progress_bar, radio_group, segmented, select, slider, switch, time_picker,
     };

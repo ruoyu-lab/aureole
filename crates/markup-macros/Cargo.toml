@@ -1,0 +1,21 @@
+[package]
+name = "aureole-markup-macros"
+description = "Aureole 声明式视图（.aur）与样式表（.aurs）的编译期展开过程宏"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[lints]
+workspace = true
+
+[lib]
+proc-macro = true
+
+# 零重依赖过程宏：仅依赖纯语法层 aureole-markup-syntax，不拉入任何第三方语法解析重包
+[dependencies]
+markup-syntax.workspace = true

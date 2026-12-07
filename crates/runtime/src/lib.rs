@@ -21,6 +21,7 @@ pub mod clipboard;
 mod debug_log;
 mod display_color;
 mod external_drag;
+pub mod gpu_surface;
 #[cfg(feature = "menus")]
 mod menu;
 mod notification;
@@ -40,6 +41,7 @@ mod system;
 mod title_bar;
 pub mod testing;
 mod translate;
+pub mod ui_texture;
 mod window;
 
 pub use app::App;
@@ -58,4 +60,4 @@ pub use render_thread::{GroupCacheStats, group_cache_stats, set_group_cache_budg
 pub use render::{GpuError, GpuPreference};
 pub use platform::{Capabilities, FrameClockKind, PlatformError, TitleBar, WindowMaterial};
 pub use system::{appearance, beep, capabilities, displays, notify, open_path, open_url, is_low_power_mode, is_motion_reduced, reveal_path, system_accent_color, system_appearance};
-pub use window::{CloseRequest, Window, WindowHandle, current_window, quit};
+pub use window::{CloseRequest, Window, WindowHandle, current_window, quit, windows};

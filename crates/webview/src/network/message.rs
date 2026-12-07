@@ -115,6 +115,7 @@ pub(crate) fn body(request: &cef::Request) -> Option<Vec<u8>> {
 }
 
 /// 响应的内容（[`WebResponse::body`]）
+#[non_exhaustive]
 pub enum Body {
     /// 现成的字节
     Bytes(Vec<u8>),

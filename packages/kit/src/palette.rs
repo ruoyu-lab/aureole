@@ -1,12 +1,12 @@
 //! 命令面板：按 ⌘K（Windows、Linux 是 Ctrl+K）弹出来，打几个字找到应用里的动作，回车就执行。
 //! 各处用 [`commands`] 登记自己的命令，归登记它的作用域所有：在页面里登记的，离开这一页就没了。
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
 use aureole::prelude::*;
-use aureole::{Scope, WindowHandle, on_cleanup, shortcut, window_size};
+use aureole::{Scope, Shortcut, WindowHandle, on_cleanup, shortcut, virtual_list, window_size};
 
 use crate::chord::chord_label;
 use crate::host::{belongs, next_id};
@@ -73,25 +73,218 @@ struct Source {
     pages: bool,
 }
 
+type PaletteViewFn = Rc<dyn Fn(CommandPaletteState) -> Element>;
+
+#[derive(Clone)]
+struct CustomView {
+    id: u64,
+    window: Option<WindowHandle>,
+    view: PaletteViewFn,
+}
+
 #[derive(Clone, Copy)]
 struct State {
     sources: Signal<Vec<Source>>,
     /// 哪个窗口开着命令面板
     open: Signal<Option<Option<WindowHandle>>>,
     recent: Signal<Vec<String>>,
+    views: Signal<Vec<CustomView>>,
 }
 
 thread_local! {
     static STATE: Cell<Option<State>> = const { Cell::new(None) };
+    /// 每个窗口只登记一条打开命令面板的 `CmdOrCtrl+K` 快捷键（多处调用 [`commands`] 不重复登记）
+    static TOGGLE_SHORTCUTS: RefCell<Vec<(Option<WindowHandle>, Shortcut)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// 这个线程的命令（第一次用到时建，建在所有作用域之外）
 fn state() -> State {
     STATE.get().unwrap_or_else(|| {
-        let state = aureole::detached(|| State { sources: signal(Vec::new()), open: signal(None), recent: signal(Vec::new()) });
+        let state = aureole::detached(|| State { sources: signal(Vec::new()), open: signal(None), recent: signal(Vec::new()), views: signal(Vec::new()) });
         STATE.set(Some(state));
         state
     })
+}
+
+/// 命令面板列表中的一行匹配结果，供 [`CommandPaletteState::matches`] 返回
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CommandMatch {
+    /// 分组标题（如“最近使用”或命令分组名）
+    Group(String),
+    /// 一条命中的命令
+    Item {
+        /// 命令在当前候选列表中的唯一序号（传给 [`CommandPaletteState::execute`]、[`CommandPaletteState::set_active`]）
+        index: usize,
+        /// 命令显示标题
+        label: String,
+        /// 所属分组名（未分组时为空串）
+        group: String,
+        /// 格式化后的平台快捷键展示文本
+        shortcut: Option<String>,
+        /// 匹配到的字符在 `label` 中的下标列表（便于高亮渲染）
+        marks: Vec<usize>,
+        /// 是否设置了前置图标
+        has_icon: bool,
+    },
+}
+
+struct PaletteShared {
+    all: Vec<Command>,
+    lines: Memo<Vec<CommandMatch>>,
+    items: Memo<Vec<usize>>,
+    here: Option<WindowHandle>,
+}
+
+/// 命令面板的无头状态（`Copy`）：管理搜索词、模糊匹配排序、最近使用记忆、键盘上下选择与执行关闭；
+/// 默认命令面板界面也只调用这里的公开方法。通过 [`command_palette_view`] 完全替换命令面板外观时可直接驱动交互
+#[derive(Clone, Copy)]
+pub struct CommandPaletteState {
+    query: Signal<String>,
+    active: Signal<Option<usize>>,
+    follow: Signal<bool>,
+    shared: crate::Stored<PaletteShared>,
+}
+
+impl CommandPaletteState {
+    /// 当前搜索词，响应式
+    pub fn query(self) -> String {
+        self.query.get()
+    }
+
+    /// 搜索词的底层信号（可直接传给 `text_field(state.query_signal())`）
+    pub fn query_signal(self) -> Signal<String> {
+        self.query
+    }
+
+    /// 修改搜索词
+    pub fn set_query(self, query: impl Into<String>) {
+        self.query.set(query.into());
+    }
+
+    /// 当前按分组/匹配度排好的展示行列表（含分组标题与命中命令），响应式
+    pub fn matches(self) -> Vec<CommandMatch> {
+        self.shared.get().lines.get()
+    }
+
+    /// 当前是否有任意命中的命令，响应式
+    pub fn has_matches(self) -> bool {
+        self.shared.get().items.with(|i| !i.is_empty())
+    }
+
+    /// 当前高亮待执行的命令序号，响应式
+    pub fn active(self) -> Option<usize> {
+        self.active.get()
+    }
+
+    /// 指定命令序号此刻是否高亮选中，响应式
+    pub fn is_active(self, index: usize) -> bool {
+        self.active.get() == Some(index)
+    }
+
+    /// 指针悬停到某条命令时更新当前高亮项（不触发键盘滚动跟随）
+    pub fn set_active(self, index: Option<usize>) {
+        self.follow.set(false);
+        self.active.set(index);
+    }
+
+    /// 当前高亮项切换是否来自键盘导航（用于决定是否自动 `scroll_into_view`），响应式
+    pub fn is_keyboard_follow(self) -> bool {
+        self.follow.get()
+    }
+
+    /// 当前窗口的命令面板是否仍处于打开态，响应式
+    pub fn is_open(self) -> bool {
+        let here = self.shared.get().here;
+        state().open.get().is_some_and(|w| belongs(w, here))
+    }
+
+    /// 候选命令里是否有任意一项设置了图标（便于统一预留图标列对齐）
+    pub fn has_icons(self) -> bool {
+        self.shared.get().all.iter().any(|c| c.icon.is_some())
+    }
+
+    /// 渲染第 `index` 条命令配置的前置图标（未配置时返回 `None`）
+    pub fn icon(self, index: usize) -> Option<Element> {
+        self.shared.get().all.get(index).and_then(|c| c.icon.as_ref().map(|ic| ic()))
+    }
+
+    /// 键盘向下选中下一条命令（到尾循环回第一条）
+    pub fn select_next(self) {
+        self.step(1);
+    }
+
+    /// 键盘向上选中上一条命令（到头循环到最后一条）
+    pub fn select_prev(self) {
+        self.step(-1);
+    }
+
+    fn step(self, by: isize) {
+        let items = self.shared.get().items;
+        items.with_untracked(|items| {
+            if items.is_empty() {
+                return;
+            }
+            let at = items.iter().position(|i| Some(*i) == self.active.get_untracked()).map_or(-1, |i| i as isize);
+            self.active.set(Some(items[(at + by).rem_euclid(items.len() as isize) as usize]));
+            self.follow.set(true);
+        });
+    }
+
+    /// 执行第 `index` 条命令：记录到 [`recent_commands`]、关闭命令面板并在作用域外运行回调；存在时返回 `true`
+    pub fn execute(self, index: usize) -> bool {
+        let command = self.shared.get().all.get(index).cloned();
+        let Some(command) = command else { return false };
+        state().recent.update(|r| {
+            r.retain(|label| *label != command.label);
+            r.insert(0, command.label.clone());
+            r.truncate(RECENT);
+        });
+        close();
+        command.run();
+        true
+    }
+
+    /// 执行当前高亮选中的命令；有选中项时返回 `true`
+    pub fn execute_active(self) -> bool {
+        let Some(index) = self.active.get_untracked() else { return false };
+        self.execute(index)
+    }
+
+    /// 关闭命令面板
+    pub fn close(self) {
+        close();
+    }
+
+    /// 处理命令面板按键（↑↓ 移动高亮项、Enter 执行当前高亮项；输入法组合中自动忽略）；消费按键时返回 `true`
+    pub fn handle_key(self, e: &KeyEvent) -> bool {
+        if e.composing {
+            return false;
+        }
+        if e.is("ArrowDown") {
+            self.select_next();
+            true
+        } else if e.is("ArrowUp") {
+            self.select_prev();
+            true
+        } else if e.is("Enter") {
+            self.execute_active();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// 为当前窗口注册自定义命令面板界面（完全替换默认面板外观，同时保留 [`commands`]、快捷键与 [`CommandPaletteState`] 的搜索、排序与执行逻辑）。
+/// 随当前响应式作用域卸载自动恢复默认界面
+pub fn command_palette_view<V: View>(view: impl Fn(CommandPaletteState) -> V + 'static) {
+    let window = current_window();
+    let (id, views) = (next_id(), state().views);
+    let view: PaletteViewFn = Rc::new(move |s| view(s).into_element());
+    views.update(|list| list.push(CustomView { id, window, view }));
+    if Scope::current().is_some() {
+        on_cleanup(move || views.update(|list| list.retain(|v| v.id != id)));
+    }
 }
 
 /// 登记这个窗口的命令，按 ⌘K（Ctrl+K）就能找到；应用外壳的各页也一起能找到。`list` 里读到的信号变了命令跟着变，
@@ -111,7 +304,6 @@ fn state() -> State {
 pub fn commands(list: impl Fn() -> Vec<Command> + 'static) {
     let list: Rc<dyn Fn() -> Vec<Command>> = Rc::new(list);
     register(list.clone(), false);
-    shortcut("CmdOrCtrl+K", || if is_open() { close() } else { open_commands() });
     // 命令自己的快捷键：命令变了重新登记
     Effect::new(move || {
         for command in list() {
@@ -130,11 +322,46 @@ pub(crate) fn register_pages(list: impl Fn() -> Vec<Command> + 'static) {
     register(Rc::new(list), true);
 }
 
+fn ensure_toggle_shortcut(window: Option<WindowHandle>) {
+    TOGGLE_SHORTCUTS.with(|list| {
+        let mut list = list.borrow_mut();
+        if list.iter().any(|(w, _)| *w == window) {
+            return;
+        }
+        // 在作用域外登记，避免先挂载的那一处卸载时把同窗口其他命令源的快捷键一起取消；
+        // 等该窗口所有应用命令源都卸载时再由 `prune_toggle_shortcut` 显式清理
+        let handle = aureole::detached(|| shortcut("CmdOrCtrl+K", || if is_open() { close() } else { open_commands() }));
+        list.push((window, handle));
+    });
+}
+
+fn prune_toggle_shortcut(window: Option<WindowHandle>) {
+    let still_has = state().sources.with_untracked(|s| s.iter().any(|s| !s.pages && s.window == window));
+    if !still_has {
+        TOGGLE_SHORTCUTS.with(|list| {
+            let mut list = list.borrow_mut();
+            if let Some(pos) = list.iter().position(|(w, _)| *w == window) {
+                let (_, handle) = list.remove(pos);
+                handle.cancel();
+            }
+        });
+    }
+}
+
 fn register(commands: Rc<dyn Fn() -> Vec<Command>>, pages: bool) {
+    let window = current_window();
     let (id, sources) = (next_id(), state().sources);
-    sources.update(|s| s.push(Source { id, window: current_window(), commands, pages }));
+    sources.update(|s| s.push(Source { id, window, commands, pages }));
+    if !pages {
+        ensure_toggle_shortcut(window);
+    }
     if Scope::current().is_some() {
-        on_cleanup(move || sources.update(|s| s.retain(|s| s.id != id)));
+        on_cleanup(move || {
+            sources.update(|s| s.retain(|s| s.id != id));
+            if !pages {
+                prune_toggle_shortcut(window);
+            }
+        });
     }
 }
 
@@ -182,45 +409,49 @@ fn collect(here: Option<WindowHandle>) -> Vec<Command> {
     sources.iter().filter(|s| own || !s.pages).flat_map(|s| untracked(|| (s.commands)())).collect()
 }
 
-/// 列表里的一行：一条命令，或者一组的标题
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Line {
-    Group(String),
-    Item { index: usize, marks: Vec<usize> },
-}
-
 /// 找：没打字时最近用过的在前，然后一组一组地列；打了字按对得上的程度排
-fn find(all: &[Command], recent: &[String], query: &str) -> Vec<Line> {
+fn find(all: &[Command], recent: &[String], query: &str) -> Vec<CommandMatch> {
+    let make_item = |index: usize, marks: Vec<usize>| {
+        let c = &all[index];
+        CommandMatch::Item {
+            index,
+            label: c.label.clone(),
+            group: c.group.clone(),
+            shortcut: c.shortcut.as_deref().map(chord_label),
+            marks,
+            has_icon: c.icon.is_some(),
+        }
+    };
     if query.trim().is_empty() {
         let recent: Vec<usize> = recent.iter().filter_map(|label| all.iter().position(|c| c.label == *label)).collect();
         let mut lines = Vec::new();
         if !recent.is_empty() {
-            lines.push(Line::Group("最近使用".into()));
-            lines.extend(recent.iter().map(|index| Line::Item { index: *index, marks: Vec::new() }));
+            lines.push(CommandMatch::Group(crate::texts::with_kit_texts(|t| t.palette_recent.clone())));
+            lines.extend(recent.iter().map(|index| make_item(*index, Vec::new())));
         }
         let rest: Vec<usize> = (0..all.len()).filter(|i| !recent.contains(i)).collect();
         let mut seen = HashSet::new();
         for group in rest.iter().map(|i| &all[*i].group).filter(|g| seen.insert(*g)) {
             if !group.is_empty() {
-                lines.push(Line::Group(group.clone()));
+                lines.push(CommandMatch::Group(group.clone()));
             }
-            lines.extend(rest.iter().filter(|i| all[**i].group == *group).map(|index| Line::Item { index: *index, marks: Vec::new() }));
+            lines.extend(rest.iter().filter(|i| all[**i].group == *group).map(|index| make_item(*index, Vec::new())));
         }
         return lines;
     }
-    let mut hits: Vec<(i32, Line)> = all
+    let mut hits: Vec<(i32, CommandMatch)> = all
         .iter()
         .enumerate()
-        .filter_map(|(index, c)| search::matches(query, &c.label, &[&c.keywords, &c.group]).map(|hit| (hit.score, Line::Item { index, marks: hit.marks })))
+        .filter_map(|(index, c)| search::matches(query, &c.label, &[&c.keywords, &c.group]).map(|hit| (hit.score, make_item(index, hit.marks))))
         .collect();
     // 分数一样的保持登记的顺序
     hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     hits.into_iter().map(|(_, line)| line).collect()
 }
 
-/// 弹出来的那一块
+/// 弹出来的那一块（默认面板只调用 [`CommandPaletteState`] 的公开方法）
 fn panel(here: Option<WindowHandle>) -> Element {
-    let all = Rc::new(collect(here));
+    let all = collect(here);
     let recent = state().recent.get_untracked();
     let query = signal(String::new());
     // 回车会执行的是第几条（`all` 里的）
@@ -228,120 +459,145 @@ fn panel(here: Option<WindowHandle>) -> Element {
     // 用键盘换的：滚进看得见的地方
     let follow = signal(false);
 
-    let lines = {
-        let all = all.clone();
-        memo(move || query.with(|q| find(&all, &recent, q)))
-    };
-    let items = memo(move || lines.with(|l| l.iter().filter_map(|l| if let Line::Item { index, .. } = l { Some(*index) } else { None }).collect::<Vec<_>>()));
+    let all_for_lines = all.clone();
+    let lines = memo(move || query.with(|q| find(&all_for_lines, &recent, q)));
+    let items = memo(move || lines.with(|l| l.iter().filter_map(|l| if let CommandMatch::Item { index, .. } = l { Some(*index) } else { None }).collect::<Vec<_>>()));
     Effect::new(move || {
         active.set(items.with(|i| i.first().copied()));
         follow.set(true);
     });
 
-    let run = {
-        let all = all.clone();
-        Rc::new(move |index: usize| {
-            let command = all[index].clone();
-            state().recent.update(|r| {
-                r.retain(|label| *label != command.label);
-                r.insert(0, command.label.clone());
-                r.truncate(RECENT);
-            });
-            close();
-            command.run();
-        })
-    };
-    let enter = run.clone();
-    let on_key = move |e: &KeyEvent| {
-        if e.composing {
-            return;
-        }
-        let by: isize = if e.is("ArrowDown") {
-            1
-        } else if e.is("ArrowUp") {
-            -1
-        } else if e.is("Enter") {
-            if let Some(index) = active.get_untracked() {
-                enter(index);
-            }
-            return e.stop_propagation();
-        } else {
-            return;
-        };
-        items.with_untracked(|items| {
-            if items.is_empty() {
-                return;
-            }
-            let at = items.iter().position(|i| Some(*i) == active.get_untracked()).map_or(-1, |i| i as isize);
-            active.set(Some(items[(at + by).rem_euclid(items.len() as isize) as usize]));
-            follow.set(true);
-        });
-        e.stop_propagation();
+    let palette_state = CommandPaletteState {
+        query,
+        active,
+        follow,
+        shared: crate::Stored::new(PaletteShared { all, lines, items, here }),
     };
 
+    let custom = state().views.with_untracked(|views| views.iter().rev().find(|v| belongs(v.window, here)).map(|v| v.view.clone()));
+    if let Some(custom) = custom {
+        return custom(palette_state);
+    }
+
     // 有一条带图标，别的也空出图标的位置，名字对齐
-    let icons = all.iter().any(|c| c.icon.is_some());
-    let line = Rc::new(move |line: Line| match line {
-        Line::Group(title) => text(title).style(&part::GROUP.style()),
-        Line::Item { index, marks } => {
-            let run = run.clone();
-            item(&all[index], &marks, icons, move || active.get() == Some(index), follow)
-                // 指针动了才换：列表在它下面滚动不算
-                .on_pointer_move(move || {
-                    follow.set(false);
-                    active.set(Some(index));
-                })
-                .on_click(move || run(index))
-        }
-    });
+    let icons = palette_state.has_icons();
     let list = move || {
-        let line = line.clone();
-        let list = column().style(&part::LIST.style()).accessibility_role(Role::ListBox).each(move || lines.get(), Line::clone, move |l| line(l));
-        scroll_y_fit(list).max_height(|| (window_size()[1] * 0.6).clamp(120.0, 420.0))
+        let m = aureole::theme::metrics();
+        let group_h = part::group_height(&m);
+        let item_h = part::item_height(&m);
+        let slot_h = move |entry: &CommandMatch| match entry {
+            CommandMatch::Group(_) => group_h + 1.0,
+            CommandMatch::Item { .. } => item_h + 1.0,
+        };
+        let lines_memo = palette_state.shared.get().lines;
+        let total_height = memo(move || lines_memo.with(|l| l.iter().map(slot_h).sum::<f32>()));
+        let scroll = ScrollHandle::new();
+        Effect::new(move || {
+            let Some(active_index) = palette_state.active() else { return };
+            if !palette_state.is_keyboard_follow() {
+                return;
+            }
+            let first_item = palette_state.shared.get().items.with_untracked(|i| i.first().copied());
+            let pos = lines_memo.with_untracked(|lines| {
+                let mut y = 0.0f32;
+                for entry in lines {
+                    let h = slot_h(entry);
+                    if matches!(entry, CommandMatch::Item { index, .. } if *index == active_index) {
+                        return Some((y, h));
+                    }
+                    y += h;
+                }
+                None
+            });
+            let Some((top, h)) = pos else { return };
+            untracked(|| {
+                if first_item == Some(active_index) {
+                    scroll.jump_to(0.0, 0.0);
+                    return;
+                }
+                let (offset, viewport) = (scroll.offset_y(), scroll.viewport_size()[1]);
+                if viewport <= 0.0 {
+                    return;
+                }
+                if top < offset {
+                    scroll.jump_to(0.0, top);
+                } else if top + h > offset + viewport {
+                    scroll.jump_to(0.0, top + h - viewport);
+                }
+            });
+        });
+        let vlist = virtual_list(lines_memo, CommandMatch::clone, slot_h, move |entry| match entry {
+            CommandMatch::Group(title) => text(title).style(&part::GROUP.style()).height(group_h),
+            CommandMatch::Item { index, label: name, shortcut, marks, .. } => item(palette_state, index, &name, shortcut.as_deref(), &marks, icons)
+                .height(item_h)
+                // 指针动了才换：列表在它下面滚动不算
+                .on_pointer_move(move || palette_state.set_active(Some(index)))
+                .on_click(move || {
+                    palette_state.execute(index);
+                }),
+        })
+        .scroll_handle(scroll)
+        .accessibility_role(Role::ListBox)
+        .height(move || {
+            let max_h = ((window_size()[1] * 0.6).clamp(120.0, 420.0) - 12.0).max(item_h);
+            total_height.get().min(max_h)
+        });
+        column().style(&part::LIST.style()).child(vlist)
     };
     column()
         .style(&part::ROOT.style())
         .name("palette")
         .accessibility_role(Role::Dialog)
-        .accessibility_name("命令")
-        .on_key_down_capture(on_key)
+        .accessibility_name(|| crate::texts::with_kit_texts(|t| t.palette_title.clone()))
+        .on_key_down_capture(move |e: &KeyEvent| {
+            if palette_state.handle_key(e) {
+                e.stop_propagation();
+            }
+        })
         .child(
             row()
                 .style(&part::SEARCH.style())
                 .child(row().style(&crate::parts::search::ICON.style()).child(crate::glyphs::search(16.0)))
-                .child(text_field(query).style(&part::INPUT.style()).name("palette:input").placeholder("搜索命令").accessibility_name("搜索命令")),
+                .child(
+                    text_field(palette_state.query_signal())
+                        .style(&part::INPUT.style())
+                        .name("palette:input")
+                        .placeholder(|| crate::texts::with_kit_texts(|t| t.palette_placeholder.clone()))
+                        .accessibility_name(|| crate::texts::with_kit_texts(|t| t.palette_placeholder.clone())),
+                ),
         )
         .child(rect().style(&part::LINE.style()))
-        .child_when(move || items.with(|i| !i.is_empty()), list)
-        .child_when(move || items.with(Vec::is_empty), move || text(move || format!("没有找到“{}”", query.get().trim())).style(&part::NOTHING.style()).name("palette:nothing"))
+        .child_when(move || palette_state.has_matches(), list)
+        .child_when(move || !palette_state.has_matches(), move || {
+            text(move || {
+                let q = palette_state.query();
+                crate::texts::with_kit_texts(|t| t.format_palette_empty(q.trim()))
+            })
+            .style(&part::NOTHING.style())
+            .name("palette:nothing")
+        })
 }
 
-/// 一条命令
-fn item(command: &Command, marks: &[usize], icons: bool, active: impl Fn() -> bool + Copy + 'static, follow: Signal<bool>) -> Element {
-    let handle = ElementHandle::new();
-    Effect::new(move || {
-        if active() && follow.get() {
-            handle.scroll_into_view();
-        }
-    });
+/// 一条命令（只调用 [`CommandPaletteState`] 公开方法）
+fn item(palette: CommandPaletteState, index: usize, name: &str, shortcut: Option<&str>, marks: &[usize], icons: bool) -> Element {
+    let active = move || palette.is_active(index);
     let mut el = row()
         .style_with(&part::ITEM.style(), &States::new().selected(active))
-        .name(format!("palette:{}", command.label))
-        .element_handle(handle)
+        .name(format!("palette:{name}"))
         .accessibility_role(Role::ListBoxOption)
-        .accessibility_name(command.label.clone())
+        .accessibility_name(name.to_owned())
         .accessibility_selected(active)
         .accessibility_active(active);
     if icons {
         let slot = row().style(&part::ICON.style());
-        el = el.child(match &command.icon {
-            Some(icon) => slot.child(icon()),
+        el = el.child(match palette.icon(index) {
+            Some(icon) => slot.child(icon),
             None => slot,
         });
     }
-    el = el.child(label(&command.label, marks).style(&part::LABEL.style()));
-    if let Some(chord) = &command.shortcut {
-        el = el.child(text(chord_label(chord)).style(&part::SHORTCUT.style()));
+    el = el.child(label(name, marks).style(&part::LABEL.style()));
+    if let Some(chord) = shortcut {
+        el = el.child(text(chord.to_owned()).style(&part::SHORTCUT.style()));
     }
     el
 }

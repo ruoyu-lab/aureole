@@ -288,7 +288,7 @@ impl Span {
 /// ```
 #[track_caller]
 pub fn rich_text() -> Element {
-    let mut el = Element::from_kind(crate::text::TextBlock::default());
+    let mut el = Element::from_kind(crate::text::TextBlock::default()).tag_name("rich_text");
     el.rich = Some(Box::new(crate::element::RichProps { rich: true, ..Default::default() }));
     el
 }

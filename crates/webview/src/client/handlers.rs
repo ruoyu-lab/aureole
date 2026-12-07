@@ -397,7 +397,7 @@ fn closed_by_page(shared: &Shared, browser: c_int) {
         return;
     }
     shared.closed.set_if_changed(true);
-    let hook = shared.hooks.borrow().close_requested.clone();
+    let hook = shared.hooks.borrow().close_request.clone();
     if let Some(hook) = hook {
         hook();
     }

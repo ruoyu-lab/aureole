@@ -1,0 +1,26 @@
+[package]
+name = "aureole-charts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Aureole 的官方数据图表包：折线/面积/柱状/散点/K 线/箱线、饼/环形、雷达、热力、仪表盘、漏斗与迷你趋势图，双层零重绘交互、降采样、SVG 矢量导出与三层主题定制"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+3d = ["dep:aureole-3d", "aureole/gpu"]
+
+[dependencies]
+aureole.workspace = true
+aureole-3d = { workspace = true, optional = true }
+
+[dev-dependencies]
+aureole-kit.workspace = true
+aureole-theme = { path = "../theme", default-features = false, features = ["charts"] }

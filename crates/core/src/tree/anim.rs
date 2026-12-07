@@ -152,7 +152,8 @@ thread_local! {
 }
 
 /// 在 `f` 里引起的属性变化不做动画，直接跳到新值，即使属性声明了 [`crate::Element::transition`]。
-/// `f` 里的写入在返回前就生效（即使在处理器的批量更新里）。用来"先复位、再播放"：
+/// "引起的"包括 `f` 里写信号以后要更新的绑定，以及它们再引起的更新：在处理器的批量更新里，这些更新在返回前就做完；
+/// 在副作用里调用时，它们要等正在执行的副作用跑完才轮到，到时照样不做动画。用来"先复位、再播放"：
 ///
 /// ```no_run
 /// # use aureole::prelude::*;
@@ -165,15 +166,16 @@ thread_local! {
 /// ```
 pub fn without_animation<R>(f: impl FnOnce() -> R) -> R {
     WITHOUT_ANIMATION.with(|depth| depth.set(depth.get() + 1));
-    let result = f();
-    // 处理器在批量更新里，副作用要等处理器结束才执行；这里先执行，写入才能"不做动画"
-    reactive::flush_effects();
+    // 写入带标记：排进来的绑定执行时不做动画，哪怕要等别的副作用跑完（在副作用里调用时下面的 flush 什么也不做）
+    let result = reactive::tagged_writes(f);
     WITHOUT_ANIMATION.with(|depth| depth.set(depth.get() - 1));
+    // 处理器在批量更新里，副作用要等处理器结束才执行；这里先执行。之前排着的、和 `f` 无关的副作用不带标记，照常做动画
+    reactive::flush_effects();
     result
 }
 
 /// 在 `f` 里的写入不做动画（覆盖层用）。和 [`without_animation`] 不同，不执行积压的副作用
-#[allow(dead_code, reason = "属性系统按名字读写、覆盖、查来源的底层能力，现在只有测试用")]
+#[cfg_attr(not(any(test, feature = "inspect")), allow(dead_code, reason = "供属性覆盖层、开发工具（inspect 特性）与测试使用"))]
 pub(super) fn instantly<R>(f: impl FnOnce() -> R) -> R {
     struct Restore;
     impl Drop for Restore {
@@ -187,7 +189,7 @@ pub(super) fn instantly<R>(f: impl FnOnce() -> R) -> R {
 }
 
 pub(super) fn animations_disabled() -> bool {
-    WITHOUT_ANIMATION.with(|depth| depth.get() > 0)
+    WITHOUT_ANIMATION.with(|depth| depth.get() > 0) || reactive::is_tagged_update()
 }
 
 /// 系统打开了"减少动态效果"（不订阅：在绑定的副作用里读也不建立依赖）

@@ -53,10 +53,9 @@ fn indicator() -> Style {
         })
 }
 
-/// 输入框里嵌着的文字框（数字输入、日期时间选择）：没有自己的底和描边，外框画
-fn embedded_field(width: f32, m: &Metrics) -> Style {
+/// 输入框里嵌着的文字框（数字输入、日期时间颜色选择）：没有自己的底和描边，外框画
+fn embedded_field(m: &Metrics) -> Style {
     Style::new()
-        .width(width)
         .height(m.control_height - 2.0)
         .radius(0)
         .background(Color::TRANSPARENT)
@@ -66,12 +65,21 @@ fn embedded_field(width: f32, m: &Metrics) -> Style {
         .disabled(|s| s.background(Color::TRANSPARENT).opacity(1.0))
 }
 
+/// 同心内层圆角：关闭圆角（`outer <= 0`）保持 `0`，有圆角时优先取 `outer - inset` 并在小圆角下保底微圆角不塌陷为直角
+fn inner_radius(outer: f32, inset: f32) -> f32 {
+    if outer <= 0.0 {
+        0.0
+    } else {
+        (outer - inset).max((outer * 0.6).min(3.0))
+    }
+}
+
 /// 输入框外框里的小按钮（数字输入的加减、日期时间选择打开面板）
 fn embedded_button(m: &Metrics) -> Style {
     Style::new()
         .size(m.control_height - 2.0, m.control_height - 2.0)
         .shrink(0)
-        .radius(m.radius - 1.0)
+        .radius(inner_radius(m.radius, 1.0))
         .align(Align::Center)
         .justify(Justify::Center)
         .hovered(|s| s.background(tone(|p| p.fill)))
@@ -151,7 +159,7 @@ pub mod checkbox {
     /// 外壳：方框和文字排成一行
     pub static ROOT: Part = Part::new("checkbox", toggle_root);
     /// 方框（`indicator_style`）：勾上、半选时强调色实底
-    pub static BOX: Part = Part::new("checkbox.box", |_| indicator().radius(3));
+    pub static BOX: Part = Part::new("checkbox.box", |m| indicator().radius(if m.radius <= 0.0 { 0.0 } else { m.radius.min(4.0) }));
     /// 勾和横线（`mark_style`）：颜色继承方框的文字颜色，平时透明、勾选时显示
     pub static MARK: Part = Part::new("checkbox.mark", |_| Style::new().opacity(0.0).checked(|s| s.opacity(1.0)));
 }
@@ -200,8 +208,10 @@ pub mod radio {
     pub static ITEM: Part = Part::new("radio.item", |_| Style::new().gap(8).align(Align::Center));
     /// 圆（`indicator_style`）：选中时强调色实底
     pub static CIRCLE: Part = Part::new("radio.circle", |_| indicator().radius(8));
-    /// 圆里的点（`mark_style`）：平时透明、选中时显示
-    pub static MARK: Part = Part::new("radio.mark", |_| Style::new().opacity(0.0).checked(|s| s.opacity(1.0)));
+    /// 圆里的点（`mark_style`）：尺寸、圆角与配色统一由部位控制，平时透明、选中时显示
+    pub static MARK: Part = Part::new("radio.mark", |_| {
+        Style::new().size(6, 6).radius(3).background(tone(|p| p.on_accent)).opacity(0.0).checked(|s| s.opacity(1.0))
+    });
 }
 
 /// 分段选择（[`crate::Segmented`]）
@@ -225,7 +235,7 @@ pub mod segmented {
     pub static ITEM: Part = Part::new("segmented.item", |m| {
         Style::new()
             .padding_x(12)
-            .radius(m.radius - 2.0)
+            .radius(inner_radius(m.radius, 2.0))
             .align(Align::Center)
             .justify(Justify::Center)
             .color(tone(|p| p.muted))
@@ -233,7 +243,7 @@ pub mod segmented {
             .checked(|s| s.color(tone(|p| p.text)))
     });
     /// 选中那一段下面的块（`indicator_style`）：表面的底加淡描边
-    pub static INDICATOR: Part = Part::new("segmented.indicator", |m| Style::new().radius(m.radius - 2.0).background(tone(|p| p.surface)).border(1, tone(|p| p.line)));
+    pub static INDICATOR: Part = Part::new("segmented.indicator", |m| Style::new().radius(inner_radius(m.radius, 2.0)).background(tone(|p| p.surface)).border(1, tone(|p| p.line)));
 }
 
 /// 下拉选择（[`crate::Select`]）
@@ -266,6 +276,7 @@ pub mod select {
             .gap(8)
             .radius(m.radius)
             .align(Align::Center)
+            .color(tone(|p| p.text))
             .focused(|s| s.background(tone(|p| p.accent_soft)))
             .pressed(|s| s.background(tone(|p| p.accent_soft_pressed)))
             .selected(|s| s.color(tone(|p| p.accent_text)))
@@ -319,12 +330,12 @@ pub mod number {
         FIELD.style().height(m.control_height).padding(1).align(Align::Center).width(max_content()).focused(|s| s.border_color(tone(|p| p.accent)))
     });
     /// 里面的文字框（`field_style`）：宽 56，没有自己的底和描边
-    pub static FIELD_TEXT: Part = Part::new("number.field", |m| embedded_field(56.0, m).padding_x(4));
+    pub static FIELD_TEXT: Part = Part::new("number.field", |m| embedded_field(m).width(56.0).padding_x(4));
     /// 加减按钮（`button_style`）
     pub static BUTTON: Part = Part::new("number.button", |m| embedded_button(m).color(tone(|p| p.text)));
 }
 
-/// 日期选择、时间选择的外框（[`crate::DatePicker`]、[`crate::TimePicker`] 共用）
+/// 日期选择、时间选择、颜色选择的外框（[`crate::DatePicker`]、[`crate::TimePicker`]、[`crate::ColorPicker`] 共用）
 pub mod picker {
     use super::*;
 
@@ -338,8 +349,8 @@ pub mod picker {
             .focused(|s| s.border_color(tone(|p| p.accent)))
             .open(|s| s.border_color(tone(|p| p.accent)))
     });
-    /// 里面的文字框（`field_style`）：宽 104，没有自己的底和描边
-    pub static FIELD_TEXT: Part = Part::new("picker.field", |m| embedded_field(104.0, m).padding_x(8));
+    /// 里面的文字框（`field_style`）：没有自己的底和描边（日期、时间选择默认宽 104，颜色选择默认宽 136）
+    pub static FIELD_TEXT: Part = Part::new("picker.field", |m| embedded_field(m).padding_x(8));
     /// 打开面板的按钮（`button_style`）
     pub static BUTTON: Part = Part::new("picker.button", |m| embedded_button(m).color(tone(|p| p.muted)));
 }
@@ -363,7 +374,7 @@ pub mod calendar {
     });
     /// 一天（`day_style`）：今天强调色描边，选中的强调色实底，不能选的变淡
     pub static DAY: Part = Part::new("calendar.day", |m| {
-        hover_fill(Style::new().size(32, 28).shrink(0).radius(m.radius).align(Align::Center).justify(Justify::Center).border(1, Color::TRANSPARENT))
+        hover_fill(Style::new().size(32, 28).shrink(0).radius(m.radius).align(Align::Center).justify(Justify::Center).border(1, Color::TRANSPARENT).color(tone(|p| p.text)))
             .checked(|s| s.border_color(tone(|p| p.accent)))
             .selected(|s| {
                 s.background(tone(|p| p.accent))
@@ -398,7 +409,7 @@ pub mod time {
     pub static COLUMN: Part = Part::new("time.column", |_| Style::new().width(62).height(224));
     /// 一列里的一项：选中的强调色实底
     pub static ITEM: Part = Part::new("time.item", |m| {
-        hover_fill(Style::new().height(28).shrink(0).radius(m.radius).align(Align::Center).justify(Justify::Center))
+        hover_fill(Style::new().height(28).shrink(0).radius(m.radius).align(Align::Center).justify(Justify::Center).color(tone(|p| p.text)))
             .selected(|s| {
                 s.background(tone(|p| p.accent))
                     .color(tone(|p| p.on_accent))
@@ -421,20 +432,26 @@ pub mod color {
     pub static HUE: Part = Part::new("color.hue", |_| Style::new().width(pct(100)).height(16).align(Align::Center));
     /// 透明度条
     pub static ALPHA: Part = Part::new("color.alpha", |_| Style::new().width(16).shrink(0).align(Align::Center));
-    /// 色相、透明度条的轨道
+    /// 色相、透明度条的轨道（`slider_track_style`）
     pub static SLIDER_TRACK: Part = Part::new("color.slider_track", |_| Style::new().radius(8));
-    /// 格式切换和数值
+    /// 色相、透明度条上的圆钮（`slider_thumb_style`，叠在滑块默认圆钮之上）
+    pub static SLIDER_THUMB: Part = Part::new("color.slider_thumb", |_| Style::new());
+    /// 输入框旁边的颜色预览（`preview_style`）：30 见方
+    pub static PREVIEW: Part = Part::new("color.preview", |_| Style::new().size(30, 30).shrink(0));
+    /// 面板里的颜色值输入框（`value_field_style`）：铺满一行剩余宽度
+    pub static VALUE_FIELD: Part = Part::new("color.value_field", |_| Style::new().width(0).grow(1).min_width(0));
+    /// 格式切换和数值（`format_style`）
     pub static FORMAT: Part = Part::new("color.format", |_| Style::new().min_width(0).padding_x(6).gap(2).shrink(0));
     /// 方块、条上的圆点：白边加一圈淡影，在任何颜色上都看得见
     pub static THUMB: Part = Part::new("color.thumb", |_| {
         Style::new().size(14, 14).radius(7).border(2, Color::WHITE).shadow(Shadow::new(0.0, 0.0, 2.0, Color::rgba(0, 0, 0, 0.5)))
     });
     /// 预设的色块：选中的强调色描边
-    pub static SWATCH: Part = Part::new("color.swatch", |_| {
+    pub static SWATCH: Part = Part::new("color.swatch", |m| {
         Style::new()
             .size(20, 20)
             .padding(2)
-            .radius(5)
+            .radius(if m.radius <= 0.0 { 0.0 } else { m.radius.min(5.0) })
             .border(1, Color::TRANSPARENT)
             .hovered(|s| s.border_color(tone(|p| p.border_hover)))
             .selected(|s| s.border_color(tone(|p| p.accent)))
@@ -447,13 +464,16 @@ pub mod file {
 
     /// 外壳：按钮和文件名排成一行，宽 300，拖着文件进来时描边换成强调色
     pub static ROOT: Part = Part::new("file", |m| {
+        let pad = 2.0;
+        let outer_radius = if m.radius > 0.0 { m.radius + pad } else { 0.0 };
         dim(m)
             .gap(8)
             .align(Align::Center)
-            .width(300)
+            .min_width((m.control_height * 8.0).round())
+            .width(max_content())
             .max_width(pct(100))
-            .padding(2)
-            .radius(m.radius)
+            .padding(pad)
+            .radius(outer_radius)
             .border(1, Color::TRANSPARENT)
             .font_size(m.font_size)
             .open(|s| s.border_color(tone(|p| p.accent)))
@@ -462,9 +482,11 @@ pub mod file {
     pub static BUTTON: Part = Part::new("file.button", |_| Style::new().shrink(0));
     /// 文件名（`label_style`）：没选时是占位文字的颜色
     pub static LABEL: Part = Part::new("file.label", |_| Style::new().color(tone(|p| p.placeholder)).selected(|s| s.color(tone(|p| p.text))));
-    /// 清除按钮（`clear_style`）
+    /// 清除按钮（`clear_style`）：与左侧选择按钮同高，保证上/右/下距外框等距且同心圆角
     pub static CLEAR: Part = Part::new("file.clear", |m| {
-        hover_fill(Style::new().size(22, 22).shrink(0).radius(m.radius).align(Align::Center).justify(Justify::Center).color(tone(|p| p.muted)))
+        let size = m.control_height;
+        let r = m.radius.min(size / 2.0).max(0.0);
+        hover_fill(Style::new().size(size, size).shrink(0).radius(r).align(Align::Center).justify(Justify::Center).color(tone(|p| p.muted)))
     });
 }
 

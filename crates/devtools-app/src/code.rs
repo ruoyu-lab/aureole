@@ -143,7 +143,7 @@ pub fn rust_value(value_type: &str, text: &str) -> String {
         "Color" => color(text).unwrap_or_else(|| comment(text)),
         "Fill" => color(text).unwrap_or_else(|| comment(text)),
         "Angle" => angle(text).unwrap_or_else(|| comment(text)),
-        "Align" | "Justify" | "Direction" | "TextAlign" | "InlineAlign" | "ImageFit" | "SubmitKey" | "Cursor" | "BlendMode" | "DragPreview" => {
+        "Align" | "Justify" | "Direction" | "TextAlign" | "InlineAlign" | "ImageFit" | "SubmitKey" | "Cursor" | "HitTest" | "BlendMode" | "DragPreview" => {
             let ty = value_type;
             if text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { format!("{ty}::{}", camel(text)) } else { comment(text) }
         }

@@ -73,7 +73,7 @@ pub fn view(model: Model) -> Element {
         .background(theme::float)
         .shadow(float_shadow)
         .color(ink)
-        .child(focused(field))
+        .child(super::element::focused(field))
         .child(hline())
         .child_when(move || items.with(Vec::is_empty), || row().height(ROW).padding_x(14).align(Align::Center).child(theme::empty("没有对得上的")))
         .child(
@@ -86,12 +86,6 @@ pub fn view(model: Model) -> Element {
         )
 }
 
-/// 挂上以后马上拿到焦点
-fn focused(field: Element) -> Element {
-    let handle = FocusHandle::new();
-    field.focus_handle(handle).on_mount(move || handle.focus())
-}
-
 /// 一项：种类、名字、右边淡色的
 fn palette_row(model: Model, items: Memo<Vec<PaletteItem>>, item: PaletteItem) -> Element {
     let key = (item.kind, item.title.clone(), item.note.clone());
@@ -100,6 +94,10 @@ fn palette_row(model: Model, items: Memo<Vec<PaletteItem>>, item: PaletteItem) -
     let action = item.action;
     row()
         .name(format!("palette-{}", item.title))
+        .focusable(true)
+        .accessibility_role(Role::ListBoxOption)
+        .accessibility_selected(chosen)
+        .accessibility_name(item.title.clone())
         .height(ROW)
         .padding_x(14)
         .gap(10)

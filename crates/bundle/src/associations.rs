@@ -13,6 +13,7 @@
 
 use std::path::PathBuf;
 
+use aureole_installer::desktop_quote;
 use serde_json::Value;
 
 use crate::plist::{Dict, Value as Plist};
@@ -271,17 +272,6 @@ pub fn windows_registry(name: &str, identifier: &str, exe: &str, schemes: &[Stri
         key(format!("Applications\\{exe_name}\\SupportedTypes"), &values);
     }
     out
-}
-
-/// `.desktop` 文件 Exec 里的一个参数：有特殊字符时加引号转义
-fn desktop_quote(arg: &str) -> String {
-    if arg.chars().any(|c| c.is_whitespace() || "\"'\\><~|&;$*?#()`".contains(c)) {
-        let escaped: String = arg.chars().flat_map(|c| if "\"`$\\".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
-        // .desktop 的字符串值里反斜杠本身还要再转义一次
-        format!("\"{}\"", escaped.replace('\\', "\\\\"))
-    } else {
-        arg.to_owned()
-    }
 }
 
 /// Linux 的 `.desktop` 文件（装到 `~/.local/share/applications/<包标识符>.desktop`）：

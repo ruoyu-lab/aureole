@@ -485,7 +485,7 @@ where
                             if !element.props.has(PropId::GROW) && !element.props.has(PropId::HEIGHT) {
                                 element.put(PropId::GROW, Slot::Static(1.0f32.store()));
                             }
-                            tree::mount(&tree, column().child(element).into_element())
+                            tree::mount_in(&tree, parent, column().child(element).into_element())
                         });
                         (node, scope)
                     });
@@ -497,6 +497,7 @@ where
                 }
                 removed.extend(old.into_values());
                 for (node, scope) in removed {
+                    tree::cancel_gestures_within(&tree, node);
                     scope.dispose();
                     tree.borrow_mut().unmount(node);
                 }

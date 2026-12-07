@@ -6,7 +6,7 @@
 
 use scene::{Clip, DisplayList};
 
-use crate::canvas::{Drawing, Item, TextKey};
+use crate::canvas::{CachedText, Drawing, Item, TextKey, TextKeyLookup, TextKeyStyle};
 use crate::geometry::Affine;
 use crate::geometry::Rect;
 use crate::gradient::Fill;
@@ -44,7 +44,7 @@ impl Drawing {
 
     /// 把记下的东西放进显示列表。图元自己设好层和裁剪
     pub(crate) fn paint_into(&mut self, text: &mut TextSystem, area: CanvasArea, list: &mut DisplayList) {
-        let Drawing { recording, rasters, texts, style } = self;
+        let Drawing { recording, rasters, texts, text_stamp, style } = self;
         let Some(rec) = recording.as_ref() else { return };
         // 画布坐标 -> 层坐标
         let m = area.local.compose(&Affine { linear: Affine::IDENTITY.linear, offset: [area.bounds.x, area.bounds.y] });
@@ -73,7 +73,15 @@ impl Drawing {
         let translate = m.is_translation();
         let mut gradients = rec.gradients.iter().peekable();
         let mut paths = 0;
-        let mut used_texts: Vec<TextKey> = Vec::new();
+        *text_stamp = text_stamp.wrapping_add(1);
+        if *text_stamp == 0 {
+            for cached in texts.values_mut() {
+                cached.stamp = 0;
+            }
+            *text_stamp = 1;
+        }
+        let stamp = *text_stamp;
+        let mut used_texts = 0usize;
         for item in &rec.items {
             match item {
                 Item::Quads(start, end) => {
@@ -136,18 +144,25 @@ impl Drawing {
                 Item::Text(t) => {
                     let label = &t.text_style;
                     let text_style = label.resolve(style);
-                    let key = TextKey {
-                        text: t.text.clone(),
+                    let key_style = TextKeyStyle {
                         numbers: [text_style.size.to_bits(), text_style.weight.to_bits(), text_style.letter_spacing.to_bits()],
                         family: text_style.family,
                         flags: u8::from(text_style.tabular) | (u8::from(text_style.italic) << 1),
                     };
-                    let layout = texts.entry(key.clone()).or_insert_with(|| {
+                    let lookup: (&str, TextKeyStyle) = (t.text.as_str(), key_style);
+                    let layout = if let Some(cached) = texts.get_mut(&lookup as &dyn TextKeyLookup) {
+                        if cached.stamp != stamp {
+                            cached.stamp = stamp;
+                            used_texts += 1;
+                        }
+                        &cached.layout
+                    } else {
                         let mut layout = text.build(&t.text, &text_style);
                         layout.break_all_lines(None);
-                        layout
-                    });
-                    used_texts.push(key);
+                        used_texts += 1;
+                        let key = TextKey { text: t.text.clone(), style: key_style };
+                        &texts.entry(key).or_insert(CachedText { layout, stamp }).layout
+                    };
                     let (width, height) = (layout.width(), layout.height());
                     let baseline = layout.lines().next().map_or(0.0, |line| line.metrics().baseline);
                     let [h, v] = label.anchor();
@@ -183,13 +198,12 @@ impl Drawing {
                 }
             }
         }
-        // 这一次没用到的路径图集预留块还回去，没用到的排版丢掉
+        // 这一次没用到的路径图集预留块还回去，没用到的排版按帧戳淘汰
         for raster in rasters.drain(paths..) {
             text.release_slot(raster.slot);
         }
-        if texts.len() > used_texts.len() {
-            let used: std::collections::HashSet<&TextKey> = used_texts.iter().collect();
-            texts.retain(|k, _| used.contains(k));
+        if texts.len() > used_texts {
+            texts.retain(|_, cached| cached.stamp == stamp);
         }
     }
 }

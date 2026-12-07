@@ -9,7 +9,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use crate::PlatformBackend;
 use crate::system::portable::uri_to_path;
 
 /// 这个平台的实现，由 [`crate::NativeBackend`] 调用
@@ -17,23 +16,6 @@ use crate::system::portable::uri_to_path;
 pub(crate) use apple as imp;
 #[cfg(not(target_os = "macos"))]
 pub(crate) use fallback as imp;
-
-/// 系统会不会用打开事件交来网址和文件：macOS 打包成 .app 时会；其他平台的网址和文件都在命令行参数里
-pub fn delivers_events() -> bool {
-    crate::native().single_instance().delivers_open_events()
-}
-
-/// 登记打开事件（打开网址、打开文档）的回调，在主线程调用；再调用一次换掉回调。
-/// 只有 macOS 有打开事件，其他平台什么都不做
-pub fn listen(on_open: OnOpen) {
-    crate::native().single_instance().listen_open_events(on_open);
-}
-
-/// 单实例里后启动的那个（macOS 打包成 .app，被系统启动来打开网址、文档）：收下系统交来的打开事件，
-/// 最多等 `timeout`，然后转给已经在运行的实例。其他平台马上返回空的
-pub fn collect_launch(timeout: std::time::Duration) -> Opened {
-    crate::native().single_instance().collect_launch_events(timeout)
-}
 
 /// 要打开的网址和文件
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -222,6 +204,16 @@ pub(crate) mod apple {
                     forEventClass: CORE_EVENT, andEventID: OPEN_DOCUMENTS];
             }
         }
+
+        /// 从 Apple Event 管理器注销两个处理函数，避免对象释放后延迟到达的事件派发到悬垂指针
+        fn uninstall() {
+            let manager = NSAppleEventManager::sharedAppleEventManager();
+            // SAFETY: 四字符代码是 UInt32；注销已登记的事件处理器（未登记时系统忽略）
+            unsafe {
+                let _: () = msg_send![&*manager, removeEventHandlerForEventClass: GET_URL, andEventID: GET_URL];
+                let _: () = msg_send![&*manager, removeEventHandlerForEventClass: CORE_EVENT, andEventID: OPEN_DOCUMENTS];
+            }
+        }
     }
 
     fn direct_object(event: &NSAppleEventDescriptor) -> Option<Retained<NSAppleEventDescriptor>> {
@@ -281,6 +273,8 @@ pub(crate) mod apple {
             }
         }
         if let Some(handler) = HANDLER.with(|h| h.borrow_mut().take()) {
+            // 先注销 Apple Event 处理器再释放 handler，避免延迟事件派发到已释放对象
+            OpenHandler::uninstall();
             // SAFETY: handler 是 listen 里用 addObserver 登记的那个观察者对象，类型对得上
             unsafe { NSNotificationCenter::defaultCenter().removeObserver(&handler) };
         }

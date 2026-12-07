@@ -8,7 +8,7 @@ use crate::runtime::{DefinedAt, HandleMarker, Kind, NodeId, Value, read_value, t
 ///
 /// 和 [`Signal`](crate::Signal) 一样归创建时的作用域、句柄能随意被闭包捕获，所以不用为每个闭包先克隆一份；
 /// 不同的是读不订阅、写不通知，值变了界面也不会更新（要更新就用信号）。作用域释放后再读会 panic，
-/// 确实可能已经释放时用 [`StoredValue::try_with`]。
+/// 确实可能已经释放时用 [`StoredValue::try_get`]、[`StoredValue::try_with`]。
 pub struct StoredValue<T> {
     id: NodeId,
     defined: DefinedAt,
@@ -56,6 +56,15 @@ impl<T: 'static> StoredValue<T> {
     #[track_caller]
     pub fn try_with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
         try_read_value(with_runtime(|rt| rt.snapshot(self.id)), self.defined, f)
+    }
+
+    /// 和 [`StoredValue::get`] 一样读取一份（不订阅），已经释放时是 `None`
+    #[track_caller]
+    pub fn try_get(&self) -> Option<T>
+    where
+        T: Clone,
+    {
+        self.try_with(T::clone)
     }
 
     /// 换成新的值（不通知谁）。已经释放时什么都不做

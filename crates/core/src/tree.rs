@@ -41,6 +41,7 @@ mod drag_drop;
 mod flow;
 mod visual_effects;
 mod frame;
+mod stylesheet;
 #[cfg(feature = "char-grid")]
 mod char_grid;
 mod commit;
@@ -83,14 +84,14 @@ pub(crate) use accessibility::accessibility_id;
 pub use drag_drop::DragOutRequest;
 pub(crate) use drag_drop::{finish_out, visit_drop, visit_leave, visit_over};
 pub(crate) use route::{
-    cancel_pointer, end_composition, external_drag_leave, external_drag_over, external_drop, field_change, file_drop, file_hover, hand_off, ime, key_down, key_up, mouse_button, pinch, pointer_move,
+    cancel_gestures_within, cancel_pointer, end_composition, external_drag_leave, external_drag_over, external_drop, field_change, file_drop, file_hover, hand_off, ime, key_down, key_up, mouse_button, pinch, pointer_move,
     refresh_hover, release_keys, rotate,
     set_modifiers,
     touch_cancel, touch_down, touch_move, touch_up,
 };
 pub(crate) use mount::{attach_metrics, mount_root};
 pub use mount::{take_ignored_children, take_misapplied};
-pub(crate) use mount::{bind, mount};
+pub(crate) use mount::{bind, mount, mount_in};
 use route::run_focus_callbacks;
 pub(crate) use frame::advance;
 #[cfg(feature = "inspect")]
@@ -278,6 +279,8 @@ pub(crate) struct Tree {
     caret_given: Option<NodeId>,
     /// 覆盖层：被覆盖着的属性和撤掉时回到的值（见 `tree/sources.rs`）
     overrides: sources::Overrides,
+    /// 子树作用域样式表与增量重算脏标记（见 `tree/stylesheet.rs`）
+    stylesheets: stylesheet::StyleSheets,
     /// 开发工具在某个状态下改的值（见 `tree/sources.rs`）
     #[cfg(feature = "inspect")]
     state_overrides: sources::StateOverrides,
@@ -315,6 +318,7 @@ impl Tree {
             shared: Shared::default(),
             caret_given: None,
             overrides: sources::Overrides::default(),
+            stylesheets: stylesheet::StyleSheets::default(),
             #[cfg(feature = "inspect")]
             state_overrides: sources::StateOverrides::default(),
             #[cfg(feature = "inspect")]
@@ -397,9 +401,10 @@ impl Tree {
         Some(crate::host::Scene { list: self.paint.list().clone(), layers: self.paint.layers().clone(), patch })
     }
 
-    /// 登记一个自定义着色器，返回给 `Paint::shader` 用的编号（同一份源码只登记一次）
-    pub(crate) fn register_shader(&mut self, shader: &Shader) -> u32 {
-        self.paint.register_shader(shader)
+    /// 登记一个自定义着色器，返回给 `Paint::shader` 用的编号（0 表示安全降级；表满时回收未被引用的旧槽位）
+    pub(crate) fn register_shader(&mut self, id: NodeId, shader: &Shader) -> u16 {
+        let nodes = &self.nodes;
+        self.paint.register_shader(shader, || nodes.referenced_shaders(Some(id)))
     }
 
     /// 自上次以来合成层的变化（动画的新状态、卸载的层、改过的滚动状态），连同这一帧的时间交给渲染线程
@@ -415,6 +420,11 @@ impl Tree {
         self.commit.idle()
             && !self.anim.busy()
             && self.scrolls_idle()
+    }
+
+    /// 还有没做的布局、绘制、合成层提交或持续动画（别的窗口的输入改了共享信号时，宿主用它判断是否要恢复本窗口的帧时钟）
+    pub(crate) fn needs_frame(&self) -> bool {
+        !self.commit.idle() || self.wants_frames()
     }
 
     /// 还要每帧推进：有动画（含时间线、共享元素的飞行）、退场、焦点环在动、视口在滚动、拖放没完、动图在播、
@@ -435,8 +445,10 @@ impl Tree {
             || (self.shared.flying() > 0 && crate::clock::running())
             || !self.scrolls_idle()
             || self.layout.is_dirty()
+            || self.stylesheets.is_dirty()
             || self.paint.is_dirty()
             || self.paint.has_patches()
+            || self.router.is_hover_dirty()
             || self.images.playing();
         let next = if busy { NextFrame::Continuous } else { self.kinds_next_frame() };
         // 开发工具让重画的地方闪一下：新闪的马上画，闪完的到点拿掉
@@ -566,6 +578,8 @@ impl Tree {
         let cold = Cold {
             sources: sources::Sources::of(&element.props),
             name: None,
+            tag: element.tag,
+            sheet: None,
             slots: Vec::new(),
             exit: mem::take(&mut element.exit),
             handlers: mem::take(&mut element.events.handlers),
@@ -615,6 +629,9 @@ impl Tree {
                     children.insert(index.min(children.len()), child);
                 }
             }
+            if *old == children {
+                return;
+            }
         }
         if let Some(cold) = self.nodes.cold_mut(id) {
             cold.slots[slot] = ChildSlot::Dynamic(children);
@@ -649,6 +666,7 @@ impl Tree {
         self.layout.set_children(layout, &layouts);
         self.sort_children(id);
         self.nodes.restructured();
+        self.stylesheets.mark_dirty();
         self.layout.invalidate();
         self.layout.restyle();
         self.accessibility.touch(id);
@@ -661,6 +679,7 @@ impl Tree {
         self.depart_subtree(id);
         let mut stack = vec![id];
         while let Some(id) = stack.pop() {
+            stylesheet::dispose_node(self, id);
             let content = self.nodes.take_kind(id);
             let Some(node) = self.nodes.remove(id) else { continue };
             stack.extend(node.mask());
@@ -703,8 +722,38 @@ impl Tree {
         self.forget_nodes(Leave::Unmount);
         self.nodes.restructured();
         self.kinds.retain(|id| self.nodes.contains_key(id));
+        self.stylesheets.retain(|id| self.nodes.contains_key(id));
         self.forget_selection_roots();
         self.layout.invalidate();
+    }
+
+    /// 同步节点的禁用位到样式表状态信号（使动态 `.disabled(..)` 驱动 `:disabled` 规则）
+    pub(super) fn sync_disabled_state(&mut self, id: NodeId, disabled: bool) {
+        if let Some(own) = self.nodes.cold(id).and_then(|c| c.sheet.as_deref()).and_then(|s| s.own_states) {
+            own.bits.update(|b| if disabled { *b |= crate::style::DISABLED } else { *b &= !crate::style::DISABLED });
+        }
+    }
+
+    /// 为已挂载节点写入或更新样式表规则声明的过渡曲线
+    pub(super) fn set_sheet_transition(&mut self, id: NodeId, property: PropId, curve: animation::Curve) {
+        let Some(node) = self.nodes.get_mut(id) else { return };
+        if let Some(slot) = node.animations.iter_mut().find(|s| s.property == property) {
+            slot.curve = curve;
+        } else {
+            node.animations.push(AnimSlot::new(property, curve));
+        }
+        if property == PropId::LAYOUT_POSITION {
+            if !node.layer {
+                node.layer = true;
+                node.refresh_flags();
+                self.paint.invalidate_by(Some(id), paint::PaintWhy::Layer);
+            }
+            self.anim.track_slide(id);
+        } else if is_compositor(property) && !node.layer {
+            node.layer = true;
+            node.refresh_flags();
+            self.paint.invalidate_by(Some(id), paint::PaintWhy::Layer);
+        }
     }
 
     /// 沿树向下计算继承的文字样式，写进文字和输入框；只有样式真的变了才重新排版
@@ -728,6 +777,7 @@ impl Tree {
                 selection: own.selection.unwrap_or(parent.selection),
             };
             let (underline, strikethrough) = (own.underline, own.strikethrough);
+            self.layout.set_font_size(node.layout, inherited.size, root.size);
             if node.paint.color != inherited.color {
                 node.paint.color = inherited.color.clone();
                 self.paint.invalidate_by(Some(id), paint::PaintWhy::Property(PropId::COLOR));
@@ -1033,7 +1083,7 @@ impl Tree {
         callbacks
     }
 
-    /// 多行输入框的插入点动过：让外面的视口把它滚进来（布局之后、绘制之前，用新的内容高度）
+    /// 多行输入框的插入点动过：滚进当前视口（布局之后、绘制之前，用新的内容高度）
     fn reveal_caret(&mut self, now: f64) {
         let Some(id) = self.router.focused() else { return };
         let Some(editor) = self.nodes.kind_mut::<EditorBlock>(id) else { return };

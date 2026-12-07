@@ -51,7 +51,7 @@ fn wrapped(script: &UserScript) -> String {
             script.source()
         ),
     };
-    if script.all_frames() { source } else { format!("if (window === window.top) {{\n{source}\n}}") }
+    if script.is_all_frames() { source } else { format!("if (window === window.top) {{\n{source}\n}}") }
 }
 
 /// 页面建好了（`engine::created`，DevTools 的观察者已经装好）：注册脚本。`immediately` 时让脚本在已经有的文档里也跑一次

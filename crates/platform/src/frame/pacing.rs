@@ -20,7 +20,9 @@ const LONGEST: Duration = Duration::from_millis(50);
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) struct IntervalEstimate {
     initial: Duration,
-    recent: Vec<Duration>,
+    recent: [Duration; Self::WINDOW],
+    len: usize,
+    next: usize,
     last: Option<Instant>,
 }
 
@@ -29,7 +31,7 @@ impl IntervalEstimate {
     const WINDOW: usize = 9;
 
     pub(crate) fn new(initial: Duration) -> Self {
-        Self { initial: initial.clamp(SHORTEST, LONGEST), recent: Vec::with_capacity(Self::WINDOW), last: None }
+        Self { initial: initial.clamp(SHORTEST, LONGEST), recent: [Duration::ZERO; Self::WINDOW], len: 0, next: 0, last: None }
     }
 
     /// 改初值（帧率提示变了）：已经量到的不动
@@ -44,10 +46,11 @@ impl IntervalEstimate {
         {
             let delta = at - last;
             if (SHORTEST..=LONGEST).contains(&delta) {
-                if self.recent.len() == Self::WINDOW {
-                    self.recent.remove(0);
+                self.recent[self.next] = delta;
+                self.next = (self.next + 1) % Self::WINDOW;
+                if self.len < Self::WINDOW {
+                    self.len += 1;
                 }
-                self.recent.push(delta);
             }
         }
         self.last = Some(at);
@@ -58,13 +61,19 @@ impl IntervalEstimate {
         self.last = None;
     }
 
+    /// 是否已经采集到真实的相邻刷新样本
+    pub(crate) fn has_samples(&self) -> bool {
+        self.len > 0
+    }
+
     pub(crate) fn get(&self) -> Duration {
-        if self.recent.is_empty() {
+        if self.len == 0 {
             return self.initial;
         }
-        let mut sorted = self.recent.clone();
-        sorted.sort_unstable();
-        sorted[sorted.len() / 2]
+        let mut sorted = self.recent;
+        let samples = &mut sorted[..self.len];
+        samples.sort_unstable();
+        samples[self.len / 2]
     }
 }
 
@@ -187,13 +196,15 @@ pub(crate) struct CallbackPacing {
     paused: bool,
     /// 要了回调、还没到
     in_flight: bool,
-    /// 回调到了，下一次 `poll` 出帧
+    /// 回调到了，下一次 `poll` 出帧（若受帧率上限门控，推迟到门控放开再交）
     arrived: bool,
     /// 开始、恢复后马上出帧
     due_now: bool,
     last_frame: Option<Instant>,
     last_now: Option<Instant>,
     estimate: IntervalEstimate,
+    /// 帧率上限对应的最短帧间隔；`Duration::ZERO` 表示不限
+    min_interval: Duration,
 }
 
 /// [`CallbackPacing::poll`] 的结果
@@ -218,6 +229,7 @@ impl CallbackPacing {
             last_frame: None,
             last_now: None,
             estimate: IntervalEstimate::new(interval),
+            min_interval: Duration::ZERO,
         }
     }
 
@@ -249,9 +261,42 @@ impl CallbackPacing {
         self.estimate.set_initial(interval);
     }
 
-    /// 回调没到多久就按计时器补一帧：四个间隔，至少 100 毫秒（藏起来的窗口最多每秒 10 帧）
+    /// 按帧率提示同时更新默认间隔与帧率上限门控
+    pub(crate) fn set_rate_hint(&mut self, range: super::FrameRateRange) {
+        self.set_interval_hint(range.interval());
+        self.min_interval = range.min_interval();
+    }
+
+    /// 帧率上限要求的两帧最短间隔（未设上限或上限不低于实际刷新率时为 0）
+    fn frame_gap(&self) -> Duration {
+        if self.min_interval.is_zero() {
+            return Duration::ZERO;
+        }
+        if !self.estimate.has_samples() {
+            return self.min_interval;
+        }
+        let period = self.estimate.get();
+        let divisor = refresh_divisor(period, self.min_interval);
+        if divisor <= 1 {
+            Duration::ZERO
+        } else {
+            (period * divisor).max(self.min_interval)
+        }
+    }
+
+    /// 按帧率上限，下一帧最早可以交出的时刻；不需要等待时是 `None`
+    fn ready_at(&self) -> Option<Instant> {
+        let last = self.last_frame?;
+        let gap = self.frame_gap();
+        if gap.is_zero() {
+            return None;
+        }
+        Some(last + gap)
+    }
+
+    /// 回调没到多久就按计时器补一帧：四个间隔，至少 100 毫秒，且不短于帧率上限间隔（藏起来的窗口最多每秒 10 帧）
     pub(crate) fn stall_after(&self) -> Duration {
-        (self.estimate.get() * 4).max(Duration::from_millis(100))
+        (self.estimate.get() * 4).max(Duration::from_millis(100)).max(self.frame_gap())
     }
 
     /// 要的回调在 `at` 到了
@@ -278,6 +323,22 @@ impl CallbackPacing {
         if !(self.arrived || self.due_now || stalled) {
             return idle;
         }
+        let mut gated = false;
+        if !self.due_now
+            && let Some(last) = self.last_frame
+            && let Some(ready) = self.ready_at()
+        {
+            // 尚未测得显示器真实周期时，沿用 refresh_divisor 的 5% 容差：与上限同频的刷新不误拦
+            let within_tolerance = !self.estimate.has_samples() && refresh_divisor(now.saturating_duration_since(last), self.min_interval) <= 1;
+            if now < ready && !within_tolerance {
+                return idle;
+            }
+            gated = !within_tolerance;
+        }
+        if gated {
+            // 经过节流等待才出帧：下一次回调间隔包含等待时间，不算显示器的真实刷新周期
+            self.estimate.break_sequence();
+        }
         self.arrived = false;
         self.due_now = false;
         self.last_frame = Some(now);
@@ -290,8 +351,11 @@ impl CallbackPacing {
         if !self.started || self.paused {
             return None;
         }
-        if self.arrived || self.due_now {
+        if self.due_now {
             return Some(self.last_now.unwrap_or_else(Instant::now));
+        }
+        if self.arrived {
+            return Some(self.ready_at().unwrap_or_else(|| self.last_now.unwrap_or_else(Instant::now)));
         }
         Some(self.last_frame.map_or_else(|| self.last_now.unwrap_or_else(Instant::now), |last| last + self.stall_after()))
     }
@@ -299,7 +363,7 @@ impl CallbackPacing {
 
 /// 刷新几次交一帧：两帧之间至少隔 `min_gap`（帧率上限的倒数），而且只能隔整数个刷新——隔 1.4 个刷新的话
 /// 有的帧隔一个、有的隔两个，看着一顿一顿。上限不低于刷新率时每次刷新都交；只低一点（5% 以内）也算每次都交
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub(crate) fn refresh_divisor(period: Duration, min_gap: Duration) -> u32 {
     let ratio = min_gap.as_secs_f64() / period.as_secs_f64().max(1e-6);
     (ratio - 0.05).ceil().clamp(1.0, 1000.0) as u32

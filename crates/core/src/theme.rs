@@ -53,7 +53,6 @@ use crate::system::Appearance;
 /// 一套颜色。外观有浅色、深色两套，[`palette`] 按应用此刻的外观取。
 /// 框架自带的是 [`Palette::LIGHT`]、[`Palette::DARK`]；自己的一套先取一套再改字段（`let mut p = Palette::LIGHT; p.background = ..;`）
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct Palette {
     /// 窗口底色
     pub background: Color,
@@ -170,22 +169,22 @@ impl Palette {
         on_tooltip: Color::WHITE,
     };
 
-    /// 深色：深灰的窗口底、稍亮一点的表面、浅灰的字；强调色和浅色一样
+    /// 深色：纯中性炭灰底面、稍亮一点的表面、柔和浅灰字；强调色和浅色一样
     pub const DARK: Self = Self {
-        background: Color::hex(0x1b1d20),
-        surface: Color::hex(0x25282c),
-        text: Color::hex(0xe3e6ea),
-        muted: Color::hex(0x9aa2ac),
-        placeholder: Color::hex(0x6f7782),
-        border: Color::hex(0x41464d),
-        border_hover: Color::hex(0x5b626b),
-        line: Color::hex(0x34383e),
-        indicator: Color::hex(0x6c747e),
-        fill: Color::hex(0x2f3338),
-        fill_pressed: Color::hex(0x383d43),
-        track: Color::hex(0x42474e),
-        track_hover: Color::hex(0x4c5259),
-        track_pressed: Color::hex(0x565d65),
+        background: Color::hex(0x1e1e1e),
+        surface: Color::hex(0x262626),
+        text: Color::hex(0xeaeaea),
+        muted: Color::hex(0x949494),
+        placeholder: Color::hex(0x686868),
+        border: Color::hex(0x3a3a3a),
+        border_hover: Color::hex(0x4d4d4d),
+        line: Color::hex(0x2d2d2d),
+        indicator: Color::hex(0x6b6b6b),
+        fill: Color::hex(0x2b2b2b),
+        fill_pressed: Color::hex(0x353535),
+        track: Color::hex(0x383838),
+        track_hover: Color::hex(0x444444),
+        track_pressed: Color::hex(0x4f4f4f),
         accent: Color::hex(0x2563eb),
         accent_hover: Color::hex(0x1f55d0),
         accent_pressed: Color::hex(0x1b48b0),
@@ -203,10 +202,10 @@ impl Palette {
         warning: Color::hex(0xd29922),
         warning_soft: Color::hex(0x3a2f17),
         selection: Color::rgba(37, 99, 235, 0.45),
-        selection_inactive: Color::rgba(255, 255, 255, 0.18),
-        code: Color::rgba(255, 255, 255, 0.12),
-        scrollbar: Color::rgba(255, 255, 255, 0.45),
-        tooltip: Color::hex(0x3a3f46),
+        selection_inactive: Color::rgba(180, 180, 180, 0.055),
+        code: Color::rgba(180, 180, 180, 0.032),
+        scrollbar: Color::rgba(192, 192, 192, 0.14),
+        tooltip: Color::hex(0x363636),
         on_tooltip: Color::WHITE,
     };
 
@@ -215,13 +214,13 @@ impl Palette {
     pub fn with_accent(mut self, accent: Color) -> Self {
         let dark = lightness(self.surface) < 0.5;
         self.accent = accent;
-        self.accent_hover = mix(accent, Color::BLACK, 0.12);
-        self.accent_pressed = mix(accent, Color::BLACK, 0.24);
+        self.accent_hover = accent.mix(Color::BLACK, 0.12);
+        self.accent_pressed = accent.mix(Color::BLACK, 0.24);
         self.on_accent = if lightness(accent) > 0.72 { Color::hex(0x111418) } else { Color::WHITE };
-        self.accent_text = if dark && lightness(accent) < 0.72 { mix(accent, Color::WHITE, 0.35) } else { accent };
+        self.accent_text = if dark && lightness(accent) < 0.72 { accent.mix(Color::WHITE, 0.35) } else { accent };
         let soft = if dark { 0.28 } else { 0.1 };
-        self.accent_soft = mix(self.surface, accent, soft);
-        self.accent_soft_pressed = mix(self.surface, accent, soft + 0.08);
+        self.accent_soft = self.surface.mix(accent, soft);
+        self.accent_soft_pressed = self.surface.mix(accent, soft + 0.08);
         self.selection = accent.with_alpha(if dark { 0.45 } else { 0.353 });
         self
     }
@@ -237,18 +236,11 @@ fn lightness(color: Color) -> f32 {
     color.to_oklab()[0]
 }
 
-/// `a` 往 `b` 走 `t`（0 到 1），在 Oklab 里混，深浅变化均匀、色相不漂
-fn mix(a: Color, b: Color, t: f32) -> Color {
-    let (a, b) = (a.to_oklab(), b.to_oklab());
-    Color::from_oklab(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t))
-}
-
 // ---- 尺寸 ----
 
 /// 默认的样子按它画的尺寸：控件的高度、圆角、字号，禁用时的透明度，浮层的投影。
 /// 自己的一套用 [`Theme::metrics`] 改（`|m| m.radius = 6.0`），或者先取 [`Metrics::DEFAULT`] 再改字段
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
 pub struct Metrics {
     /// 按钮、输入框、下拉框、数字输入、日期时间选择的高度
     pub control_height: f32,
@@ -341,7 +333,7 @@ impl Part {
             })
         });
         // 建的时候可能取别的部位（下拉框以输入框的框为底），表不能借着
-        let style = restyles.iter().fold(self.default_style(&metrics), |style, restyle| restyle(style));
+        let style = restyles.iter().fold(self.default_style(&metrics), |style, restyle| restyle(style)).with_part_name(self.name);
         RESOLVED.with(|resolved| resolved.borrow_mut().insert(key, style.clone()));
         style
     }
@@ -466,6 +458,11 @@ impl Theme {
             Appearance::Dark => self.data.dark,
             _ => self.data.light,
         }
+    }
+
+    /// 这一套外观的尺寸度量
+    pub fn current_metrics(&self) -> Metrics {
+        self.data.metrics
     }
 
     fn data_mut(&mut self) -> &mut ThemeData {
