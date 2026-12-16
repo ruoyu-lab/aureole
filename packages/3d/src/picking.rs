@@ -8,16 +8,31 @@ use std::sync::{Arc, Mutex};
 
 use crate::camera::Camera3D;
 use crate::geometry::MeshData;
-use crate::math::{Aabb, Mat4, Ray, Vec2, Vec3};
-use crate::scene::{NodeId, SceneQuery};
+use crate::math::{Aabb, Frustum, Mat4, Ray, Vec2, Vec3};
+use crate::scene::{InstancesId, NodeId, SceneQuery};
 
-/// 单个框选或 GPU ID 缓冲命中项（节点编号 + 可选实例化序号）
+/// 单个框选或 GPU ID 缓冲命中项（节点或独立实例批次编号 + 可选实例化序号）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
 pub struct PickItem {
-    /// 命中的场景节点编号
+    /// 命中的场景节点编号（若命中独立实例批次 [`InstancesId`]，此字段为 `NodeId(0)`，请看 [`Self::instances`]）
     pub node: NodeId,
-    /// 若命中 GPU 实例化批次中的某个实例，则为实例下标；普通单节点网格为 `None`
+    /// 若命中独立实例批次（[`crate::Scene3D::add_instances`]），为对应批次编号；普通节点为 `None`
+    pub instances: Option<InstancesId>,
+    /// 若命中实例化节点或独立实例批次中的某个实例，则为实例下标；普通单节点网格为 `None`
     pub instance: Option<usize>,
+}
+
+impl PickItem {
+    /// 构造普通节点（或节点级实例）命中项
+    pub const fn for_node(node: NodeId, instance: Option<usize>) -> Self {
+        Self { node, instances: None, instance }
+    }
+
+    /// 构造独立实例批次命中项
+    pub const fn for_instances(instances: InstancesId, index: usize) -> Self {
+        Self { node: NodeId(0), instances: Some(instances), instance: Some(index) }
+    }
 }
 
 /// CPU 端单网格三角形局部命中结果
@@ -44,6 +59,73 @@ struct BvhNode {
 pub struct MeshBvh {
     nodes: Vec<BvhNode>,
     tri_indices: Vec<u32>,
+}
+
+/// 仅编辑时按需建立三角形到叶节点、子节点到父节点的反向索引。
+#[cfg(feature = "editing")]
+#[derive(Default)]
+pub(crate) struct Refit {
+    leaf: Vec<u32>,
+    parent: Vec<u32>,
+}
+
+#[cfg(feature = "editing")]
+impl Refit {
+    pub(crate) fn dirty(
+        &mut self,
+        nodes: impl ExactSizeIterator<Item = (u32, u32)>,
+        items: &[u32],
+        changed: &[usize],
+    ) -> std::collections::BTreeSet<usize> {
+        if self.parent.is_empty() {
+            self.parent.resize(nodes.len(), 0);
+            self.leaf.resize(items.len(), 0);
+            for (i, (first, count)) in nodes.enumerate() {
+                let first = first as usize;
+                if count == 0 {
+                    self.parent[first..first + 2].fill(i as u32);
+                } else {
+                    for &t in &items[first..first + count as usize] {
+                        self.leaf[t as usize] = i as u32;
+                    }
+                }
+            }
+        }
+        let mut dirty = std::collections::BTreeSet::new();
+        for &tri in changed {
+            let mut i = self.leaf[tri] as usize;
+            while dirty.insert(i) && i != 0 {
+                i = self.parent[i] as usize;
+            }
+        }
+        dirty
+    }
+}
+
+#[cfg(feature = "editing")]
+impl MeshBvh {
+    pub(crate) fn refit(&mut self, data: &MeshData, triangles: &[usize], map: &mut Refit) {
+        if self.nodes.is_empty() || triangles.is_empty() {
+            return;
+        }
+        let dirty = map.dirty(self.nodes.iter().map(|n| (n.first, n.count)), &self.tri_indices, triangles);
+        // 子节点总在父节点之后分配，反序保证每个父节点只合并一次。
+        for i in dirty.into_iter().rev() {
+            let node = &self.nodes[i];
+            let first = node.first as usize;
+            let mut bounds = Aabb::EMPTY;
+            if node.count == 0 {
+                bounds = self.nodes[first].bounds.union(self.nodes[first + 1].bounds);
+            } else {
+                for &tri in &self.tri_indices[first..first + node.count as usize] {
+                    for &v in &data.indices[3 * tri as usize..3 * tri as usize + 3] {
+                        bounds.include(Vec3::from(data.vertices[v as usize].position));
+                    }
+                }
+            }
+            self.nodes[i].bounds = bounds;
+        }
+    }
 }
 
 impl MeshBvh {
@@ -129,6 +211,11 @@ impl MeshBvh {
 
     /// 在局部空间中对射线执行前到后有序 BVH 遍历，返回距离小于 `max_t` 的最近三角形命中
     pub(crate) fn intersect(&self, mesh: &MeshData, ray: Ray, max_t: f32) -> Option<LocalTriHit> {
+        self.intersect_filtered(mesh, ray, max_t, |_| true)
+    }
+
+    /// 在局部空间中执行有序 BVH 遍历，仅保留满足 `accept(局部命中点)` 的最近三角形命中（供剖切过滤复用）
+    pub(crate) fn intersect_filtered(&self, mesh: &MeshData, ray: Ray, max_t: f32, mut accept: impl FnMut(Vec3) -> bool) -> Option<LocalTriHit> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -164,6 +251,7 @@ impl MeshBvh {
                     let v2 = Vec3::from(verts[i2].position);
                     if let Some((t, bu, bv, normal)) = ray_triangle(ray, v0, v1, v2)
                         && t < best_t
+                        && accept(ray.at(t))
                     {
                         let bw = 1.0 - bu - bv;
                         let uv0 = verts[i0].uv;
@@ -380,23 +468,25 @@ pub(crate) fn pick_box_cpu(
         any_in_front && sx_max >= min_x && sx_min <= max_x && sy_max >= min_y && sy_min <= max_y
     };
 
-    for node in view.nodes() {
-        let (id, world) = (node.id(), node.world());
-        let Some(mesh) = view.mesh(node.mesh()) else { continue };
-        if node.instances().is_empty() {
-            if test_aabb(mesh.data().bounds.transform(world)) {
-                out.insert(PickItem { node: id, instance: None });
-            }
-        } else {
-            for (idx, inst) in node.instances().iter().enumerate() {
-                let m: Mat4 = world * inst.transform.to_mat4();
-                if test_aabb(mesh.data().bounds.transform(m)) {
-                    out.insert(PickItem { node: id, instance: Some(idx) });
-                }
-            }
+    let region = screen_region(camera, viewport_size, Mat4::IDENTITY, Vec2::new(min_x, min_y), Vec2::new(max_x, max_y));
+    view.visit_candidates(|b| region.intersects_aabb(b), |c| {
+        if (!c.clippable || !view.clipped_bounds(c.bounds)) && test_aabb(c.bounds) {
+            out.insert(c.item);
         }
-    }
+    });
     out.into_iter().collect()
+}
+
+pub(crate) fn screen_region(camera: &Camera3D, size: [f32; 2], world: Mat4, min: Vec2, max: Vec2) -> Frustum {
+    // 将屏幕矩形映射到整个裁剪空间，略微外扩以覆盖恰好在边界上的浮点误差。
+    let w = max.x - min.x + 0.02;
+    let h = max.y - min.y + 0.02;
+    let mut crop = Mat4::IDENTITY;
+    crop.cols[0][0] = size[0] / w;
+    crop.cols[1][1] = size[1] / h;
+    crop.cols[3][0] = (size[0] - min.x - max.x) / w;
+    crop.cols[3][1] = (min.y + max.y - size[1]) / h;
+    Frustum::from_view_proj_reverse_z(crop * camera.view_projection(size[0] / size[1]) * world)
 }
 
 /// GPU 整数 ID 缓冲拾取请求类型（逻辑像素坐标，渲染器内部按当前 `scale_factor` 换算为物理像素）
@@ -425,6 +515,7 @@ pub(crate) struct PendingGpuPick {
 #[derive(Clone, Default)]
 pub struct GpuPickQueue {
     inner: Arc<Mutex<PickQueueInner>>,
+    pub(crate) wake: crate::ViewportWake,
 }
 
 #[derive(Default)]
@@ -476,6 +567,11 @@ impl GpuPickQueue {
         g.next_id += 1;
         let id = g.next_id;
         g.pending.push(PendingGpuPick { id, query, callback });
+        let first = g.pending.len() == 1;
+        drop(g);
+        if first {
+            self.wake.request_redraw();
+        }
         id
     }
 

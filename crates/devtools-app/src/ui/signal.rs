@@ -121,6 +121,7 @@ fn value(model: Model, id: u64) -> Element {
     let info = move || model.signal_detail.get().filter(|d| d.info.id == id).map(|d| d.info.clone());
     let shown = move || match info() {
         Some(i) => i.value.unwrap_or_else(|| "（这个类型没登记显示的写法：用 aureole::devtools::show_value 登记）".to_owned()),
+        None if model.signal_detail_at.get().is_some() => "这个信号已释放".to_owned(),
         None => "读取中…".to_owned(),
     };
     let editable = move || info().is_some_and(|i| i.editable);

@@ -1,7 +1,7 @@
 //! 画布：在一个元素里自由地画大量图形和图表（[`canvas`]）。
 //!
-//! 画的闭包只在它读到的信号变了、或者画布大小变了时重新执行，画出来的东西记下来；界面别处变了要重新生成
-//! 显示列表时，直接把记下的图元拷过去，不再执行闭包。矩形、圆、线段、圆角连接的折线直接变成距离场图元
+//! 画的闭包在它读到的信号、画布大小或窗口缩放倍率变化时重新执行。局部更新显示列表时复用未变画布的图元，
+//! 完整重建时直接用记下的绘制记录。矩形、圆、线段、圆角连接的折线直接变成距离场图元
 //! （和元素的形状一样，每个一个实例，和界面的其他部分在同一次 draw call 里），几万个点也只是几万个实例；
 //! 任意路径栅格化进路径图集里画布自己预留的一块，内容不变时不重新栅格化。
 //! 裁剪是显示列表的圆角矩形裁剪，跟着元素的变换、合成层动画走。
@@ -10,6 +10,7 @@
 //! 画好的东西记在 [`Drawing`] 里，放进显示列表见 `tree/canvas.rs`。
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -26,6 +27,7 @@ use crate::property::registry::{Dirty, KindMask};
 use crate::geometry::Affine;
 use crate::gradient::Fill;
 use crate::geometry::Rect;
+use crate::image::{HeldImage, ImageRef, ImageSource, ImageState};
 use crate::layout::Align;
 use crate::text::{SpanId, TextStyle, TextSystem};
 use crate::vector::{CanvasPath, CanvasRaster, LineCap, LineJoin, VectorPath, Stroke};
@@ -33,7 +35,7 @@ use crate::vector::{CanvasPath, CanvasRaster, LineCap, LineJoin, VectorPath, Str
 /// 画布：`draw` 在里面自由地画图形、路径、文字，适合图表、大量的点、自己画的控件。
 ///
 /// 坐标是元素自己的坐标（左上角是原点，逻辑像素），[`Canvas::size`] 是元素的大小。`draw` 读到的信号变了
-/// 才重新画（读的是 [`Signal::get`] 这样会订阅的读法），画布大小变了也重新画；别的时候用上次画的结果。
+/// 才重新画（读的是 [`Signal::get`] 这样会订阅的读法），画布大小或窗口缩放倍率变化时也重新画；别的时候用上次画的结果。
 /// 画布没有默认大小：用 `size`、`full_size`、`grow` 给它大小。
 ///
 /// ```no_run
@@ -55,21 +57,24 @@ use crate::vector::{CanvasPath, CanvasRaster, LineCap, LineJoin, VectorPath, Str
 /// - 形状：[`Canvas::fill_rect`]、[`Canvas::fill_round_rect`]、[`Canvas::stroke_rect`]、[`Canvas::fill_circle`]、
 ///   [`Canvas::stroke_circle`]、[`Canvas::line`]、[`Canvas::polyline`]、[`Canvas::fill_path`]、[`Canvas::stroke_path`]、
 ///   [`Canvas::text`]；颜色都可以是 [`crate::Gradient`]（铺满这个图形的外接矩形）
+/// - 图片：[`Canvas::image`] 画整张图，或者图集里的一块（图块地图、精灵、图标）
 /// - 状态：[`Canvas::save`] / [`Canvas::restore`] 成对使用，中间的平移、缩放、旋转、裁剪、透明度只对后面画的东西有效
 /// - 命中：[`Canvas::hit_circle`]、[`Canvas::hit_rect`] 登记能点中的区域，[`CanvasHits`] 查指针下是哪一个
 ///
 /// `draw` 里不要改信号，也不要读 [`CanvasHits`]（每次画完都会更新它，读了会一直重画）
 #[track_caller]
 pub fn canvas(draw: impl Fn(&mut Canvas) + 'static) -> Element {
-    Element::from_kind(CanvasKind { draw: Box::new(draw), hits: None, drawing: Drawing::new(), described: Vec::new() })
+    Element::from_kind(CanvasKind { draw: Box::new(draw), hits: None, drawing: Drawing::new(), placement: 0, described: Vec::new() })
 }
 
 /// 画布这种元素。它只用元素种类的公开接口（[`crate::kinds`]）：画的闭包在树外更新时执行（[`ElementKind::update`]，
-/// 读到的信号变了、大小变了才重新画），画好的 [`Drawing`] 每次生成显示列表时拷进去。自己定义元素时照着它写
-struct CanvasKind {
+/// 读到的信号、大小或窗口缩放变化时重新画），画好的 [`Drawing`] 每次生成显示列表时拷进去。自己定义元素时照着它写
+pub(crate) struct CanvasKind {
     draw: Box<dyn Fn(&mut Canvas)>,
     hits: Option<CanvasHits>,
-    drawing: Drawing,
+    pub(crate) drawing: Drawing,
+    /// 在这一份显示列表的画布表里的位置。读取时还要核对节点（这次遍历可能没画它）。
+    pub(crate) placement: usize,
     /// 起了名字的区域（[`Canvas::hit_accessibility_name`]）：辅助技术看到的子节点
     described: Vec<DescribedRegion>,
 }
@@ -83,7 +88,7 @@ impl ElementKind for CanvasKind {
         KindMask::CANVAS
     }
 
-    /// 画的闭包读信号：在树外执行，读到的信号变了、大小变了再执行
+    /// 画的闭包读信号：在树外执行，读到的信号、大小或窗口缩放变化时再执行
     fn hooks(&self) -> KindHooks {
         KindHooks::UPDATE
     }
@@ -183,6 +188,9 @@ impl Element {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CanvasTextStyle {
     size: Option<f32>,
+    family: Option<u32>,
+    italic: Option<bool>,
+    letter_spacing: Option<f32>,
     weight: Option<f32>,
     color: Option<Fill>,
     align: [Option<Align>; 2],
@@ -193,6 +201,24 @@ impl CanvasTextStyle {
     /// 字号
     pub fn new(size: f32) -> Self {
         Self { size: Some(size), ..Default::default() }
+    }
+
+    /// 字体族，多个回退字体用逗号分隔。测量和绘制使用同一字体。
+    pub fn font_family(mut self, family: &str) -> Self {
+        self.family = Some(crate::font::family_id(family));
+        self
+    }
+
+    /// 是否使用斜体。
+    pub fn italic(mut self, italic: bool) -> Self {
+        self.italic = Some(italic);
+        self
+    }
+
+    /// 额外字距，单位为逻辑像素。
+    pub fn letter_spacing(mut self, spacing: f32) -> Self {
+        self.letter_spacing = Some(spacing);
+        self
     }
 
     /// 字重（400 常规，500 中等）
@@ -233,10 +259,68 @@ impl CanvasTextStyle {
         let mut style = *base;
         style.size = self.size.unwrap_or(base.size);
         style.weight = self.weight.unwrap_or(base.weight);
+        style.family = self.family.unwrap_or(base.family);
+        style.italic = self.italic.unwrap_or(base.italic);
+        style.letter_spacing = self.letter_spacing.unwrap_or(base.letter_spacing);
         style.tabular |= self.tabular;
         style.underline = false;
         style.strikethrough = false;
         style
+    }
+}
+
+/// 画布上的图片怎么画（[`Canvas::image`]）：用图里的哪一块、翻转、乘上什么颜色、放大时平不平滑
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasImageStyle {
+    region: Option<[f32; 4]>,
+    flip: [bool; 2],
+    multiply: Color,
+    pixelated: bool,
+    snapped: bool,
+}
+
+impl Default for CanvasImageStyle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CanvasImageStyle {
+    /// 整张图，平滑缩放，不改颜色
+    pub const fn new() -> Self {
+        Self { region: None, flip: [false; 2], multiply: Color::WHITE, pixelated: false, snapped: false }
+    }
+
+    /// 只用图里的一块：左上角 (x, y) 和大小，单位是原图的像素。图块地图、精灵的各帧放在一张大图里时用，
+    /// 一张图里的几千块一次绘制提交。采样不会带进旁边的图块；超出图片的部分重复边上的像素
+    pub const fn region(mut self, x: f32, y: f32, width: f32, height: f32) -> Self {
+        self.region = Some([x, y, width, height]);
+        self
+    }
+
+    /// 左右翻转、上下翻转（精灵朝左、朝右用一份图）
+    pub const fn flip(mut self, horizontal: bool, vertical: bool) -> Self {
+        self.flip = [horizontal, vertical];
+        self
+    }
+
+    /// 每个像素乘上这个颜色：白色是原样，灰度的图可以染成各种颜色，透明度也乘上
+    pub const fn multiply(mut self, color: Color) -> Self {
+        self.multiply = color;
+        self
+    }
+
+    /// 像素画：放大时每个像素保持硬边，不平滑（默认平滑）。倍数不是整数时像素的边有一个物理像素宽的过渡，移动时不闪
+    pub const fn pixelated(mut self, pixelated: bool) -> Self {
+        self.pixelated = pixelated;
+        self
+    }
+
+    /// 四边对齐物理像素：挨着画的图块之间没有缝，地图怎么缩放、平移都是。慢慢移动的东西不要打开（会一格一格地走）。
+    /// 有旋转、斜切时不起作用
+    pub const fn snap_to_pixels(mut self, snapped: bool) -> Self {
+        self.snapped = snapped;
+        self
     }
 }
 
@@ -256,14 +340,16 @@ pub struct Canvas {
     rec: Recording,
     /// 逻辑像素 -> 物理像素：折线按物理像素列抽稀
     scale: f32,
-    /// 量文字（[`Canvas::text_metrics`]）：在元素树的文字系统里排一遍；没有时量不了
+    /// 记录时暂借 Drawing 的排版缓存。text_metrics 只借用 &self，和画笔的其余状态互不干扰。
+    texts: RefCell<CanvasTexts>,
+    /// 量文字（[`Canvas::text_metrics`]）：在元素树的文字系统里排版；没有时量不了
     measure: Option<TextMeasurer>,
     /// 元素继承的文字样式：量文字时和画的时候一样按它补上没设的字号、字重
     style: TextStyle,
 }
 
 /// 量文字：按样式在元素树的文字系统里排一遍（画布在树外画，量的时候才借一下文字系统）
-pub(crate) type TextMeasurer = Rc<dyn Fn(&str, &TextStyle) -> CanvasTextMetrics>;
+pub(crate) type TextMeasurer = Rc<dyn Fn(&mut CanvasTexts, &str, &TextStyle) -> CanvasTextMetrics>;
 
 /// 一段文字排出来的大小（[`Canvas::text_metrics`]），逻辑像素
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -290,21 +376,20 @@ pub struct Drawing {
     pub(crate) style: TextStyle,
     /// 每条路径在路径图集里预留的一块，按画的顺序
     pub(crate) rasters: Vec<CanvasRaster>,
-    /// 排好的文字。每次生成显示列表时按帧戳淘汰没用到的条目
-    pub(crate) texts: HashMap<TextKey, CachedText>,
-    /// 文字排版缓存的帧戳：每次 `paint_into` 递增，用于零分配淘汰
-    pub(crate) text_stamp: u64,
+    pub(crate) texts: CanvasTexts,
+    /// 在元素树里占着的图片：重新画时还用得上的不会释放、重新上传
+    pub(crate) held: Vec<HeldImage>,
 }
 
 /// 文字排版缓存里除文本内容外的样式键
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TextKeyStyle {
-    pub numbers: [u32; 3],
+    pub numbers: [u32; 4],
     pub family: u32,
     pub flags: u8,
 }
 
-/// 文字排版的缓存键：内容、字号、字重、字体、等宽数字、斜体、字距
+/// 文字排版的缓存键：内容、字号、字重、字体、等宽数字、斜体、字距、行高
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct TextKey {
     pub text: String,
@@ -360,6 +445,100 @@ pub(crate) struct CachedText {
     pub stamp: u64,
 }
 
+/// 量字和绘制共享同一份单行排版。只保留最近一遍绘制用过的条目，不让不断变化的读数累积。
+#[derive(Default)]
+pub(crate) struct CanvasTexts {
+    pub entries: HashMap<TextKey, CachedText>,
+    pub stamp: u64,
+    used: usize,
+    fonts: usize,
+    /// 量过但还没有画的条目以 0 为戳。连续记录、未进入绘制的画布也要回收它们。
+    measured: usize,
+    measured_bytes: usize,
+}
+
+impl CanvasTexts {
+    // 探测宽度时可能遍历大量候选字符串。只暂存有限的测量结果，超出后仍精确排版，直接返回度量。
+    const MAX_PENDING: usize = 256;
+    const MAX_PENDING_TEXT_BYTES: usize = 16 * 1024;
+
+    fn before_record(&mut self) {
+        if std::mem::take(&mut self.measured) != 0 {
+            self.entries.retain(|_, cached| cached.stamp != 0);
+            self.measured_bytes = 0;
+        }
+    }
+
+    pub fn begin_paint(&mut self) {
+        self.used = 0;
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            for cached in self.entries.values_mut() {
+                cached.stamp = 0;
+            }
+            self.stamp = 1;
+        }
+    }
+
+    pub fn end_paint(&mut self) {
+        if self.entries.len() > self.used {
+            self.entries.retain(|_, cached| cached.stamp == self.stamp);
+        }
+        self.measured = 0;
+        self.measured_bytes = 0;
+    }
+
+    pub fn measure(&mut self, text: &mut TextSystem, content: &str, style: &TextStyle) -> CanvasTextMetrics {
+        self.with_layout(text, content, style, false, |_, layout| {
+            let baseline = layout.lines().next().map_or(0.0, |line| line.metrics().baseline);
+            CanvasTextMetrics { width: layout.width(), height: layout.height(), baseline }
+        })
+    }
+
+    pub fn with_layout<R>(
+        &mut self,
+        text: &mut TextSystem,
+        content: &str,
+        style: &TextStyle,
+        painting: bool,
+        use_layout: impl FnOnce(&mut TextSystem, &parley::Layout<SpanId>) -> R,
+    ) -> R {
+        // 量字和绘制之间也可能刚同步了新字体，旧的缺字回退不能再用。
+        if self.fonts != text.font_revision() {
+            self.entries.clear();
+            self.used = 0;
+            self.measured = 0;
+            self.measured_bytes = 0;
+            self.fonts = text.font_revision();
+        }
+        let key = TextKeyStyle {
+            numbers: [style.size.to_bits(), style.weight.to_bits(), style.letter_spacing.to_bits(), style.line_height.to_bits()],
+            family: style.family,
+            flags: u8::from(style.tabular) | (u8::from(style.italic) << 1),
+        };
+        let lookup = (content, key);
+        let cached = if let Some(cached) = self.entries.get_mut(&lookup as &dyn TextKeyLookup) {
+            cached
+        } else {
+            let mut layout = text.build(content, style);
+            layout.break_all_lines(None);
+            if !painting {
+                if self.measured >= Self::MAX_PENDING || content.len() > Self::MAX_PENDING_TEXT_BYTES - self.measured_bytes {
+                    return use_layout(text, &layout);
+                }
+                self.measured += 1;
+                self.measured_bytes += content.len();
+            }
+            self.entries.entry(TextKey { text: content.to_owned(), style: key }).or_insert(CachedText { layout, stamp: 0 })
+        };
+        if painting && cached.stamp != self.stamp {
+            cached.stamp = self.stamp;
+            self.used += 1;
+        }
+        use_layout(text, &cached.layout)
+    }
+}
+
 impl Drawing {
     /// 空的一幅
     pub fn new() -> Self {
@@ -379,10 +558,27 @@ impl Drawing {
 
     fn record_measured(&mut self, size: [f32; 2], scale: f32, measure: Option<TextMeasurer>, draw: impl FnOnce(&mut Canvas)) {
         let mut canvas = Canvas::new(size, scale);
+        // 新记录从空状态开始。保留各段的容量，避免连续重画时从空向量逐次扩容、搬运图元。
+        if let Some(mut rec) = self.recording.take() {
+            rec.size = size;
+            rec.quads.clear();
+            rec.items.clear();
+            rec.labels.clear();
+            rec.clips.clear();
+            rec.gradients.clear();
+            rec.hits.clear();
+            rec.texts.clear();
+            rec.images.clear();
+            rec.image_uses.clear();
+            canvas.rec = rec;
+        }
         canvas.measure = measure;
         canvas.style = self.style;
+        self.texts.before_record();
+        *canvas.texts.get_mut() = std::mem::take(&mut self.texts);
         draw(&mut canvas);
-        self.recording = Some(canvas.finish());
+        self.texts = canvas.texts.into_inner();
+        self.recording = Some(canvas.rec);
     }
 
     /// 画过没有
@@ -421,9 +617,15 @@ impl Drawing {
         true
     }
 
-    /// 还回路径图集里预留的块（元素卸载时，[`crate::kinds::ElementKind::unmount`] 里调用）
+    /// 还回路径图集里预留的块和用到的图片（元素卸载时，[`crate::kinds::ElementKind::unmount`] 里调用）
     pub fn release(&mut self, cx: &mut crate::kinds::UnmountContext) {
         self.release_slots(cx.text);
+        cx.images.hold(&mut self.held, &[]);
+    }
+
+    /// 在元素树里占着这一幅用到的图片（画完以后、生成显示列表之前）
+    pub(crate) fn hold_images(&mut self, images: &mut crate::image::ImageSystem) {
+        images.hold(&mut self.held, self.recording.as_ref().map_or(&[], |rec| &rec.images));
     }
 
     pub(crate) fn release_slots(&mut self, text: &mut TextSystem) {
@@ -441,19 +643,25 @@ pub(crate) struct Recording {
     pub quads: Vec<Quad>,
     /// 按画的顺序：一段现成的图元，或者生成显示列表时才栅格化、排版的路径和文字
     pub items: Vec<Item>,
+    /// 文字放在连续的缓冲里，绘制顺序由 items 的下标决定。
+    pub texts: Vec<TextItem>,
     pub clips: Vec<ClipShape>,
     /// 渐变填充和渐变描边：生成显示列表时登记进去
     pub gradients: Vec<GradientUse>,
     pub hits: Vec<Region>,
     /// 区域的名字（[`Canvas::hit_accessibility_name`]）：编号 → 名字
     pub labels: Vec<(usize, String)>,
+    /// 用到的图片（一个来源一项）
+    pub images: Vec<ImageRef>,
+    /// 图片图元：生成显示列表时才知道图片放在哪
+    pub image_uses: Vec<ImageUse>,
 }
 
 pub(crate) enum Item {
     /// `quads[start..end]`
     Quads(u32, u32),
     Path(Box<PathItem>),
-    Text(Box<TextItem>),
+    Text(usize),
 }
 
 /// 一条要栅格化的路径
@@ -484,6 +692,17 @@ pub(crate) struct ClipShape {
     pub radius: f32,
     pub transform: Affine,
     pub parent: u32,
+}
+
+/// 第 `quad` 个图元是 [`Recording::images`] 里的第 `image` 张图片。记下时是一个形状图元，`fill` 是乘到像素上的颜色
+pub(crate) struct ImageUse {
+    pub quad: u32,
+    pub image: u32,
+    /// 原图里的哪一块，像素；`None` 是整张
+    pub region: Option<[f32; 4]>,
+    pub flip: [bool; 2],
+    pub pixelated: bool,
+    pub snapped: bool,
 }
 
 /// 第 `quad` 个图元的填充（或描边）是渐变
@@ -517,12 +736,9 @@ impl Canvas {
             rec: Recording { size, ..Default::default() },
             scale: scale.max(0.1),
             measure: None,
+            texts: RefCell::default(),
             style: TextStyle::default(),
         }
-    }
-
-    pub(crate) fn finish(self) -> Recording {
-        self.rec
     }
 
     /// 画布（元素）的大小，逻辑像素
@@ -551,7 +767,7 @@ impl Canvas {
     /// ```
     pub fn text_metrics(&self, text: &str, style: &CanvasTextStyle) -> Option<CanvasTextMetrics> {
         let measure = self.measure.as_ref()?;
-        Some(measure(text, &style.resolve(&self.style)))
+        Some(measure(&mut self.texts.borrow_mut(), text, &style.resolve(&self.style)))
     }
 
     /// 一个物理像素是多少逻辑像素：画清晰的细线用
@@ -715,7 +931,72 @@ impl Canvas {
             return;
         }
         let State { transform, clip, opacity } = self.state;
-        self.rec.items.push(Item::Text(Box::new(TextItem { text, text_style: style.clone(), at: [x, y], transform, opacity, clip })));
+        self.rec.items.push(Item::Text(self.rec.texts.len()));
+        self.rec.texts.push(TextItem { text, text_style: style.clone(), at: [x, y], transform, opacity, clip });
+    }
+
+    // ---- 图片 ----
+
+    /// 图片铺满这个矩形（拉伸，不保持宽高比）：整张图，或者图里的一块（[`CanvasImageStyle::region`]）。
+    /// `source` 在闭包外面建好、每次传同一个（或者它的克隆）。在后台解码，解码好之前不画，好了自动重画；
+    /// 动图只画第一帧，SVG 文件不画（用 [`Canvas::fill_path`]）。在 `paint` 里用 [`Drawing::record`] 画时不会自动重画，
+    /// 用 [`Drawing::record_in`]
+    ///
+    /// ```no_run
+    /// # use aureole::prelude::*;
+    /// // 一张图里有很多 16×16 的图块，画一张 64×64 格的地图
+    /// let tiles = ImageSource::from("tiles.png");
+    /// let map: Vec<u8> = vec![0; 64 * 64];
+    /// let style = CanvasImageStyle::new().pixelated(true).snap_to_pixels(true);
+    /// canvas(move |cx| {
+    ///     for (i, tile) in map.iter().enumerate() {
+    ///         let (x, y) = ((i % 64) as f32 * 32.0, (i / 64) as f32 * 32.0);
+    ///         let column = (tile % 8) as f32 * 16.0;
+    ///         let row = (tile / 8) as f32 * 16.0;
+    ///         cx.image(x, y, 32.0, 32.0, &tiles, &style.region(column, row, 16.0, 16.0));
+    ///     }
+    /// })
+    /// .full_size(true);
+    /// ```
+    pub fn image(&mut self, x: f32, y: f32, width: f32, height: f32, source: &ImageSource, style: &CanvasImageStyle) {
+        if width <= 0.0 || height <= 0.0 || style.region.is_some_and(|[_, _, w, h]| w <= 0.0 || h <= 0.0) {
+            return;
+        }
+        let image = self.use_image(source);
+        let CanvasImageStyle { region, flip, multiply, pixelated, snapped } = *style;
+        self.rec.image_uses.push(ImageUse { quad: self.rec.quads.len() as u32, image, region, flip, pixelated, snapped });
+        let rect = Rect { x, y, width, height };
+        self.shape(rect.center(), [width, height], None, [0.0; 4], &Fill::Color(multiply), None, rect);
+    }
+
+    /// 图片的原始大小，像素。还没解码好（好了自动重画）、解码失败时是 `None`
+    pub fn image_size(&mut self, source: &ImageSource) -> Option<[f32; 2]> {
+        let index = self.use_image(source);
+        match self.rec.images[index as usize].state() {
+            ImageState::Ready { width, height } => Some([width as f32, height as f32]),
+            _ => None,
+        }
+    }
+
+    /// 这一幅用到的图片里的第几张；第一次用到时取得（开始解码），还没解码好时订阅
+    fn use_image(&mut self, source: &ImageSource) -> u32 {
+        let images = &self.rec.images;
+        // 挨着画的多半是同一张
+        if let Some(last) = images.last()
+            && last.source().same(source)
+        {
+            return images.len() as u32 - 1;
+        }
+        if let Some(index) = images.iter().position(|image| image.source().same(source)) {
+            return index as u32;
+        }
+        let image = source.acquire();
+        if let Some(index) = images.iter().position(|known| known.same(&image)) {
+            return index as u32;
+        }
+        image.watch();
+        self.rec.images.push(image);
+        self.rec.images.len() as u32 - 1
     }
 
     // ---- 命中 ----

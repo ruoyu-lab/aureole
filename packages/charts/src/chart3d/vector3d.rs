@@ -12,7 +12,7 @@ use aureole_3d::prelude::*;
 use crate::chart3d::core::{
     AxesLabels3D, AxesWalls3D, Axis3DOptions, BoxSize3D, Chart3DShellConfig, Chart3DState, ClickHitFn, ColorBarSpec,
     HoverHitFn, Tick3D, apply_chart3d_studio_environment, build_arrow_mesh, build_chart3d_shell, quat_from_y_to,
-    resolve_numeric_axis, satin_chart_mat3d, to_linear,
+    resolve_numeric_axis, satin_chart_mat3d,
 };
 use crate::color_scale::ColorScale;
 use crate::legend::LegendPosition;
@@ -444,10 +444,10 @@ impl VectorField3DChart {
                     rotation: quat_from_y_to(a.direction),
                     scale: Vec3::new(a.thickness, a.length, a.thickness),
                 })
-                .with_color(to_linear(a.color))
+                .with_color(a.color.to_linear())
             })
             .collect();
-        scene.set_instances(arrow_node, instances);
+        scene.set_node_instances(arrow_node, instances);
 
         let arrows_rc = Rc::new(layout.arrows);
         let samples_rc = Rc::new(self.samples);

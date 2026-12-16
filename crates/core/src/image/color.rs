@@ -11,12 +11,8 @@
 //! 否则留成浮点（色域外的分量小于 0、HDR 的大于 1），交给 [`super::pixels::process_wide`]。
 
 use moxcms::ColorProfile;
-use scene::{BT2020_TO_SRGB, P3_TO_SRGB, decode_srgb, multiply_matrix3};
+use scene::{BT2020_TO_SRGB, HLG_PEAK_NITS, P3_TO_SRGB, REFERENCE_WHITE_NITS, decode_srgb, linear16_to_srgb8_table, multiply_matrix3};
 
-/// 参考白（BT.2408）：PQ、HLG 里这么亮的算 SDR 白（1.0）
-const REFERENCE_WHITE_NITS: f32 = 203.0;
-/// HLG 的标称峰值亮度，尼特（BT.2100 的参考显示）
-const HLG_PEAK_NITS: f32 = 1000.0;
 /// 换完以后超出 0..=1 不到这么多的当作没超出（计算误差），按 8 位 sRGB 存
 const GAMUT_EPS: f32 = 2e-3;
 
@@ -227,7 +223,7 @@ impl Shaper {
 
 /// 直通 alpha 的线性 RGBA（在 0..=1 里）-> sRGB RGBA8
 fn encode_srgb8(linear: &[f32]) -> Vec<u8> {
-    let srgb = super::pixels::to_srgb();
+    let srgb = linear16_to_srgb8_table();
     linear
         .as_chunks::<4>()
         .0

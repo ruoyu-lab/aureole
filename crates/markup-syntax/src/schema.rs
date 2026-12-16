@@ -61,7 +61,7 @@ pub enum TokenKindSpec {
     Metric,
 }
 
-/// 全部 132 条核心注册属性（与 `aureole-core` 的 `PropId::all()` 严格保持一致）。
+/// 全部 133 条核心注册属性（与 `aureole-core` 的 `PropId::all()` 严格保持一致）。
 pub const CORE_PROPS: &[PropSpec] = &[
     // 标识与共享元素
     PropSpec { name: "name", kind: PropKind::String, styleable: false },
@@ -82,6 +82,7 @@ pub const CORE_PROPS: &[PropSpec] = &[
     PropSpec { name: "accessibility_value_text", kind: PropKind::String, styleable: false },
     // 编辑器
     PropSpec { name: "password", kind: PropKind::Bool, styleable: false },
+    PropSpec { name: "purpose", kind: PropKind::Structured, styleable: false },
     PropSpec { name: "placeholder", kind: PropKind::String, styleable: false },
     PropSpec { name: "submit_key", kind: PropKind::Structured, styleable: false },
     PropSpec { name: "accepts_tab", kind: PropKind::Bool, styleable: false },

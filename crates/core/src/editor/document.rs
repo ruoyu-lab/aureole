@@ -391,6 +391,37 @@ impl Document {
         (p, (offset - self.starts[p]).min(self.paras[p].text.len()))
     }
 
+    /// 第 `para` 段在全文里的起点字节偏移
+    pub fn paragraph_start_offset(&self, para: usize) -> usize {
+        let p = para.min(self.paras.len() - 1);
+        self.starts[p]
+    }
+
+    /// 第 `para` 段在全文里的终点字节偏移（不含段尾换行符）
+    pub fn paragraph_end_offset(&self, para: usize) -> usize {
+        let p = para.min(self.paras.len() - 1);
+        self.starts[p] + self.paras[p].text.len()
+    }
+
+    /// 把任意字节偏移夹紧到全文范围内，并向左对齐到 UTF-8 字符边界（不拼接全文）
+    pub fn clamp_char_boundary(&self, offset: usize) -> usize {
+        let len = self.len();
+        if offset >= len {
+            return len;
+        }
+        let p = self.starts.partition_point(|&s| s <= offset).max(1) - 1;
+        let text = &self.paras[p].text;
+        let mut local = offset - self.starts[p];
+        // 落在段尾的 `\n` 字节上：`\n` 本身是单字节 ASCII 边界，直接保持原偏移
+        if local > text.len() {
+            return offset;
+        }
+        while !text.is_char_boundary(local) {
+            local -= 1;
+        }
+        self.starts[p] + local
+    }
+
     /// 从第 `from` 段起重新累加每段的起始偏移
     fn restart(&mut self, from: usize) {
         self.starts.truncate(from);

@@ -74,6 +74,13 @@ impl Crashed {
             ));
         }
         render.refill.store(true, Ordering::Release);
+        // iOS 上 `CAMetalLayer` 的属性配置必须在主线程完成，重启前先在主线程重建表面配置与渲染器
+        #[cfg(target_os = "ios")]
+        {
+            render.rebuild();
+            render.spawn(window, receiver, false)
+        }
+        #[cfg(not(target_os = "ios"))]
         render.spawn(window, receiver, true)
     }
 }

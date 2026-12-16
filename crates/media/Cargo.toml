@@ -1,0 +1,111 @@
+[package]
+name = "aureole-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+description = "Aureole 的音视频播放引擎：本地与网络播放、音画同步、画中画与设备输出，可扩展文件读取、解码器和媒体源（试验性）"
+
+# 供 iOS 播放器示例在后台出声和使用系统画中画。应用按需在自己的包里声明。
+[package.metadata.bundle.info-plist]
+UIBackgroundModes = ["audio"]
+
+[lints]
+workspace = true
+
+[features]
+network = [
+    "dep:reqwest", "dep:http", "dep:bytes", "dep:futures-util", "dep:tempfile", "dep:tokio",
+    "dep:roxmltree", "dep:time", "dep:aes", "dep:cbc",
+]
+
+[dependencies]
+fastrand = "2"
+roxmltree = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
+aes = { workspace = true, optional = true }
+cbc = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "time", "sync", "net", "macros"] }
+aureole-core.workspace = true
+reactive.workspace = true
+render.workspace = true
+runtime.workspace = true
+controls.workspace = true
+wgpu.workspace = true
+tracing.workspace = true
+bytemuck.workspace = true
+unicode-segmentation.workspace = true
+
+[target.'cfg(any(target_vendor = "apple", windows))'.dependencies]
+reqwest = { workspace = true, optional = true, features = ["native-tls"] }
+
+[target.'cfg(not(any(target_vendor = "apple", windows)))'.dependencies]
+reqwest = { workspace = true, optional = true, features = ["rustls-tls"] }
+
+# 解码、声音输出、"正在播放"都用系统自带的框架
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2.workspace = true
+block2.workspace = true
+libc.workspace = true
+objc2-foundation = { workspace = true, features = ["NSProcessInfo", "NSString", "NSDictionary", "NSValue", "NSObject", "NSNotification", "NSOperation", "block2"] }
+objc2-core-foundation = { workspace = true, features = ["CFBase", "CFDictionary", "CFNumber", "CFString", "CFArray"] }
+objc2-io-surface = { workspace = true, features = ["IOSurfaceRef", "IOSurfaceTypes", "objc2-core-foundation"] }
+objc2-metal = { workspace = true, features = ["MTLDevice", "MTLTexture", "MTLResource", "MTLPixelFormat", "MTLTypes", "objc2-io-surface"] }
+objc2-core-media = { workspace = true, features = ["CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime", "objc2-core-video"] }
+objc2-core-video = { workspace = true, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVReturn", "objc2-io-surface"] }
+objc2-video-toolbox = { workspace = true, features = ["VTBase", "VTDecompressionSession", "VTDecompressionProperties", "VTErrors", "VTSession", "VTUtilities", "block2", "objc2-core-media", "objc2-core-video"] }
+objc2-audio-toolbox = { workspace = true, features = ["AudioComponent", "AudioConverter", "AudioOutputUnit", "AudioUnit", "AudioUnitProperties", "AUComponent", "AudioFormat", "objc2-core-audio-types"] }
+objc2-core-audio-types = { workspace = true, features = ["CoreAudioBaseTypes"] }
+objc2-media-player = { workspace = true, features = ["MPNowPlayingInfoCenter", "MPRemoteCommandCenter", "MPRemoteCommand", "MPRemoteCommandEvent", "MPMediaItem", "MPMediaEntity", "block2"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 问声音设备的延迟（蓝牙耳机这类输出要等一两百毫秒才听到）
+objc2-core-audio = { workspace = true, features = ["AudioHardware"] }
+
+# iOS：放视频时关掉自动锁屏；声音会话（AVAudioSession）用消息调用，不另加绑定
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-ui-kit = { workspace = true, features = ["UIApplication", "UIResponder", "UIView", "objc2-core-foundation", "objc2-quartz-core"] }
+
+objc2-foundation = { workspace = true, features = ["NSTimer", "NSDate", "NSError"] }
+objc2-core-media = { workspace = true, features = ["CMTimeRange", "CMSync", "objc2"] }
+objc2-core-foundation = { workspace = true, features = ["CFCGTypes"] }
+objc2-quartz-core = { workspace = true, features = ["CALayer", "objc2-core-foundation"] }
+
+# Linux：ALSA 运行时加载（没有时报不支持，不在链接时依赖）；MPRIS、防休眠走会话总线（和平台层同一版 zbus）
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.9"
+zbus.workspace = true
+
+# Windows：Media Foundation 解码、WASAPI 出声、系统媒体传输控件（"正在播放"、媒体键）、电源请求（防休眠）
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D10", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Threading",
+    "Win32_System_Power",
+    "Win32_System_WinRT",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_FunctionDiscovery",
+    "Media",
+    "Foundation",
+] }
+windows-core.workspace = true
+
+[dev-dependencies]
+aureole = { path = "../aureole", features = ["gpu", "testing"] }

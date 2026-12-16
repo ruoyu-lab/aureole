@@ -52,6 +52,11 @@ pub(crate) fn apply(theme: Theme, look: Look) -> Theme {
     } else {
         theme
     };
+    let theme = if aureole::capabilities().touch_primary {
+        theme.part(&parts::button::ROOT, |s| s.min_height(44).min_width(44))
+    } else {
+        theme
+    };
     if look.corners == Corners::Pill { pill(theme, look.size) } else { theme }
 }
 

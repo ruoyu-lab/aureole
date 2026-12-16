@@ -11,20 +11,21 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::Arc;
 
+use raw_window_handle::HasWindowHandle;
 use reactive::{Scope, Signal, signal};
 use platform::{TitleBar, TitleBarOptions, WindowMaterial};
+use render::{DEFAULT_MAX_FRAME_LATENCY, PresentMode, clamp_max_frame_latency};
 use scene::{Color, Number};
-use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::window::{CursorGrabMode, Fullscreen, WindowLevel};
 
 use crate::display_color::{ColorOutput, DisplayColor};
+use crate::native_window::NativeWindow;
 use aureole_core::host::{WindowId, current_window_id, run_in_window};
-use aureole_core::{Builtin, Element, IntoHandler, IntoProp, Prop, TitleBarInfo, View};
+use aureole_core::{Builtin, DisplayInfo, Element, IntoHandler, IntoProp, Prop, TitleBarInfo, View};
 
 /// 叫醒事件循环的原因。要在主线程上做的事（后台任务做完、图片解码好、文件读好、菜单和托盘被点了、
 /// 系统设置变了、打开请求、渲染线程换不了 GPU）都投递进核心的收件箱（`MainThreadSender`），这里只剩叫醒：
+#[cfg(not(target_os = "ios"))]
 #[derive(Debug)]
 pub(crate) enum UserEvent {
     /// 收件箱从空变成非空（核心的 `MainThreadWaker`）；窗口请求（打开、关闭、退出）也用它叫醒
@@ -37,6 +38,7 @@ pub(crate) enum UserEvent {
     Window(winit::window::WindowId, winit::event::WindowEvent),
 }
 
+#[cfg(not(target_os = "ios"))]
 impl From<accesskit_winit::Event> for UserEvent {
     fn from(event: accesskit_winit::Event) -> Self {
         Self::Accessibility(event)
@@ -72,6 +74,9 @@ pub struct Window {
     pub(crate) title_bar: TitleBar,
     pub(crate) title_bar_options: TitleBarOptions,
     pub(crate) backdrop: WindowMaterial,
+    pub(crate) present_mode: PresentMode,
+    pub(crate) max_frame_latency: u32,
+    pub(crate) input_latency: Option<crate::InputLatency>,
 }
 
 /// 关窗口前问一下的处理器
@@ -115,6 +120,9 @@ impl Window {
             title_bar: TitleBar::System,
             title_bar_options: TitleBarOptions::default(),
             backdrop: WindowMaterial::Opaque,
+            present_mode: PresentMode::Vsync,
+            max_frame_latency: DEFAULT_MAX_FRAME_LATENCY,
+            input_latency: None,
         }
     }
 
@@ -228,6 +236,30 @@ impl Window {
         self
     }
 
+    /// 窗口表面的呈现方式（默认 [`PresentMode::Vsync`]：垂直同步）。
+    ///
+    /// - [`PresentMode::LowLatency`]：优先 `Mailbox`，不支持时退回 `Fifo`；
+    /// - [`PresentMode::Immediate`]：优先 `Immediate`，不支持时依次退回 `Mailbox`、`Fifo`；
+    ///   搭配开启了 `uncapped(true)` 的连续出帧 `gpu_surface` 时，渲染线程可绕过显示器刷新率连续提交。
+    pub fn present_mode(mut self, mode: PresentMode) -> Self {
+        self.present_mode = mode;
+        self
+    }
+
+    /// 窗口交换链允许排队的最大在途帧延迟（合法范围 `1..=3`，默认 `2`，超出范围自动夹取）。
+    ///
+    /// 设为 `1` 可降低输入到显示的排队延迟，但可能略微降低吞吐；底层图形驱动还会按硬件支持范围再裁剪（例如 Metal 上限为 2）
+    pub fn max_frame_latency(mut self, latency: u32) -> Self {
+        self.max_frame_latency = clamp_max_frame_latency(latency);
+        self
+    }
+
+    /// 采集本窗口的输入到呈现延迟。每个窗口单独使用一个 [`crate::InputLatency`]。
+    pub fn input_latency(mut self, probe: crate::InputLatency) -> Self {
+        self.input_latency = Some(probe);
+        self
+    }
+
     /// 用户点关闭按钮时先问一下：调用 `e.prevent_builtin(Builtin::CLOSE)` 就不关（比如有没保存的修改）。
     /// [`WindowHandle::close`] 不经过这里
     ///
@@ -269,8 +301,15 @@ impl Window {
                 title_bar: signal(TitleBarInfo::default()),
                 backdrop: signal(self.backdrop),
                 cursor_locked: signal(false),
+                title: signal(String::new()),
+                drawn_title_bar: signal(false),
             });
-            r.windows.insert(handle.0, Entry { window: None, state, scope, pending: Vec::new(), raw_motion: Vec::new() });
+            let entry = Entry {
+                window: None, state, scope, pending: Vec::new(), raw_motion: Vec::new(),
+                #[cfg(feature = "testing")]
+                playback: Rc::default(),
+            };
+            r.windows.insert(handle.0, entry);
             r.requests.push(Request::Open(handle, self));
             handle
         });
@@ -327,8 +366,9 @@ impl WindowHandle {
     /// 直接问系统、不是响应式的；窗口还没建好、问不到时为 `None`
     pub fn content_position(self) -> Option<[f32; 2]> {
         let window = native(self)?;
-        let position = window.inner_position().ok()?.to_logical::<f32>(window.scale_factor());
-        Some([position.x, position.y])
+        let [x, y] = window.inner_position()?;
+        let scale = window.scale_factor();
+        Some([(x as f64 / scale) as f32, (y as f64 / scale) as f32])
     }
 
     /// 指针此刻相对内容区左上角的位置，逻辑像素，可能在窗口外。直接问系统，不等事件：
@@ -365,9 +405,7 @@ impl WindowHandle {
     /// 窗口还没建好、系统问不到时为 `None`。每次调用都问一次系统，不要每帧调。
     /// 给自己按屏幕的节奏出画面的东西用（内嵌的 CEF 视图让内核按它出帧）
     pub fn refresh_rate(self) -> Option<f32> {
-        let window = native(self)?;
-        let millihertz = window.current_monitor()?.refresh_rate_millihertz()?;
-        Some(millihertz as f32 / 1000.0)
+        native(self)?.refresh_rate()
     }
 
     /// 窗口所在显示器的颜色能力（广色域、HDR 的余量）和窗口此刻的输出方式。
@@ -441,6 +479,9 @@ impl WindowHandle {
     /// 改标题
     pub fn set_title(self, title: impl Into<String>) {
         let title = title.into();
+        if let Some(state) = self.state() {
+            state.title.set_if_changed(title.clone());
+        }
         self.with_window(move |w| {
             w.set_title(&title);
             // 改标题时系统可能重新摆放标题栏
@@ -450,16 +491,18 @@ impl WindowHandle {
 
     /// 改内容区大小，逻辑像素（整数、浮点数都行，同 [`Window::size`]）
     pub fn set_size(self, width: impl Number, height: impl Number) {
-        let size = LogicalSize::new(width.to_f64(), height.to_f64());
+        let (width, height) = (width.to_f64(), height.to_f64());
         self.with_window(move |w| {
             // 隐藏了标题栏的窗口（Windows）：窗口库换算大小时不知道内容区外面还留着系统的边框，加上再要
             match crate::system::backend().window().hidden_title_bar_frame(w) {
                 Some([extra_width, extra_height]) => {
-                    let physical = size.to_physical::<u32>(w.scale_factor());
-                    let _ = w.request_inner_size(winit::dpi::PhysicalSize::new(physical.width + extra_width, physical.height + extra_height));
+                    let scale = w.scale_factor();
+                    let pw = (width * scale).round() as u32;
+                    let ph = (height * scale).round() as u32;
+                    w.request_inner_size_physical(pw + extra_width, ph + extra_height);
                 }
                 None => {
-                    let _ = w.request_inner_size(size);
+                    w.request_inner_size_logical(width, height + f64::from(drawn_title_bar_height(self)));
                 }
             }
         });
@@ -467,13 +510,41 @@ impl WindowHandle {
 
     /// 把窗口左上角移到屏幕上的 (x, y)，逻辑像素（整数、浮点数都行，同 [`Window::position`]）
     pub fn set_position(self, x: impl Number, y: impl Number) {
-        let position = LogicalPosition::new(x.to_f64(), y.to_f64());
-        self.with_window(move |w| w.set_outer_position(position));
+        let (x, y) = (x.to_f64(), y.to_f64());
+        self.with_window(move |w| w.set_outer_position(x, y));
+    }
+
+    /// iOS 窗口的根视图，可用来挂载系统提供的子视图。窗口尚未建好或已经关闭时返回 `None`。
+    #[cfg(target_os = "ios")]
+    pub fn ui_view(self) -> Option<objc2::rc::Retained<objc2_ui_kit::UIView>> {
+        use raw_window_handle::RawWindowHandle;
+        let window = native(self)?;
+        let RawWindowHandle::UiKit(handle) = window.window_handle().ok()?.as_raw() else { return None };
+        // SAFETY: 登记表和 UIKit 都只在主线程访问，借用原生窗口期间它持有有效的 UIView。
+        unsafe { objc2::rc::Retained::retain(handle.ui_view.cast().as_ptr()) }
+    }
+
+    /// 当前窗口所在的显示器。窗口还未建好或平台无法识别时为 `None`。
+    pub fn current_display(self) -> Option<DisplayInfo> {
+        native(self)?.current_display()
+    }
+
+    /// 在指定显示器上进入全屏。用 [`crate::displays`] 返回的显示器快照匹配，避免拔屏后投到其他屏幕。
+    /// 窗口还没建好、显示器已变更或平台不支持时返回 `false`。
+    pub fn set_fullscreen_on(self, display: &DisplayInfo) -> bool {
+        let Some(window) = native(self) else { return false };
+        if !window.fullscreen_on(display) {
+            return false;
+        }
+        if let Some(state) = self.state() {
+            state.fullscreen.set(true);
+        }
+        true
     }
 
     /// 进入或退出全屏
     pub fn set_fullscreen(self, fullscreen: bool) {
-        self.with_window(move |w| w.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None))));
+        self.with_window(move |w| w.set_fullscreen(fullscreen));
         if let Some(state) = self.state() {
             state.fullscreen.set(fullscreen);
         }
@@ -481,7 +552,7 @@ impl WindowHandle {
 
     /// 置顶：总在其他窗口上面
     pub fn set_always_on_top(self, on_top: bool) {
-        self.with_window(move |w| w.set_window_level(if on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal }));
+        self.with_window(move |w| w.set_always_on_top(on_top));
     }
 
     /// 最小化或还原
@@ -516,18 +587,7 @@ impl WindowHandle {
     /// 锁定或释放系统鼠标指针（适用于 3D 自由飞行、第一人称视角等相对位移操控）。
     /// 锁定时优先使用系统硬件指针锁定并隐藏光标（不支持时退回窗口内限位），窗口失焦或关闭时自动解锁并恢复光标
     pub fn set_cursor_locked(self, locked: bool) {
-        self.with_window(move |w| {
-            if locked {
-                let grabbed = w.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined));
-                if let Err(error) = grabbed {
-                    tracing::debug!("无法锁定系统指针：{error}");
-                }
-                w.set_cursor_visible(false);
-            } else {
-                let _ = w.set_cursor_grab(CursorGrabMode::None);
-                w.set_cursor_visible(true);
-            }
-        });
+        self.with_window(move |w| w.set_cursor_locked(locked));
         if let Some(state) = self.state() {
             state.cursor_locked.set_if_changed(locked);
         }
@@ -556,20 +616,20 @@ impl WindowHandle {
 
     /// 窗口已经创建就马上执行；还在排队就等创建后执行。
     /// 不在借用登记表的时候调用，闭包里可以再用窗口的方法
-    fn with_window(self, f: impl FnOnce(&winit::window::Window) + 'static) {
+    fn with_window(self, f: impl FnOnce(&dyn NativeWindow) + 'static) {
         let mut f = Some(f);
         let window = with_registry(|r| {
             let entry = r.windows.get_mut(&self.0)?;
             match &entry.window {
                 Some(window) => Some(window.clone()),
                 None => {
-                    entry.pending.extend(f.take().map(|f| Box::new(f) as Box<dyn FnOnce(&winit::window::Window)>));
+                    entry.pending.extend(f.take().map(|f| Box::new(f) as Box<dyn FnOnce(&dyn NativeWindow)>));
                     None
                 }
             }
         });
         if let (Some(window), Some(f)) = (window, f) {
-            f(&window);
+            f(&*window);
         }
     }
 }
@@ -584,8 +644,7 @@ pub fn current_window() -> Option<WindowHandle> {
 /// 直接向系统查询实时叠放次序（非响应式）；平台问不到全局叠放顺序时（如 Wayland）按最近获得焦点或置前的次序返回。
 /// 无头测试环境里没有真实窗口时返回空列表
 pub fn windows() -> Vec<WindowHandle> {
-    use winit::raw_window_handle::HasWindowHandle;
-    let list: Vec<(WindowHandle, Arc<winit::window::Window>)> = with_registry(|r| {
+    let list: Vec<(WindowHandle, Rc<dyn NativeWindow>)> = with_registry(|r| {
         r.z_order
             .iter()
             .filter_map(|&h| r.windows.get(&h.0).and_then(|e| e.window.clone()).map(|w| (h, w)))
@@ -621,6 +680,10 @@ pub(crate) struct State {
     pub title_bar: Signal<TitleBarInfo>,
     pub backdrop: Signal<WindowMaterial>,
     pub cursor_locked: Signal<bool>,
+    /// 此刻的标题（框架自己画的标题栏显示它）
+    pub title: Signal<String>,
+    /// 标题栏由框架画在内容区的最上面（Linux 上合成器不画装饰时，见 `title_bar.rs`）：内容区的大小不算它
+    pub drawn_title_bar: Signal<bool>,
 }
 
 /// 关窗那一刻的状态：信号释放了，旧句柄从这里读（开着、焦点关了以后总是 `false`，不用记）
@@ -654,10 +717,15 @@ impl Last {
 pub(crate) enum Request {
     Open(WindowHandle, Window),
     Close(WindowHandle),
+    /// 像点了系统标题栏上的关闭按钮：先问 [`Window::on_close_request`]（框架自己画的标题栏上的关闭按钮）
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    AskClose(WindowHandle),
     Quit,
     /// 换窗口的材质
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     Backdrop(WindowHandle, WindowMaterial),
     /// 隐藏了的标题栏的度量可能变了（平台通知过来）：重新读
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     TitleBarChanged(WindowHandle),
 }
 
@@ -667,17 +735,19 @@ pub(crate) fn request(request: Request) {
     wake();
 }
 
-type Pending = Vec<Box<dyn FnOnce(&winit::window::Window)>>;
+type Pending = Vec<Box<dyn FnOnce(&dyn NativeWindow)>>;
 type RawMotionHandler = Rc<dyn Fn([f64; 2])>;
 
 struct Entry {
-    window: Option<Arc<winit::window::Window>>,
+    window: Option<Rc<dyn NativeWindow>>,
     state: State,
     scope: Scope,
     /// 窗口创建前调用的设置，创建后补上
     pending: Pending,
     /// 硬件相对鼠标位移订阅表
     raw_motion: Vec<(u64, RawMotionHandler)>,
+    #[cfg(feature = "testing")]
+    playback: Rc<crate::testing::playback::Playback>,
 }
 
 #[derive(Default)]
@@ -705,10 +775,15 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 }
 
 /// 有了窗口请求：叫醒事件循环处理（事件循环还没开始时什么都不做，开始后先处理排着的请求）
-fn wake() {
+pub(crate) fn wake() {
     if let Some(waker) = aureole_core::host::main_thread_waker() {
         waker.wake();
     }
+}
+
+#[cfg(feature = "testing")]
+pub(crate) fn playback(handle: WindowHandle) -> Option<Rc<crate::testing::playback::Playback>> {
+    with_registry(|r| r.windows.get(&handle.0).map(|entry| entry.playback.clone()))
 }
 
 pub(crate) fn take_requests() -> Vec<Request> {
@@ -719,28 +794,42 @@ pub(crate) fn state(handle: WindowHandle) -> Option<State> {
     handle.state()
 }
 
+/// 此刻的标题（响应式）：框架自己画的标题栏显示它
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn title(handle: WindowHandle) -> String {
+    handle.state().map(|s| s.title.get()).unwrap_or_default()
+}
+
+/// 框架画在内容区最上面的标题栏此刻占多高（逻辑像素，不响应式）：没有、全屏时是 0。
+/// 窗口库的内容区含着它，告诉应用的内容区大小要减掉、按应用要的大小改窗口时要加上
+pub(crate) fn drawn_title_bar_height(handle: WindowHandle) -> f32 {
+    let Some(state) = handle.state() else { return 0.0 };
+    if state.drawn_title_bar.get_untracked() && !state.fullscreen.get_untracked() { crate::title_bar::DRAWN_HEIGHT } else { 0.0 }
+}
+
 /// 窗口正在按 [`WindowHandle::set_maximized`] 缩放：动画的中间几步窗口还不算最大化，不要拿来改已经设好的 `is_maximized`
 pub(crate) fn is_zooming(handle: WindowHandle) -> bool {
     ZOOMING.with(|z| z.get() == Some(handle))
 }
 
 /// 已经创建的窗口（给需要原生窗口的系统功能，比如作为文件对话框的父窗口）
-pub(crate) fn native(handle: WindowHandle) -> Option<Arc<winit::window::Window>> {
+pub(crate) fn native(handle: WindowHandle) -> Option<Rc<dyn NativeWindow>> {
     with_registry(|r| r.windows.get(&handle.0).and_then(|entry| entry.window.clone()))
 }
 
 /// 应用的另一个窗口（开着、显示着、没最小化）盖着窗口 `handle` 的 `point`（窗口坐标，逻辑像素，在窗口外面）。
 /// 问不到窗口位置（Wayland）时是 `false`。macOS 的屏幕坐标是逻辑的（每个窗口按自己的缩放换算），Windows 的是物理像素
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn app_window_at(handle: WindowHandle, point: [f32; 2]) -> bool {
     /// 窗口内容区在屏幕上的范围：左上角、大小
-    fn area(window: &winit::window::Window) -> Option<([f64; 2], [f64; 2])> {
-        let position = window.inner_position().ok()?;
-        let size = window.inner_size();
+    fn area(window: &dyn NativeWindow) -> Option<([f64; 2], [f64; 2])> {
+        let [px, py] = window.inner_position()?;
+        let [pw, ph] = window.inner_size();
         let scale = if cfg!(target_os = "macos") { window.scale_factor() } else { 1.0 };
-        Some(([position.x as f64 / scale, position.y as f64 / scale], [size.width as f64 / scale, size.height as f64 / scale]))
+        Some(([px as f64 / scale, py as f64 / scale], [pw as f64 / scale, ph as f64 / scale]))
     }
     with_registry(|r| {
-        let Some(source) = r.windows.get(&handle.0).and_then(|e| e.window.as_ref()) else { return false };
+        let Some(source) = r.windows.get(&handle.0).and_then(|e| e.window.as_deref()) else { return false };
         let Some((origin, _)) = area(source) else { return false };
         let scale = if cfg!(target_os = "macos") { 1.0 } else { source.scale_factor() };
         let at = [origin[0] + f64::from(point[0]) * scale, origin[1] + f64::from(point[1]) * scale];
@@ -781,6 +870,7 @@ pub(crate) fn set_focused(handle: WindowHandle, focused: bool) {
 }
 
 /// 将系统原始相对鼠标位移分发给当前获焦窗口的订阅者
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn dispatch_raw_mouse_delta(delta: [f64; 2]) {
     let listeners: Vec<(WindowHandle, Vec<RawMotionHandler>)> = with_registry(|r| {
         r.windows
@@ -813,7 +903,7 @@ pub(crate) fn front_window() -> Option<WindowHandle> {
 }
 
 /// 窗口创建好了：记下它，补上排队的设置
-pub(crate) fn attach(handle: WindowHandle, window: Arc<winit::window::Window>) {
+pub(crate) fn attach(handle: WindowHandle, window: Rc<dyn NativeWindow>) {
     let pending = with_registry(|r| {
         r.z_order.retain(|&h| h != handle);
         r.z_order.insert(0, handle);
@@ -823,7 +913,7 @@ pub(crate) fn attach(handle: WindowHandle, window: Arc<winit::window::Window>) {
         })
     });
     for f in pending.into_iter().flatten() {
-        f(&window);
+        f(&*window);
     }
 }
 
@@ -841,8 +931,7 @@ pub(crate) fn detach(handle: WindowHandle) {
         if entry.state.cursor_locked.get_untracked()
             && let Some(w) = entry.window.as_ref()
         {
-            let _ = w.set_cursor_grab(CursorGrabMode::None);
-            w.set_cursor_visible(true);
+            w.set_cursor_locked(false);
         }
         let last = Last::of(&entry.state);
         with_registry(|r| r.closed.insert(handle.0, last));

@@ -1,4 +1,4 @@
-//! 着色器特性：图元着色时只有少数图元用得到的几段代码（透视的裁剪、扩展范围的颜色、单独的投影和渐变边框）。
+//! 着色器特性：图元着色时只有少数图元用得到的几段代码（透视的裁剪、扩展范围的颜色、单独的投影和渐变边框、画布里的图片）。
 //!
 //! 渲染器的图元着色器把这几段做成管线常量，只编进用得到它们的管线：多出来的代码即使不执行，也让片元着色器多占寄存器、
 //! 整屏变慢。一帧里只有几个图元用到某种特性时，渲染器按绘制区间选管线，只有那几段图元走带这种特性的管线。
@@ -21,10 +21,12 @@ impl ShaderFeatures {
     pub const EXTENDED_COLORS: Self = Self(1 << 1);
     /// 单独的投影、内阴影、渐变边框（[`Quad::is_rich`]）
     pub const RICH_SHAPES: Self = Self(1 << 2);
+    /// 画布里画的图片（[`Quad::is_sprite`]）：夹在图集里的一块、硬边、乘色、缩小时多点采样
+    pub const SPRITES: Self = Self(1 << 3);
     /// 全部特性
     pub const ALL: Self = Self((1 << Self::COUNT) - 1);
     /// 特性的种数
-    pub const COUNT: u32 = 3;
+    pub const COUNT: u32 = 4;
 
     /// 位的值（第 0 位是 [`Self::PROJECTIVE_CLIPS`]，依次往上）
     pub const fn bits(self) -> u8 {
@@ -87,6 +89,7 @@ impl DisplayList {
     /// 每个图元要的特性：
     /// - [`ShaderFeatures::PROJECTIVE_CLIPS`]：裁剪链上有带 [`Clip::PROJECTIVE`] 的裁剪；
     /// - [`ShaderFeatures::RICH_SHAPES`]：[`Quad::is_rich`]；
+    /// - [`ShaderFeatures::SPRITES`]：[`Quad::is_sprite`]；
     /// - [`ShaderFeatures::EXTENDED_COLORS`]：列表标了 [`DisplayList::extended`]，图元的填充或边框是有扩展范围色标的渐变，
     ///   或者是单独纹理的大图（可能是浮点纹理）
     pub fn feature_ranges(&self) -> Vec<FeatureRange> {
@@ -142,6 +145,9 @@ impl DisplayList {
         }
         if quad.is_rich() {
             features |= ShaderFeatures::RICH_SHAPES;
+        }
+        if quad.is_sprite() {
+            features |= ShaderFeatures::SPRITES;
         }
         if self.extended {
             // 采样纹理的图元（彩色字形、图片）的 `gradient` 是滤镜的颜色矩阵，不是渐变

@@ -72,8 +72,9 @@ pub(crate) trait QuadEffectPass: Sync {
     /// 这种特效要什么（会不会读后面的内容）
     fn features(&self, effect: &QuadEffect) -> PassFeatures;
 
-    /// 画这个特效图元。`quad` 是它的图元，`features` 是它要的着色器特性
-    fn encode(&self, encoder: &mut Encoder, effect: &QuadEffect, quad: &Quad, features: ShaderFeatures);
+    /// 画这个特效图元。`count` 是从它开始一起画的图元数（只有单独纹理的图片会大于 1），`quad` 是它的图元，
+    /// `features` 是它要的着色器特性
+    fn encode(&self, encoder: &mut Encoder, effect: &QuadEffect, count: u32, quad: &Quad, features: ShaderFeatures);
 }
 
 /// 内置的分组效果。编码时按这个顺序调用：先模糊，再在合成时套上滤镜、遮罩、混合模式
@@ -192,7 +193,7 @@ impl QuadEffectPass for BackdropBlur {
         PassFeatures { backdrop: true, margin: 3.0 * blur, ..PassFeatures::NONE }
     }
 
-    fn encode(&self, encoder: &mut Encoder, effect: &QuadEffect, quad: &Quad, features: ShaderFeatures) {
+    fn encode(&self, encoder: &mut Encoder, effect: &QuadEffect, _count: u32, quad: &Quad, features: ShaderFeatures) {
         let QuadEffect::Backdrop { blur, saturation, .. } = *effect else { return };
         let Some(region) = encoder.backdrop_region(quad, blur) else { return };
         let Some(behind) = encoder.copy_behind(region) else { return };
@@ -214,14 +215,14 @@ impl QuadEffectPass for CustomShader {
         PassFeatures::NONE
     }
 
-    fn encode(&self, encoder: &mut Encoder, effect: &QuadEffect, _quad: &Quad, features: ShaderFeatures) {
+    fn encode(&self, encoder: &mut Encoder, effect: &QuadEffect, _count: u32, _quad: &Quad, features: ShaderFeatures) {
         if let QuadEffect::Shader { quad, shader } = *effect {
             encoder.draw_custom(quad, shader, features);
         }
     }
 }
 
-/// 单独纹理的大图：换成它自己的纹理画这一个图元
+/// 单独纹理的大图：换成它自己的纹理画，紧挨着的几个用同一张纹理时一起画
 struct LargeImage;
 
 impl QuadEffectPass for LargeImage {
@@ -229,9 +230,9 @@ impl QuadEffectPass for LargeImage {
         PassFeatures::NONE
     }
 
-    fn encode(&self, encoder: &mut Encoder, effect: &QuadEffect, _quad: &Quad, features: ShaderFeatures) {
+    fn encode(&self, encoder: &mut Encoder, effect: &QuadEffect, count: u32, _quad: &Quad, features: ShaderFeatures) {
         if let QuadEffect::Image { quad, texture } = *effect {
-            encoder.draw_image(quad, texture, features);
+            encoder.draw_images(quad..quad + count, texture, features);
         }
     }
 }

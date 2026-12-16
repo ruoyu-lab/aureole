@@ -231,6 +231,7 @@ fn press(tree: &TreeRef, button: MouseButton) {
     before_press(tree, button);
     // 按在滚动条上：拖滚动条，不算点击（滚动条不是元素，事件不往下传；外面的浮层照常请求关闭）
     if button == MouseButton::Left && tree.borrow_mut().begin_thumb_drag() {
+        tree.borrow_mut().router.cancel_click();
         dismiss_outside(tree);
         return;
     }
@@ -266,7 +267,7 @@ fn press(tree: &TreeRef, button: MouseButton) {
             context_menu(tree, prevented);
         }
         MouseButton::Left => {
-            tree.borrow_mut().router.set_press(Some(Press { path: hovered.clone(), prevented }));
+            tree.borrow_mut().router.set_press(Press { path: hovered.clone(), prevented });
             // 按在窗口的拖动区域上：不动焦点，和按在系统的标题栏上一样
             let window_area = window_drag::is_press_in_area(tree, prevented);
             focus_and_select(tree, if window_area { prevented | Builtin::FOCUS | Builtin::TEXT_SELECT } else { prevented }, clicks);
@@ -298,6 +299,10 @@ pub(super) fn focus_and_select(tree: &TreeRef, prevented: Builtin, clicks: u32) 
             // 输入目标放插入点、选字；之后的拖动、松开都交给它
             t.target_pointer(id, PointerEventKind::Down, point, clicks);
             t.router.set_selecting(Some(id));
+            // 软键盘已弹出时点中靠近底部的输入框，顺手滚出键盘上方
+            if t.layout.keyboard_inset() > 0.0 {
+                t.request_reveal(id, true);
+            }
         }
         callbacks
     };
@@ -588,7 +593,7 @@ pub(super) fn start_drag(tree: &TreeRef, mut drag: Drag, point: [f32; 2], pan: O
     {
         let mut t = tree.borrow_mut();
         // 这次按下不再算点击
-        t.router.set_press(None);
+        t.router.cancel_click();
         t.router.mark_cursor();
     }
     cancel_inside(tree, &path, owner);
@@ -746,6 +751,7 @@ pub(crate) fn cancel_pointer(tree: &TreeRef) {
     cancel_fingers(tree);
     cancel_press_state(tree);
     cancel_pads(tree);
+    tree.borrow_mut().cancel_wheel_gesture();
 }
 
 /// 主指针的这次按下到此为止：进行中的拖放、拖动以 `Cancel` 结束，捕获了指针的元素或者按下处最内层的元素收到取消（冒泡），状态清掉
@@ -763,14 +769,11 @@ pub(super) fn cancel_press_state(tree: &TreeRef) {
         dispatch(tree, &path, EventType::PointerCancel, &mut event, POINTER, |_, _, _, _| {});
     }
     end_drag(tree, GesturePhase::Cancel);
-    {
+    // 取消后可能再也收不到松开。清理按键并退回仍在按压的元素，避免下一次移动带着旧的键。
+    let feedback = {
         let mut t = tree.borrow_mut();
-        t.router.set_drag(None);
-        t.router.set_press(None);
-        t.router.set_captured(None);
-        t.router.set_selecting(None);
-        t.router.set_middle(None);
-        // 拖着的滚动条松开（否则它一直显示着）
         t.end_thumb_drag();
-    }
+        t.router.cancel_press()
+    };
+    notify_press(tree, &feedback, false);
 }

@@ -1,5 +1,63 @@
 # 更新记录
 
+## 0.0.1-beta.6
+
+第六个测试版：试验性的 iOS 支持（自己的 UIKit 宿主，官方组件适配手机）和音视频播放（新的 crate `aureole-media`，门面 `media` 特性）；
+三维包补齐路径追踪、建模编辑、文件格式、大场景和实时仿真；画布能画图片和图集；GPU 设备丢失可以多次恢复。
+
+### 新增
+
+- **iOS（试验性，iOS 17+）**：不经过窗口库，用公开的窗口宿主接口写的 UIKit 宿主——场景生命周期、Metal 渲染、多指触摸和手势、系统软键盘与中文组字（`UITextInput`、外接键盘）、
+  安全区 `safe_area()` 和软键盘遮挡高度 `keyboard_inset()`、前后台切换；系统集成有剪贴板、`open_url`、深浅色与强调色、触感反馈、选文件、通知、彩色表情。
+  多窗口、菜单栏、托盘、打印这些桌面能力照样能编译，运行时返回不支持。`cargo bundle --target ios-sim|ios` 打包（`--run` 装进模拟器启动，`--sign --profile` 签真机包）。
+  `aureole-kit`、`aureole-theme` 适配手机：外壳铺满、让开安全区和软键盘、窄屏下对话框和抽屉变成底部面板、分栏收成单栏加返回、触摸设备默认大号疏密。
+  只在模拟器上验证过。见教程第 33 章
+- **音视频播放（新的 crate `aureole-media`，门面 `media` 特性，试验性）**：播放引擎自己写，只有解码交给系统。
+  - 格式：MP4 / MOV / M4A、Matroska / WebM、WAV、FLAC（自己解）、独立的 MP3、ADTS AAC、Ogg Opus；HTTP 渐进播放、HLS、DASH（自适应码率、直播回看）。
+  - `Player`（状态、位置、时长、错误都是信号）和画面元素 `video(&player)`：系统解出的帧直接当纹理上屏，HDR 原生输出和色彩管理，精确跳转、逐帧、变速不变调、循环和播放区间、播放队列。
+    自带控件条（进度条、音量、倍速、字幕、音轨、章节、全屏），部位在 `media::parts`，`aureole-theme` 的 `media` 特性让它跟着外观。
+  - 字幕（SRT、WebVTT、ASS / SSA，Matroska 和 MP4 内嵌的文字字幕）、多条声音轨、章节、画中画、外屏投放、换声音设备、系统的"正在播放"和媒体键、播放时防休眠。
+  - 平台：macOS、iOS 用系统硬件解码；Windows 用 Media Foundation，显卡解出的纹理不经过内存直接采样（4K 60 帧 CPU 从 1.7 个核降到 0.05 个核）；Linux 先能放声音（ALSA、MPRIS），画面的系统解码在后面。
+  - 扩展：`MediaSource` 自己交出画面和声音，`register_video_decoder` / `register_audio_decoder` 按编码登记自己的解码器。见教程第 34 章
+- **三维（`aureole-3d`，试验性）**：
+  - 路径追踪（`raytracing` 特性，默认开；门面 `gpu-ray-tracing`）：`RenderMode::PathTraced`，有硬件光线查询走硬件、没有走软件求交；景深、运动模糊、体积、次表面、多光源，按残余噪点降噪和自适应采样。
+    Windows x64 上静态链接 DXC，DX12 开箱走硬件。
+  - 编辑器补齐：剖切面和剖切盒（带实心盖）、选中和悬停轮廓、批量变换 `set_transforms`；`editing` 特性的可编辑网格 `EditMesh`（挤出、倒角、环切、细分、桥接……）、撤销重做、点边面选择和编辑笼子、吸附、测量；
+    非破坏性细分 `Subdivision`（视口和导出各自的级数，拖动先出预览再后台求精）；视口适配触控板（双指转视角、`Shift` 平移、捏合缩放）。
+  - 文件格式（`formats` 特性）：glTF 2.0 导出，OBJ/MTL、STL、PLY 导入导出，KTX2 预压缩纹理；`Scene3D::import`、`export`、`import_async`。
+  - 渲染：时间抗锯齿、光追阴影和反射、次序无关透明和按像素的相交透明（`TransparencyMode::PerPixel`）、多层折射、离屏读回线性高光（`render_hdr`、`write_exr`）；图集和像素画贴图（`with_tile_grid`、`with_pixelated`）、不打光的材质 `Material3D::unlit`。
+  - 大场景：实例批次、GPU 视锥和层级深度遮挡剔除、多重间接绘制、流式加载和显存预算；离线分簇的分层网格按屏幕误差加载细节页，GPU 骨架求解和剪辑混合。
+  - 实时仿真（`simulation` 模块）：多个视口共用一条固定步时间线，播放场景和编辑历史分开；同一场景开多个独立剖切、着色、精度的视图。
+  - 不挡游戏引擎：`App::gpu_requirements` 让应用决定显卡特性和限额，`PresentMode::{Vsync, LowLatency, Immediate}`，GPU 分通道计时，自定义通道和顶点阶段。见教程第 32 章
+- **画布能画图片**：`cx.image(..)` 画整张图，`.region(..)` 画图集里的一块，像素画硬边、图块无缝、翻转、染色，同一张纹理的图块并成一次绘制。见教程第 15 章
+- **HDR 表面**：视频和三维视口共用 `GpuSurfaceOptions::hdr_output(峰值)`，每张表面自己的峰值。
+- **输入到呈现计时**：`performance::InputLatency` 分出主线程、排队、取纹理、渲染、呈现各花了多久。
+- **`WheelEvent::touch`**：区分触控板上的手指和鼠标滚轮（平滑滚动的鼠标也算鼠标）。
+- **颜色**：`Color::srgba(r, g, b, a)` 四个分量都收 0..=1 的小数，`Color::from_linear([r, g, b, a])` 从线性值转回。
+- **开发工具**：检查画布内部的对象，展开监视的值、跳到信号。
+
+### 改变
+
+- **GPU 设备丢失可以多次恢复**：以前整个进程只重建一次设备，第二次驱动复位、休眠唤醒就退出。现在重建出来的设备用过 30 秒以后再丢失照常再建，刚建好就又丢失才退出。
+- **`Drawing` 不再是 `Send`、`Sync`**：它占着画布里画的图片。在别的线程上准备数据，回到主线程再记。
+- **HDR 表面的写法**：`.format(SurfaceFormat::Hdr16).hdr_peak(峰值)` 改成 `.hdr_output(峰值)`。
+- **`GpuFrameContext::time` 是 `Duration`**：要浮点秒用 `cx.time.as_secs_f32()`，`dt` 照旧是浮点秒。
+- **三维接口**：节点的局部实例改用 `set_node_instances`，`set_instances` 只给独立批次；`set_instance` 返回 `Result<bool, InstanceError>`；`edit_mesh` 返回 `Result<R, EditError>`；
+  `InstanceData` 多了 `tile`（直接写结构体的补上 `tile: 0`）；深度格式改成带模板的 `Depth32FloatStencil8`；几何归档改成 `AURMESH2`，旧归档要重新烘焙；直接实现 `FrameDriver` 的改用 `FrameTime`。
+  `Material3D`、`Environment3D`、`Node3D` 多了字段，直接写结构体的用 `..Default::default()` 补上；`TextureData` 只能用 `TextureData::new(..)` 建；`color_to_linear_rgba` 改用 `Color::to_linear()`。
+  框架交给你读的 `RenderStats3D`、`GpuUsage3D`、`PickHit`、`PickItem`、`CustomPassContext` 标了 `#[non_exhaustive]`，以后加字段不再算破坏性改动。
+- **`aureole-kit` 的 `KitTexts` 多了 `back`**：手机上分栏的返回键。
+- **单行输入框没有焦点时从开头显示**：放不下的文字以前停在末尾，现在拿到焦点才跟着插入点。
+
+### 修正
+
+- Linux 的 GNOME（Wayland）上系统标题栏里的中文是方块：合成器不画装饰时，标题栏改由框架自己画。
+- Linux 软件渲染（lavapipe）上三维路径追踪直接段错误：CPU 上跑的软件适配器不再开可选的硬件光线查询，自动走软件求交。
+- 拖动接管或按下取消时连击计数归零；窗口失焦、指针取消后触控板剩下的滑动和惯性不再当成鼠标滚轮。
+- 窗口缩放倍率变了以后画布按新的尺寸重新记录；Apple 平台扫完系统字体及时释放临时对象。
+- 三维建模交互一批修正：吸附、点选、框选不再碰到背后看不见的点和边；手柄正对或侧对相机时不再乱飞，拖到一半按 Esc 或撤销都能干净地结束；相机拉远参考网格不再整片消失；
+  高面数网格拖动快了约 7 倍；建模样例空闲时不再一直重画。
+
 ## 0.0.1-beta.5
 
 第五个测试版：新增停靠布局 `aureole-dock`、数据图表 `aureole-charts`、语法高亮 `aureole-highlight`、三维场景 `aureole-3d` 四个官方包，`aureole-kit` 补齐一批高频桌面组件；门面新增试验性的 GPU 视口（`gpu` 特性）和标记写法与样式表（`markup` 特性，配套语言服务器 `aureole-lsp`）；样式改成五级优先级，官方包统一三层定制；发布前统一了配置类型、根样式和布尔查询的命名。

@@ -176,9 +176,9 @@ impl Conventions {
         pads_ime_area: true,
     };
 
-    /// 编译目标的系统的惯例（其他系统按 Linux 的）
+    /// 编译目标的系统的惯例（iOS 沿用苹果平台键盘快捷键与编辑惯例，其他系统按 Linux 的）
     pub const fn current() -> Self {
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
             Self::MACOS
         } else if cfg!(target_os = "windows") {
             Self::WINDOWS
@@ -224,6 +224,26 @@ impl DisplayInfo {
     }
 }
 
+/// 触感反馈的种类（iOS 触发系统的冲击、选择与通知反馈；桌面上什么都不做）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Haptic {
+    /// 轻触感
+    Light,
+    /// 中等触感
+    Medium,
+    /// 重触感
+    Heavy,
+    /// 选项切换时的轻微刻度感
+    Selection,
+    /// 操作成功反馈
+    Success,
+    /// 警告提示反馈
+    Warning,
+    /// 操作失败反馈
+    Error,
+}
+
 /// 系统那一侧的实现：系统设置、剪贴板、用默认应用打开网址、平台的惯例。
 ///
 /// 运行时启动时装上平台的实现（[`set_system_backend`]），整个进程一份；测试工具在自己的线程上换成进程内的替身
@@ -260,6 +280,10 @@ pub trait SystemBackend: Send + Sync {
     /// 接着的显示器，主显示器在最前面；问不到时是空的
     fn displays(&self) -> Vec<DisplayInfo> {
         Vec::new()
+    }
+    /// 触发一次触感反馈（支持的移动平台生效，桌面默认什么都不做）
+    fn haptic(&self, kind: Haptic) {
+        let _ = kind;
     }
 }
 
@@ -486,6 +510,11 @@ pub fn displays() -> Vec<DisplayInfo> {
 /// 用系统默认的应用打开网址，例如 `https://…`、`mailto:…`。返回是否交给了系统
 pub fn open_url(url: &str) -> bool {
     with_backend(|b| b.open_url(url)).unwrap_or(false)
+}
+
+/// 触发系统触感反馈。在 iOS 上调用对应的系统触感生成器，桌面上什么都不做
+pub fn haptic(kind: Haptic) {
+    let _ = with_backend(|b| b.haptic(kind));
 }
 
 /// 剪贴板（纯文字）。输入框、可选中文字的复制粘贴走同一个系统剪贴板

@@ -11,7 +11,7 @@ use aureole_3d::prelude::*;
 use crate::chart3d::core::{
     AxesLabels3D, AxesWalls3D, Axis3DOptions, BoxSize3D, Chart3DShellConfig, Chart3DState, ColorBarSpec, HoverHitFn,
     SceneSyncFn, Tick3D, apply_chart3d_studio_environment, build_chart3d_shell, build_line_beams_mesh,
-    resolve_numeric_axis, satin_chart_mat3d, to_linear,
+    resolve_numeric_axis, satin_chart_mat3d,
 };
 use crate::color_scale::ColorScale;
 use crate::legend::LegendPosition;
@@ -190,7 +190,7 @@ pub fn solve_surface3d(
             let ny_norm = y_scale.map(yv).clamp(0.0, 1.0);
             let t_color = ((yv - y_min) / val_span).clamp(0.0, 1.0) as f32;
             let pos = box_size.to_world(nx_norm, ny_norm, nz_norm);
-            let col = to_linear(color_scale.sample(t_color));
+            let col = color_scale.sample(t_color).to_linear();
             let u_uv = ix as f32 / (nx - 1) as f32;
             vertices.push(Vertex3D::new(pos.to_array(), [0.0, 1.0, 0.0], [u_uv, v_uv]).with_color(col));
         }
@@ -473,7 +473,7 @@ impl Surface3DChart {
             let f: SceneSyncFn = Rc::new(move |sc, is_dark| {
                 let col = if is_dark { Color::rgba(255, 255, 255, 0.16) } else { Color::rgba(15, 23, 42, 0.13) };
                 sc.update_material3d(w_mat, |m| {
-                    m.base_color = to_linear(col);
+                    m.base_color = col.to_linear();
                 });
             });
             f

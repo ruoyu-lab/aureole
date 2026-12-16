@@ -605,6 +605,9 @@ fn default_row<T: Clone + 'static, K: Clone + Eq + Hash + 'static>(
     let here_key = key.clone();
     let row_states = States::new().selected(is_selected).focused(move || state.is_keyboard_cursor(&here_key));
     let mut el = el.style_with(&part::ROW.style(), &row_states).style_with(row_style, &row_states).accessibility_role(Role::TreeItem).accessibility_selected(is_selected);
+    if crate::mobile::is_touch() {
+        el = el.min_height(crate::mobile::TOUCH_TARGET);
+    }
     if branch {
         el = el.accessibility_expanded(is_open);
     }

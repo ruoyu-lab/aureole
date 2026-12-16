@@ -89,6 +89,31 @@ struct Gesture {
     wheel: Option<(NodeId, [bool; 2], usize, f64)>,
     /// 按住 Control 转滚轮的缩放（平台惯例）交给了捏合，还没结束：松开 Control 时结束
     zooming: bool,
+    /// 手指在不在触控板上（交给元素的 [`WheelEvent::touch`]、[`WheelEvent::inertial`]）。和上面的 `stage` 分开记：
+    /// 那个只在视口真的滚时才更新，处理器取消了滚动（三维视口、画布）就一直停在开头
+    fingers: Fingers,
+    /// 上一个触控板事件（像素位移）到来的时间
+    last: f64,
+    /// 手势中途窗口失去焦点（指针被取消）：系统可能接着发这次手势剩下的事件，也可能再也不发“结束”，
+    /// 看下一个事件隔了多久（[`RESUME_WINDOW`]）
+    interrupted: bool,
+}
+
+/// 手势被打断以后，事件隔这么久之内接着来的还是同一次手势（手指在滑、惯性在走时每帧都有事件）；
+/// 隔得更久的不知道手指还在不在，当作那次手势已经结束
+const RESUME_WINDOW: f64 = 0.5;
+
+/// 触控板上的手指（只看带阶段的像素位移；按格的滚轮、没有阶段的精确位移都不算）
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Fingers {
+    #[default]
+    Off,
+    /// 手指放着
+    On,
+    /// 手指刚抬起（时间）：紧接着带位移开始的是系统的惯性
+    Lifted(f64),
+    /// 系统的惯性
+    Momentum,
 }
 
 /// 触控板手势进行到哪一步
@@ -268,7 +293,8 @@ pub(crate) fn wheel(tree: &TreeRef, delta: WheelDelta, phase: GesturePhase, modi
     };
     let routed = {
         let mut t = tree.borrow_mut();
-        t.wheel_event(delta, phase, modifiers)
+        let source = t.track_fingers(delta, phase);
+        t.wheel_event(delta, phase, modifiers, source)
     };
     let prevented = match routed {
         Some((path, mut event)) => {
@@ -806,8 +832,15 @@ impl Tree {
         false
     }
 
-    /// 滚轮事件对象和它的路径（指针下最内层的元素往外）；路径上没有元素要滚轮时是 `None`（不分配、不分发）
-    fn wheel_event(&mut self, delta: WheelDelta, phase: GesturePhase, modifiers: Modifiers) -> Option<(super::route::RoutePath, WheelEvent)> {
+    /// 滚轮事件对象和它的路径（指针下最内层的元素往外）；路径上没有元素要滚轮时是 `None`（不分配、不分发）。
+    /// `source` 是 [`Self::track_fingers`] 给的（来自触控板上的手指、是不是系统的惯性）
+    fn wheel_event(
+        &mut self,
+        delta: WheelDelta,
+        phase: GesturePhase,
+        modifiers: Modifiers,
+        source: (bool, bool),
+    ) -> Option<(super::route::RoutePath, WheelEvent)> {
         let point = self.router.pointer()?;
         // 整棵树都没有要滚轮的元素时不做命中测试（视口滚动自己会锁定视口，大多时候不用命中测试）
         if !self.nodes.ever_listens(EventType::Wheel.bit() | EventType::Wheel.capture_bit()) {
@@ -820,18 +853,56 @@ impl Tree {
         if !path.iter().any(|&id| self.handlers(id).is_some_and(|h| h.listens_in(EventType::Wheel, PropagationPhase::Target))) {
             return None;
         }
-        let momentum = self.wheel_momentum(delta, phase);
-        Some((path, WheelEvent::new(delta, phase, momentum, point, modifiers)))
+        let (touch, inertial) = source;
+        Some((path, WheelEvent::new(delta, phase, touch, inertial, point, modifiers)))
     }
 
-    /// 这一个触控板事件是不是系统的惯性（和下面 [`Self::wheel`] 的判断一样：抬手之后紧接着带位移开始的、惯性里接着来的）
-    fn wheel_momentum(&self, delta: WheelDelta, phase: GesturePhase) -> bool {
-        let WheelDelta::Pixels(d) = delta else { return false };
-        let g = &self.scrolls.gesture;
-        match (phase, g.stage) {
-            (GesturePhase::Start, Stage::Lifted(at)) => crate::timer::now() - at <= MOMENTUM_WINDOW && g.target.is_some() && d != [0.0; 2],
-            (_, Stage::Momentum) => true,
-            _ => false,
+    /// 跟着每个滚轮事件记手指在不在触控板上，返回（这个事件来自触控板上的手指或它之后的惯性、是不是系统的惯性）。
+    /// 触控板的一次滑动总是从“开始”起、到“结束”止；平滑滚动的鼠标（精确位移、没有阶段）报来的一直是“进行中”，
+    /// 前面没有“开始”。抬手之后紧接着、一开始就带位移的是系统的惯性（新的一次触摸从“手指放上”开始，没有位移）
+    fn track_fingers(&mut self, delta: WheelDelta, phase: GesturePhase) -> (bool, bool) {
+        let WheelDelta::Pixels(d) = delta else { return (false, false) };
+        let now = crate::timer::now();
+        let g = &mut self.scrolls.gesture;
+        if g.interrupted {
+            let stale = now - g.last > RESUME_WINDOW;
+            if stale {
+                g.stage = Stage::None;
+                g.target = None;
+                g.fingers = Fingers::Off;
+            }
+            g.interrupted = !stale && phase == GesturePhase::Move;
+        }
+        g.last = now;
+        let fingers = &mut g.fingers;
+        match phase {
+            GesturePhase::Start => match *fingers {
+                Fingers::Lifted(at) if now - at <= MOMENTUM_WINDOW && d != [0.0; 2] => {
+                    *fingers = Fingers::Momentum;
+                    (true, true)
+                }
+                Fingers::Momentum if d != [0.0; 2] => (true, true),
+                _ => {
+                    *fingers = Fingers::On;
+                    (true, false)
+                }
+            },
+            GesturePhase::Move => match *fingers {
+                Fingers::On => (true, false),
+                Fingers::Momentum => (true, true),
+                Fingers::Off | Fingers::Lifted(_) => (false, false),
+            },
+            GesturePhase::End | GesturePhase::Cancel => match *fingers {
+                Fingers::On => {
+                    *fingers = Fingers::Lifted(now);
+                    (true, false)
+                }
+                Fingers::Momentum => {
+                    *fingers = Fingers::Off;
+                    (true, true)
+                }
+                Fingers::Off | Fingers::Lifted(_) => (false, false),
+            },
         }
     }
 
@@ -949,6 +1020,21 @@ impl Tree {
                 },
             },
         }
+    }
+
+    /// 指针被取消（窗口失焦等）。触控板的滚动和焦点无关：手指还在滑、惯性还在走时系统照样把剩下的事件发来，
+    /// 所以不当场清掉（清掉的话剩下的事件会被当成平滑滚动的鼠标），只记下被打断了，由 [`Self::track_fingers`] 看后面的事件决定。
+    /// 拉过了边缘的视口先弹回去，免得再也等不到“结束”时停在半路；事件接着来时从当时的位置接着跟手
+    pub(super) fn cancel_wheel_gesture(&mut self) {
+        let g = &mut self.scrolls.gesture;
+        g.zooming = false;
+        g.interrupted = matches!(g.stage, Stage::Touch | Stage::Momentum) || matches!(g.fingers, Fingers::On | Fingers::Momentum);
+        let Some((id, _)) = g.target.filter(|_| g.stage == Stage::Touch) else { return };
+        if let Some(s) = self.scroller_mut(id) {
+            s.release(0);
+            s.release(1);
+        }
+        self.wake(id);
     }
 
     /// 选视口：指针下从内到外第一个在主方向上能滚、并且还能往这边滚的视口；
@@ -1272,6 +1358,8 @@ impl Tree {
             rect.y += n.paint.translate[1];
             moved = n.parent;
         }
+        let keyboard_inset = self.layout.keyboard_inset();
+        let visible_bottom = (self.layout.viewport()[1] - keyboard_inset).max(0.0);
         let mut current = node.parent;
         while let Some(viewport) = current {
             let Some(v) = self.nodes.get(viewport) else { return };
@@ -1281,12 +1369,28 @@ impl Tree {
             // 内容里的位置（布局坐标，不含滚动）
             let start = [rect.x - content.bounds.x, rect.y - content.bounds.y];
             let size = [rect.width, rect.height];
+            // 软键盘挡住窗口底部时，扣除键盘盖住这个视口底部的高度
+            let keyboard_cover = if keyboard_inset > 0.0 && s.axes[1] {
+                let mut ancestor_shift = 0.0;
+                let mut up = v.parent;
+                while let Some(a) = up {
+                    let Some(an) = self.nodes.get(a) else { break };
+                    if let Some(asc) = an.scroll.as_deref() {
+                        ancestor_shift += asc.offset[1];
+                    }
+                    up = an.parent;
+                }
+                let content_bottom = content.bounds.y - ancestor_shift + s.metrics.viewport[1];
+                (content_bottom - visible_bottom).max(0.0)
+            } else {
+                0.0
+            };
             let mut target = s.offset;
             for axis in 0..2 {
                 if !s.axes[axis] {
                     continue;
                 }
-                let view = s.metrics.viewport[axis];
+                let view = if axis == 1 { (s.metrics.viewport[axis] - keyboard_cover).max(0.0) } else { s.metrics.viewport[axis] };
                 if start[axis] - PAD < target[axis] {
                     target[axis] = start[axis] - PAD;
                 } else if start[axis] + size[axis] + PAD > target[axis] + view {

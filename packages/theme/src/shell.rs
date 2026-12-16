@@ -25,13 +25,18 @@ pub(crate) fn apply(theme: Theme, look: Look) -> Theme {
     groups(theme, look.groups)
 }
 
+/// 手机等无桌面窗口外框的触摸平台上，浮起内容区自动贴边铺满全屏（桌面保持原样）
+fn effective_content(look: Look) -> Content {
+    if aureole::capabilities().touch_primary { Content::Flush } else { look.content }
+}
+
 /// 顶上的标题栏和侧栏是一整块底；深色的侧栏除外，标题栏跟内容区（上面的字和按钮是按浅底配的）
 fn top_bar(theme: Theme, look: Look) -> Theme {
     if look.sidebar == Sidebar::Dark {
         return theme.part(&parts::top_bar::ROOT, |s| s.background(tone(|p| p.background)));
     }
     let theme = theme.part(&parts::top_bar::ROOT, |s| s.background(CLEAR));
-    match (look.sidebar, look.content) {
+    match (look.sidebar, effective_content(look)) {
         // 浮起的内容区自己有边，淡彩的底和内容区分得开，都不用线
         (Sidebar::Tinted, _) | (_, Content::Floating) => theme.part(&parts::top_bar::LINE, |s| s.height(0)),
         _ => theme.part(&parts::top_bar::LINE, |s| s.background(pick(Color::rgba(0, 0, 0, 0.07), dark_tint(0.032)))),
@@ -52,7 +57,7 @@ fn status_bar(theme: Theme, look: Look) -> Theme {
                 .hovered(|s| s.background(pick(Color::rgba(0, 0, 0, 0.06), dark_tint(0.04))).color(tone(|p| p.text)))
                 .pressed(|s| s.background(pick(Color::rgba(0, 0, 0, 0.10), dark_tint(0.068))).color(tone(|p| p.text)))
         });
-    match (look.sidebar, look.content) {
+    match (look.sidebar, effective_content(look)) {
         // 浮起内容区底部已经自带圆角边与留白，淡彩底与内容区分得开，不再额外画细线
         (Sidebar::Tinted, _) | (_, Content::Floating) => theme.part(&parts::status_bar::TRANSLUCENT_LINE, |s| s.height(0)),
         _ => theme.part(&parts::status_bar::TRANSLUCENT_LINE, |s| s.background(pick(Color::rgba(0, 0, 0, 0.07), dark_tint(0.032)))),
@@ -127,7 +132,7 @@ fn sidebar(theme: Theme, sidebar: Sidebar) -> Theme {
 }
 
 fn content(theme: Theme, look: Look) -> Theme {
-    match look.content {
+    match effective_content(look) {
         Content::Flush => theme.part(&parts::shell::CONTENT, |s| s.background(tone(|p| p.background))),
         Content::Floating => {
             let [_, radius] = look.corners.radii(look.size);

@@ -477,6 +477,7 @@ impl EmitterRuntime {
             self.scratch.push(InstanceData {
                 transform: Transform3D { translation: p.pos, rotation: rot, scale },
                 color,
+                tile: 0,
             });
         }
         self.scratch.clone()
@@ -484,6 +485,7 @@ impl EmitterRuntime {
 }
 
 struct ParticleSystemInner {
+    publication: crate::frame_clock::Publication,
     next_id: u32,
     playing: bool,
     emitters: BTreeMap<EmitterId, EmitterRuntime>,
@@ -494,6 +496,7 @@ struct ParticleSystemInner {
 #[derive(Clone)]
 pub struct ParticleSystem3D {
     inner: Arc<Mutex<ParticleSystemInner>>,
+    wake: crate::ViewportWake,
 }
 
 impl Default for ParticleSystem3D {
@@ -517,7 +520,9 @@ impl ParticleSystem3D {
     /// 创建一个新的粒子系统（默认处于播放状态）
     pub fn new() -> Self {
         Self {
+            wake: Default::default(),
             inner: Arc::new(Mutex::new(ParticleSystemInner {
+                publication: Default::default(),
                 next_id: 1,
                 playing: true,
                 emitters: BTreeMap::new(),
@@ -546,7 +551,7 @@ impl ParticleSystem3D {
             g.emitters.insert(id, rt);
             (id, inst)
         };
-        scene.set_instances(node, initial_instances);
+        scene.set_node_instances(node, initial_instances);
         id
     }
 
@@ -556,6 +561,9 @@ impl ParticleSystem3D {
             let mut g = crate::lock(&self.inner);
             let Some(rt) = g.emitters.get_mut(&id) else { return };
             rt.config = config;
+            if !rt.config.enabled {
+                rt.particles.clear();
+            }
             if reset_and_prewarm {
                 rt.particles.clear();
                 rt.emit_accum = 0.0;
@@ -565,18 +573,28 @@ impl ParticleSystem3D {
             }
             (rt.node, rt.build_instances())
         };
-        scene.set_instances(update.0, update.1);
+        scene.set_node_instances(update.0, update.1);
     }
 
     /// 开关粒子系统模拟播放
     pub fn set_playing(&self, playing: bool) {
-        crate::lock(&self.inner).playing = playing;
+        let mut state = crate::lock(&self.inner);
+        if state.playing == playing {
+            return;
+        }
+        state.playing = playing;
+        state.publication.restart();
+        drop(state);
+        self.wake.wake(self.is_active());
     }
 
     /// 当前是否处于播放中且存在启用的发射器
     pub fn is_active(&self) -> bool {
         let g = crate::lock(&self.inner);
-        g.playing && g.emitters.values().any(|e| e.config.enabled && e.config.max_particles > 0)
+        g.playing
+            && g.emitters
+                .values()
+                .any(|e| e.config.enabled && (!e.particles.is_empty() || (e.config.max_particles > 0 && e.config.emit_rate > 0.)))
     }
 
     /// 当前全部发射器的存活粒子总数
@@ -590,13 +608,25 @@ impl ParticleSystem3D {
 
     /// 推进一帧粒子物理模拟并把实例矩阵同步到 `scene`；有更新时返回 `true`
     pub fn advance(&self, dt: f32, scene: &Scene3D) -> bool {
-        let dt = dt.clamp(0.0, 0.05);
-        if dt <= 0.0 {
+        if dt <= 0. {
             return false;
         }
+        self.step(
+            crate::FrameTime {
+                elapsed: std::time::Duration::ZERO,
+                delta_seconds: dt,
+                live: false,
+            },
+            scene,
+        )
+    }
+
+    fn step(&self, frame: crate::FrameTime, scene: &Scene3D) -> bool {
         let updates: Vec<(NodeId, Vec<InstanceData>)> = {
             let mut g = crate::lock(&self.inner);
-            if !g.playing {
+            let Some(dt) = g.publication.step(frame, &self.wake, scene) else { return false };
+            let dt = dt.clamp(0., 0.05);
+            if !g.playing || (dt==0. && frame.delta_seconds==0.) {
                 return false;
             }
             let mut out = Vec::with_capacity(g.emitters.len());
@@ -612,19 +642,23 @@ impl ParticleSystem3D {
         if updates.is_empty() {
             return false;
         }
-        for (node, instances) in updates {
-            scene.set_instances(node, instances);
-        }
+        scene.batch(|| {
+            for (node, instances) in updates {
+                scene.set_node_instances(node, instances);
+            }
+        });
         true
     }
 }
 
 /// 粒子系统每帧推进一次；在播、有开着的发射器时视口连续出帧
 impl FrameDriver for ParticleSystem3D {
-    fn advance(&mut self, scene: &Scene3D, _camera: &OrbitCamera, dt: f32, _elapsed: f32) -> bool {
-        let active = self.is_active();
-        let _ = ParticleSystem3D::advance(self, dt, scene);
-        active
+    fn wake_source(&self) -> Option<&crate::ViewportWake> {
+        Some(&self.wake)
+    }
+    fn advance(&mut self, scene: &Scene3D, _camera: &OrbitCamera, frame: crate::FrameTime) -> bool {
+        self.step(frame, scene);
+        self.is_active()
     }
 }
 
@@ -638,7 +672,6 @@ impl Renderer3D {
 impl Viewport3D {
     /// 每帧推进这个粒子系统；在播时视口连续出帧
     pub fn particles(self, system: ParticleSystem3D) -> Self {
-        let probe = system.clone();
-        self.driver(system).active_while(move || probe.is_active())
+        self.driver(system)
     }
 }

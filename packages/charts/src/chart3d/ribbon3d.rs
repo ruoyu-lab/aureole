@@ -13,7 +13,7 @@ use aureole_3d::prelude::*;
 use crate::chart3d::core::{
     AxesLabels3D, AxesWalls3D, Axis3DOptions, BoxSize3D, Chart3DShellConfig, Chart3DState, ColorBarSpec, HoverHitFn,
     SceneSyncFn, Tick3D, apply_chart3d_studio_environment, build_chart3d_shell, category_ticks, resolve_numeric_axis,
-    satin_chart_mat3d, to_linear,
+    satin_chart_mat3d,
 };
 use crate::color_scale::ColorScale;
 use crate::legend::{LegendEntry, LegendPosition};
@@ -555,10 +555,10 @@ fn build_ribbon_solid_mesh(
     }
     let zf = z_center + half_t;
     let zb = z_center - half_t;
-    let base_lin = to_linear(base_color);
+    let base_lin = base_color.to_linear();
     let color_at = |t_col: f32, y_frac: f32| -> [f32; 4] {
         if let Some(cs) = color_scale {
-            let c = to_linear(cs.sample((t_col * y_frac).clamp(0.0, 1.0)));
+            let c = cs.sample((t_col * y_frac).clamp(0.0, 1.0)).to_linear();
             let shade = 0.72 + 0.28 * y_frac;
             [c[0] * shade, c[1] * shade, c[2] * shade, 1.0]
         } else {

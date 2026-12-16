@@ -23,7 +23,10 @@ use aureole_core::property::Dirty;
 use aureole_core::{
     Element, ElementMethods, ImePurpose, IntoProp, MainThreadSender, Prop, Rect, Signal, View, main_thread_sender, signal, untracked,
 };
-pub use render::{Gpu, GpuFrameContext, GpuSurface, GpuSurfaceOptions, GpuSurfaceRenderer, OffscreenSurface, SurfaceFormat, UiTextureTarget, wgpu};
+pub use render::{
+    Gpu, GpuFrameContext, GpuRequirements, GpuSurface, GpuSurfaceOptions, GpuSurfaceRenderer, OffscreenSurface, OffscreenTimings, SurfaceFormat, UiTextureTarget,
+    granted_features, granted_limits, wgpu,
+};
 pub use crate::ui_texture::UiTexture;
 
 /// 窗口共用的 GPU 设备（任何线程都能取；不拉住它，设备归事件循环）
@@ -51,6 +54,21 @@ pub fn offscreen_gpu() -> Result<Arc<Gpu>, render::GpuError> {
     let gpu = Arc::new(Gpu::request(&render::instance(), None, preference)?);
     *headless = Some(Arc::clone(&gpu));
     Ok(gpu)
+}
+
+/// 已经有的共用 GPU 设备：开着窗口时是窗口的，没有窗口时是之前离屏画建过的那个；都没有时返回 `None`，不新建。
+/// 给要在同一块 GPU 上准备资源、但不该为此建设备的代码用（视频解码器问"画面会在哪块 GPU 上画"）
+pub fn current_gpu() -> Option<Arc<Gpu>> {
+    if let Some(gpu) = WINDOW_GPU.lock().unwrap_or_else(PoisonError::into_inner).upgrade().filter(|g| !g.is_lost()) {
+        return Some(gpu);
+    }
+    HEADLESS_GPU.lock().unwrap_or_else(PoisonError::into_inner).as_ref().filter(|g| !g.is_lost()).cloned()
+}
+
+/// 按指定的能力要求（[`GpuRequirements`]）创建一个独立的离屏 GPU 设备（例如离屏测试压缩纹理直传、自定义限额或时间戳查询）
+pub fn offscreen_gpu_with_requirements(requirements: &GpuRequirements) -> Result<Arc<Gpu>, render::GpuError> {
+    let preference = render::GpuPreference::from_env().unwrap_or_default();
+    Gpu::request_with_requirements(&render::instance(), None, preference, requirements).map(Arc::new)
 }
 
 static NEXT_WAKE_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -95,6 +113,7 @@ struct Attachment {
 struct HandleInner {
     pending_redraw: AtomicBool,
     continuous: AtomicBool,
+    uncapped: AtomicBool,
     wake_queued: AtomicBool,
     geometry: Mutex<GeometrySnapshot>,
     attachment: Mutex<Option<Attachment>>,
@@ -154,6 +173,7 @@ impl GpuSurfaceHandle {
             inner: Arc::new(HandleInner {
                 pending_redraw: AtomicBool::new(false),
                 continuous: AtomicBool::new(false),
+                uncapped: AtomicBool::new(false),
                 wake_queued: AtomicBool::new(false),
                 geometry: Mutex::new(GeometrySnapshot { logical_size: [0.0, 0.0], physical_size: [0, 0], scale_factor: 1.0 }),
                 attachment: Mutex::new(None),
@@ -179,6 +199,20 @@ impl GpuSurfaceHandle {
     /// 当前句柄侧是否处于连续出帧模式
     pub fn is_continuous(&self) -> bool {
         self.inner.continuous.load(Ordering::Acquire)
+    }
+
+    /// 开关不限帧率连续出帧模式（需同时处于连续出帧且窗口采用 `PresentMode::Immediate` 时才会突破显示器刷新率；
+    /// 非 `Immediate` 窗口下自动按显示器刷新率出帧，不会空转）
+    pub fn set_uncapped(&self, uncapped: bool) {
+        let prev = self.inner.uncapped.swap(uncapped, Ordering::AcqRel);
+        if uncapped != prev {
+            self.inner.wake_main_thread();
+        }
+    }
+
+    /// 当前句柄侧是否请求不限帧率连续出帧
+    pub fn is_uncapped(&self) -> bool {
+        self.inner.uncapped.load(Ordering::Acquire)
     }
 
     /// 最近一次布局测得的逻辑像素尺寸 `[width, height]`
@@ -281,6 +315,7 @@ pub struct GpuSurfaceView {
     renderer: Box<dyn GpuSurfaceRenderer>,
     prepare: Option<Box<dyn FnMut()>>,
     continuous: Prop<bool>,
+    uncapped: Prop<bool>,
     handle: Option<GpuSurfaceHandle>,
     text_input: Option<Rc<dyn SurfaceTextInput>>,
     mods: Vec<Box<dyn FnOnce(Element) -> Element>>,
@@ -296,6 +331,7 @@ pub fn gpu_surface(renderer: impl GpuSurfaceRenderer) -> GpuSurfaceView {
         renderer: Box::new(renderer),
         prepare: None,
         continuous: Prop::Static(false),
+        uncapped: Prop::Static(false),
         handle: None,
         text_input: None,
         mods: Vec::new(),
@@ -322,6 +358,16 @@ impl GpuSurfaceView {
         self
     }
 
+    /// 连续出帧时是否取消帧率上限（默认 `false`）。
+    ///
+    /// 仅在同时开启连续出帧且窗口采用 `PresentMode::Immediate`（且硬件支持）时生效：渲染线程会绕过显示器刷新率节拍、
+    /// 持续提交新帧，从而突破刷新率限制；主线程 UI 仍按刷新率响应事件。窗口切到 `Vsync` / `LowLatency`、被遮挡或暂停连续出帧时
+    /// 自动退回按刷新率驱动或休眠。
+    pub fn uncapped(mut self, uncapped: impl IntoProp<bool>) -> Self {
+        self.uncapped = uncapped.into_prop();
+        self
+    }
+
     /// 注册主线程响应式准备回调：每次首次获得非零尺寸、元素尺寸/缩放变化，或闭包内读取过的任意 `Signal` / `Memo` 变化时自动调用，
     /// 并将渲染表面标脏以在当帧重绘（适合把 UI 信号打包进共享帧数据供渲染线程读取）。
     pub fn prepare(mut self, prepare: impl FnMut() + 'static) -> Self {
@@ -343,8 +389,10 @@ impl GpuSurfaceView {
 
     /// 消费构建器生成底层 [`Element`]
     pub fn build(self) -> Element {
-        let surface = Arc::new(GpuSurface::new(self.config, BoxedRenderer(self.renderer)));
         let wake_token = NEXT_WAKE_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let extended = Arc::new(AtomicBool::new(self.config.format == SurfaceFormat::Hdr16));
+        let renderer = BoxedRenderer { inner: self.renderer, extended: extended.clone(), wake_token, sender: main_thread_sender() };
+        let surface = Arc::new(GpuSurface::new(self.config, renderer));
         let redraw_tick = untracked(|| signal(0u64));
         register_wake_signal(wake_token, redraw_tick);
         if let Some(handle) = &self.handle {
@@ -352,9 +400,12 @@ impl GpuSurfaceView {
         }
         let kind = GpuSurfaceElement {
             surface,
+            extended,
             prepare: self.prepare,
             continuous: self.continuous,
             prop_continuous: false,
+            uncapped: self.uncapped,
+            prop_uncapped: false,
             handle: self.handle,
             text_input: self.text_input,
             redraw_tick,
@@ -383,19 +434,39 @@ impl ElementMethods for GpuSurfaceView {
     }
 }
 
-struct BoxedRenderer(Box<dyn GpuSurfaceRenderer>);
+struct BoxedRenderer {
+    inner: Box<dyn GpuSurfaceRenderer>,
+    extended: Arc<AtomicBool>,
+    sender: MainThreadSender,
+    wake_token: u64,
+}
 
 impl GpuSurfaceRenderer for BoxedRenderer {
+    fn frame_config(&mut self, config: GpuSurfaceOptions) -> GpuSurfaceOptions {
+        let config = self.inner.frame_config(config);
+        let extended = config.format == SurfaceFormat::Hdr16;
+        // 只在 SDR 和扩展范围之间切换时唤醒主线程。换帧和亮度变化不重建显示列表。
+        if self.extended.load(Ordering::Relaxed) != extended {
+            self.extended.store(extended, Ordering::Release);
+            let token = self.wake_token;
+            self.sender.send(move || bump_wake_signal(token));
+        }
+        config
+    }
+
     fn render(&mut self, cx: &mut GpuFrameContext<'_>) {
-        self.0.render(cx);
+        self.inner.render(cx);
     }
 }
 
 struct GpuSurfaceElement {
     surface: Arc<GpuSurface>,
+    extended: Arc<AtomicBool>,
     prepare: Option<Box<dyn FnMut()>>,
     continuous: Prop<bool>,
     prop_continuous: bool,
+    uncapped: Prop<bool>,
+    prop_uncapped: bool,
     handle: Option<GpuSurfaceHandle>,
     text_input: Option<Rc<dyn SurfaceTextInput>>,
     redraw_tick: Signal<u64>,
@@ -407,6 +478,15 @@ struct GpuSurfaceElement {
 impl GpuSurfaceElement {
     fn is_continuous(&self) -> bool {
         self.prop_continuous || self.handle.as_ref().is_some_and(GpuSurfaceHandle::is_continuous)
+    }
+
+    fn is_uncapped(&self) -> bool {
+        self.prop_uncapped || self.handle.as_ref().is_some_and(GpuSurfaceHandle::is_uncapped)
+    }
+
+    fn sync_uncapped(&self) {
+        let active = self.is_continuous() && self.is_uncapped() && self.last_physical[0] > 0 && self.last_physical[1] > 0;
+        self.surface.set_uncapped(active);
     }
 
     fn sync_size(&mut self, logical: [f32; 2], scale: f32) -> bool {
@@ -425,6 +505,7 @@ impl GpuSurfaceElement {
     fn cleanup(&mut self) {
         if !self.unregistered {
             self.unregistered = true;
+            self.surface.set_uncapped(false);
             unregister_wake_signal(self.wake_token);
             if let Some(handle) = &self.handle {
                 handle.detach();
@@ -455,7 +536,12 @@ impl ElementKind for GpuSurfaceElement {
             Prop::Static(v) => *v,
             Prop::Dynamic(f) => f(),
         };
+        self.prop_uncapped = match &self.uncapped {
+            Prop::Static(v) => *v,
+            Prop::Dynamic(f) => f(),
+        };
         let non_empty = self.sync_size(cx.size(), cx.scale_factor());
+        self.sync_uncapped();
         if let Some(prepare) = self.prepare.as_mut() {
             prepare();
         }
@@ -466,6 +552,7 @@ impl ElementKind for GpuSurfaceElement {
     }
 
     fn tick(&mut self, _cx: &TickContext) -> Dirty {
+        self.sync_uncapped();
         let requested = self.handle.as_ref().is_some_and(GpuSurfaceHandle::take_pending_redraw);
         if (self.is_continuous() || requested) && self.last_physical[0] > 0 && self.last_physical[1] > 0 {
             // 只标记底层 GPU 表面为脏，返回 Dirty::empty() 避免重建 2D 界面显示列表；
@@ -486,7 +573,7 @@ impl ElementKind for GpuSurfaceElement {
     fn paint(&mut self, cx: &mut PaintContext) {
         // 兜底确保首帧在特殊路径下也已同步目标尺寸
         let _ = self.sync_size(cx.size(), cx.scale_factor());
-        cx.external_texture(self.surface.id());
+        cx.external_texture(self.surface.id(), self.extended.load(Ordering::Acquire));
     }
 
     fn unmount(&mut self, _cx: &mut UnmountContext) {

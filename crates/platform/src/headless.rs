@@ -16,7 +16,7 @@ use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowH
 
 use crate::backend::{
     AppearanceService, Capabilities, ClipboardService, Conventions, DialogService, EnvironmentService,
-    SingleInstanceService, MenuItemId, MenuItemUpdate, MenuModel, MenuService, NotificationRequest, NotificationResponse, NotificationService, OnMenuItem,
+    Haptic, SingleInstanceService, MenuItemId, MenuItemUpdate, MenuModel, MenuService, NotificationRequest, NotificationResponse, NotificationService, OnMenuItem,
     OnNotificationResponse, OnTrayClick,
     PlatformBackend, PlatformError, PlatformWindow, ShellService, TrayIconFormat, TrayImage, TrayModel, TrayService, WindowService,
 };
@@ -98,6 +98,8 @@ struct State {
     app_name: Option<String>,
     /// 放过几次提示音
     beeps: usize,
+    /// 触发过的触感反馈
+    haptics: Vec<Haptic>,
     dialogs: Vec<PendingDialog>,
     alerts: Vec<(String, String)>,
     dark_mode: Option<bool>,
@@ -211,6 +213,8 @@ impl HeadlessBackend {
             supports_snap_layouts: true,
             supports_window_backdrop: true,
             supports_print: true,
+            touch_primary: false,
+            supports_haptic: false,
         };
         Self {
             capabilities: Mutex::new(capabilities),
@@ -223,6 +227,7 @@ impl HeadlessBackend {
                 notifications: Vec::new(),
                 app_name: None,
                 beeps: 0,
+                haptics: Vec::new(),
                 dialogs: Vec::new(),
                 alerts: Vec::new(),
                 dark_mode: Some(false),
@@ -308,6 +313,11 @@ impl HeadlessBackend {
     /// 放过几次提示音
     pub fn beep_count(&self) -> usize {
         self.lock().beeps
+    }
+
+    /// 触发过的触感反馈
+    pub fn haptics(&self) -> Vec<Haptic> {
+        self.lock().haptics.clone()
     }
 
     /// 发过的通知，带着动作按钮
@@ -572,6 +582,10 @@ impl PlatformBackend for HeadlessBackend {
 
     fn single_instance(&self) -> &dyn SingleInstanceService {
         self
+    }
+
+    fn haptic(&self, kind: Haptic) {
+        self.lock().haptics.push(kind);
     }
 
 }

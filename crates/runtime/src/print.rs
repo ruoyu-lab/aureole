@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use aureole_core::host::{self, Compositor, DragOutRequest, HostWindow, RenderFrame, TreeUpdate, WindowHost, WindowTree};
 use aureole_core::{Appearance, Cursor, Element, ImeRequest, Scope};
-use winit::raw_window_handle::HasWindowHandle;
+use raw_window_handle::HasWindowHandle;
 use render::Gpu;
 
 /// 页最多画成每英寸这么多点：再高纸上看不出来，位图却按平方变大
@@ -115,6 +115,10 @@ impl PrintJob {
     /// 弹出打印对话框、印。要在主线程上等（`aureole::spawn_local`）
     pub async fn print(self) -> PrintOutcome {
         if !crate::system::capabilities().supports_print {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::debug!("当前平台不支持打印，已返回失败结果");
+            });
             return PrintOutcome::Failed("这个平台还不能打印".into());
         }
         // 父窗口：发起的窗口，没有时最近有焦点的

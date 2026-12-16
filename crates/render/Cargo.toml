@@ -13,6 +13,12 @@ description = "Aureole 的 GPU 渲染器：把场景数据画成像素，SDF 实
 [lints]
 workspace = true
 
+[features]
+# 硬件光线查询与贴图绑定数组：由门面 `aureole` 的 `gpu-ray-tracing` 特性按需打开。
+# 同时静态链接 DXC：Windows 的 DX12 要它才编得出光线查询（着色器模型 6.5）。只有 Windows x64（MSVC）会真的链接，
+# 编译时从 GitHub 下载预编译的静态库（校验过哈希）；别的平台这个开关什么都不做
+ray-tracing = ["wgpu/static-dxc"]
+
 [dependencies]
 # 图元、显示列表、颜色这些要画什么的数据在 scene 里，这里只是 GPU 后端
 scene.workspace = true

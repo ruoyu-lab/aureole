@@ -16,7 +16,10 @@ workspace = true
 [dependencies]
 raw-window-handle.workspace = true
 tracing.workspace = true
-# 剪贴板（纯文字；Linux 上还有图片和文件列表）：整个进程只建一个实例，运行时经后端用它
+png.workspace = true
+
+# 剪贴板（纯文字；Linux 上还有图片和文件列表）：整个进程只建一个实例，运行时经后端用它；iOS 直接走 UIPasteboard
+[target.'cfg(not(target_os = "ios"))'.dependencies]
 arboard.workspace = true
 
 # 本进程的资源用量（常驻内存、CPU 时间、唤醒次数）、单实例的锁和套接字
@@ -35,6 +38,17 @@ objc2-user-notifications = { workspace = true, features = ["block2", "UNUserNoti
 
 # Windows：用户界面语言、减少动态效果、注册表里的外观和强调色、打开文件和网址、在资源管理器里选中、
 # 通知要的应用标识（AppUserModelID）、提示音、本进程的资源用量、单实例（命名互斥量和命名管道）；文件对话框是 COM 接口、通知是 WinRT，用 windows（类型安全的接口）
+# iOS：CADisplayLink 帧时钟与系统集成（剪贴板、外观、文档选择器、打开网址、触感、通知）
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSObject", "NSRunLoop", "NSString", "NSArray", "NSData", "NSURL", "NSBundle", "NSLocale", "NSProcessInfo", "NSError", "NSNotification", "NSDictionary", "NSSet", "NSOperation", "NSEnumerator", "block2"] }
+objc2-quartz-core = { workspace = true, features = ["CADisplayLink", "CAFrameRateRange", "objc2-core-foundation"] }
+objc2-core-foundation.workspace = true
+objc2-ui-kit = { workspace = true, features = ["UIApplication", "UIPasteboard", "UIImage", "UIColor", "UITraitCollection", "UIInterface", "UIWindow", "UIWindowScene", "UIScene", "UIView", "UIViewController", "UIResponder", "UIAccessibility", "UIFeedbackGenerator", "UIImpactFeedbackGenerator", "UISelectionFeedbackGenerator", "UINotificationFeedbackGenerator", "UIDocumentPickerViewController", "UIAlertController", "objc2-core-foundation", "objc2-uniform-type-identifiers", "block2"] }
+objc2-uniform-type-identifiers = { workspace = true, features = ["UTType", "UTCoreTypes"] }
+objc2-user-notifications = { workspace = true, features = ["block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationContent", "UNNotificationTrigger", "UNNotificationSound"] }
+block2.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
 # 帧时钟：性能计数器（统一时钟域）、运行时找 dcomp.dll 里的合成器时钟（Windows 10 没有，不能直接导入）；
 # 垂直消隐的退路用 DXGI 的输出（windows 的 Win32_Graphics_Dxgi、Win32_Graphics_Gdi，wgpu 已经用了同一版）
@@ -51,8 +65,8 @@ wayland-client = { workspace = true, features = ["system", "dlopen"] }
 # 托盘走 D-Bus 上的 StatusNotifierItem（ksni，纯 Rust）；`menus` 特性
 ksni = { workspace = true, features = ["async-io", "blocking"], optional = true }
 
-# macOS、Windows 的图片和文件列表直接调系统（一次放几种格式 arboard 做不到）；别的系统走 arboard，要它编进图片的部分
-[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+# macOS、Windows、iOS 直接调系统；其余桌面系统走 arboard，要它编进图片的部分
+[target.'cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))'.dependencies]
 arboard = { workspace = true, features = ["image-data"] }
 
 # 原生菜单栏和托盘（`menus` 特性）：macOS 和 Windows 用 muda、tray-icon（它们在 Linux 上要原生界面工具包的开发包和它的事件循环，Linux 不用）

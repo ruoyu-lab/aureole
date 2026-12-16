@@ -7,6 +7,6 @@ mod keys;
 
 pub use event::{
     Buttons, GestureInput, GesturePhase, Ime, ImePurpose, ImeRequest, InputEvent, InputKind, KeyInput, MouseButton, PointerId, PointerInput,
-    PointerKind, WheelDelta, WheelInput,
+    PointerKind, TextInputState, WheelDelta, WheelInput,
 };
 pub use keys::{Key, Modifiers, NamedKey, PhysicalKey};

@@ -9,7 +9,7 @@
 //! | 继承的文字样式变了 | [`ElementKind::restyle`] | 记下新样式，返回要重做什么 |
 //! | 加载了新字体 | [`ElementKind::refresh_fonts`] | 丢掉排版缓存，返回要重做什么 |
 //! | 每帧（声明了 [`KindHooks::TICK`]，或者有焦点） | [`ElementKind::tick`]、[`ElementKind::next_frame`] | 推进自己的时钟（插入点闪烁）；要不要下一帧 |
-//! | 有了大小、读到的信号变了（声明了 [`KindHooks::UPDATE`]） | [`ElementKind::update`] | 在元素树外面执行用户代码 |
+//! | 有了大小、读到的信号或窗口缩放变了（声明了 [`KindHooks::UPDATE`]） | [`ElementKind::update`] | 在元素树外面执行用户代码 |
 //! | 生成显示列表 | [`ElementKind::paint`] | 往显示列表里写图元 |
 //! | 卸载 | [`ElementKind::unmount`] | 还回占着的资源 |
 //! | 元素树的快照 | [`ElementKind::name`]、[`ElementKind::describe`] | 认出这个元素、读它的状态 |
@@ -90,7 +90,7 @@ pub trait ElementKind: Any {
     }
 
     /// 在元素树外面更新（声明了 [`KindHooks::UPDATE`] 时）：这里可以执行用户的代码、读信号。
-    /// 元素有了大小（不是 0）以后调用第一次；之后这次读过的信号变了、或者元素的大小变了，下一帧再调用。
+    /// 元素有了大小（不是 0）以后调用第一次；之后读过的信号、元素大小或窗口缩放倍率发生变化时，下一帧再调用。
     /// 调用完重画这个元素
     fn update(&mut self, cx: &mut UpdateContext) {
         let _ = cx;
@@ -178,7 +178,7 @@ bitflags::bitflags! {
     pub struct KindHooks: u8 {
         /// 每帧调用 [`ElementKind::tick`]、问 [`ElementKind::next_frame`]（没有焦点时也是）
         const TICK = 1;
-        /// 在元素树外面更新（[`ElementKind::update`]）：读到的信号变了、大小变了再调用
+        /// 在元素树外面更新（[`ElementKind::update`]）：读到的信号、大小或窗口缩放变化时再调用
         const UPDATE = 1 << 1;
         /// 量出来的大小和窗口缩放有关（按物理像素取整）：缩放变了重新量
         const SCALE_FACTOR = 1 << 2;
@@ -444,10 +444,12 @@ impl PaintContext<'_> {
 
     /// 把一张外部纹理铺满内容区：框架以外的代码自己往 GPU 纹理里画（渲染器的 `ExternalTexture`，
     /// `texture` 是它的编号）。圆角（元素的圆角减去内边距）、透明度、变换、裁剪和图片一样，边框画在上面。
-    /// 纹理的内容变了由登记它的代码报告，渲染线程自己重画，不用重新生成显示列表
-    pub fn external_texture(&mut self, texture: u32) {
+    /// 纹理的内容变了由登记它的代码报告，渲染线程自己重画，不用重新生成显示列表。
+    /// `extended` 指示当前内容是否需要广色域或 HDR 的窗口输出，改变时应重画元素。
+    pub fn external_texture(&mut self, texture: u32, extended: bool) {
         let area = crate::tree::image_area(self.tree, self.id, self.area);
         if crate::image::push_external(texture, &area, self.list) {
+            self.list.extended |= extended;
             self.border_over_content = true;
         }
     }

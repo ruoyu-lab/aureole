@@ -88,6 +88,8 @@ pub struct KitTexts {
     pub resize_horizontal: String,
     /// 上下分栏分隔把手无障碍文字（默认 `"调整上下栏高度"`）
     pub resize_vertical: String,
+    /// 窄屏收起分栏返回按钮无障碍与提示文字（默认 `"返回"`）
+    pub back: String,
     /// 面包屑折叠菜单触发按钮无障碍文字（默认 `"展开省略的路径"`）
     pub expand_breadcrumb: String,
     /// 必填文本表单项缺失提示模板，支持 `{label}` 占位符（默认 `"请填写{label}"`）
@@ -177,6 +179,7 @@ impl KitTexts {
             expand_sidebar: "展开侧栏".into(),
             resize_horizontal: "调整左右栏宽度".into(),
             resize_vertical: "调整上下栏高度".into(),
+            back: "返回".into(),
             expand_breadcrumb: "展开省略的路径".into(),
             required_fill: "请填写{label}".into(),
             required_select: "请选择{label}".into(),
@@ -239,6 +242,7 @@ impl KitTexts {
             expand_sidebar: "Expand sidebar".into(),
             resize_horizontal: "Resize columns".into(),
             resize_vertical: "Resize rows".into(),
+            back: "Back".into(),
             expand_breadcrumb: "Show hidden path items".into(),
             required_fill: "Please enter {label}".into(),
             required_select: "Please select {label}".into(),

@@ -456,7 +456,7 @@ fn cell_hash(x: i32, y: i32, z: i32) -> f32 {
 
 #[inline]
 fn srgb_hex_to_lin(hex: u32) -> [f32; 3] {
-    let c = aureole_3d::color_to_linear_rgba(Color::hex(hex));
+    let c = Color::hex(hex).to_linear();
     [c[0], c[1], c[2]]
 }
 
@@ -3131,7 +3131,7 @@ fn build_island_world(initial_season: Season, initial_particles: usize) -> Islan
     let clouds_high = scene.add_mesh_node("高空体素白云", cloud_mesh, cloud_mat, Transform3D::IDENTITY);
     scene.set_parent(clouds_high, Some(cloud_orbit_high));
     scene.set_cast_shadows(clouds_high, false);
-    scene.set_instances(
+    scene.set_node_instances(
         clouds_high,
         vec![
             InstanceData::new(Transform3D::from_xyz(-9.8, 6.2, -7.8).with_scale(Vec3::splat(1.08))),
@@ -3145,7 +3145,7 @@ fn build_island_world(initial_season: Season, initial_particles: usize) -> Islan
     let clouds_low = scene.add_mesh_node("低空浮云群", cloud_mesh, cloud_mat, Transform3D::IDENTITY);
     scene.set_parent(clouds_low, Some(cloud_orbit_low));
     scene.set_cast_shadows(clouds_low, false);
-    scene.set_instances(
+    scene.set_node_instances(
         clouds_low,
         vec![
             InstanceData::new(Transform3D::from_xyz(-8.0, -3.6, 8.8).with_scale(Vec3::splat(0.86))),
@@ -3159,7 +3159,7 @@ fn build_island_world(initial_season: Season, initial_particles: usize) -> Islan
     let bird_orbit_high = scene.add_group_node("高空飞鸟轨道", Transform3D::from_xyz(0.0, 4.9, 0.0));
     let bird_node_high = scene.add_mesh_node("高空飞鸟群", bird_mesh, voxel_mat, Transform3D::IDENTITY);
     scene.set_parent(bird_node_high, Some(bird_orbit_high));
-    scene.set_instances(
+    scene.set_node_instances(
         bird_node_high,
         vec![
             InstanceData::new(Transform3D::from_xyz(5.1, 0.35, 0.0).with_euler_yxz(0.0, 0.0, -0.15)),
@@ -3208,7 +3208,7 @@ fn build_island_world(initial_season: Season, initial_particles: usize) -> Islan
     let koi_outer_node = scene.add_mesh_node("外圈锦鲤", koi_mesh, foliage_mat, Transform3D::IDENTITY);
     scene.set_parent(koi_outer_node, Some(koi_orbit_outer));
     scene.set_cast_shadows(koi_outer_node, false);
-    scene.set_instances(
+    scene.set_node_instances(
         koi_outer_node,
         vec![
             InstanceData::new(Transform3D::from_xyz(0.70, 0.0, 0.0)),
@@ -3226,7 +3226,7 @@ fn build_island_world(initial_season: Season, initial_particles: usize) -> Islan
     let koi_inner_node = scene.add_mesh_node("内圈锦鲤", koi_mesh, foliage_mat, Transform3D::IDENTITY);
     scene.set_parent(koi_inner_node, Some(koi_orbit_inner));
     scene.set_cast_shadows(koi_inner_node, false);
-    scene.set_instances(
+    scene.set_node_instances(
         koi_inner_node,
         vec![
             InstanceData::new(Transform3D::from_xyz(0.36, 0.0, 0.0).with_euler_yxz(PI, 0.0, 0.0)),
@@ -3919,7 +3919,7 @@ fn apply_season_and_lighting(
         Season::Autumn => 0x3eaac4,
         Season::Winter => 0xa0defa,
     };
-    let w_lin = aureole_3d::color_to_linear_rgba(Color::hex(water_hex));
+    let w_lin = Color::hex(water_hex).to_linear();
     world.scene.update_material3d(world.water_mat, |m| {
         m.base_color = w_lin;
         m.attenuation_color = [w_lin[0], w_lin[1], w_lin[2]];
@@ -3927,24 +3927,24 @@ fn apply_season_and_lighting(
         m.roughness = if season == Season::Winter { 0.12 } else { 0.04 };
     });
 
-    let win_lin = aureole_3d::color_to_linear_rgba(Color::hex(0xffb848));
+    let win_lin = Color::hex(0xffb848).to_linear();
     world.scene.update_material3d(world.window_glow_mat, |m| {
         m.emissive = [win_lin[0] * glow_mul, win_lin[1] * glow_mul, win_lin[2] * glow_mul];
     });
-    let lan_lin = aureole_3d::color_to_linear_rgba(Color::hex(0xff9c30));
+    let lan_lin = Color::hex(0xff9c30).to_linear();
     world.scene.update_material3d(world.lantern_glow_mat, |m| {
         m.emissive = [lan_lin[0] * glow_mul * 1.15, lan_lin[1] * glow_mul * 1.15, lan_lin[2] * glow_mul * 1.15];
     });
-    let cry_lin = aureole_3d::color_to_linear_rgba(Color::hex(0x4ee8ff));
+    let cry_lin = Color::hex(0x4ee8ff).to_linear();
     let cry_mul = if tod == TimeOfDay::Night { 4.8 } else { 2.4 };
     world.scene.update_material3d(world.crystal_glow_mat, |m| {
         m.emissive = [cry_lin[0] * cry_mul, cry_lin[1] * cry_mul, cry_lin[2] * cry_mul];
     });
 
     let (cloud_col, cloud_emissive) = match tod {
-        TimeOfDay::Day => (aureole_3d::color_to_linear_rgba(Color::hex(0xffffff)), [0.04, 0.05, 0.06]),
-        TimeOfDay::Sunset => (aureole_3d::color_to_linear_rgba(Color::hex(0xffcfb0)), [0.08, 0.04, 0.03]),
-        TimeOfDay::Night => (aureole_3d::color_to_linear_rgba(Color::hex(0x6c86b4)), [0.07, 0.10, 0.18]),
+        TimeOfDay::Day => (Color::hex(0xffffff).to_linear(), [0.04, 0.05, 0.06]),
+        TimeOfDay::Sunset => (Color::hex(0xffcfb0).to_linear(), [0.08, 0.04, 0.03]),
+        TimeOfDay::Night => (Color::hex(0x6c86b4).to_linear(), [0.07, 0.10, 0.18]),
     };
     world.scene.update_material3d(world.cloud_mat, |m| {
         m.base_color = cloud_col;

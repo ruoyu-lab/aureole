@@ -5,7 +5,7 @@
 
 use crate::pipeline::{COMPILE_LOG, shader_module};
 
-const SHADER: &str = include_str!("shaders/transparent.wgsl");
+const SHADER: &str = concat!(include_str!("shaders/srgb.wgsl"), include_str!("shaders/transparent.wgsl"));
 
 /// 换算用的管线（按目标格式）
 pub(crate) struct TransparentOutput {

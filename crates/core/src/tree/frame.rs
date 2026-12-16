@@ -301,21 +301,21 @@ impl Tree {
             return;
         }
         let start = Instant::now();
-        // 只改了颜色、圆角、边框、一层外投影：原地修补那几个图元（改不了时下面整个重新生成）
+        // 只改了可修补的形状或画布内容：原地替换对应区间（改不了时下面整个重新生成）
         let mut faded = Vec::new();
         if !self.paint.is_dirty()
-            && let Some(patched) = self.paint.apply_patches(&self.nodes, &mut faded)
+            && let Some((patched, replaced)) = self.paint.apply_patches(&mut self.nodes, &mut self.text, self.images.system_mut(), &mut faded)
         {
             // 半透明的元素改了透明度：只改它的层的透明度（交给渲染线程，层表、图元都不动）
             for id in faded {
                 self.commit.opacity(super::layer_key(id), self.nodes[id].paint.opacity);
             }
-            stats.repainted |= patched > 0;
+            stats.repainted = replaced || patched > 0;
             stats.patched_quads += patched;
             stats.paint_time = start.elapsed();
             #[cfg(feature = "inspect")]
-            if patched > 0 {
-                self.note_paint(false);
+            if stats.repainted {
+                self.note_paint(replaced);
             } else {
                 let _ = self.paint.take_note(false);
             }

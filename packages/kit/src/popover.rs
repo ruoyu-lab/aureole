@@ -195,11 +195,21 @@ impl PopoverExt for Element {
             if let Some(custom) = &view {
                 return custom(state);
             }
-            let mut card = column().style(&part::ROOT.style()).style(&panel_style).name("popover").child(state.content());
+            let mut card = column()
+                .style(&part::ROOT.style())
+                .style(&panel_style)
+                .name("popover")
+                .max_width(move || (aureole::window_size()[0] - aureole::safe_area().left - aureole::safe_area().right - 16.0).max(160.0))
+                .max_height(move || (aureole::window_size()[1] - aureole::safe_area().top - crate::mobile::bottom_clearance() - 24.0).max(120.0))
+                .child(state.content());
             if let Some(w) = state.width() {
                 card = card.width(w);
             }
-            crate::motion::enter(card, -4.0, 1.0, 120)
+            let entered = crate::motion::enter(card, -4.0, 1.0, 120);
+            column()
+                .translation_y(move || -aureole::keyboard_inset())
+                .transition(Property::TranslationY, crate::mobile::keyboard_curve())
+                .child(entered)
         })
         .placement(state.placement())
         .offset(state.offset())

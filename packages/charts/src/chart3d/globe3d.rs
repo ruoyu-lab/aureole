@@ -19,7 +19,7 @@ use aureole_3d::prelude::*;
 use crate::chart3d::core::{
     Anchor3D, BoxSize3D, Chart3DShellConfig, Chart3DState, ClickHitFn, ColorBarSpec, DragStateFn, FrameAnimFn,
     HoverHitFn, SceneSyncFn, build_beveled_bar_mesh, build_chart3d_shell, build_tube_mesh, quat_from_y_to,
-    satin_chart_mat3d, to_linear,
+    satin_chart_mat3d,
 };
 use crate::color_scale::ColorScale;
 use crate::legend::LegendPosition;
@@ -294,11 +294,11 @@ fn solve_globe3d_with_relief(
                 let base_r = sr0 + (sr1 - sr0) * u;
                 let lift = (u * PI).sin().powf(0.86) * alt;
                 path.push(dir.normalize_or_zero() * (base_r + 0.008 + lift));
-                let c0 = to_linear(start_col);
-                let c1 = to_linear(end_col);
+                let c0 = start_col.to_linear();
+                let c1 = end_col.to_linear();
                 let col = if a.color.is_some() {
                     let bright = 0.85 + 0.25 * (u * PI).sin();
-                    let base = to_linear(main_col);
+                    let base = main_col.to_linear();
                     [base[0] * bright, base[1] * bright, base[2] * bright, 1.0]
                 } else {
                     [
@@ -618,10 +618,10 @@ impl Globe3DChart {
                     rotation: quat_from_y_to(p.normal),
                     scale: Vec3::new(p.width, p.height, p.width),
                 })
-                .with_color(to_linear(p.color))
+                .with_color(p.color.to_linear())
             })
             .collect();
-        scene.set_instances(spike_node, spike_insts);
+        scene.set_node_instances(spike_node, spike_insts);
 
         let base_dot_mesh = scene.add_mesh(MeshData::cylinder(1.0, 0.25, 16));
         let base_dot_mat = scene.add_material3d(globe_glow_mat3d(dark));
@@ -637,10 +637,10 @@ impl Globe3DChart {
                     rotation: quat_from_y_to(p.normal),
                     scale: Vec3::new(p.width * 1.25, 0.012, p.width * 1.25),
                 })
-                .with_color(to_linear(p.color))
+                .with_color(p.color.to_linear())
             })
             .collect();
-        scene.set_instances(base_dot_node, dot_insts);
+        scene.set_node_instances(base_dot_node, dot_insts);
 
         // 5. 球面大圆飞线管网（每条飞线独立节点支持精准 BVH 悬停）
         let arc_mat = scene.add_material3d(globe_arc_mat3d(dark));
@@ -659,7 +659,7 @@ impl Globe3DChart {
             let node = scene.add_mesh_node("charts3d:globe-pulses", pulse_mesh, pulse_mat, Transform3D::IDENTITY);
             scene.set_cast_shadows(node, false);
             let initial = build_comet_instances(&layout.arcs, 0.0, self.arc_radius);
-            scene.set_instances(node, initial);
+            scene.set_node_instances(node, initial);
             Some((node, pulse_mat))
         } else {
             None
@@ -808,7 +808,7 @@ impl Globe3DChart {
             Some(Box::new(move |sc, cam, dt, _time| {
                 local_elapsed += dt;
                 if let Some(p_node) = pulse_node_id {
-                    sc.set_instances(p_node, build_comet_instances(&arcs_frame, local_elapsed, arc_radius));
+                    sc.set_node_instances(p_node, build_comet_instances(&arcs_frame, local_elapsed, arc_radius));
                 }
                 if let Some(c_node) = cloud_node_id {
                     sc.set_transform(c_node, Transform3D::IDENTITY.with_rotation(Quat::from_axis_angle(Vec3::Y, local_elapsed * 0.022)));

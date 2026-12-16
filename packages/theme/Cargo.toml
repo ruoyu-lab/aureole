@@ -20,6 +20,8 @@ default = ["dock"]
 charts = ["dep:aureole-charts"]
 # 停靠工作台跟着外观换分隔、标签、浮岛
 dock = ["dep:aureole-dock"]
+# 播放器（`aureole::media`）的进度条、音量条跟着外观的强调色（菜单、音量弹出层的圆角不开也跟着圆角档）
+media = ["aureole/media"]
 
 [dependencies]
 aureole.workspace = true

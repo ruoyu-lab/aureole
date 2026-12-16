@@ -61,17 +61,20 @@ fn build_theme(look: Look) -> Theme {
     Theme::from(look).part(&aureole_kit::parts::markdown::QUOTE_BAR, |s| s.background(aureole::theme::tone(|p| p.accent)))
 }
 
-/// 笔记页：左侧列表 + 右侧 Markdown 阅读/实时编辑分栏
-fn notes_page(notes: Signal<Vec<Note>>, selected: Signal<u32>, editing: Signal<bool>) -> Element {
+/// 笔记页：左侧列表 + 右侧 Markdown 阅读/实时编辑分栏；手机窄屏自动收成单栏，点列表项滑入详情、左边缘右滑或顶栏返回
+fn notes_page(notes: Signal<Vec<Note>>, selected: Signal<u32>, editing: Signal<bool>, showing: Signal<SplitPane>) -> Element {
     let left = page("笔记")
         .note(move || format!("{} 篇", notes.with(Vec::len)))
-        .action(button("新建").primary().on_click(move || open_new_note_drawer(notes, selected)))
+        .action(button("新建").primary().on_click(move || open_new_note_drawer(notes, selected, showing)))
         .child(
             list(move || notes.get(), |n| n.id, move |n| {
                 let id = n.id;
-                list_row(n.title).leading(icons::file_text()).on_click(move || selected.set(id))
+                list_row(n.title).leading(icons::file_text()).on_click(move || {
+                    selected.set(id);
+                    showing.set(SplitPane::Second);
+                })
             })
-            .empty(move || empty("还没有笔记").icon(icons::inbox()).action(button("新建第一篇").primary().on_click(move || open_new_note_drawer(notes, selected)))),
+            .empty(move || empty("还没有笔记").icon(icons::inbox()).action(button("新建第一篇").primary().on_click(move || open_new_note_drawer(notes, selected, showing)))),
         )
         .build();
 
@@ -94,11 +97,11 @@ fn notes_page(notes: Signal<Vec<Note>>, selected: Signal<u32>, editing: Signal<b
         },
     );
 
-    split(left, right).initial(260.0).min(200.0).min_second(320.0).build()
+    split(left, right).initial(260.0).min(200.0).min_second(320.0).showing(showing).build()
 }
 
 /// 侧边抽屉 + 表单校验：点「新建」滑出，校验通过后追加笔记并弹轻提示
-fn open_new_note_drawer(notes: Signal<Vec<Note>>, selected: Signal<u32>) {
+fn open_new_note_drawer(notes: Signal<Vec<Note>>, selected: Signal<u32>, showing: Signal<SplitPane>) {
     drawer("新建笔记")
         .content(move |d| {
             let f = form();
@@ -117,6 +120,7 @@ fn open_new_note_drawer(notes: Signal<Vec<Note>>, selected: Signal<u32>) {
                                 let id = notes.with_untracked(|all| all.iter().map(|n| n.id).max().unwrap_or(0) + 1);
                                 notes.update(|all| all.insert(0, Note { id, title: name, body: signal(md) }));
                                 selected.set(id);
+                                showing.set(SplitPane::Second);
                                 d.close();
                                 toast("已创建笔记");
                             });
@@ -169,6 +173,7 @@ fn main() {
     let show_tip = signal(true);
     let editing = signal(false);
     let selected = signal(1u32);
+    let showing = signal(SplitPane::First);
     let notes = signal(vec![
         Note { id: 1, title: "欢迎使用".into(), body: signal(WELCOME_MD.into()) },
         Note { id: 2, title: "定制外观".into(), body: signal(GUIDE_MD.into()) },
@@ -177,7 +182,7 @@ fn main() {
     App::new(move || {
         commands(move || {
             vec![
-                command("新建笔记", move || open_new_note_drawer(notes, selected)).group("笔记").icon(icons::file_text).shortcut("CmdOrCtrl+N").keywords("xinjian new"),
+                command("新建笔记", move || open_new_note_drawer(notes, selected, showing)).group("笔记").icon(icons::file_text).shortcut("CmdOrCtrl+N").keywords("xinjian new"),
                 command("切换到深色", || aureole::set_appearance_mode(AppearanceMode::Dark)).group("外观").icon(icons::moon).keywords("shense dark"),
                 command("切换到浅色", || aureole::set_appearance_mode(AppearanceMode::Light)).group("外观").icon(icons::sun).keywords("qianse light"),
             ]
@@ -194,14 +199,20 @@ fn main() {
                     Page::About => "小笔记 · 关于",
                 };
                 shell(current)
-                    .top_bar(top_bar(title).icon(icons::book_open()).integrated(true).leading(icon_button(icons::search(), "搜索命令").on_click(open_commands)))
+                    .top_bar(
+                        top_bar(title)
+                            .icon(icons::book_open())
+                            .integrated(true)
+                            .leading(split_back_button(showing))
+                            .leading(icon_button(icons::search(), "搜索命令").on_click(open_commands)),
+                    )
                     .item(Page::Notes, "笔记", icons::file_text())
                     .badge(move || notes.with(Vec::len))
                     .item(Page::Settings, "设置", icons::settings())
                     .section("其他")
                     .item(Page::About, "关于", icons::info())
                     .content(move |p| match p {
-                        Page::Notes => notes_page(notes, selected, editing),
+                        Page::Notes => notes_page(notes, selected, editing, showing),
                         Page::Settings => settings_page(look, show_tip, notes),
                         Page::About => page("关于").note("Aureole 官方库起手模板").child(body("一行样式都不写，用官方组件包与外观包搭出完整桌面应用。")).build(),
                     })

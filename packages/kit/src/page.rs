@@ -113,11 +113,24 @@ impl Page {
     /// 建成元素。一般不用调用：直接放进 `.child(..)`、从 `shell(..).content(..)` 里返回
     pub fn build(self) -> Element {
         let Page { title, note, actions_top, children, actions, banners, selection, header_style, title_style, note_style, body_style, banner_style, after } = self;
-        let mut texts = column().gap(2).grow(1).min_width(0).child(text(title).style(&part::TITLE.style()).style(&title_style).accessibility_role(Role::Heading));
+        let mut texts = column()
+            .gap(2)
+            .grow(1)
+            .min_width(0)
+            .max_width(pct(100))
+            .child(text(title).style(&part::TITLE.style()).style(&title_style).name("page:title").accessibility_role(Role::Heading));
         if let Some(note) = note {
             texts = texts.child(text(note).style(&part::NOTE.style()).style(&note_style));
         }
-        let header = actions_top.into_iter().fold(row().style(&part::HEADER.style()).style(&header_style).window_drag_area(crate::window::is_full).child(texts), Element::child);
+        let mut header = row().style(&part::HEADER.style()).style(&header_style).window_drag_area(crate::window::is_full).child(texts);
+        if !actions_top.is_empty() {
+            let m = aureole::theme::metrics();
+            let actions_row = actions_top.into_iter().fold(
+                row().gap(part::header_gap(&m)).gap_y(8).wrap(true).align(Align::Center).shrink(0).max_width(pct(100)),
+                Element::child,
+            );
+            header = header.child(actions_row);
+        }
         let body = children.into_iter().fold(column().style(&part::BODY.style()).style(&body_style).child(header), Element::child);
         let banner_frame = part::BANNER.style().extend(&banner_style);
         let mut root = banners.into_iter().fold(column().style(&part::ROOT.style()), |root, b| root.child(b.build_in(banner_frame.clone()))).child(scroll_y(body).grow(1).min_height(0));

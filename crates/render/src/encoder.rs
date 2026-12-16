@@ -339,7 +339,7 @@ impl<'a, 'b> Encoder<'a, 'b> {
             match *step {
                 Step::Draw { ref quads, features } => self.draw_quads(quads.clone(), features),
                 Step::Composite { group, features } => self.composite(group, features, results),
-                Step::QuadEffect { index, features } => self.quad_effect(index, features),
+                Step::QuadEffect { index, count, features } => self.quad_effect(index, count, features),
             }
         }
         self.open = None;
@@ -486,11 +486,11 @@ impl<'a, 'b> Encoder<'a, 'b> {
         self.draw_composite(quad, bind, backdrop.as_ref().map(|b| &b.effect), features);
     }
 
-    /// 一个特效图元：交给它的通道
-    fn quad_effect(&mut self, e: usize, features: ShaderFeatures) {
+    /// 一个特效图元（或者紧挨着的 `count` 个同一张纹理的图片）：交给它的通道
+    fn quad_effect(&mut self, e: usize, count: u32, features: ShaderFeatures) {
         let list = self.list;
         let info = &list.effect_info[e];
-        info.pass.encode(self, &list.quad_effects[e], &info.quad, features);
+        info.pass.encode(self, &list.quad_effects[e], count, &info.quad, features);
     }
 
     /// 每逻辑像素对应的物理像素数
@@ -498,13 +498,13 @@ impl<'a, 'b> Encoder<'a, 'b> {
         self.frame.scale_factor
     }
 
-    /// 单独纹理的大图：换成它自己的纹理（`texture` 是 [`crate::ImageUpdate::Create`] 的编号）画主缓冲里的第 `quad` 个图元，再换回来
-    pub fn draw_image(&mut self, quad: u32, texture: u32, features: ShaderFeatures) {
+    /// 单独纹理的大图：换成它自己的纹理（`texture` 是 [`crate::ImageUpdate::Create`] 的编号）画主缓冲里的一段图元，再换回来
+    pub fn draw_images(&mut self, quads: Range<u32>, texture: u32, features: ShaderFeatures) {
         self.use_pipeline(Entry::Quad, features);
         let Some((pass, res, frame)) = self.pass() else { return };
         if let Some(group) = res.images.texture_group(texture) {
             pass.set_bind_group(2, group, &[]);
-            pass.draw(0..4, quad..quad + 1);
+            pass.draw(0..4, quads);
             frame.stats.draws += 1;
             pass.set_bind_group(2, res.images.default_group(), &[]);
         }

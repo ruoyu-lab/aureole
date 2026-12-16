@@ -101,6 +101,9 @@ mod fields {
 
     pub(super) fn wheel(e: &WheelEvent) -> Vec<(&'static str, String)> {
         let mut out = vec![("滚动", format!("{:?}", e.delta)), ("阶段", format!("{:?}", e.phase)), ("位置", xy(e.position))];
+        if e.touch {
+            out.push(("触控板", "是".to_owned()));
+        }
         if e.inertial {
             out.push(("惯性", "是".to_owned()));
         }

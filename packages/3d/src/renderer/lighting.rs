@@ -115,6 +115,7 @@ impl LocalShadowResources {
         device: &wgpu::Device,
         shadow_bgl: &wgpu::BindGroupLayout,
         skin_buf: &wgpu::Buffer,
+        clip_buf: &wgpu::Buffer,
         need_atlas: bool,
     ) -> bool {
         if !need_atlas || self.atlas.is_some() {
@@ -154,23 +155,30 @@ impl LocalShadowResources {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind_group = build_local_shadow_bg(device, shadow_bgl, &uniform_buf, skin_buf);
+        let bind_group = build_local_shadow_bg(device, shadow_bgl, &uniform_buf, skin_buf, clip_buf);
         self.atlas = Some(LocalShadowAtlas { _texture: texture, array_view, layer_views, uniform_buf, bind_group });
         true
     }
 
     /// 蒙皮存储缓冲扩容后同步重绑局部阴影通道 BindGroup
-    pub(crate) fn rebind_skin(&mut self, device: &wgpu::Device, shadow_bgl: &wgpu::BindGroupLayout, skin_buf: &wgpu::Buffer) {
+    pub(crate) fn rebind_skin(
+        &mut self,
+        device: &wgpu::Device,
+        shadow_bgl: &wgpu::BindGroupLayout,
+        skin_buf: &wgpu::Buffer,
+        clip_buf: &wgpu::Buffer,
+    ) {
         if let Some(atlas) = &mut self.atlas {
-            atlas.bind_group = build_local_shadow_bg(device, shadow_bgl, &atlas.uniform_buf, skin_buf);
+            atlas.bind_group = build_local_shadow_bg(device, shadow_bgl, &atlas.uniform_buf, skin_buf, clip_buf);
         }
     }
 
-    /// 上传各激活槽位的 `light_vp` 到动态偏移 uniform 缓冲，并返回图集绑定组与层视图切片供阴影通道绘制
+    /// 上传各激活槽位的 `light_vp` 与当前帧时间到动态偏移 uniform 缓冲，并返回图集绑定组与层视图切片供阴影通道绘制
     pub(crate) fn prepare_pass(
         &self,
         queue: &wgpu::Queue,
         slots: &[LocalShadowSlot],
+        time: f32,
     ) -> Option<(&wgpu::BindGroup, &[wgpu::TextureView; MAX_LOCAL_SHADOW_SLOTS])> {
         let atlas = self.atlas.as_ref()?;
         if slots.is_empty() {
@@ -178,6 +186,7 @@ impl LocalShadowResources {
         }
         let mut buf = vec![0u8; (LOCAL_SHADOW_UNIFORM_STRIDE as usize) * MAX_LOCAL_SHADOW_SLOTS];
         let mut mat_bytes = Vec::with_capacity(64);
+        let time_bytes = time.to_ne_bytes();
         for slot in slots {
             let idx = slot.layer as usize;
             if idx < MAX_LOCAL_SHADOW_SLOTS {
@@ -185,6 +194,7 @@ impl LocalShadowResources {
                 slot.light_vp.write_bytes(&mut mat_bytes);
                 let start = idx * LOCAL_SHADOW_UNIFORM_STRIDE as usize;
                 buf[start..start + 64].copy_from_slice(&mat_bytes);
+                buf[start + 64..start + 68].copy_from_slice(&time_bytes);
             }
         }
         queue.write_buffer(&atlas.uniform_buf, 0, &buf);
@@ -197,6 +207,7 @@ fn build_local_shadow_bg(
     bgl: &wgpu::BindGroupLayout,
     uniform_buf: &wgpu::Buffer,
     skin_buf: &wgpu::Buffer,
+    clip_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("scene3d.local_shadow_bg"),
@@ -207,10 +218,11 @@ fn build_local_shadow_bg(
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: uniform_buf,
                     offset: 0,
-                    size: std::num::NonZeroU64::new(64),
+                    size: std::num::NonZeroU64::new(80),
                 }),
             },
             wgpu::BindGroupEntry { binding: 1, resource: skin_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: clip_buf.as_entire_binding() },
         ],
     })
 }

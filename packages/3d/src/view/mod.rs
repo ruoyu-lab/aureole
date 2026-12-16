@@ -13,10 +13,13 @@ mod fly_keys;
 mod input;
 mod surfaces;
 mod tool;
+mod wake;
+pub use wake::ViewportWake;
 
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use aureole::gpu::{GpuSurfaceHandle, SurfaceFormat, UiTexture, gpu_surface};
+use aureole::gpu::{GpuSurfaceHandle, GpuSurfaceOptions, SurfaceFormat, UiTexture, gpu_surface};
 use aureole::prelude::*;
 use aureole::Prop;
 
@@ -25,7 +28,7 @@ use crate::extend::{CustomPassHook, FrameDriver};
 use crate::math::Vec3;
 use crate::parts;
 use crate::picking::{GpuPickQueue, PickItem};
-use crate::renderer::{RenderStatsHandle, Renderer3D};
+use crate::renderer::{Antialiasing, QualityPolicy, RenderStatsHandle, Renderer3D, TransparencyMode};
 use crate::scene::{NodeId, PickHit, Scene3D};
 use anchors::{AnchorBehavior, AnchorEntry, Anchors};
 use input::{BoxSelectHandler, PickHandler, ViewportInput};
@@ -33,32 +36,62 @@ use surfaces::{SurfaceKeyboard, Surfaces};
 pub use anchors::AnchorOcclusion;
 pub use tool::{Hover, ToolContext, ViewportTool};
 
+/// 触控板双指滑动（以及妙控鼠标表面滑动）在视口里做什么；鼠标滚轮总是缩放，双指捏合总是缩放
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TrackpadScroll {
+    /// 转视角（默认）；按住 `Shift` 平移，按住 `Command`/`Ctrl` 缩放
+    #[default]
+    Orbit,
+    /// 平移；按住 `Shift` 转视角，按住 `Command`/`Ctrl` 缩放
+    Pan,
+    /// 和鼠标滚轮一样上下滑动缩放
+    Zoom,
+}
+
 type SyncHook = Box<dyn FnMut(&Scene3D)>;
 
 /// 声明式三维视口构建器，由 [`viewport_3d`] 创建。
 pub struct Viewport3D {
     scene: Scene3D,
     camera: OrbitCamera,
+    redraw_sources: Vec<ViewportWake>,
+    #[cfg(feature = "simulation")]
+    pub(crate) simulation: Option<crate::Simulation3D>,
+    warmup: Vec<crate::MaterialWarmup>,
+    geometry_budget: crate::GeometryBudget,
+    async_pipelines: bool,
     drivers: Vec<Box<dyn FrameDriver>>,
     passes: Vec<Box<dyn CustomPassHook>>,
     tools: Vec<Rc<dyn ViewportTool>>,
     activity: Vec<Box<dyn Fn() -> bool>>,
     pick_queue: Option<GpuPickQueue>,
     stats: Option<RenderStatsHandle>,
-    format: SurfaceFormat,
+    output: GpuSurfaceOptions,
     continuous: Prop<bool>,
+    uncapped: Prop<bool>,
     box_select_mode: Prop<bool>,
+    antialiasing: Prop<Antialiasing>,
+    quality: QualityPolicy,
+    refraction_layers: u8,
+    refraction_mode: crate::renderer::RefractionMode,
+    transparency_mode: Prop<TransparencyMode>,
+    #[cfg(feature = "raytracing")]
+    render_mode: Prop<crate::raytrace::RenderMode>,
     pointer_lock_on_fly: bool,
+    trackpad_scroll: TrackpadScroll,
     handle: Option<GpuSurfaceHandle>,
     sync: Option<SyncHook>,
     on_pick: Option<PickHandler>,
     on_box_select: Option<BoxSelectHandler>,
+    select_on_click: bool,
     interactive: bool,
     auto_theme: bool,
     ui_surfaces: Vec<(NodeId, UiTexture)>,
     anchors: Vec<AnchorEntry>,
     anchor_behavior: AnchorBehavior,
     overlays: Vec<Element>,
+    #[cfg(feature = "editing")]
+    measure_syncs: Vec<(crate::editing::MeasureTool, Signal<u64>)>,
     mods: Vec<Box<dyn FnOnce(Element) -> Element>>,
 }
 
@@ -73,47 +106,100 @@ pub struct Viewport3D {
 pub fn viewport_3d(scene: Scene3D, camera: OrbitCamera) -> Viewport3D {
     Viewport3D {
         scene,
+        redraw_sources: vec![camera.viewports.clone()],
         camera,
+        #[cfg(feature = "simulation")]
+        simulation: None,
+        warmup: Vec::new(),
+        geometry_budget: crate::GeometryBudget::default(),
+        async_pipelines: false,
         drivers: Vec::new(),
         passes: Vec::new(),
         tools: Vec::new(),
         activity: Vec::new(),
         pick_queue: None,
         stats: None,
-        format: SurfaceFormat::Srgb8,
+        output: GpuSurfaceOptions::new(),
         continuous: Prop::Static(false),
+        uncapped: Prop::Static(false),
         box_select_mode: Prop::Static(false),
+        antialiasing: Prop::Static(Antialiasing::default()),
+        quality: QualityPolicy::default(),
+        refraction_layers: crate::renderer::refraction::DEFAULT_LAYERS,
+        refraction_mode: crate::renderer::RefractionMode::default(),
+        transparency_mode: Prop::Static(TransparencyMode::default()),
+        #[cfg(feature = "raytracing")]
+        render_mode: Prop::Static(crate::raytrace::RenderMode::Raster),
         pointer_lock_on_fly: false,
+        trackpad_scroll: TrackpadScroll::Orbit,
         handle: None,
         sync: None,
         on_pick: None,
         on_box_select: None,
+        select_on_click: false,
         interactive: true,
         auto_theme: true,
         ui_surfaces: Vec::new(),
         anchors: Vec::new(),
         anchor_behavior: AnchorBehavior::default(),
         overlays: Vec::new(),
+        #[cfg(feature = "editing")]
+        measure_syncs: Vec::new(),
         mods: Vec::new(),
     }
 }
 
 impl Viewport3D {
+    /// 设置虚拟几何的投影误差、上传量和驻留上限。
+    pub fn geometry_budget(mut self,budget:crate::GeometryBudget)->Self {
+        self.geometry_budget=budget;
+        self
+    }
+
+    /// 后台准备当前配置的整套管线，准备期间保留已有画面，初次启动时表面透明。
+    pub fn async_pipelines(mut self, enabled: bool) -> Self {
+        self.async_pipelines = enabled;
+        self
+    }
+
+    /// 提前编译即将切换的材质管线，传材质编号或 [`crate::MaterialWarmup`]。后台编译，每个视口最多一项在途。
+    pub fn prewarm_materials(mut self, requests: impl IntoIterator<Item = impl Into<crate::MaterialWarmup>>) -> Self {
+        self.warmup.extend(requests.into_iter().map(Into::into));
+        self
+    }
+
     /// 设置底层输出纹理格式（[`SurfaceFormat::Srgb8`] 或 [`SurfaceFormat::Hdr16`]）
     pub fn format(mut self, format: SurfaceFormat) -> Self {
-        self.format = format;
+        self.output = GpuSurfaceOptions::new().format(format);
+        self
+    }
+
+    /// 在线性半浮点表面保留高光，交给窗口合成阶段做显示映射。
+    /// 峰值为 SDR 白的倍数。场景曝光和分级照常生效，场景色调映射由合成器接管。
+    pub fn hdr_output(mut self, peak: f32) -> Self {
+        self.output = self.output.hdr_output(peak);
         self
     }
 
     /// 控制是否持续按刷新率出帧（支持静态 `bool` 或响应式闭包 `move || playing.get()`）。
-    /// 关闭时仅在交互滑行、动画/粒子播放、场景变更或 [`Self::sync`] 依赖的信号更新时出帧，静置零功耗。
+    /// 关闭时，外部修改相机、手柄、场景或 [`Self::sync`] 依赖的信号也会唤醒视口。
+    /// 阻尼滑行、动画等需要推进的任务结束后恢复按需出帧。
     pub fn continuous(mut self, continuous: impl IntoProp<bool>) -> Self {
         self.continuous = continuous.into_prop();
         self
     }
 
+    /// 连续出帧时是否取消帧率上限（默认 `false`）；需窗口采用 `PresentMode::Immediate` 且硬件支持才生效
+    pub fn uncapped(mut self, uncapped: impl IntoProp<bool>) -> Self {
+        self.uncapped = uncapped.into_prop();
+        self
+    }
+
     /// 加一个每帧在渲染线程上推进的东西（见 [`FrameDriver`]）：返回 `true` 期间视口连续出帧
     pub fn driver(mut self, driver: impl FrameDriver) -> Self {
+        if let Some(source) = driver.wake_source() {
+            self.redraw_sources.push(source.clone());
+        }
         self.drivers.push(Box::new(driver));
         self
     }
@@ -126,13 +212,25 @@ impl Viewport3D {
 
     /// 加一个只属于这个视口的自定义通道（叠加的辅助线、手柄……，画在场景登记的通道之后）
     pub fn pass(mut self, pass: impl CustomPassHook) -> Self {
+        if let Some(source) = pass.wake_source() {
+            self.redraw_sources.push(source.clone());
+        }
         self.passes.push(Box::new(pass));
         self
     }
 
     /// 加一个交互工具（见 [`ViewportTool`]）：指针事件按加的顺序先问工具，没有工具要时才交给相机
     pub fn tool(mut self, tool: impl ViewportTool) -> Self {
+        if let Some(source) = tool.wake_source() {
+            self.redraw_sources.push(source.clone());
+        }
         self.tools.push(Rc::new(tool));
+        self
+    }
+
+    /// 外部数据源发生变化时唤醒本视口，可重复调用以绑定多个来源。
+    pub fn wake_on(mut self, source: &ViewportWake) -> Self {
+        self.redraw_sources.push(source.clone());
         self
     }
 
@@ -161,6 +259,50 @@ impl Viewport3D {
         self
     }
 
+    /// 为本视口设置固定画质上限或按 GPU 帧预算自动调整。
+    pub fn quality(mut self, policy: QualityPolicy) -> Self {
+        self.quality = policy;
+        self
+    }
+
+    /// 设置屏幕空间玻璃的折射层数上限，默认 4 层。只给可见的不同深度分配通道。
+    pub fn refraction_layers(mut self, layers: u8) -> Self {
+        self.refraction_layers = layers;
+        self
+    }
+
+    /// 相交玻璃可选逐像素分层，默认按实例前缘分层。
+    pub fn refraction_mode(mut self, mode: crate::renderer::RefractionMode) -> Self {
+        self.refraction_mode = mode;
+        self
+    }
+
+    /// 设置光栅视口的抗锯齿方式（支持静态 [`Antialiasing`] 或响应式闭包 `move || aa.get()`，运行中切换时自动重建目标）
+    pub fn antialiasing(mut self, aa: impl IntoProp<Antialiasing>) -> Self {
+        self.antialiasing = aa.into_prop();
+        self
+    }
+
+    /// 设置半透明物体的混合模式（支持静态 [`TransparencyMode`] 或响应式闭包 `move || mode.get()`）
+    pub fn transparency_mode(mut self, mode: impl IntoProp<TransparencyMode>) -> Self {
+        self.transparency_mode = mode.into_prop();
+        self
+    }
+
+    /// 设置视口的渲染方式
+    #[cfg(feature = "raytracing")]
+    pub fn render_mode(mut self, mode: impl IntoProp<crate::raytrace::RenderMode>) -> Self {
+        self.render_mode = mode.into_prop();
+        self
+    }
+
+    /// 触控板双指滑动做什么（默认 [`TrackpadScroll::Orbit`] 转视角，按住 `Shift` 平移、`Command`/`Ctrl` 缩放；
+    /// 双指捏合总是缩放，鼠标滚轮总是缩放）
+    pub fn trackpad_scroll(mut self, mode: TrackpadScroll) -> Self {
+        self.trackpad_scroll = mode;
+        self
+    }
+
     /// 在 [`CameraMode::Fly`] 自由飞行模式下点击视口时是否自动请求系统硬件指针锁定（按 `Esc` 或失焦自动释放，默认 `false`）
     pub fn pointer_lock_on_fly(mut self, enabled: bool) -> Self {
         self.pointer_lock_on_fly = enabled;
@@ -182,6 +324,14 @@ impl Viewport3D {
     /// 注册单击精确射线拾取回调（内置屏幕坐标反投影 + BVH 加速 + 三角形精确求交）
     pub fn on_pick(mut self, f: impl Fn(Option<PickHit>) + 'static) -> Self {
         self.on_pick = Some(Box::new(f));
+        self
+    }
+
+    /// 便捷开关：点中物体时自动设为场景选中（[`Scene3D::set_selection`]）、点空处清空；
+    /// 鼠标指针悬停移动时自动更新场景悬停（[`Scene3D::set_hover`]，触摸屏不触发悬停）。
+    /// 不影响已注册的 [`Self::on_pick`] 回调
+    pub fn select_on_click(mut self, enabled: bool) -> Self {
+        self.select_on_click = enabled;
         self
     }
 
@@ -223,6 +373,12 @@ impl Viewport3D {
         self
     }
 
+    /// 把标注固定在绝对世界坐标、网格局部点或指定实例上。附着物不可见时隐藏。
+    pub fn anchor_point(self, point: crate::ScenePoint, content: impl View) -> Self {
+        let scene = self.scene.clone();
+        self.anchor_opt(move || scene.query().resolve_point(point), content)
+    }
+
     /// 将一个原生 2D UI 卡片/标签动态锚定到指定场景节点的世界原点 + 偏移量（随节点动画或 Gizmo 拖拽自动跟随）
     pub fn anchor_node(mut self, node: NodeId, offset: Vec3, content: impl View) -> Self {
         let scene = self.scene.clone();
@@ -262,12 +418,78 @@ impl Viewport3D {
         self
     }
 
+    /// 挂载三维测量工具（[`crate::MeasureTool`]）：自动注册交互工具、同步测量辅助线与圆弧，
+    /// 并通过原生 `.anchor_opt(...)` 把测量文字标签锚定到三维点上（遵循 `anchor_occlusion` 与 `anchor_declutter`）。
+    #[cfg(feature = "editing")]
+    pub fn measure_tool(mut self, tool: crate::editing::MeasureTool) -> Self {
+        tool.sync_visuals(&self.scene);
+        let rev = signal(tool.revision());
+        self = self.tool(tool.clone());
+        for i in 0..crate::editing::MAX_MEASURE_ANCHORS {
+            let t_pos = tool.clone();
+            let t_lbl = tool.clone();
+            let badge = crate::editing::measure_anchor_badge(move || {
+                let _ = rev.get();
+                t_lbl.label_for(i)
+            });
+            self = self.anchor_opt(
+                move || {
+                    let _ = rev.get();
+                    t_pos.anchor_for(i)
+                },
+                badge,
+            );
+        }
+        // 实时采点预览标签
+        let t_p_pos = tool.clone();
+        let t_p_lbl = tool.clone();
+        let preview_badge = crate::editing::measure_anchor_badge(move || {
+            let _ = rev.get();
+            t_p_lbl.preview_anchor().map_or_else(String::new, |(_, s)| s)
+        });
+        self = self.anchor_opt(
+            move || {
+                let _ = rev.get();
+                t_p_pos.preview_anchor().map(|(p, _)| p)
+            },
+            preview_badge,
+        );
+        self.measure_syncs.push((tool, rev));
+        self
+    }
+
     /// 消费构建器生成底层 [`Element`]
-    pub fn build(self) -> Element {
+    pub fn build(mut self) -> Element {
+        if let Some(queue) = &self.pick_queue {
+            self.redraw_sources.push(queue.wake.clone());
+        }
         let handle = self.handle.unwrap_or_default();
         let anchors = Anchors::new(self.anchors, &self.camera, self.scene.clone(), self.anchor_behavior);
 
-        let mut renderer = Renderer3D::new(self.scene.clone(), self.camera.clone()).with_damping_handle(handle.clone());
+        // 等所有构建器方法执行完再登记，.handle() 放在 .gizmo() 前后都使用最终句柄。
+        let subscription = wake::Subscription::new(self.scene.clone(), handle.clone(), self.redraw_sources);
+        let mut renderer = Renderer3D::new(self.scene.clone(), self.camera.clone()).with_damping_handle(handle.clone(), subscription.token);
+        #[cfg(feature = "simulation")]
+        {
+            renderer.simulation = self.simulation;
+        }
+        renderer.queue_materials(self.warmup);
+        let shared_antialiasing = Arc::new(Mutex::new(Antialiasing::default()));
+        let shared_transparency = Arc::new(Mutex::new(TransparencyMode::default()));
+        renderer = renderer
+            .with_quality(self.quality)
+            .with_async_pipelines(self.async_pipelines)
+            .with_geometry_budget(self.geometry_budget)
+            .with_refraction_layers(self.refraction_layers)
+            .with_refraction_mode(self.refraction_mode)
+            .with_shared_antialiasing(Arc::clone(&shared_antialiasing))
+            .with_shared_transparency_mode(Arc::clone(&shared_transparency));
+        #[cfg(feature = "raytracing")]
+        let shared_render_mode = Arc::new(Mutex::new(crate::raytrace::RenderMode::Raster));
+        #[cfg(feature = "raytracing")]
+        {
+            renderer = renderer.with_shared_render_mode(Arc::clone(&shared_render_mode));
+        }
         for driver in self.drivers {
             renderer = renderer.with_boxed_driver(driver);
         }
@@ -284,7 +506,12 @@ impl Viewport3D {
 
         let surfaces = Rc::new(Surfaces::new(self.ui_surfaces));
         let has_surfaces = !surfaces.is_empty();
-        let wants_pointer = self.interactive || self.on_pick.is_some() || self.on_box_select.is_some() || !self.tools.is_empty() || has_surfaces;
+        let wants_pointer = self.interactive
+            || self.on_pick.is_some()
+            || self.on_box_select.is_some()
+            || self.select_on_click
+            || !self.tools.is_empty()
+            || has_surfaces;
         let input = Rc::new(ViewportInput::new(
             self.scene.clone(),
             self.camera.clone(),
@@ -294,34 +521,103 @@ impl Viewport3D {
             self.on_pick,
             self.on_box_select,
             self.box_select_mode,
+            self.select_on_click,
             self.interactive,
             self.pointer_lock_on_fly,
+            self.trackpad_scroll,
         ));
 
         // 每次准备一帧（第一次有尺寸、尺寸变了、闭包里读到的信号变了）时在主线程上跑
         let projector = anchors.projector();
         let prepare = {
-            let (scene, camera, handle) = (self.scene.clone(), self.camera.clone(), handle.clone());
+            let camera = self.camera.clone();
             let (auto_theme, mut user_sync, activity) = (self.auto_theme, self.sync, self.activity);
+            let antialiasing_prop = self.antialiasing;
+            let transparency_prop = self.transparency_mode;
+            #[cfg(feature = "raytracing")]
+            let render_mode_prop = self.render_mode;
+            #[cfg(feature = "editing")]
+            let measure_syncs = self.measure_syncs;
             let surfaces = Rc::clone(&surfaces);
             move || {
+                let (scene, handle) = (&subscription.scene, &subscription.handle);
+                {
+                    let aa = match &antialiasing_prop {
+                        Prop::Static(v) => *v,
+                        Prop::Dynamic(f) => f(),
+                    };
+                    let mut slot = crate::lock(&shared_antialiasing);
+                    if *slot != aa {
+                        *slot = aa;
+                        drop(slot);
+                        handle.request_redraw();
+                    }
+                }
+                {
+                    let tm = match &transparency_prop {
+                        Prop::Static(v) => *v,
+                        Prop::Dynamic(f) => f(),
+                    };
+                    let mut slot = crate::lock(&shared_transparency);
+                    if *slot != tm {
+                        *slot = tm;
+                        drop(slot);
+                        handle.request_redraw();
+                    }
+                }
+                #[cfg(feature = "raytracing")]
+                {
+                    let mode = match &render_mode_prop {
+                        Prop::Static(v) => v.clone(),
+                        Prop::Dynamic(f) => f(),
+                    };
+                    let mut slot = crate::lock(&shared_render_mode);
+                    if *slot != mode {
+                        *slot = mode;
+                        drop(slot);
+                        handle.request_redraw();
+                    }
+                }
                 if auto_theme {
                     let dark = aureole::appearance() == Appearance::Dark;
                     scene.set_environment(|env| env.dark_backdrop = dark);
                 }
                 if let Some(f) = user_sync.as_mut() {
-                    f(&scene);
+                    f(scene);
                 }
                 if surfaces.sync() {
                     handle.request_redraw();
                 }
-                projector.prepare(&camera, &handle);
+                #[cfg(feature = "editing")]
+                {
+                    let mut measure_changed = false;
+                    for (tool, rev) in &measure_syncs {
+                        tool.refresh_bindings(scene);
+                        let cur = tool.revision();
+                        if cur != rev.get_untracked() {
+                            rev.set(cur);
+                            tool.sync_visuals(scene);
+                            measure_changed = true;
+                        }
+                    }
+                    if measure_changed {
+                        projector.bump(&camera, handle);
+                        handle.request_redraw();
+                    }
+                }
+                projector.prepare(&camera, handle);
                 if camera.is_settling() || activity.iter().any(|probe| probe()) {
                     handle.set_continuous(true);
                 }
             }
         };
-        let mut surface = gpu_surface(renderer).format(self.format).continuous(self.continuous).handle(handle.clone()).prepare(prepare).full_size(true);
+        let mut surface = gpu_surface(renderer)
+            .config(self.output)
+            .continuous(self.continuous)
+            .uncapped(self.uncapped)
+            .handle(handle.clone())
+            .prepare(prepare)
+            .full_size(true);
 
         // 锁住指针飞行时用原始鼠标位移环视（不受屏幕边缘限制）
         if self.interactive
@@ -332,7 +628,6 @@ impl Viewport3D {
             win.on_raw_mouse_delta(move |[dx, dy]| {
                 if win.is_cursor_locked() && input.camera.mode() == CameraMode::Fly {
                     input.camera.fly_look(-(dx as f32) * 0.0032, (dy as f32) * 0.0032);
-                    input.wake_camera();
                 }
             });
         }

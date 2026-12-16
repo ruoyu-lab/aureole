@@ -6,8 +6,8 @@
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.5"
-aureole-webview = "0.0.1-beta.5"
+aureole = "0.0.1-beta.6"
+aureole-webview = "0.0.1-beta.6"
 ```
 
 第一次编译时自动下载内核（约 500 MB，设 `CEF_PATH` 换个固定的地方放），还要 cmake 和 Ninja。各平台怎么运行、怎么打包、

@@ -625,7 +625,7 @@ pub(crate) fn signatures(list: &DisplayList) -> Vec<Option<Signature>> {
     out
 }
 
-fn signature(list: &DisplayList, index: usize) -> Option<Signature> {
+pub(crate) fn signature(list: &DisplayList, index: usize) -> Option<Signature> {
     let group = &list.groups[index];
     let (content, mask) = match &group.mask {
         Some(m) => (group.quads.start..m.quads.start, Some(m.quads.clone())),

@@ -96,6 +96,18 @@ impl Projector {
             self.proj.set_if_changed((camera.snapshot(), size, seq));
         }
     }
+
+    #[cfg(feature = "editing")]
+    pub(crate) fn bump(&self, camera: &OrbitCamera, handle: &GpuSurfaceHandle) {
+        if !self.active {
+            return;
+        }
+        let size = handle.logical_size();
+        if size[0] > 1.0 && size[1] > 1.0 {
+            let seq = self.proj.get_untracked().2.wrapping_add(1);
+            self.proj.set((camera.snapshot(), size, seq));
+        }
+    }
 }
 
 /// 一个标注这一帧怎么摆

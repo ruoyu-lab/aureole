@@ -51,8 +51,8 @@ pub mod dialog {
     pub static BODY: Part = Part::new("kit.dialog.body", |m| {
         Style::new().padding_x(lerp(m, 18.0, 22.0)).padding_top(4).padding_bottom(lerp(m, 16.0, 20.0)).gap(lerp(m, 12.0, 16.0))
     });
-    /// 确认/输入对话框按钮行
-    pub static ACTIONS: Part = Part::new("kit.dialog.actions", |_| Style::new().gap(8).justify(Justify::End).margin_top(8));
+    /// 确认/输入对话框按钮行（极窄屏自动换行）
+    pub static ACTIONS: Part = Part::new("kit.dialog.actions", |_| Style::new().gap(8).wrap(true).justify(Justify::End).margin_top(8));
     /// 自定义对话框底部动作条覆写
     pub static CUSTOM_ACTIONS: Part = Part::new("kit.dialog.custom_actions", |m| {
         Style::new().padding_x(lerp(m, 18.0, 22.0)).padding_y(lerp(m, 10.0, 12.0)).background(tone(|p| p.surface))

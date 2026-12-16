@@ -11,7 +11,7 @@ use aureole_3d::prelude::*;
 use crate::chart3d::core::{
     AxesLabels3D, AxesWalls3D, Axis3DOptions, BoxSize3D, Chart3DShellConfig, Chart3DState, ColorBarSpec, HoverHitFn,
     Tick3D, apply_chart3d_studio_environment, build_beveled_bar_mesh, build_chart3d_shell, category_ticks,
-    resolve_numeric_axis, satin_chart_mat3d, to_linear,
+    resolve_numeric_axis, satin_chart_mat3d,
 };
 use crate::color_scale::ColorScale;
 use crate::legend::LegendPosition;
@@ -427,10 +427,10 @@ impl Bar3DChart {
                     rotation: Quat::IDENTITY,
                     scale: b.size,
                 })
-                .with_color(to_linear(b.color))
+                .with_color(b.color.to_linear())
             })
             .collect();
-        scene.set_instances(bar_node, instances);
+        scene.set_node_instances(bar_node, instances);
 
         let bars_rc = Rc::new(layout.bars);
         let y_axis_fmt = self.y_axis.clone();

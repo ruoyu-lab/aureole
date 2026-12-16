@@ -113,9 +113,20 @@ pub trait TextInputClient {
     /// 插入点（组字时是预编辑文字）的区域，元素坐标：输入法的候选框避开它
     fn caret_area(&self) -> Rect;
 
-    /// 插入点周围的文字和其中的选区（字节范围），听写、输入法联想用；不想给（密码）时是 `None`
+    /// 插入点周围的文字和其中的选区（字节范围，含正在组字的预编辑文字），听写、输入法联想与移动端文字输入协议用；
+    /// 不想给（密码）时是 `None`
     fn surrounding(&self) -> Option<(String, Range<usize>)> {
         None
+    }
+
+    /// 正在组字的预编辑文字在 [`Self::surrounding`] 返回的文字里的字节范围；未组字时为 `None`
+    fn composing_range(&self) -> Option<Range<usize>> {
+        None
+    }
+
+    /// [`Self::surrounding`] 返回的文字在客户端全文里的起点字节偏移（整段或单行时为 0）
+    fn surrounding_base(&self) -> usize {
+        0
     }
 
     /// 预编辑文字（例如拼音 "ni"）和其中的插入点（预编辑文字里的字节范围，`None` 时不画插入点）；空文字表示清掉预编辑。
@@ -133,9 +144,14 @@ pub trait TextInputClient {
     /// 放弃正在组的字：预编辑文字去掉，插入点回到开始组字的地方
     fn cancel_composition(&mut self, cx: &mut TargetContext);
 
-    /// 把 `range`（字节范围）换成 `text`：辅助技术改值、替换选中的文字，听写改字
+    /// 把 `range`（全文字节范围）换成 `text`：辅助技术改值、替换选中的文字，听写改字
     fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut TargetContext) {
         let _ = (range, text, cx);
+    }
+
+    /// 设置选区（全文字节范围；起止相等表示移动插入点）
+    fn set_selection(&mut self, range: Range<usize>, cx: &mut TargetContext) {
+        let _ = (range, cx);
     }
 }
 

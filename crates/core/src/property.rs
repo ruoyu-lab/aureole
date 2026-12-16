@@ -400,6 +400,7 @@ static_props!(
     crate::element::Shader,
     crate::drag_drop::DragPreview,
     crate::editor::SubmitKey,
+    crate::input::ImePurpose,
     crate::visual_effects::Mask,
     accesskit::Role,
     accesskit::Live,

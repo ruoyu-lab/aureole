@@ -119,6 +119,11 @@ impl Pool {
         self.entries.retain(|entry| entry.pinned || now.saturating_duration_since(entry.last_used) < IDLE_RELEASE);
     }
 
+    /// 立即释放所有未借出、未被分组缓存钉住的离屏纹理，归还显存（系统内存紧张时调用）
+    pub fn clear_unused(&mut self) {
+        self.entries.retain(|entry| entry.in_use || entry.pinned);
+    }
+
     /// 池里留着的纹理（缓存钉住的不算）最早什么时候空闲满 [`IDLE_RELEASE`]；没有时是 `None`
     pub fn next_release(&self) -> Option<Instant> {
         self.entries.iter().filter(|entry| !entry.pinned).map(|entry| entry.last_used + IDLE_RELEASE).min()

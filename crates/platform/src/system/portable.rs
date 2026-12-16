@@ -523,12 +523,14 @@ pub struct DesktopSettings {
     pub accent: Option<[u8; 3]>,
     /// GNOME 的 `org.gnome.desktop.wm.preferences action-double-click-titlebar`
     pub title_bar_action: Option<crate::TitleBarAction>,
+    /// GNOME 的 `org.gnome.desktop.wm.preferences` 里的 `button-layout`
+    pub window_buttons: Option<crate::title_bar::WindowButtons>,
 }
 
 impl DesktopSettings {
     /// 什么都还没读到
     pub const EMPTY: Self =
-        Self { color_scheme: None, reduced_motion: None, enable_animations: None, animation_factor: None, accent: None, title_bar_action: None };
+        Self { color_scheme: None, reduced_motion: None, enable_animations: None, animation_factor: None, accent: None, title_bar_action: None, window_buttons: None };
 
     /// 记下一项设置，返回它是不是我们关心的
     pub fn apply(&mut self, namespace: &str, key: &str, value: &SettingValue) -> bool {
@@ -561,6 +563,12 @@ impl DesktopSettings {
             ("org.gnome.desktop.wm.preferences", "action-double-click-titlebar") => {
                 self.title_bar_action = match value {
                     SettingValue::Str(action) => Some(crate::TitleBarAction::from_gnome_setting(Some(action))),
+                    _ => None,
+                }
+            }
+            ("org.gnome.desktop.wm.preferences", "button-layout") => {
+                self.window_buttons = match value {
+                    SettingValue::Str(layout) => Some(crate::title_bar::WindowButtons::from_gnome_setting(layout)),
                     _ => None,
                 }
             }

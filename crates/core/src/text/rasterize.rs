@@ -202,13 +202,24 @@ impl Rasterizer {
         Some(Placement { left: x, top: height as i32 + y, width, height })
     }
 
-    /// sbix 或者 CBDT 里的 PNG 位图，按字号缩放（Mitchell 滤波）。没有这个字形、或者 PNG 解不开时是 `None`
+    /// sbix 或者 CBDT 里的 PNG 位图，按字号缩放（Mitchell 滤波）。没有这个字形、或者 PNG 解不开时是 `None`；
+    /// iOS 上 `Apple Color Emoji` 的 `sbix` 使用私有压缩格式 `emjc`，回退交给系统 CoreText 光栅化
     fn color_bitmap(&mut self, font: &FontRef, bitmaps: Bitmaps, glyph: GlyphId, size: f32) -> Option<Placement> {
         if !size.is_finite() || size <= 0.0 {
             return None;
         }
         let bitmap = match bitmaps {
-            Bitmaps::Sbix => sbix_bitmap(font, glyph, size as u16)?,
+            Bitmaps::Sbix => match sbix_bitmap(font, glyph, size as u16) {
+                Some(b) => b,
+                None => {
+                    #[cfg(target_os = "ios")]
+                    {
+                        return ios_sbix_coretext(font, glyph, size, &mut self.image);
+                    }
+                    #[cfg(not(target_os = "ios"))]
+                    return None;
+                }
+            },
             Bitmaps::Cbdt => cbdt_bitmap(font, glyph, size as u16)?,
         };
         if bitmap.ppem == 0 {
@@ -574,6 +585,88 @@ fn sbix_glyph<'a>(strike: &sbix::Strike<'a>, glyph: GlyphId, follow: bool) -> Op
 fn is_apple_color_emoji(font: &FontRef) -> bool {
     let family = font.localized_strings(StringId::FAMILY_NAME).english_or_first();
     family.is_some_and(|name| name.chars().eq("Apple Color Emoji".chars()))
+}
+
+/// iOS 上的 `Apple Color Emoji` 在 `sbix` 中存放 Apple 私有压缩格式（`emjc`）而非 PNG，
+/// 无法由纯 Rust PNG 解码器读取；这里交给系统 CoreText 在 sRGB RGBA8 位图上下文里光栅化，再反预乘成直通 RGBA
+#[cfg(target_os = "ios")]
+fn ios_sbix_coretext(font: &FontRef, glyph: GlyphId, size: f32, into: &mut Vec<u8>) -> Option<Placement> {
+    use std::ptr::NonNull;
+
+    use objc2_core_foundation::{CFString, CGPoint};
+    use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo, kCGColorSpaceSRGB};
+    use objc2_core_text::{CTFont, CTFontOrientation};
+
+    // 确认该字形在 sbix 里确实有位图（emjc 等），否则让调用方回退到轮廓
+    let sbix = font.sbix().ok()?;
+    let has_bitmap = sbix.strikes().iter().flatten().any(|strike| {
+        strike.glyph_data(glyph).ok().flatten().is_some_and(|data| !data.data().is_empty())
+    });
+    if !has_bitmap {
+        return None;
+    }
+
+    let glyph_id = u16::try_from(glyph.to_u32()).ok()?;
+    let font_name: String = font
+        .localized_strings(StringId::POSTSCRIPT_NAME)
+        .english_or_first()
+        .or_else(|| font.localized_strings(StringId::FAMILY_NAME).english_or_first())
+        .map(|s| s.chars().collect())?;
+    if font_name.is_empty() {
+        return None;
+    }
+
+    let cf_name = CFString::from_str(&font_name);
+    // SAFETY: `cf_name` 是有效的 CFString，matrix 传空指针表示单位矩阵
+    let ct_font = unsafe { CTFont::with_name(&cf_name, f64::from(size), std::ptr::null()) };
+    // SAFETY: 传入单个有效 glyph 指针与 count=1，bounding_rects 传空指针返回总外接矩形
+    let rect = unsafe { ct_font.bounding_rects_for_glyphs(CTFontOrientation::Horizontal, NonNull::from(&glyph_id), std::ptr::null_mut(), 1) };
+    if !rect.origin.x.is_finite()
+        || !rect.origin.y.is_finite()
+        || !rect.size.width.is_finite()
+        || !rect.size.height.is_finite()
+        || rect.size.width <= 0.0
+        || rect.size.height <= 0.0
+    {
+        return None;
+    }
+
+    let left = rect.origin.x.floor() as i32;
+    let bottom = rect.origin.y.floor() as i32;
+    let right = (rect.origin.x + rect.size.width).ceil() as i32;
+    let top = (rect.origin.y + rect.size.height).ceil() as i32;
+    let width = checked_side((right - left) as f32)?;
+    let height = checked_side((top - bottom) as f32)?;
+    let bytes = checked_rgba_bytes(width, height)?;
+
+    into.clear();
+    into.resize(bytes, 0);
+
+    // SAFETY: `kCGColorSpaceSRGB` 是系统常量 sRGB 色彩空间名
+    let space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceSRGB)) }.or_else(CGColorSpace::new_device_rgb)?;
+    let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+    // SAFETY: `into` 长度严格等于 `width * height * 4`，在 `ctx` 生命周期内不被重新分配或释放
+    let ctx = unsafe { CGBitmapContextCreate(into.as_mut_ptr().cast(), width as usize, height as usize, 8, (width as usize) * 4, Some(&space), bitmap_info) }?;
+
+    let pos = CGPoint::new(-f64::from(left), -f64::from(bottom));
+    // SAFETY: 传入单个有效 glyph 与 position 指针、count=1 及有效的位图上下文
+    unsafe {
+        ct_font.draw_glyphs(NonNull::from(&glyph_id), NonNull::from(&pos), 1, &ctx);
+    }
+    drop(ctx);
+
+    // CoreGraphics 位图上下文输出的是预乘 RGBA，反预乘回图集期望的直通 RGBA
+    for pixel in into.as_chunks_mut::<4>().0 {
+        let a = pixel[3] as u32;
+        if a > 0 && a < 255 {
+            let half = a / 2;
+            pixel[0] = (((pixel[0] as u32) * 255 + half) / a).min(255) as u8;
+            pixel[1] = (((pixel[1] as u32) * 255 + half) / a).min(255) as u8;
+            pixel[2] = (((pixel[2] as u32) * 255 + half) / a).min(255) as u8;
+        }
+    }
+
+    Some(Placement { left, top, width, height })
 }
 
 /// CBDT 里的位图（Noto Color Emoji 的 CBDT 版），只认 PNG

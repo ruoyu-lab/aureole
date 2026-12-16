@@ -203,7 +203,14 @@ pub(crate) fn startup(single: &SingleInstance, handlers: Vec<Handler>) -> Option
     if !wanted {
         return None;
     }
-    let listening = instance_id(single).and_then(|id| single_instance(&id));
+    let listening = if cfg!(target_os = "ios") {
+        if *single != SingleInstance::Off {
+            tracing::debug!("iOS 由系统保证单实例，忽略 App::single_instance 设置");
+        }
+        None
+    } else {
+        instance_id(single).and_then(|id| single_instance(&id))
+    };
     let launch = Opened::from_command_line();
     push(OpenRequest { urls: launch.urls, files: launch.files, source: OpenSource::Launch });
     listening

@@ -219,7 +219,7 @@ impl InputTarget for EditorBlock {
 /// 密码不开输入法（用途是密码，窗口请求系统的安全输入）
 impl TextInputClient for EditorBlock {
     fn purpose(&self) -> ImePurpose {
-        if self.password() { ImePurpose::Password } else { ImePurpose::Normal }
+        self.effective_purpose()
     }
 
     fn caret_area(&self) -> Rect {
@@ -228,6 +228,14 @@ impl TextInputClient for EditorBlock {
 
     fn surrounding(&self) -> Option<(String, Range<usize>)> {
         EditorBlock::surrounding(self)
+    }
+
+    fn composing_range(&self) -> Option<Range<usize>> {
+        EditorBlock::composing_range(self)
+    }
+
+    fn surrounding_base(&self) -> usize {
+        EditorBlock::surrounding_base(self)
     }
 
     fn set_preedit(&mut self, text: &str, cursor: Option<Range<usize>>, cx: &mut TargetContext) {
@@ -252,6 +260,11 @@ impl TextInputClient for EditorBlock {
 
     fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut TargetContext) {
         let outcome = self.replace(cx.text, range, text, cx.seconds);
+        self.report(outcome, cx);
+    }
+
+    fn set_selection(&mut self, range: Range<usize>, cx: &mut TargetContext) {
+        let outcome = self.set_selection_range(cx.text, range, cx.seconds);
         self.report(outcome, cx);
     }
 }

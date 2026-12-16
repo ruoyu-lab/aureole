@@ -290,6 +290,8 @@ fn watch_row(model: Model, id: u64) -> Element {
         aureole::after(std::time::Duration::from_millis(600), move || flash.set(false));
     });
     let location = untracked(|| watch.get().map(|w| w.location));
+    let expanded = signal(false);
+    let target = move || watch.with(|w| w.as_ref().and_then(|w| w.signal));
     column()
         .name(format!("watch-{id}"))
         .padding_x(8)
@@ -304,9 +306,24 @@ fn watch_row(model: Model, id: u64) -> Element {
                 .align(Align::Baseline)
                 .font_family(mono())
                 .font_size(12.5)
-                .child(text(move || watch.with(|w| w.as_ref().map(|w| w.name.clone()).unwrap_or_default())).color(ink).shrink(0))
-                .child(text("=").color(ink3).shrink(0))
-                .child(text(move || value.get()).name(format!("watch-value-{id}")).max_lines(2).shrink(1).min_width(0).color(theme::code_number)),
+                .child(text(move || watch.with(|w| w.as_ref().map(|w| w.name.clone()).unwrap_or_default())).color(ink).grow(1).min_width(0).max_lines(1))
+                .child(theme::link(format!("watch-expand-{id}"), move || if expanded.get() { "收起" } else { "展开" }.to_owned(), move || expanded.update(|v| *v = !*v)).font_size(11.5).shrink(0))
+                .child_when(move || target().is_some(), move || {
+                    theme::link(format!("watch-signal-{id}"), "信号", move || {
+                        if let Some(signal) = target() {
+                            model.select(Selection::Signal(signal));
+                        }
+                    }).font_size(11.5).shrink(0)
+                }),
+        )
+        .child(
+            text(move || value.get())
+                .name(format!("watch-value-{id}"))
+                .font_family(mono())
+                .font_size(12.5)
+                .max_lines(move || if expanded.get() { 0 } else { 2 })
+                .min_width(0)
+                .color(theme::code_number),
         )
         .child(
             row()

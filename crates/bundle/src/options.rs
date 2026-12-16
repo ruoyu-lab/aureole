@@ -12,6 +12,7 @@ use crate::plist::{self, Dict};
 #[derive(Default, Debug)]
 pub struct Overrides {
     pub bin: Option<String>,
+    pub example: Option<String>,
     pub name: Option<String>,
     pub identifier: Option<String>,
     pub version: Option<String>,
@@ -92,10 +93,13 @@ pub struct BundleOptions {
     pub full_version: String,
     /// 构建号（CFBundleVersion）
     pub build: String,
-    /// 可执行文件名（包里的 bin）
+    /// 可执行文件名（包里的 bin 或 example）
     pub bin: String,
+    /// `true` 表示构建 `--example` 而不是 `--bin`
+    pub is_example: bool,
     pub category: Option<String>,
     pub minimum_system_version: String,
+    pub minimum_ios_version: String,
     pub copyright: Option<String>,
     pub icon: IconSource,
     /// 拷进 Contents/Resources 的文件或文件夹
@@ -128,26 +132,46 @@ impl BundleOptions {
             .filter(|t| t["kind"].as_array().is_some_and(|k| k.iter().any(|k| k == "bin")))
             .filter_map(|t| t["name"].as_str())
             .collect();
-        let bin = match overrides.bin.or_else(|| text("bin")) {
-            Some(bin) if bins.contains(&bin.as_str()) => bin,
-            Some(bin) => return Err(format!("包 {package_name} 里没有可执行文件 {bin}（有：{}）", bins.join("、"))),
-            None => match bins.as_slice() {
-                [] => return Err(format!("包 {package_name} 没有可执行文件，没法打包")),
-                [only] => (*only).to_owned(),
-                _ if bins.contains(&package_name) => package_name.to_owned(),
-                _ => return Err(format!("包 {package_name} 有多个可执行文件（{}），用 --bin 选一个", bins.join("、"))),
-            },
+        let examples: Vec<&str> = package["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["kind"].as_array().is_some_and(|k| k.iter().any(|k| k == "example")))
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        if overrides.bin.is_some() && overrides.example.is_some() {
+            return Err("--bin 和 --example 不能同时指定".into());
+        }
+        let (bin, is_example) = if let Some(example) = overrides.example {
+            if examples.contains(&example.as_str()) {
+                (example, true)
+            } else {
+                return Err(format!("包 {package_name} 里没有示例 {example}（有：{}）", examples.join("、")));
+            }
+        } else {
+            let bin = match overrides.bin.or_else(|| text("bin")) {
+                Some(bin) if bins.contains(&bin.as_str()) => bin,
+                Some(bin) => return Err(format!("包 {package_name} 里没有可执行文件 {bin}（有：{}）", bins.join("、"))),
+                None => match bins.as_slice() {
+                    [] => return Err(format!("包 {package_name} 没有可执行文件，没法打包（打包示例请用 --example）")),
+                    [only] => (*only).to_owned(),
+                    _ if bins.contains(&package_name) => package_name.to_owned(),
+                    _ => return Err(format!("包 {package_name} 有多个可执行文件（{}），用 --bin 选一个", bins.join("、"))),
+                },
+            };
+            (bin, false)
         };
 
-        let name = overrides.name.or_else(|| text("name")).unwrap_or_else(|| package_name.to_owned());
+        let default_name = if is_example { bin.as_str() } else { package_name };
+        let name = overrides.name.or_else(|| text("name")).unwrap_or_else(|| default_name.to_owned());
         if name.trim().is_empty() || name.contains(['/', ':']) {
             return Err(format!("应用名 {name:?} 不能为空，也不能有 / 和 :"));
         }
         let identifier = match overrides.identifier.or_else(|| text("identifier")) {
             Some(id) => id,
             None => {
-                let id = format!("com.example.{}", sanitize_identifier(package_name));
-                notes.push(format!("没有设置包标识符，暂用 {id}；发布前在 [package.metadata.bundle] 里写 identifier = \"com.你的域名.{package_name}\""));
+                let id = format!("com.example.{}", sanitize_identifier(default_name));
+                notes.push(format!("没有设置包标识符，暂用 {id}；发布前在 [package.metadata.bundle] 里写 identifier = \"com.你的域名.{default_name}\""));
                 id
             }
         };
@@ -229,8 +253,10 @@ impl BundleOptions {
             full_version,
             build,
             bin,
+            is_example,
             category,
             minimum_system_version: text("minimum-system-version").unwrap_or_else(|| "11.0".into()),
+            minimum_ios_version: text("minimum-ios-version").unwrap_or_else(|| "17.0".into()),
             copyright: text("copyright"),
             icon,
             resources,

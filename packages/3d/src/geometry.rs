@@ -2,6 +2,8 @@
 
 use std::f32::consts::{PI, TAU};
 
+pub(crate) const GEOMETRY_VERTEX_WGSL: &str = include_str!("geometry_vertex.wgsl");
+
 use crate::math::{Aabb, Vec3};
 
 /// 单个三维顶点（64 字节对齐，直接按连续字节流上传 GPU）：
@@ -45,16 +47,14 @@ impl Vertex3D {
     /// 写入小端字节流（64 字节）
     #[inline]
     pub fn write_bytes(self, out: &mut Vec<u8>) {
-        for f in self
-            .position
-            .into_iter()
-            .chain(self.normal)
-            .chain(self.tangent)
-            .chain(self.uv)
-            .chain(self.color)
-        {
-            out.extend_from_slice(&f.to_ne_bytes());
-        }
+        // 每个顶点只做一次容量检查，让编译器把连续字段合并为向量拷贝。
+        let [x, y, z] = self.position;
+        let [nx, ny, nz] = self.normal;
+        let [tx, ty, tz, sign] = self.tangent;
+        let [u, v] = self.uv;
+        let [r, g, b, a] = self.color;
+        let words = [x, y, z, nx, ny, nz, tx, ty, tz, sign, u, v, r, g, b, a];
+        out.extend_from_slice(words.map(f32::to_ne_bytes).as_flattened());
     }
 }
 
@@ -193,23 +193,38 @@ impl MeshData {
     /// 按给定的变形权重评估最终混合顶点字节流（先应用 Morph Targets，随后 GPU 管线再应用骨骼蒙皮）
     pub fn evaluate_morph_vertex_bytes(&self, weights: &[f32]) -> Vec<u8> {
         let mut buf = Vec::with_capacity(self.vertices.len() * Vertex3D::STRIDE as usize);
-        let active: Vec<(usize, f32)> = weights
+        let active: Vec<_> = self.active_morphs(weights).collect();
+        self.write_morph_range(&active, !active.is_empty(), 0..self.vertices.len(), &mut buf);
+        buf
+    }
+
+    pub(crate) fn active_morphs<'a>(&self, weights: &'a [f32]) -> impl Iterator<Item = (usize, f32)> + 'a {
+        weights
             .iter()
+            .take(self.morph_targets.len())
             .copied()
             .enumerate()
-            .filter(|(i, w)| *i < self.morph_targets.len() && w.abs() > 1e-5)
-            .collect();
-        if active.is_empty() {
-            for v in &self.vertices {
-                v.write_bytes(&mut buf);
+            .filter(|(_, w)| w.abs() > 1e-5)
+    }
+
+    pub(crate) fn write_morph_range(
+        &self,
+        active: &[(usize, f32)],
+        normalize: bool,
+        range: std::ops::Range<usize>,
+        buf: &mut Vec<u8>,
+    ) {
+        if !normalize {
+            for v in &self.vertices[range] {
+                v.write_bytes(buf);
             }
-            return buf;
+            return;
         }
-        for (vi, base) in self.vertices.iter().enumerate() {
-            let mut v = *base;
+        for vi in range {
+            let mut v = self.vertices[vi];
             let mut p = Vec3::from(v.position);
             let mut n = Vec3::from(v.normal);
-            for &(ti, w) in &active {
+            for &(ti, w) in active {
                 let target = &self.morph_targets[ti];
                 if let Some(&dp) = target.position_deltas.get(vi) {
                     p += Vec3::from(dp) * w;
@@ -225,9 +240,8 @@ impl MeshData {
             if nu.length_squared() > 0.5 {
                 v.normal = nu.to_array();
             }
-            v.write_bytes(&mut buf);
+            v.write_bytes(buf);
         }
-        buf
     }
 
     /// 依据当前顶点与索引重新计算平滑顶点法线与切线空间（适合动态变形或无自带法线的网格）

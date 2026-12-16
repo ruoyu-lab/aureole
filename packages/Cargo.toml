@@ -6,7 +6,7 @@ resolver = "3"
 members = ["3d", "charts", "dock", "highlight", "icons", "kit", "notes", "theme"]
 
 [workspace.package]
-version = "0.0.1-beta.5"
+version = "0.0.1-beta.6"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -15,14 +15,14 @@ keywords = ["gui", "ui", "desktop", "framework", "components"]
 categories = ["gui"]
 
 [workspace.dependencies]
-aureole = { path = "../crates/aureole", version = "0.0.1-beta.5" }
-aureole-charts = { path = "charts", version = "0.0.1-beta.5" }
-aureole-dock = { path = "dock", version = "0.0.1-beta.5" }
-aureole-highlight = { path = "highlight", version = "0.0.1-beta.5" }
-aureole-icons = { path = "icons", version = "0.0.1-beta.5" }
-aureole-kit = { path = "kit", version = "0.0.1-beta.5" }
-aureole-3d = { path = "3d", version = "0.0.1-beta.5", default-features = false }
-aureole-theme = { path = "theme", version = "0.0.1-beta.5" }
+aureole = { path = "../crates/aureole", version = "0.0.1-beta.6" }
+aureole-charts = { path = "charts", version = "0.0.1-beta.6" }
+aureole-dock = { path = "dock", version = "0.0.1-beta.6" }
+aureole-highlight = { path = "highlight", version = "0.0.1-beta.6" }
+aureole-icons = { path = "icons", version = "0.0.1-beta.6" }
+aureole-kit = { path = "kit", version = "0.0.1-beta.6" }
+aureole-3d = { path = "3d", version = "0.0.1-beta.6", default-features = false }
+aureole-theme = { path = "theme", version = "0.0.1-beta.6" }
 
 [workspace.lints.rust]
 missing_docs = "deny"

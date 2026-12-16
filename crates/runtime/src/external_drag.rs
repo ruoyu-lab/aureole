@@ -8,38 +8,55 @@
 //! （[`carry`]），经过应用的窗口时先按元素之间的拖放问那里的元素（`WindowTree::element_drag_over`），有元素接收就是它，
 //! 没有时照旧走上面两条路（拖出去的内容里的文件、文字）。
 
+#[cfg(not(target_os = "ios"))]
 use std::any::Any;
+#[cfg(not(target_os = "ios"))]
 use std::cell::{Cell, RefCell};
+#[cfg(not(target_os = "ios"))]
 use std::path::PathBuf;
+#[cfg(not(target_os = "ios"))]
 use std::rc::Rc;
+#[cfg(not(target_os = "ios"))]
 use std::sync::Arc;
 
+#[cfg(not(target_os = "ios"))]
 use platform::{ExternalDrag, ExternalDropEffect, OnExternalDrag, PlatformError};
+#[cfg(not(target_os = "ios"))]
 use winit::event::WindowEvent;
+#[cfg(not(target_os = "ios"))]
 use winit::event_loop::EventLoopProxy;
+#[cfg(not(target_os = "ios"))]
 use winit::window::WindowId;
 
+#[cfg(not(target_os = "ios"))]
 use aureole_core::host::{self, HostWindow, WindowHost};
+#[cfg(not(target_os = "ios"))]
 use aureole_core::{ExternalDataKinds, ExternalDropData, InputEvent, InputKind, RgbaImage};
 
+#[cfg(not(target_os = "ios"))]
 use crate::translate::TranslateState;
+#[cfg(not(target_os = "ios"))]
 use crate::window::{self, UserEvent, WindowHandle};
 
+#[cfg(not(target_os = "ios"))]
 thread_local! {
     /// 这个进程拖出去的会话带着的元素之间拖放的数据（会话还没结束时有）
     static CARRIED: RefCell<Option<Rc<dyn Any>>> = const { RefCell::new(None) };
 }
 
 /// 拖出去的会话开始时记下元素之间拖放的数据，结束时清掉（`None`）
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn carry(data: Option<Rc<dyn Any>>) {
     CARRIED.with(|carried| *carried.borrow_mut() = data);
 }
 
 /// 自己拖出去的会话带着的元素之间拖放的数据
+#[cfg(not(target_os = "ios"))]
 fn carried() -> Option<Rc<dyn Any>> {
     CARRIED.with(|carried| carried.borrow().clone())
 }
 
+#[cfg(not(target_os = "ios"))]
 fn kinds_from_platform(kinds: platform::ExternalDataKinds) -> ExternalDataKinds {
     let mut out = ExternalDataKinds::empty();
     out.set(ExternalDataKinds::TEXT, kinds.text);
@@ -58,6 +75,7 @@ pub fn accept_drop_format(format: &str) {
     platform::accept_custom_format(format);
 }
 
+#[cfg(not(target_os = "ios"))]
 fn data_from_platform(data: platform::ExternalDropData) -> ExternalDropData {
     // 文件走窗口库自己的文件事件，这里不带
     let platform::ExternalDropData { text, link, image, files: _, rich_text, custom } = data;
@@ -70,6 +88,7 @@ fn data_from_platform(data: platform::ExternalDropData) -> ExternalDropData {
     converted
 }
 
+#[cfg(not(target_os = "ios"))]
 fn effect_to_platform(effect: aureole_core::ExternalDropEffect) -> ExternalDropEffect {
     match effect {
         aureole_core::ExternalDropEffect::Move => ExternalDropEffect::Move,
@@ -80,11 +99,13 @@ fn effect_to_platform(effect: aureole_core::ExternalDropEffect) -> ExternalDropE
 }
 
 /// 拖文件时给系统的回答：元素说了算；没有元素关心时照旧显示能放下的光标（放下了没人收，和以前一样）
+#[cfg(not(target_os = "ios"))]
 fn file_answer(effect: Option<aureole_core::ExternalDropEffect>, claimed: bool) -> Option<aureole_core::ExternalDropEffect> {
     effect.or((!claimed).then_some(aureole_core::ExternalDropEffect::Copy))
 }
 
 /// 窗口库不管文件的时候（Windows，macOS 上自己拖出去的），把平台层交来的文件换成窗口库一样的事件，排进事件循环
+#[cfg(not(target_os = "ios"))]
 struct OwnFiles {
     proxy: EventLoopProxy<UserEvent>,
     window: WindowId,
@@ -93,6 +114,7 @@ struct OwnFiles {
     entered: RefCell<Vec<PathBuf>>,
 }
 
+#[cfg(not(target_os = "ios"))]
 impl OwnFiles {
     fn send(&self, event: WindowEvent) {
         let _ = self.proxy.send_event(UserEvent::Window(self.window, event));
@@ -133,6 +155,7 @@ impl OwnFiles {
 }
 
 /// 窗口开始接收拖来的内容（平台不支持时只记一条调试日志：文件照样能拖）
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn listen<W: HostWindow + 'static>(
     window: &Arc<winit::window::Window>,
     handle: WindowHandle,

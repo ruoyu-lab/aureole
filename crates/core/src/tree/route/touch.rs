@@ -404,7 +404,7 @@ fn primary_down(tree: &TreeRef, id: PointerId, point: [f32; 2]) {
     }
     let mut t = tree.borrow_mut();
     let hit = t.router.hovered().to_vec();
-    t.router.set_press(Some(Press { path: hit.clone(), prevented }));
+    t.router.set_press(Press { path: hit.clone(), prevented });
     let touches = t.router.touches_or_default();
     touches.primary = Some(id);
     touches.fingers.push(Finger {
@@ -761,7 +761,6 @@ fn take_primary(tree: &TreeRef) {
     {
         let mut t = tree.borrow_mut();
         t.router.set_button(MouseButton::Left, false);
-        t.router.forget_clicks();
         if let Some(touches) = t.router.touches_mut() {
             touches.mark_primary_taken();
             touches.cancel_hold();

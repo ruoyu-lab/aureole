@@ -351,6 +351,8 @@ pub struct Renderer {
     reported: (u64, u64),
     /// 扩展范围的目标上显示器此刻的余量，见 [`Renderer::set_headroom`]
     headroom: f32,
+    /// 上一帧分组纹理合成时的实际输出。8 位目标为 None，扩展目标为当时的显示余量。
+    cached_output: Option<f32>,
     /// 管线变体怎么选（测试里换成整页选，和按区间选对照）
     variants: Variants,
     /// 最终渲染目标（窗口表面）的格式
@@ -407,6 +409,7 @@ impl Renderer {
             stats: RenderStats::default(),
             reported: (0, 0),
             headroom: 1.0,
+            cached_output: None,
             variants: Variants::default(),
             format,
             precompile: false,
@@ -463,6 +466,13 @@ impl Renderer {
     /// 分组缓存全部作废
     pub fn clear_cache(&mut self) {
         self.cache.clear(&mut self.res.pool);
+    }
+
+    /// 立即释放全部可重建的 GPU 缓存：作废分组缓存并回收所有未使用的离屏纹理（系统内存紧张或进入后台时调用）
+    pub fn release_caches(&mut self) {
+        self.cache.clear(&mut self.res.pool);
+        self.res.pool.clear_unused();
+        self.report(self.cache.state.len() as u64, self.cache.state.bytes());
     }
 
     /// 显示器此刻比 SDR 白还能亮几倍（EDR 的余量，1 表示没有）。只对扩展范围的目标（[`crate::EXTENDED_FORMAT`]）
@@ -580,7 +590,7 @@ impl Renderer {
     }
 
     /// 原地修补过的显示列表：结构、图元个数、裁剪、分组、渐变都和上一份一样，只有 `quads` 这几段图元变了（颜色、圆角、
-    /// 边框、一层外投影）。只上传这几段；分组的内容签名、每层图元的范围跟着改过的图元重算。
+    /// 边框、一层外投影或画布内容）。只上传这几段，更新受影响的分组签名和每层图元的范围。
     /// 和上一份对不上（图元个数不一样）时按整份新的处理
     pub fn patch_display_list(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, list: &DisplayList, quads: &[Range<u32>]) {
         let fits = quads.iter().all(|r| r.start <= r.end && r.end as usize <= list.quads.len());
@@ -603,8 +613,11 @@ impl Renderer {
             self.list.layer_bounds.clone_from(&list.layer_bounds);
             // 改过的图元在要缓存的分组里：内容签名重算（内容变了，缓存的纹理作废）
             let touched = |g: &scene::Group| quads.iter().any(|r| r.start < g.quads.end && g.quads.start < r.end);
-            if self.list.signatures.iter().zip(&self.list.groups).any(|(s, g)| s.is_some() && touched(g)) {
-                self.list.signatures = crate::cache::signatures(list);
+            // 分组结构和标识不变。嵌套分组和祖先都会命中，无关分组直接保留原签名。
+            for (i, (signature, group)) in self.list.signatures.iter_mut().zip(&self.list.groups).enumerate() {
+                if signature.is_some() && touched(group) {
+                    *signature = crate::cache::signature(list, i);
+                }
             }
         }
     }
@@ -660,6 +673,26 @@ impl Renderer {
         self.changes = changes;
     }
 
+    /// 当前显示列表是否引用了处于不限帧率连续出帧模式的零拷贝 GPU 表面（无表面开启时零锁零分配返回 `false`）
+    #[doc(hidden)]
+    pub fn has_uncapped_gpu_surface(&self) -> bool {
+        if !crate::gpu_surface::any_uncapped() {
+            return false;
+        }
+        let used = crate::external::used_ids(&self.list.quad_effects);
+        crate::gpu_surface::has_uncapped(&used)
+    }
+
+    /// 将当前显示列表引用的不限帧率连续出帧 GPU 表面标脏（供 `Immediate` 窗口的渲染线程突破刷新率连续渲染）
+    #[doc(hidden)]
+    pub fn mark_uncapped_gpu_surfaces_dirty(&self) -> bool {
+        if !crate::gpu_surface::any_uncapped() {
+            return false;
+        }
+        let used = crate::external::used_ids(&self.list.quad_effects);
+        crate::gpu_surface::mark_uncapped_dirty(&used)
+    }
+
     /// 画一帧并提交。`layers` 是合成层此刻的变换（空表示只有根层），`time` 给自定义着色器
     pub fn render(
         &mut self,
@@ -671,7 +704,7 @@ impl Renderer {
         clear: Color,
         timer: Option<&mut GpuTimer>,
     ) -> wgpu::SubmissionIndex {
-        self.render_at(gpu, target, viewport, layers, time.as_secs_f64() as f32, clear, timer, Instant::now())
+        self.render_at(gpu, target, viewport, layers, time, clear, timer, Instant::now())
     }
 
     /// 同 [`Renderer::render`]，`now` 是这一帧的时刻（离屏资源按它算空闲了多久）
@@ -681,12 +714,19 @@ impl Renderer {
         target: &wgpu::Texture,
         viewport: Viewport,
         layers: &[LayerTransform],
-        time: f32,
+        time: Duration,
         clear: Color,
         mut timer: Option<&mut GpuTimer>,
         now: Instant,
     ) -> wgpu::SubmissionIndex {
         let device = &gpu.device;
+        let extended = target.format() == crate::EXTENDED_FORMAT;
+        let output = extended.then_some(self.headroom);
+        if output != self.cached_output {
+            // 分组中缓存的是已按显示余量映射过的像素。暂停时换屏也要从原纹理重新合成。
+            self.clear_cache();
+            self.cached_output = output;
+        }
         // 先为本帧显示列表实际引用的零拷贝 GPU 表面准备目标纹理（登记进外部纹理表），随后的 external::sync 立刻建好绑定组
         let used_externals = crate::external::used_ids(&self.list.quad_effects);
         let prepared_surfaces = crate::gpu_surface::prepare(gpu, &used_externals);
@@ -730,7 +770,6 @@ impl Renderer {
         let sizes = FrameSizes { targets: plan.targets, extras: plan.extras, layers: input_layers.len() + plan.composites, filters: plan.filters.len() };
         let current = res.uploads.begin_frame(device, sizes, &inputs);
         res.current = Some(current);
-        let extended = target.format() == crate::EXTENDED_FORMAT;
         let mut globals = std::mem::take(&mut self.scratch.globals);
         let mut extras = std::mem::take(&mut self.scratch.extras);
         let mut blur = std::mem::take(&mut self.scratch.blur);
@@ -750,7 +789,7 @@ impl Renderer {
             base_layers: input_layers,
             layers: frame_layers,
             scale_factor: viewport.scale_factor,
-            time,
+            time: time.as_secs_f32(),
             // 扩展范围的目标（半精度浮点）才能显示负的分量和比白亮的颜色
             extended,
             headroom: if extended { self.headroom } else { 1.0 },

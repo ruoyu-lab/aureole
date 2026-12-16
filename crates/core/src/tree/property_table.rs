@@ -25,6 +25,7 @@ use crate::editor::SubmitKey;
 use crate::element::{Element, Shader};
 use crate::gradient::Fill;
 use crate::image::{ImageFit, ImageSource};
+use crate::input::ImePurpose;
 use crate::interaction::{Cursor, FocusRing, HitTest};
 use crate::layout::{Align, Direction, Justify, Length, Place, Tracks, align_items, flex_direction, justify_content};
 use crate::property::registry::*;
@@ -237,6 +238,22 @@ props! {
         method: exact, style: false, late: false, bind: typed,
         write: |t, id, v| t.set_password(id, v),
         read: |t, id| editor(t, id).map(|e| e.password()),
+        reset: [],
+    }
+
+    /// 输入框的文字输入用途：告诉系统的输入法与屏幕键盘按对应场景切换（数字、邮箱、网址、电话、搜索、密码、终端）。
+    /// 密码模式（[`Element::password`]）打开时始终按 [`ImePurpose::Password`] 报给宿主
+    ///
+    /// ```no_run
+    /// # use aureole::prelude::*;
+    /// let email = signal(String::new());
+    /// text_field(email).purpose(ImePurpose::Email).placeholder("name@example.com");
+    /// ```
+    purpose: ImePurpose = ImePurpose::Normal => {
+        order: 145, storage: Editor, dirty: BEHAVIOR, applies: EDITOR, inherited: false, anim: [],
+        method: exact, style: false, late: false, bind: typed,
+        write: |t, id, v| t.update_editor(id, |e| e.set_purpose(v)),
+        read: |t, id| editor(t, id).map(|e| e.purpose()),
         reset: [],
     }
 

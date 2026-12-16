@@ -7,35 +7,12 @@ use aureole::gpu::wgpu;
 use crate::light::{Environment3D, EnvironmentBackdrop, HdrImage};
 use crate::math::Vec3;
 
-/// `f32` 转 IEEE-754 半精度 `f16` 位模式（供 `Rgba16Float` 纹理上传）
-#[inline]
-pub(crate) fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-
-    if exp == 255 {
-        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
-    }
-    let half_exp = exp - 127 + 15;
-    if half_exp >= 31 {
-        return sign | 0x7bff; // 钳位到最大有限 f16 (65504.0)，避免出现 Inf 污染高光
-    }
-    if half_exp <= 0 {
-        if half_exp < -10 {
-            return sign;
-        }
-        let m = (mant | 0x0080_0000) >> (1 - half_exp);
-        return sign | ((m + 0x1000) >> 13) as u16;
-    }
-    sign | ((half_exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
-}
+pub(crate) use crate::half::f32_to_f16_bits;
 
 fn rgba_f32_to_f16_bytes(rgba: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(rgba.len() * 2);
     for &v in rgba {
-        let clamped = if v.is_finite() { v.clamp(0.0, 65000.0) } else { 0.0 };
+        let clamped = if v.is_finite() { v.clamp(0.0, 65504.0) } else { 0.0 };
         out.extend_from_slice(&f32_to_f16_bits(clamped).to_ne_bytes());
     }
     out
@@ -97,110 +74,67 @@ impl IblResources {
 /// 生成 64×64 Split-Sum GGX BRDF 查找表（`R = scale`, `G = bias`）
 fn create_brdf_lut(device: &wgpu::Device, queue: &wgpu::Queue) -> (wgpu::Texture, wgpu::TextureView) {
     const SIZE: u32 = 64;
-    const SAMPLES: u32 = 32;
-    let mut data = vec![0.0_f32; (SIZE * SIZE * 4) as usize];
-
-    for y in 0..SIZE {
-        let roughness = ((y as f32 + 0.5) / SIZE as f32).clamp(0.02, 1.0);
-        let a = roughness * roughness;
-        for x in 0..SIZE {
-            let n_dot_v = ((x as f32 + 0.5) / SIZE as f32).clamp(0.002, 1.0);
-            let vx = (1.0 - n_dot_v * n_dot_v).max(0.0).sqrt();
-            let vz = n_dot_v;
-
-            let mut scale = 0.0_f32;
-            let mut bias = 0.0_f32;
-
-            for i in 0..SAMPLES {
-                let xi1 = i as f32 / SAMPLES as f32;
-                let xi2 = radical_inverse_vdc(i);
-                let phi = TAU * xi1;
-                let cos_theta = ((1.0 - xi2) / (1.0 + (a * a - 1.0) * xi2)).max(0.0).sqrt();
-                let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-
-                let hx = phi.cos() * sin_theta;
-                let hy = phi.sin() * sin_theta;
-                let hz = cos_theta;
-
-                let v_dot_h = (vx * hx + vz * hz).max(0.0);
-                let lx = 2.0 * v_dot_h * hx - vx;
-                let ly = 2.0 * v_dot_h * hy;
-                let lz = 2.0 * v_dot_h * hz - vz;
-                let _ = (lx, ly);
-
-                let n_dot_l = lz.max(0.0);
-                let n_dot_h = hz.max(0.0);
-                if n_dot_l > 0.0 {
-                    let g = geometry_smith_ibl(n_dot_v, n_dot_l, roughness);
-                    let g_vis = (g * v_dot_h) / (n_dot_h * n_dot_v).max(1e-5);
-                    let fc = (1.0 - v_dot_h).powi(5);
-                    scale += (1.0 - fc) * g_vis;
-                    bias += fc * g_vis;
-                }
-            }
-            let idx = ((y * SIZE + x) * 4) as usize;
-            data[idx] = scale / SAMPLES as f32;
-            data[idx + 1] = bias / SAMPLES as f32;
-            data[idx + 2] = 0.0;
-            data[idx + 3] = 1.0;
-        }
-    }
-
-    let bytes = rgba_f32_to_f16_bytes(&data);
+    const LUT: &[u8; 64 * 64 * 4] = include_bytes!(concat!(env!("OUT_DIR"), "/ggx.rg16"));
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("scene3d.brdf_lut"),
         size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
+        format: wgpu::TextureFormat::Rg16Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     queue.write_texture(
         tex.as_image_copy(),
-        &bytes,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIZE * 8), rows_per_image: Some(SIZE) },
+        LUT,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIZE * 4), rows_per_image: Some(SIZE) },
         wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
     );
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     (tex, view)
 }
 
-#[inline]
-fn radical_inverse_vdc(mut bits: u32) -> f32 {
-    bits = bits.rotate_right(16);
-    bits = ((bits & 0x5555_5555) << 1) | ((bits & 0xAAAA_AAAA) >> 1);
-    bits = ((bits & 0x3333_3333) << 2) | ((bits & 0xCCCC_CCCC) >> 2);
-    bits = ((bits & 0x0F0F_0F0F) << 4) | ((bits & 0xF0F0_F0F0) >> 4);
-    bits = ((bits & 0x00FF_00FF) << 8) | ((bits & 0xFF00_FF00) >> 8);
-    (bits as f32) * 2.328_306_4e-10
-}
+/// 等距柱状环境贴图的第 0 级分辨率（光栅 IBL 与路径追踪环境重要性采样共用）
+pub(crate) const ENV_WIDTH: u32 = 256;
+pub(crate) const ENV_HEIGHT: u32 = 128;
 
-#[inline]
-fn geometry_smith_ibl(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
-    let k = (roughness * roughness) * 0.5;
-    let gv = n_dot_v / (n_dot_v * (1.0 - k) + k).max(1e-5);
-    let gl = n_dot_l / (n_dot_l * (1.0 - k) + k).max(1e-5);
-    gv * gl
+/// 在 CPU 侧生成等距柱状环境贴图第 0 级（线性 RGBA32F，尺寸为 `ENV_WIDTH × ENV_HEIGHT`）
+pub(crate) fn build_env_level0(env: &Environment3D) -> Vec<f32> {
+    if let Some(hdr) = &env.hdr {
+        resample_hdr(hdr, ENV_WIDTH, ENV_HEIGHT)
+    } else {
+        match env.backdrop {
+            EnvironmentBackdrop::Sky => generate_sky_env(ENV_WIDTH, ENV_HEIGHT),
+            EnvironmentBackdrop::Gradient { zenith, horizon, ground } => {
+                generate_gradient_sky_env(ENV_WIDTH, ENV_HEIGHT, zenith, horizon, ground)
+            }
+            _ => generate_studio_env(ENV_WIDTH, ENV_HEIGHT, env.dark_backdrop),
+        }
+    }
 }
 
 /// 生成带 7 级预滤波 Mip 链的环境贴图（`256×128 Rgba16Float`）
 fn create_environment_texture(device: &wgpu::Device, queue: &wgpu::Queue, env: &Environment3D) -> (wgpu::Texture, wgpu::TextureView, f32) {
-    const BASE_W: u32 = 256;
-    const BASE_H: u32 = 128;
+    const BASE_W: u32 = ENV_WIDTH;
+    const BASE_H: u32 = ENV_HEIGHT;
     const MIP_LEVELS: u32 = 7; // 256x128 -> 4x2
 
-    let mut level0 = if let Some(hdr) = &env.hdr {
-        resample_hdr(hdr, BASE_W, BASE_H)
-    } else {
-        match env.backdrop {
-            EnvironmentBackdrop::Sky => generate_sky_env(BASE_W, BASE_H),
-            EnvironmentBackdrop::Gradient { zenith, horizon, ground } => {
-                generate_gradient_sky_env(BASE_W, BASE_H, zenith, horizon, ground)
-            }
-            _ => generate_studio_env(BASE_W, BASE_H, env.dark_backdrop),
+    // 只缓存固定预设的 CPU 字节，不持有设备、场景或用户 HDR 资产。
+    static BUILTINS: [std::sync::OnceLock<Vec<Vec<u8>>>; 3] = [const { std::sync::OnceLock::new() }; 3];
+    let slot = match (&env.hdr, &env.backdrop) {
+        (None, EnvironmentBackdrop::Sky) => Some(2),
+        (None, EnvironmentBackdrop::Studio | EnvironmentBackdrop::Solid(_) | EnvironmentBackdrop::Transparent) => {
+            Some(usize::from(env.dark_backdrop))
         }
+        _ => None,
+    };
+    let generated;
+    let levels = if let Some(index) = slot {
+        BUILTINS[index].get_or_init(|| environment_levels(env, MIP_LEVELS))
+    } else {
+        generated = environment_levels(env, MIP_LEVELS);
+        &generated
     };
 
     let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -214,10 +148,8 @@ fn create_environment_texture(device: &wgpu::Device, queue: &wgpu::Queue, env: &
         view_formats: &[],
     });
 
-    let mut cur_w = BASE_W;
-    let mut cur_h = BASE_H;
-    for mip in 0..MIP_LEVELS {
-        let bytes = rgba_f32_to_f16_bytes(&level0);
+    for (mip, bytes) in (0..MIP_LEVELS).zip(levels) {
+        let (cur_w, cur_h) = (BASE_W >> mip, BASE_H >> mip);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex,
@@ -225,11 +157,23 @@ fn create_environment_texture(device: &wgpu::Device, queue: &wgpu::Queue, env: &
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &bytes,
+            bytes,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(cur_w * 8), rows_per_image: Some(cur_h) },
             wgpu::Extent3d { width: cur_w, height: cur_h, depth_or_array_layers: 1 },
         );
-        if mip + 1 < MIP_LEVELS {
+    }
+
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view, (MIP_LEVELS - 1) as f32)
+}
+
+fn environment_levels(env: &Environment3D, count: u32) -> Vec<Vec<u8>> {
+    let mut level0 = build_env_level0(env);
+    let (mut cur_w, mut cur_h) = (ENV_WIDTH, ENV_HEIGHT);
+    let mut levels = Vec::with_capacity(count as usize);
+    for mip in 0..count {
+        levels.push(rgba_f32_to_f16_bytes(&level0));
+        if mip + 1 < count {
             let next_w = (cur_w / 2).max(1);
             let next_h = (cur_h / 2).max(1);
             // 先做一轮水平循环模糊再降采样，让粗糙度高光过渡如丝般顺滑且无接缝
@@ -240,8 +184,7 @@ fn create_environment_texture(device: &wgpu::Device, queue: &wgpu::Queue, env: &
         }
     }
 
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (tex, view, (MIP_LEVELS - 1) as f32)
+    levels
 }
 
 /// 在球面上评估一块带柔和羽化边缘的工业摄影棚矩形柔光箱
@@ -392,9 +335,9 @@ fn generate_gradient_sky_env(
     horizon: aureole::Color,
     ground: aureole::Color,
 ) -> Vec<f32> {
-    let z = crate::pbr::color_to_linear_rgba(zenith);
-    let hz = crate::pbr::color_to_linear_rgba(horizon);
-    let g = crate::pbr::color_to_linear_rgba(ground);
+    let z = zenith.to_linear();
+    let hz = horizon.to_linear();
+    let g = ground.to_linear();
     let sun_dir = Vec3::new(0.55, 0.58, 0.45).normalize_or_zero();
     let mut out = vec![0.0_f32; (w * h * 4) as usize];
 

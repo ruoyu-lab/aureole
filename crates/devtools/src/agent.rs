@@ -140,6 +140,9 @@ struct Agent {
     /// 点选时指针在哪个窗口的哪个元素上（可能不是在看的那个窗口）
     pick_window: Option<u64>,
     pick_hover: Option<u64>,
+    /// 指针位置和最后一次点选结果都归此会话，跨窗口时用窗口号区分相同的节点编号。
+    pick_point: Option<[f32; 2]>,
+    picked: Option<(u64, u64, [f32; 2])>,
     /// 点选时在别的窗口里画着框：那个窗口
     other_window: Option<u64>,
     /// 上次交给元素树的框
@@ -178,8 +181,6 @@ struct Agent {
 
 thread_local! {
     static AGENT: RefCell<Option<Agent>> = const { RefCell::new(None) };
-    /// 点选时指针最后在哪个窗口的哪个元素上
-    static PICK_AT: Cell<Option<(u64, Option<u64>)>> = const { Cell::new(None) };
 }
 
 fn with_agent<R>(f: impl FnOnce(&mut Agent) -> R) -> Option<R> {
@@ -230,6 +231,8 @@ pub fn start(app: String) -> io::Result<()> {
             highlight: Highlight::default(),
             pick_window: None,
             pick_hover: None,
+            pick_point: None,
+            picked: None,
             other_window: None,
             painted: Highlights::default(),
             last_tree: None,
@@ -530,9 +533,30 @@ fn animation_info(a: InspectedAnimation, speed: f64) -> AnimationInfo {
     }
 }
 
+// 详情由应用按需产生，单个过大的调试值不能撑破整条消息。裁剪时保留 UTF-8 边界。
+fn inspection_info(mut info: aureole_core::Inspection, point: Option<[f32; 2]>) -> InspectionInfo {
+    fn limit(text: &mut String, bytes: usize) {
+        if text.len() > bytes {
+            text.truncate(text.floor_char_boundary(bytes - '…'.len_utf8()));
+            text.push('…');
+        }
+    }
+
+    limit(&mut info.title, 512);
+    info.fields.truncate(64);
+    for (name, value) in &mut info.fields {
+        limit(name, 256);
+        limit(value, 4096);
+    }
+    let bounds = info.bounds.map(|r| [r.x, r.y, r.width, r.height])
+        .filter(|rect| rect.iter().all(|v| v.is_finite()) && rect[2] >= 0. && rect[3] >= 0.);
+    InspectionInfo { title: info.title, point, bounds, fields: info.fields }
+}
+
 fn detail(e: InspectedElement, speed: f64) -> ElementDetail {
     let b = e.bounds;
     ElementDetail {
+        inspection: None,
         id: e.id,
         kind: e.kind.to_owned(),
         name: e.name,
@@ -870,6 +894,7 @@ impl Agent {
         }
         self.paused = None;
         self.window = None;
+        self.picked = None;
         let was_performance = self.wanted.performance;
         self.wanted = Wanted::default();
         self.node = None;
@@ -907,6 +932,8 @@ impl Agent {
             Request::SelectWindow { window } => self.select_window(window),
             Request::Subscribe { tree, signals, timeline, console, performance } => self.subscribe(Wanted { tree, signals, timeline, console, performance }),
             Request::Select { node } => {
+                // Picked 会收到一次同节点的 Select 回应，保留刚选中的局部点。
+                self.picked = self.picked.filter(|(w, n, _)| Some(*w) == self.window && Some(*n) == node);
                 self.node = node;
                 self.last_detail = None;
                 self.send_detail();
@@ -917,6 +944,7 @@ impl Agent {
             }
             Request::Pick { on } => {
                 self.picking = on;
+                self.pick_point = None;
                 self.pick_hover = None;
                 self.pick_window = None;
                 self.paint_highlights();
@@ -1166,6 +1194,9 @@ impl Agent {
     fn select_window(&mut self, window: u64) {
         if let Some(inspector) = self.inspector() {
             inspector.set_highlights(Highlights::default());
+        }
+        if self.window != Some(window) {
+            self.picked = None;
         }
         self.window = Some(window);
         self.node = None;
@@ -1429,6 +1460,8 @@ impl Agent {
             .element(node)
             .map(|e| {
                 let mut d = detail(e, speed);
+                let point = self.picked.map(|(_, _, at)| at);
+                d.inspection = inspector.inspection(node, point).map(|info| inspection_info(info, point));
                 // 每个属性最近几次变化和它们从哪来的
                 d.changes = inspector.changes_of(node, CHANGES_PER_PROPERTY).into_iter().map(|c| change_info(c, String::new())).collect();
                 d
@@ -1598,7 +1631,7 @@ impl Agent {
             PointerInput::Moved(x, y) => {
                 let scale = inspector.scale();
                 let hit = inspector.hit(x / scale, y / scale);
-                PICK_AT.with(|at| at.set(Some((window, hit))));
+                self.pick_point = Some([x / scale, y / scale]);
                 if self.pick_window != Some(window) || self.pick_hover != hit {
                     self.pick_window = Some(window);
                     self.pick_hover = hit;
@@ -1608,12 +1641,15 @@ impl Agent {
             PointerInput::Pressed => {
                 self.picking = false;
                 self.eat_release = true;
-                self.pick_hover = None;
-                self.pick_window = None;
-                if let Some((at_window, Some(node))) = PICK_AT.with(Cell::take) {
+                let hit = self.pick_window.take().zip(self.pick_hover.take()).zip(self.pick_point.take());
+                if let Some(((at_window, node), point)) = hit
+                    && at_window == window
+                    && let Some(local) = inspector.local_point(node, point)
+                {
                     if self.window != Some(at_window) {
                         self.select_window(at_window);
                     }
+                    self.picked = Some((at_window, node, local));
                     self.node = Some(node);
                     self.last_detail = None;
                     self.send(&Message::Picked { window: at_window, node });

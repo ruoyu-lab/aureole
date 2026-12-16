@@ -17,14 +17,17 @@ pub trait ButtonVariant: Sized {
 
 impl ButtonVariant for Element {
     fn primary(self) -> Self {
-        self.style(&parts::button::PRIMARY.style())
+        let el = self.style(&parts::button::PRIMARY.style());
+        if crate::mobile::is_touch() { el.min_height(crate::mobile::TOUCH_TARGET) } else { el }
     }
 
     fn danger(self) -> Self {
-        self.style(&parts::button::DANGER.style())
+        let el = self.style(&parts::button::DANGER.style());
+        if crate::mobile::is_touch() { el.min_height(crate::mobile::TOUCH_TARGET) } else { el }
     }
 
     fn danger_primary(self) -> Self {
-        self.style(&parts::button::DANGER_PRIMARY.style())
+        let el = self.style(&parts::button::DANGER_PRIMARY.style());
+        if crate::mobile::is_touch() { el.min_height(crate::mobile::TOUCH_TARGET) } else { el }
     }
 }

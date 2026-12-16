@@ -771,11 +771,13 @@ impl SsrResources {
         view_proj: Mat4,
         inv_view_proj: Mat4,
         settings: SsrOptions,
+        timer: &mut crate::renderer::gpu_timer::FramePassRecorder<'_>,
     ) {
         let Some(t) = &self.targets else { return };
 
         // Pass A: 半分辨率反射 G-Buffer（输出世界法线 + 表面光滑度，供粗糙度阈值过滤）
         {
+            let ts = timer.render_pass_writes("后处理");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene3d.ssr_gbuf_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -789,7 +791,7 @@ impl SsrResources {
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -808,14 +810,14 @@ impl SsrResources {
                     {
                         pass.set_pipeline(if b.double_sided { &self.gbuf_skinned_double } else { &self.gbuf_skinned_cull });
                         pass.set_bind_group(1, &gmat.bind_group, &[]);
-                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.set_vertex_buffer(0, gm.vertices(vb));
                         pass.set_vertex_buffer(2, sbuf.slice(..));
                     } else {
                         pass.set_pipeline(if b.double_sided { &self.gbuf_pipe_double } else { &self.gbuf_pipe_cull });
                         pass.set_bind_group(1, &gmat.bind_group, &[]);
-                        pass.set_vertex_buffer(0, vb.slice(..));
+                        pass.set_vertex_buffer(0, gm.vertices(vb));
                     }
-                    pass.set_index_buffer(gm.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.set_index_buffer(gm.indices(), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..gm.index_count, 0, b.first_instance..(b.first_instance + b.instance_count));
                 }
             }
@@ -844,7 +846,7 @@ impl SsrResources {
             rm_bytes.extend_from_slice(&f.to_ne_bytes());
         }
         queue.write_buffer(&self.raymarch_uniform, 0, &rm_bytes);
-        run_fs(encoder, &t.ssr_raw_view, &self.raymarch_pipe, &t.raymarch_bg, "scene3d.ssr_raymarch_pass");
+        run_fs(encoder, &t.ssr_raw_view, &self.raymarch_pipe, &t.raymarch_bg, "scene3d.ssr_raymarch_pass", timer.render_pass_writes("后处理"));
 
         // Pass C: 9-tap 法线保边柔化滤波
         let mut blur_bytes = [0u8; 16];
@@ -853,7 +855,7 @@ impl SsrResources {
         blur_bytes[0..4].copy_from_slice(&ihw.to_ne_bytes());
         blur_bytes[4..8].copy_from_slice(&ihh.to_ne_bytes());
         queue.write_buffer(&self.blur_uniform, 0, &blur_bytes);
-        run_fs(encoder, &t.ssr_final_view, &self.blur_pipe, &t.blur_bg, "scene3d.ssr_blur_pass");
+        run_fs(encoder, &t.ssr_final_view, &self.blur_pipe, &t.blur_bg, "scene3d.ssr_blur_pass", timer.render_pass_writes("后处理"));
     }
 }
 
@@ -896,6 +898,7 @@ fn run_fs(
     pipe: &wgpu::RenderPipeline,
     bg: &wgpu::BindGroup,
     label: &str,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
@@ -906,7 +909,7 @@ fn run_fs(
             ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes,
         occlusion_query_set: None,
         multiview_mask: None,
     });

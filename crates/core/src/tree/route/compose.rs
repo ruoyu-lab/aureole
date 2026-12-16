@@ -20,12 +20,12 @@ use std::rc::Rc;
 use super::super::{Edited, NodeId, Tree, TreeRef};
 use crate::editor::EditReport;
 use crate::geometry::Rect;
-use crate::input::{Ime, ImePurpose, ImeRequest};
+use crate::input::{Ime, ImePurpose, ImeRequest, TextInputState};
 use crate::kinds::{TargetContext, TextInputClient};
 
 impl Tree {
     /// 要文字输入的焦点元素：焦点上的输入目标要文字输入，种类有文字输入客户端，没被禁用
-    pub(in crate::tree) fn text_input_target(&self) -> Option<NodeId> {
+    pub(crate) fn text_input_target(&self) -> Option<NodeId> {
         let id = self.router.focused()?;
         let kind = self.nodes.element_kind(id)?;
         let wants = kind.input_target().is_some_and(|t| t.wants_text_input()) && kind.text_input_client().is_some();
@@ -95,8 +95,51 @@ impl Tree {
                 self.router.set_composing(None);
                 edited
             }
+            Ime::SetSelection(range) => {
+                let edited = self.with_client(id, |client, cx| client.set_selection(range.clone(), cx));
+                self.sync_composing_flag(id);
+                edited
+            }
+            Ime::ReplaceRange { range, text } => {
+                let edited = self.with_client(id, |client, cx| client.replace_range(range.clone(), text, cx));
+                self.sync_composing_flag(id);
+                edited
+            }
+            Ime::DeleteSurrounding { before, after } => {
+                let edited = self.with_client(id, |client, cx| client.delete_surrounding(*before, *after, cx));
+                self.sync_composing_flag(id);
+                edited
+            }
             Ime::Enabled | Ime::Disabled => None,
         }
+    }
+
+    /// 按客户端当前是否仍处于组字状态同步路由器的组字标记
+    fn sync_composing_flag(&mut self, id: NodeId) {
+        let still = self
+            .nodes
+            .element_kind(id)
+            .and_then(|kind| kind.text_input_client())
+            .is_some_and(|client| client.composing_range().is_some());
+        self.router.set_composing(still.then_some(id));
+    }
+
+    /// 有焦点的文字输入客户端此刻的文字、选区与组字范围快照（用于同步应答系统文字输入协议的宿主）；
+    /// 没有焦点或客户端不提供上下文（如密码框）时返回 `None`
+    pub(crate) fn text_input_state(&self) -> Option<(NodeId, TextInputState)> {
+        let id = self.text_input_target()?;
+        let client = self.nodes.element_kind(id)?.text_input_client()?;
+        let (text, selection) = client.surrounding()?;
+        let len = text.len();
+        let sel_start = selection.start.min(len);
+        let sel_end = selection.end.clamp(sel_start, len);
+        let composing = client.composing_range().map(|r| {
+            let a = r.start.min(len);
+            let b = r.end.clamp(a, len);
+            a..b
+        });
+        let base = client.surrounding_base();
+        Some((id, TextInputState { text, selection: sel_start..sel_end, composing, base }))
     }
 
     /// 窗口要怎么设系统的文字输入：焦点上的元素要文字输入时，是插入点区域（窗口坐标）和用途；不要时为 `None`

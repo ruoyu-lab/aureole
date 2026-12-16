@@ -13,7 +13,7 @@
 //!
 //! SVG 文件（`svg` 特性）走同一条路：后台解析，缓存、预算、出错都一样，只是结果是文档，不是像素。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::{Rc, Weak};
@@ -73,6 +73,8 @@ pub(crate) struct Entry {
     status: RefCell<Status>,
     /// 还在等解码结果的元素（每个元素一个计数信号，加一就让它的绑定重新执行）
     listeners: RefCell<Vec<Signal<u64>>>,
+    /// 有画布在等它解码好（[`ImageRef::watch`]）
+    watched: Cell<bool>,
     /// 没人用了：还没开始解码就不做了
     cancel: Arc<AtomicBool>,
 }
@@ -106,6 +108,15 @@ impl ImageRef {
             #[cfg(feature = "svg")]
             Status::Vector { document } => ImageState::Ready { width: document.size[0].ceil() as u32, height: document.size[1].ceil() as u32 },
             Status::Error(message) => ImageState::Error(message.clone()),
+        }
+    }
+
+    /// 正在执行的绑定、画的闭包订阅它解码好：还在解码时读一下 [`decoded`]，有画布在等的图片解码好了就重新执行。
+    /// 已经解码好的不订阅
+    pub fn watch(&self) {
+        if matches!(*self.0.status.borrow(), Status::Loading) {
+            self.0.watched.set(true);
+            decoded().get();
         }
     }
 
@@ -228,6 +239,7 @@ pub(crate) fn acquire(source: &ImageSource) -> ImageRef {
             source: source.clone(),
             status: RefCell::new(status),
             listeners: RefCell::new(Vec::new()),
+            watched: Cell::new(false),
             cancel: cancel.clone(),
         });
         cache.entries.insert(key, Rc::downgrade(&entry));
@@ -258,6 +270,24 @@ fn apply(done: Done) {
     for tick in entry.listeners.take() {
         tick.update(|t| *t += 1);
     }
+    if entry.watched.take() {
+        decoded().update(|n| *n += 1);
+    }
+}
+
+/// 画布在等的图片（[`ImageRef::watch`]）解码好一张就加一。这个线程上的画布共用一个：只有还在等图片的画布读它，
+/// 图片到齐以后不再重画
+fn decoded() -> Signal<u64> {
+    thread_local! {
+        static DECODED: Cell<Option<Signal<u64>>> = const { Cell::new(None) };
+    }
+    DECODED.with(|cell| {
+        cell.get().unwrap_or_else(|| {
+            let signal = reactive::detached(|| reactive::signal(0));
+            cell.set(Some(signal));
+            signal
+        })
+    })
 }
 
 /// 等这个线程提交的解码全部做完、结果都投递回来（测试用；结果在下一帧写进条目）。
@@ -311,6 +341,15 @@ pub(crate) fn set_budget(bytes: usize) {
             let Some(old) = cache.retained.pop_front() else { break };
             cache.retained_bytes -= old.bytes();
         }
+    });
+}
+
+/// 立即清空未被引用的解码留存缓存（不改动预算，系统内存紧张时由宿主调用）
+pub(crate) fn clear_retained() {
+    CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        cache.retained.clear();
+        cache.retained_bytes = 0;
     });
 }
 

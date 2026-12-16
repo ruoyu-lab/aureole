@@ -61,6 +61,20 @@ impl<F: Fn(App) -> App + 'static> Plugin for F {
     }
 }
 
+/// 应用的生命周期事件（[`App::on_lifecycle`]）。
+///
+/// 在 iOS 上随应用进后台、回前台与系统内存紧张触发；桌面上目前不发送
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum LifecycleEvent {
+    /// 应用进入后台（帧时钟已暂停、GPU 表面已交还，请勿在此后提交 GPU 工作）
+    Background,
+    /// 应用回到前台（GPU 表面已重建，即将恢复绘制）
+    Foreground,
+    /// 系统内存紧张（框架已清理可重建的缓存，应用可一并释放自己的缓存）
+    MemoryWarning,
+}
+
 /// 一帧的信息，交给每帧开始、结束的钩子（[`App::on_frame_start`]、[`App::on_frame_end`]）
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -110,6 +124,7 @@ pub enum PlatformEventKind {
 }
 
 impl<'a> PlatformEvent<'a> {
+    #[cfg(not(target_os = "ios"))]
     pub(crate) fn new(window: WindowHandle, event: &'a WindowEvent) -> Self {
         Self { window, event, stopped: Cell::new(false) }
     }
@@ -205,6 +220,7 @@ impl Plugin for TokioPlugin {
 type WindowHook = Box<dyn Fn(WindowHandle)>;
 type PlatformEventHook = Box<dyn Fn(&PlatformEvent)>;
 type FrameHook = Box<dyn Fn(&FrameInfo)>;
+type LifecycleHook = Box<dyn Fn(LifecycleEvent)>;
 type ExitHook = Box<dyn FnOnce()>;
 
 thread_local! {
@@ -228,6 +244,7 @@ pub(crate) struct Hooks {
     pub(crate) platform_event: Vec<PlatformEventHook>,
     pub(crate) frame_start: Vec<FrameHook>,
     pub(crate) frame_end: Vec<FrameHook>,
+    pub(crate) lifecycle: Vec<LifecycleHook>,
     pub(crate) exit: RefCell<Vec<ExitHook>>,
 }
 
@@ -262,6 +279,7 @@ impl Hooks {
     }
 
     /// 窗口系统交来一个事件：按挂的顺序交给每个钩子，返回有没有被吃掉
+    #[cfg(not(target_os = "ios"))]
     pub(crate) fn platform_event(&self, window: WindowHandle, event: &WindowEvent) -> bool {
         if self.platform_event.is_empty() {
             return false;
@@ -282,6 +300,12 @@ impl Hooks {
 
     pub(crate) fn frame_end(&self, frame: &FrameInfo) {
         self.frame_end.iter().for_each(|hook| hook(frame));
+    }
+
+    /// 应用生命周期事件（进后台、回前台、内存紧张）
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn lifecycle(&self, event: LifecycleEvent) {
+        self.lifecycle.iter().for_each(|hook| hook(event));
     }
 
     /// 应用退出前：只调用一次

@@ -4,6 +4,7 @@
 //! 绘制属性 [`Paint`] 是节点上的数据记录，字段对整个 `tree` 模块可见；[`PaintState`] 的字段私有，
 //! 别的模块通过方法标记重画、读显示列表和合成层表。
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use scene::DisplayList;
@@ -46,7 +47,10 @@ pub(super) struct PaintState {
     /// 自上次交给渲染线程以来整个重新生成过
     rebuilt: bool,
     /// 自上次交给渲染线程以来原地修补过的图元（整个重新生成过时不用看）
-    touched: Vec<u32>,
+    touched: Vec<Range<u32>>,
+    /// 非空时 spare 只落后这些图元和层范围，渲染线程放手后补齐即可轮换
+    behind: Vec<Range<u32>>,
+    pub(super) canvases: super::canvas_patch::CanvasPatches,
     /// 元素没有指定时用的颜色
     colors: DefaultColors,
     /// 为什么重画（开发工具开着记录时才记）
@@ -88,7 +92,7 @@ pub(super) enum PaintWhy {
 pub(super) struct PaintNotes {
     pub(super) on: bool,
     rebuild: Vec<(Option<NodeId>, PaintWhy)>,
-    patched: Vec<(NodeId, PropId)>,
+    patched: Vec<(NodeId, Option<PropId>)>,
     total: u32,
     /// 这次绘制前刚挂上的元素：它们的属性不算原因
     mounted: std::collections::HashSet<NodeId>,
@@ -102,7 +106,7 @@ pub(super) struct PaintNote {
     /// 要整份重建的前几个原因：哪个元素（不属于元素的是 `None`）、为什么
     pub(super) rebuild: Vec<(Option<NodeId>, PaintWhy)>,
     /// 能补的改动（元素、属性）：只补了几块时是补了的；整份重建时没有别的原因就是这一次补不了
-    pub(super) patched: Vec<(NodeId, PropId)>,
+    pub(super) patched: Vec<(NodeId, Option<PropId>)>,
     /// 一共记了几处
     pub(super) total: u32,
 }
@@ -125,7 +129,7 @@ impl PaintNotes {
         }
     }
 
-    fn patched(&mut self, id: NodeId, property: PropId) {
+    fn patched(&mut self, id: NodeId, property: Option<PropId>) {
         if !self.on || self.mounted.contains(&id) {
             return;
         }
@@ -152,6 +156,8 @@ impl PaintState {
             spans: Spans::default(),
             rebuilt: false,
             touched: Vec::new(),
+            behind: Vec::new(),
+            canvases: Default::default(),
             colors: DefaultColors::new(&reactive::untracked(crate::theme::palette)),
             #[cfg(feature = "inspect")]
             notes: PaintNotes::default(),
@@ -270,6 +276,8 @@ impl PaintState {
     /// 整个重新生成之前：拿回上一份显示列表和合成层表的容量（渲染线程和别处都放手了才拿得到，拿不到就新分配），
     /// "节点 → 图元"的表换一个编号。返回清空的列表、层表、表和编号
     pub(super) fn begin_list(&mut self, slots: usize) -> (DisplayList, Vec<LayerInfo>, Vec<Span>, u32) {
+        self.canvases.clear();
+        self.behind.clear();
         let (mut list, mut layers) = match self.spare.take() {
             Some((list, layers)) => (Arc::try_unwrap(list).unwrap_or_default(), Arc::try_unwrap(layers).unwrap_or_default()),
             None => Default::default(),
@@ -313,20 +321,76 @@ impl PaintState {
     #[inline]
     fn note_patch(&mut self, id: NodeId, property: PropId) {
         #[cfg(feature = "inspect")]
-        self.notes.patched(id, property);
+        self.notes.patched(id, Some(property));
         #[cfg(not(feature = "inspect"))]
         let _ = (id, property);
     }
 
-    /// 有等着原地修补的节点
-    pub(super) fn has_patches(&self) -> bool {
-        self.spans.has_pending()
+    /// 只有上次绘制记下了画布的位置，且没有其他改动要求整份重建时才排队。
+    pub(super) fn patch_canvas(&mut self, id: NodeId, index: usize) -> bool {
+        if self.dirty || !self.canvases.request(id, index, self.list.quads.len()) {
+            return false;
+        }
+        #[cfg(feature = "inspect")]
+        self.notes.patched(id, None);
+        true
     }
 
-    /// 原地修补等着的节点，返回改了几个图元；只改层的透明度的节点接在 `layers` 后面。
-    /// 改不了时返回 `None`（调用方整个重新生成）
-    pub(super) fn apply_patches(&mut self, nodes: &NodeStore, layers: &mut Vec<NodeId>) -> Option<usize> {
-        self.spans.apply(nodes, &mut self.list, &mut self.touched, layers)
+    /// 有等着原地修补的节点
+    pub(super) fn has_patches(&self) -> bool {
+        self.spans.has_pending() || self.canvases.has_pending()
+    }
+
+    /// 列表仍在渲染或被截图持有时，切换到上一份。只有它也在用或结构已不同才复制整份。
+    /// 返回是否轮换了列表，轮换后要记下本次改动，供下次追平。
+    fn make_writable(&mut self) -> bool {
+        if Arc::get_mut(&mut self.list).is_some() {
+            self.behind.clear();
+            return false;
+        }
+        let (spare, _) = self.spare.as_mut().expect("有可修补的列表时已经完整绘制过");
+        if !self.behind.is_empty() && let Some(dst) = Arc::get_mut(spare) {
+            for r in &self.behind {
+                let range = r.start as usize..r.end as usize;
+                dst.quads[range.clone()].copy_from_slice(&self.list.quads[range]);
+            }
+            dst.layer_bounds.copy_from_slice(&self.list.layer_bounds);
+        } else {
+            *spare = Arc::new((*self.list).clone());
+        }
+        std::mem::swap(spare, &mut self.list);
+        self.behind.clear();
+        true
+    }
+
+    /// 返回修补的图元数、是否要整份提交。所有检查通过后才动列表，补不了时走完整遍历。
+    pub(super) fn apply_patches(&mut self, nodes: &mut NodeStore, text: &mut crate::text::TextSystem, images: &mut crate::image::ImageSystem, layers: &mut Vec<NodeId>) -> Option<(usize, bool)> {
+        let shapes = self.spans.prepare(nodes, layers)?;
+        let canvas = self.canvases.has_pending();
+        if !canvas && shapes == 0 {
+            return Some((0, false));
+        }
+        let resized = canvas && self.canvases.prepare(nodes, text, images, &self.list, self.layers.is_empty(), &self.spans.folded)?;
+        let switched = self.make_writable();
+        let list = Arc::get_mut(&mut self.list).expect("写入前已取得独占列表");
+        let first = self.touched.len();
+        let moved = self.spans.write(nodes, list, &mut self.touched);
+        if canvas {
+            self.canvases.write(list, &mut self.touched);
+        }
+        if (moved || canvas) && !list.groups.is_empty() {
+            self.canvases.layer_bounds(list, moved);
+        }
+        if resized {
+            self.rebuilt = true;
+            self.touched.clear();
+            return Some((0, true));
+        }
+        let changes = &self.touched[first..];
+        if switched {
+            self.behind.extend_from_slice(changes);
+        }
+        Some((changes.iter().map(|r| r.len()).sum(), false))
     }
 
     /// 取走自上次以来显示列表的变化：没变是 `None`，整个重新生成过是 `Some(None)`，只修补过是修补的几段
@@ -338,7 +402,7 @@ impl PaintState {
         if self.touched.is_empty() {
             return None;
         }
-        Some(Some(ScenePatch::from_indices(&mut self.touched)))
+        Some(Some(ScenePatch::from_ranges(&mut self.touched)))
     }
 
     /// 最近一次生成的显示列表

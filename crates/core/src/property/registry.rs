@@ -699,6 +699,7 @@ boxed_types!(
     crate::vector::Stroke,
     crate::drag_drop::DragPreview,
     crate::editor::SubmitKey,
+    crate::input::ImePurpose,
     crate::element::Shader,
     crate::accessibility::RangeValue,
     accesskit::Role,
@@ -758,6 +759,7 @@ exact_values!(
     crate::vector::Stroke,
     crate::drag_drop::DragPreview,
     crate::editor::SubmitKey,
+    crate::input::ImePurpose,
     crate::element::Shader,
     crate::accessibility::RangeValue,
     accesskit::Role,
@@ -999,6 +1001,16 @@ named!(crate::text::TextAlign { Start => "start", Center => "center", End => "en
 named!(crate::text::InlineAlign { Baseline => "baseline", Center => "center", TextTop => "text_top", TextBottom => "text_bottom", Top => "top", Bottom => "bottom" });
 named!(crate::image::ImageFit { Stretch => "stretch", Contain => "contain", Cover => "cover", None => "none", ScaleDown => "scale_down" });
 named!(crate::editor::SubmitKey { Enter => "enter", PrimaryEnter => "primary_enter" });
+named!(crate::input::ImePurpose {
+    Normal => "normal",
+    Password => "password",
+    Terminal => "terminal",
+    Number => "number",
+    Email => "email",
+    Url => "url",
+    Phone => "phone",
+    Search => "search",
+});
 
 /// 几层投影：`0 2 8 #00000033, inset 0 1 2 #ffffff80`，没有是 `none`（见 `property/text.rs`）
 impl Parse for Shadows {

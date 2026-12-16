@@ -11,6 +11,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -67,10 +68,19 @@ impl GpuSurfaceOptions {
         self
     }
 
-    /// 设置 HDR 峰值亮度参考（仅 [`SurfaceFormat::Hdr16`] 生效）
-    pub const fn hdr_peak(mut self, peak: f32) -> Self {
+    /// 输出预乘透明度的线性半浮点颜色。峰值以 SDR 白的倍数表示，由合成器按实际显示余量映射。
+    pub const fn hdr_output(mut self, peak: f32) -> Self {
+        self.format = SurfaceFormat::Hdr16;
         self.hdr_peak = peak;
         self
+    }
+
+    // 统一处理构建器、公开字段和渲染回调提供的配置。有限上限对应半浮点可表示的最大亮度。
+    fn content_peak(self) -> Option<f32> {
+        match self.format {
+            SurfaceFormat::Srgb8 => None,
+            SurfaceFormat::Hdr16 => Some(if self.hdr_peak.is_finite() { self.hdr_peak.clamp(1.0, 65504.0) } else { 1.0 }),
+        }
     }
 
     /// 附加额外纹理用途（如 `wgpu::TextureUsages::COPY_SRC`）
@@ -102,8 +112,8 @@ pub struct GpuFrameContext<'a> {
     pub scale_factor: f32,
     /// 目标纹理的实际格式
     pub format: wgpu::TextureFormat,
-    /// 宿主累计时间（秒）
-    pub time: f32,
+    /// 宿主累计时间。同一帧所有表面共用，保留宿主时钟精度
+    pub time: Duration,
     /// 距本表面上一次绘制的时间增量（秒，首帧为 0）
     pub dt: f32,
     /// 本帧目标尺寸、格式或用途是否刚变化（适合据此重建深度缓冲、MSAA 纹理等）
@@ -122,12 +132,31 @@ impl GpuFrameContext<'_> {
 
     /// 在当前共享 GPU 设备上将 [`crate::UiTextureTarget`] 零拷贝渲染为 `Rgba8UnormSrgb` 纹理（未变更时直接复用缓存纹理）
     pub fn render_ui_texture(&self, target: &crate::UiTextureTarget) -> Option<(wgpu::Texture, u64)> {
-        target.sync_gpu(self.gpu, self.time)
+        target.sync_gpu(self.gpu, self.time.as_secs_f32())
+    }
+
+    /// 当前 GPU 设备是否启用了硬件光线查询（`EXPERIMENTAL_RAY_QUERY`）：需要应用开启 `gpu-ray-tracing` 特性或通过 `GpuRequirements` 请求且适配器支持
+    pub fn supports_ray_query(&self) -> bool {
+        self.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
+    }
+
+    /// 当前 GPU 设备最终启用的全部特性（等价于 `self.device.features()`）
+    pub fn granted_features(&self) -> wgpu::Features {
+        self.device.features()
+    }
+
+    /// 当前 GPU 设备最终生效的全部限额（等价于 `self.device.limits()`）
+    pub fn granted_limits(&self) -> wgpu::Limits {
+        self.device.limits()
     }
 }
 
 /// 渲染线程上的自定义 GPU 绘制器：把当帧画面直接编码到 [`GpuFrameContext::target_view`]
 pub trait GpuSurfaceRenderer: Send + 'static {
+    /// 界面合成前，在渲染线程决定本帧的目标格式和内容峰值。只在需要绘制时调用。
+    /// `config` 为应用指定的基础配置。显式指定格式的独立离屏绘制不经过这一步。
+    fn frame_config(&mut self, config: GpuSurfaceOptions) -> GpuSurfaceOptions { config }
+
     /// 编码本帧 GPU 命令（运行在渲染线程，或离屏截图调用线程）
     fn render(&mut self, cx: &mut GpuFrameContext<'_>);
 }
@@ -151,13 +180,14 @@ struct SurfaceSlot {
     active_extra_usages: wgpu::TextureUsages,
     active_hdr_peak: Option<f32>,
     target: Option<(wgpu::Texture, wgpu::TextureView)>,
-    last_time: Option<f32>,
+    last_time: Option<Duration>,
     renderer: Box<dyn GpuSurfaceRenderer>,
 }
 
 struct SurfaceHandle {
     id: u32,
     dirty: AtomicBool,
+    uncapped: AtomicBool,
     active_device: AtomicU64,
     slot: Mutex<SurfaceSlot>,
 }
@@ -177,11 +207,14 @@ struct SurfaceRegistry {
     entries: Mutex<BTreeMap<u32, Arc<SurfaceHandle>>>,
     /// 已登记的表面总数：为 0 时纯 2D 应用完全跳过
     total: AtomicUsize,
+    /// 处于不限帧率连续出帧模式的表面总数：为 0 时渲染线程零锁跳过检查
+    uncapped_total: AtomicUsize,
 }
 
 static SURFACES: SurfaceRegistry = SurfaceRegistry {
     entries: Mutex::new(BTreeMap::new()),
     total: AtomicUsize::new(0),
+    uncapped_total: AtomicUsize::new(0),
 };
 
 fn lock_entries() -> std::sync::MutexGuard<'static, BTreeMap<u32, Arc<SurfaceHandle>>> {
@@ -211,6 +244,7 @@ impl GpuSurface {
         let handle = Arc::new(SurfaceHandle {
             id,
             dirty: AtomicBool::new(false),
+            uncapped: AtomicBool::new(false),
             active_device: AtomicU64::new(u64::MAX),
             slot: Mutex::new(SurfaceSlot {
                 desired_size: [0, 0],
@@ -256,7 +290,7 @@ impl GpuSurface {
         }
     }
 
-    /// 运行时更新表面配置（例如在 `Srgb8` 与 `Hdr16` 之间切换）：有变化时标脏并重建纹理
+    /// 更新表面配置并请求重绘。格式或用途变化时重建纹理，只改变峰值时复用纹理。
     pub fn set_config(&self, config: GpuSurfaceOptions) {
         let mut slot = self.handle.slot.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.config == config {
@@ -279,10 +313,30 @@ impl GpuSurface {
     pub fn is_dirty(&self) -> bool {
         self.handle.dirty.load(Ordering::Acquire)
     }
+
+    /// 开关不限帧率连续出帧标记：仅在窗口实际运行于 `PresentMode::Immediate` 时由渲染线程生效，
+    /// 允许表面绕过显示器刷新率节拍连续提交；非 `Immediate` 窗口下自动退回按刷新率驱动
+    pub fn set_uncapped(&self, uncapped: bool) {
+        let prev = self.handle.uncapped.swap(uncapped, Ordering::AcqRel);
+        if uncapped && !prev {
+            SURFACES.uncapped_total.fetch_add(1, Ordering::Release);
+            self.handle.mark_dirty();
+        } else if !uncapped && prev {
+            SURFACES.uncapped_total.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// 当前是否开启了不限帧率连续出帧标记
+    pub fn is_uncapped(&self) -> bool {
+        self.handle.uncapped.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for GpuSurface {
     fn drop(&mut self) {
+        if self.handle.uncapped.swap(false, Ordering::AcqRel) {
+            SURFACES.uncapped_total.fetch_sub(1, Ordering::Release);
+        }
         {
             let mut entries = lock_entries();
             if entries.remove(&self.handle.id).is_some() {
@@ -297,6 +351,42 @@ impl Drop for GpuSurface {
         }
         // `self.external` 在此之后 Drop，自动从 external::REGISTRY 移除并通知渲染器释放绑定组
     }
+}
+
+/// 快速判断全局是否有任何开启了不限帧率连续出帧的 GPU 表面（无锁快路径）
+#[inline]
+pub(crate) fn any_uncapped() -> bool {
+    SURFACES.uncapped_total.load(Ordering::Acquire) > 0
+}
+
+/// 判断给定外部纹理编号集合中是否包含至少一个开启了不限帧率连续出帧的 GPU 表面
+pub(crate) fn has_uncapped(used_ids: &[u32]) -> bool {
+    if !any_uncapped() || used_ids.is_empty() {
+        return false;
+    }
+    let entries = lock_entries();
+    used_ids.iter().any(|id| entries.get(id).is_some_and(|h| h.uncapped.load(Ordering::Acquire)))
+}
+
+/// 将给定外部纹理编号集合中所有处于不限帧率连续出帧状态的 GPU 表面标脏，返回是否至少标脏了一个
+pub(crate) fn mark_uncapped_dirty(used_ids: &[u32]) -> bool {
+    if !any_uncapped() || used_ids.is_empty() {
+        return false;
+    }
+    let handles: Vec<Arc<SurfaceHandle>> = {
+        let entries = lock_entries();
+        used_ids
+            .iter()
+            .filter_map(|id| entries.get(id).filter(|h| h.uncapped.load(Ordering::Acquire)).cloned())
+            .collect()
+    };
+    if handles.is_empty() {
+        return false;
+    }
+    for handle in handles {
+        handle.mark_dirty();
+    }
+    true
 }
 
 /// 已经准备好目标纹理、待本帧编码执行的表面项
@@ -344,19 +434,19 @@ pub(crate) fn prepare(gpu: &Gpu, used_ids: &[u32]) -> Vec<PreparedSurface> {
             continue;
         }
         let size = [raw_w.min(max_dim), raw_h.min(max_dim)];
-        let format = slot.config.format.wgpu_format();
-        let extra = slot.config.extra_usages;
-        let hdr_peak = match slot.config.format {
-            SurfaceFormat::Srgb8 => None,
-            SurfaceFormat::Hdr16 => Some(slot.config.hdr_peak.max(1.0)),
-        };
+        let base = slot.config;
+        let config = slot.renderer.frame_config(base);
+        let format = config.format.wgpu_format();
+        let extra = config.extra_usages;
+        let hdr_peak = config.content_peak();
 
         let device_changed = slot.active_device != Some(gpu_id);
         let size_changed = slot.active_size != size;
-        let format_changed = slot.active_format != Some(format) || slot.active_extra_usages != extra || slot.active_hdr_peak != hdr_peak;
+        let format_changed = slot.active_format != Some(format) || slot.active_extra_usages != extra;
+        let peak_changed = slot.active_hdr_peak != hdr_peak;
         let needs_recreate = slot.target.is_none() || device_changed || size_changed || format_changed;
 
-        if !was_dirty && !needs_recreate {
+        if !was_dirty && !needs_recreate && !peak_changed {
             handle.active_device.store(gpu_id, Ordering::Release);
             continue;
         }
@@ -380,6 +470,12 @@ pub(crate) fn prepare(gpu: &Gpu, used_ids: &[u32]) -> Vec<PreparedSurface> {
             slot.active_extra_usages = extra;
             slot.active_hdr_peak = hdr_peak;
             slot.target = Some((texture, view));
+        } else if peak_changed {
+            // 峰值只影响合成绑定，不重新分配整张纹理，也不触发尺寸变化。
+            if let Some((texture, _)) = &slot.target {
+                crate::external::set_for_id(handle.id, gpu, texture.clone(), hdr_peak);
+            }
+            slot.active_hdr_peak = hdr_peak;
         } else {
             crate::external::changed_for_id(handle.id);
         }
@@ -404,14 +500,14 @@ pub(crate) fn prepare(gpu: &Gpu, used_ids: &[u32]) -> Vec<PreparedSurface> {
 
 /// 在渲染线程当帧的 `commands` 里依次编码所有已准备好的 GPU 表面绘制通道；
 /// 返回需要等到本次 GPU 提交完成后再释放的资源列表（交给 [`crate::external::release_after`]）。
-pub(crate) fn encode(gpu: &Gpu, commands: &mut wgpu::CommandEncoder, prepared: Vec<PreparedSurface>, time: f32) -> Vec<Box<dyn Any + Send>> {
+pub(crate) fn encode(gpu: &Gpu, commands: &mut wgpu::CommandEncoder, prepared: Vec<PreparedSurface>, time: Duration) -> Vec<Box<dyn Any + Send>> {
     if prepared.is_empty() {
         return Vec::new();
     }
     let mut keep = Vec::new();
     for item in prepared {
         let mut slot = item.handle.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        let dt = slot.last_time.map_or(0.0, |prev| (time - prev).max(0.0));
+        let dt = slot.last_time.map_or(0.0, |prev| time.saturating_sub(prev).as_secs_f32());
         slot.last_time = Some(time);
         let mut cx = GpuFrameContext {
             adapter: &gpu.adapter,
@@ -436,13 +532,25 @@ pub(crate) fn encode(gpu: &Gpu, commands: &mut wgpu::CommandEncoder, prepared: V
     keep
 }
 
+/// 同步离屏绘制的 CPU 墙钟分段。等待包括未完成的 GPU 工作、驱动回调与主机调度。
+/// GPU 通道时间与这些区间会重叠，不能相加。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OffscreenTimings {
+    /// 获取目标、准备并编码渲染命令。
+    pub encode: Duration,
+    /// 结束命令编码并提交队列。
+    pub submit: Duration,
+    /// 等待这次提交完成，包括同步执行的映射回调。
+    pub wait: Duration,
+}
+
 /// 不进窗口画一个 GPU 表面渲染器：在调用线程上用给定的设备画一帧、读回像素（缩略图、导出图片、命令行或服务端出图）。
 /// 目标纹理和渲染器跨帧留着（尺寸和设备没变时复用），连续出很多帧不用每帧重建。
 /// 会等 GPU 画完再返回：在主线程上画大图会卡住界面，放到别的线程上画
 pub struct OffscreenSurface<R> {
     renderer: R,
     target: Option<OffscreenTarget>,
-    last_time: Option<f32>,
+    last_time: Option<Duration>,
 }
 
 struct OffscreenTarget {
@@ -450,6 +558,7 @@ struct OffscreenTarget {
     view: wgpu::TextureView,
     gpu_id: u64,
     size: [u32; 2],
+    scale_factor: f32,
 }
 
 impl<R> fmt::Debug for OffscreenSurface<R> {
@@ -479,22 +588,43 @@ impl<R: GpuSurfaceRenderer> OffscreenSurface<R> {
         self.renderer
     }
 
-    /// 画一帧、读回像素：RGBA8、sRGB、直通（未预乘）alpha，从左上角一行一行紧密排列。
-    ///
-    /// `size` 是物理像素（至少 1×1），`scale_factor` 是逻辑像素到物理像素的倍数（渲染器里按逻辑像素算的东西跟着它放大），
-    /// `time` 是秒（渲染器按两次之间的差推进动画；第一帧的差是 0）。
-    /// 尺寸超过这块 GPU 的上限、读回失败（设备丢了）时返回原因
-    pub fn render(&mut self, gpu: &Gpu, size: [u32; 2], scale_factor: f32, time: f32) -> Result<Vec<u8>, String> {
+    /// 只编码并提交一帧（不读回像素），配合 [`Self::read_back`] 可在读回前连续推进多帧（例如路径追踪渐进累积）。
+    /// 每次提交后会等这一帧在 GPU 上跑完，避免连续多批提交把队列堆满，同时保证临时资源安全释放
+    pub fn render_frame(&mut self, gpu: &Gpu, size: [u32; 2], scale_factor: f32, time: f32) -> Result<(), String> {
+        self.render_frame_in(gpu, size, scale_factor, time, SurfaceFormat::Srgb8)
+    }
+
+    /// 按指定格式绘制并等待完成。线性半浮点目标可用 [`Self::read_back_hdr`] 读回。
+    pub fn render_frame_in(&mut self, gpu: &Gpu, size: [u32; 2], scale_factor: f32, time: f32, format: SurfaceFormat) -> Result<(), String> {
+        self.draw(gpu, size, scale_factor, time, format, None)
+    }
+
+    /// 与 [`Self::render_frame_in`] 相同，另外测量编码、提交与等待。常规入口不读取分段时钟。
+    pub fn render_frame_profiled(
+        &mut self, gpu: &Gpu, size: [u32; 2], scale_factor: f32, time: f32, format: SurfaceFormat,
+    ) -> Result<OffscreenTimings, String> {
+        let mut timings = OffscreenTimings::default();
+        self.draw(gpu, size, scale_factor, time, format, Some(&mut timings))?;
+        Ok(timings)
+    }
+
+    fn draw(
+        &mut self, gpu: &Gpu, size: [u32; 2], scale_factor: f32, time: f32, format: SurfaceFormat,
+        timings: Option<&mut OffscreenTimings>,
+    ) -> Result<(), String> {
+        let start = timings.is_some().then(std::time::Instant::now);
+        let format = format.wgpu_format();
         let size = size.map(|v| v.max(1));
         let max = gpu.device.limits().max_texture_dimension_2d;
         if size[0] > max || size[1] > max {
             return Err(format!("{} × {} 超过了这块 GPU 能画的最大边长 {max}", size[0], size[1]));
         }
         let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 { scale_factor } else { 1.0 };
+        let time = Duration::try_from_secs_f32(time).map_err(|_| "离屏时间必须是有限的非负秒数")?;
         let previous = self.target.take();
         let device_changed = previous.as_ref().is_none_or(|t| t.gpu_id != gpu.id());
         let target = match previous {
-            Some(t) if !device_changed && t.size == size => t,
+            Some(t) if !device_changed && t.size == size && t.texture.format() == format => t,
             _ => {
                 let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("aureole offscreen gpu_surface"),
@@ -502,17 +632,17 @@ impl<R: GpuSurfaceRenderer> OffscreenSurface<R> {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: IMAGE_FORMAT,
+                    format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
                 });
                 let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                OffscreenTarget { texture, view, gpu_id: gpu.id(), size: [0, 0] }
+                OffscreenTarget { texture, view, gpu_id: gpu.id(), size: [0, 0], scale_factor }
             }
         };
         let resized = target.size != size;
-        let target = OffscreenTarget { size, ..target };
-        let dt = self.last_time.map_or(0.0, |prev| (time - prev).max(0.0));
+        let target = OffscreenTarget { size, scale_factor, ..target };
+        let dt = self.last_time.map_or(0.0, |prev| time.saturating_sub(prev).as_secs_f32());
         self.last_time = Some(time);
 
         let mut keep = Vec::new();
@@ -527,7 +657,7 @@ impl<R: GpuSurfaceRenderer> OffscreenSurface<R> {
             target_view: &target.view,
             size,
             scale_factor,
-            format: IMAGE_FORMAT,
+            format,
             time,
             dt,
             resized,
@@ -536,29 +666,67 @@ impl<R: GpuSurfaceRenderer> OffscreenSurface<R> {
             keep: &mut keep,
         };
         self.renderer.render(&mut cx);
-        gpu.queue.submit([encoder.finish()]);
-        let viewport = crate::Viewport { width: size[0], height: size[1], scale_factor };
-        let pixels = crate::offscreen::read_pixels(gpu, &target.texture, viewport).map_err(|(error, _)| error);
-        // 读回时已经等 GPU 画完了，渲染器交来的临时资源这时可以放掉
+        let encoded = start.map(|_| std::time::Instant::now());
+        let done = gpu.queue.submit([encoder.finish()]);
+        let submitted = start.map(|_| std::time::Instant::now());
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(done), timeout: None })
+            .map_err(|e| format!("等待离屏绘制完成失败：{e}"))?;
+        if let (Some(out), Some(start), Some(encoded), Some(submitted)) = (timings, start, encoded, submitted) {
+            out.encode = encoded - start;
+            out.submit = submitted - encoded;
+            out.wait = submitted.elapsed();
+        }
+        // 已经等这次提交跑完，渲染器交来的临时资源这时可以安全放掉
         drop(keep);
         self.target = Some(target);
-        let mut pixels = pixels?;
+        Ok(())
+    }
+
+    /// 读回最近一次 [`Self::render_frame`] 画出的像素（RGBA8、sRGB、直通 alpha）
+    pub fn read_back(&self, gpu: &Gpu) -> Result<Vec<u8>, String> {
+        let mut pixels = self.read_pixels(gpu, SurfaceFormat::Srgb8)?;
         unpremultiply_srgb(&mut pixels);
         Ok(pixels)
+    }
+
+    /// 从半浮点目标读取线性扩展 sRGB、直通 alpha 的 RGBA 分量，保留超白和负值。
+    pub fn read_back_hdr(&self, gpu: &Gpu) -> Result<Vec<f32>, String> {
+        let bytes = self.read_pixels(gpu, SurfaceFormat::Hdr16)?;
+        let mut pixels = Vec::with_capacity(bytes.len() / 2);
+        for pixel in bytes.as_chunks::<8>().0 {
+            let component = |i: usize| half::f16::from_bits(u16::from_ne_bytes([pixel[i], pixel[i + 1]])).to_f32();
+            let alpha = component(6);
+            if alpha > 0.0 {
+                pixels.extend([component(0) / alpha, component(2) / alpha, component(4) / alpha, alpha]);
+            } else {
+                pixels.extend([0.0; 4]);
+            }
+        }
+        Ok(pixels)
+    }
+
+    fn read_pixels(&self, gpu: &Gpu, format: SurfaceFormat) -> Result<Vec<u8>, String> {
+        let target = self.target.as_ref().ok_or_else(|| "还没有画过任何一帧".to_owned())?;
+        if target.gpu_id != gpu.id() || target.texture.format() != format.wgpu_format() {
+            return Err("离屏读回必须与绘制时的设备和目标格式一致".into());
+        }
+        let viewport = crate::Viewport { width: target.size[0], height: target.size[1], scale_factor: target.scale_factor };
+        crate::offscreen::read_pixels(gpu, &target.texture, viewport).map_err(|(error, _)| error)
+    }
+
+    /// 画一帧、读回像素：RGBA8、sRGB、直通（未预乘）alpha，从左上角一行一行紧密排列。
+    ///
+    /// `size` 是物理像素（至少 1×1），`scale_factor` 是逻辑像素到物理像素的倍数（渲染器里按逻辑像素算的东西跟着它放大），
+    /// `time` 是秒（渲染器按两次之间的差推进动画；第一帧的差是 0）。
+    /// 尺寸超过这块 GPU 的上限、读回失败（设备丢了）时返回原因
+    pub fn render(&mut self, gpu: &Gpu, size: [u32; 2], scale_factor: f32, time: f32) -> Result<Vec<u8>, String> {
+        self.render_frame(gpu, size, scale_factor, time)?;
+        self.read_back(gpu)
     }
 }
 
 /// 预乘 alpha 的 sRGB 像素改成直通 alpha。在线性空间里除（目标纹理存的是"线性颜色乘 alpha"再编码），半透明的边缘颜色才对
 fn unpremultiply_srgb(pixels: &mut [u8]) {
-    let decode = |c: u8| {
-        let s = f32::from(c) / 255.0;
-        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-    };
-    let encode = |l: f32| {
-        let l = l.clamp(0.0, 1.0);
-        let s = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-        (s * 255.0 + 0.5) as u8
-    };
     for px in pixels.as_chunks_mut::<4>().0 {
         match px[3] {
             0 => *px = [0; 4],
@@ -566,7 +734,8 @@ fn unpremultiply_srgb(pixels: &mut [u8]) {
             a => {
                 let inv = 255.0 / f32::from(a);
                 for c in &mut px[..3] {
-                    *c = encode(decode(*c) * inv);
+                    let linear = crate::decode_srgb(f32::from(*c) / 255.0) * inv;
+                    *c = (crate::encode_srgb(linear.clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
                 }
             }
         }

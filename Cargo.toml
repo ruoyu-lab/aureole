@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["crates/webview", "packages"]
 
 [workspace.package]
-version = "0.0.1-beta.5"
+version = "0.0.1-beta.6"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -37,29 +37,32 @@ broken_intra_doc_links = "deny"
 
 [workspace.dependencies]
 # 发布到 crates.io 时路径依赖要换成版本号，所以两样都写
-scene = { path = "crates/scene", package = "aureole-scene", version = "0.0.1-beta.5" }
-render = { path = "crates/render", package = "aureole-render", version = "0.0.1-beta.5" }
+scene = { path = "crates/scene", package = "aureole-scene", version = "0.0.1-beta.6" }
+render = { path = "crates/render", package = "aureole-render", version = "0.0.1-beta.6" }
 # 不开默认特性：菜单栏和托盘的库由门面 aureole 的 `menus` 特性决定（测试工具、演示的公共库都不替应用打开）
-platform = { path = "crates/platform", package = "aureole-platform", version = "0.0.1-beta.5", default-features = false }
-animation = { path = "crates/animation", package = "aureole-animation", version = "0.0.1-beta.5" }
-reactive = { path = "crates/reactive", package = "aureole-reactive", version = "0.0.1-beta.5" }
+platform = { path = "crates/platform", package = "aureole-platform", version = "0.0.1-beta.6", default-features = false }
+animation = { path = "crates/animation", package = "aureole-animation", version = "0.0.1-beta.6" }
+reactive = { path = "crates/reactive", package = "aureole-reactive", version = "0.0.1-beta.6" }
 # 核心的包名是 aureole-core，不设短名（短名 core 会遮住 Rust 自带的 core），框架内部写全名 aureole_core。
 # 不开默认特性：分词词典、WOFF2 由门面 aureole 的特性决定（运行时、控件、测试工具都不替应用打开）
-aureole-core = { path = "crates/core", version = "0.0.1-beta.5", default-features = false }
-runtime = { path = "crates/runtime", package = "aureole-runtime", version = "0.0.1-beta.5", default-features = false }
-controls = { path = "crates/controls", package = "aureole-controls", version = "0.0.1-beta.5" }
-testing = { path = "crates/testing", package = "aureole-testing", version = "0.0.1-beta.5" }
-devtools = { path = "crates/devtools", package = "aureole-devtools", version = "0.0.1-beta.5" }
-markup-syntax = { path = "crates/markup-syntax", package = "aureole-markup-syntax", version = "0.0.1-beta.5" }
-markup = { path = "crates/markup", package = "aureole-markup", version = "0.0.1-beta.5", default-features = false }
-markup-macros = { path = "crates/markup-macros", package = "aureole-markup-macros", version = "0.0.1-beta.5" }
-aureole = { path = "crates/aureole", version = "0.0.1-beta.5" }
+aureole-core = { path = "crates/core", version = "0.0.1-beta.6", default-features = false }
+runtime = { path = "crates/runtime", package = "aureole-runtime", version = "0.0.1-beta.6", default-features = false }
+controls = { path = "crates/controls", package = "aureole-controls", version = "0.0.1-beta.6" }
+testing = { path = "crates/testing", package = "aureole-testing", version = "0.0.1-beta.6" }
+devtools = { path = "crates/devtools", package = "aureole-devtools", version = "0.0.1-beta.6" }
+markup-syntax = { path = "crates/markup-syntax", package = "aureole-markup-syntax", version = "0.0.1-beta.6" }
+markup = { path = "crates/markup", package = "aureole-markup", version = "0.0.1-beta.6", default-features = false }
+markup-macros = { path = "crates/markup-macros", package = "aureole-markup-macros", version = "0.0.1-beta.6" }
+aureole = { path = "crates/aureole", version = "0.0.1-beta.6" }
+# 音视频播放引擎
+media = { path = "crates/media", package = "aureole-media", version = "0.0.1-beta.6" }
 # 演示的公共库（不发布）：演示里统一用短名 support
 wgpu = "30"
 # 着色器解析（render 的测试用）：和 wgpu 用的是同一版
 naga = "30"
 winit = "0.30"
 accesskit = "0.25"
+accesskit_ios = "0.2"
 accesskit_winit = "0.34"
 accesskit_consumer = "0.39"
 # 修饰键、按着的指针键的位标志；按键的文字（短的放在栈上）、一个窗口事件换算出的几个输入事件：都和 winit 用同一版
@@ -88,6 +91,7 @@ icu_provider = { version = "2", default-features = false }
 fontique = { version = "0.13", default-features = false }
 # 字符网格里一个字占几格（汉字、emoji 两格）；wgpu 的着色器编译已经用到同一版
 unicode-width = "0.2"
+unicode-segmentation = "1.13"
 # WOFF2、WOFF 字体解压成 SFNT 再登记：纯 Rust，Brotli 解压器和 WOFF 用的 zlib 解压
 wuff = { version = "0.2", default-features = false }
 # 字形的轮廓、彩色图层和位图（栅格化用 zeno）：parley 已经用了同一版
@@ -115,6 +119,17 @@ usvg = { version = "0.50", default-features = false, features = ["text", "system
 # 半精度浮点：广色域、HDR 图片的纹理，离屏读回浮点像素。naga 已经用了同一版（同样不开默认特性）
 half = { version = "2", default-features = false }
 raw-window-handle = "0.6"
+# 媒体网络输入（按需开启），传输与本地播放解耦
+reqwest = { version = "0.12.28", default-features = false, features = ["stream"] }
+http = "1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tempfile = "3"
+roxmltree = "0.21"
+time = { version = "0.3", default-features = false, features = ["parsing"] }
+aes = "0.8"
+cbc = "0.1"
+
 # 和 tokio 的生态一起用（aureole 的 `tokio` 特性）
 tokio = { version = "1.47", default-features = false }
 libc = "0.2"
@@ -123,6 +138,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std"] }
+# iOS 上 Apple Color Emoji 的 sbix 表使用私有压缩格式 emjc，经 CoreText 光栅化；fontique 已经拉入同一版
+objc2-core-text = { version = "0.3", default-features = false, features = ["std"] }
 # 插入点交给系统闪烁（渲染器，macOS）：画好的那一小块放进 IOSurface，挂在窗口的 Metal 图层上。wgpu 已经用了同一版
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
 objc2-io-surface = { version = "0.3", default-features = false, features = ["std"] }
@@ -130,6 +147,16 @@ objc2-metal = { version = "0.3", default-features = false, features = ["std"] }
 block2 = "0.6"
 objc2-uniform-type-identifiers = { version = "0.3", default-features = false, features = ["std"] }
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std"] }
+# 音视频播放（aureole-media）：硬件解码、声音的解码和输出、系统的"正在播放"
+objc2-core-media = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-video = { version = "0.3", default-features = false, features = ["std"] }
+objc2-video-toolbox = { version = "0.3", default-features = false, features = ["std"] }
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std"] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std"] }
+objc2-media-player = { version = "0.3", default-features = false, features = ["std"] }
+# iOS：场景生命周期、文字输入代理（平台层）。和 objc2-app-kit 同一代
+objc2-ui-kit = { version = "0.3", default-features = false, features = ["std"] }
 # Windows 系统调用：和 muda、arboard 用同一版
 windows-sys = "0.61"
 # Windows 的 COM 接口（文件对话框）和 WinRT（通知）：和 accesskit、wgpu、fontique 用同一版，不多一份

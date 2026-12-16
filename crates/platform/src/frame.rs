@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 mod blocking;
 #[cfg(target_os = "windows")]
 mod compositor;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod display_link;
 mod pacing;
 mod timer;
@@ -47,7 +47,7 @@ mod wayland;
 pub(crate) use blocking::{BlockingClock, BlockingSource, SourceTick, Stage};
 #[cfg(target_os = "windows")]
 pub(crate) use compositor::{windows_clock, windows_clock_kind};
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) use display_link::DisplayLinkClock;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub(crate) use pacing::CallbackPacing;
@@ -283,7 +283,7 @@ impl Default for FrameRateRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FrameClockKind {
-    /// macOS 的 `CADisplayLink`
+    /// macOS / iOS 的 `CADisplayLink`
     DisplayLink,
     /// Windows 的合成器时钟（`DCompositionWaitForCompositorClock`）
     CompositorClock,
@@ -377,7 +377,7 @@ pub trait FrameClock {
 }
 
 /// panic 的载荷里的文字
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "ios")), allow(dead_code))]
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> &str {
     payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str)).unwrap_or("（不是文字）")
 }

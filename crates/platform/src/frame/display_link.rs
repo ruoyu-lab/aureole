@@ -1,8 +1,9 @@
-//! macOS 的帧时钟：`CADisplayLink`（macOS 14 起），从窗口的视图创建，跟着窗口所在的显示器。
+//! macOS（14 起）与 iOS 的帧时钟：`CADisplayLink`。
 //!
+//! macOS 从窗口的视图创建（跟着窗口所在的显示器）；iOS 通过 `+displayLinkWithTarget:selector:` 创建并挂到主运行循环。
 //! 回调在主线程的运行循环里触发，每次刷新一次，时间本来就在统一时钟域（`CACurrentMediaTime`）。
 //! 用 `preferredFrameRateRange` 告诉系统需要的帧率，ProMotion 屏才会切到 120Hz；不声明时系统可能一直停在 60Hz。
-//! 加到运行循环的 common 模式里，拖动、缩放窗口时也继续出帧。
+//! 加到运行循环的 common 模式里，拖动、缩放窗口或滚动时也继续出帧。
 //!
 //! 回调外面包着 `catch_unwind`：回调是从系统的运行循环里调进来的，panic 不能穿过系统的栈帧。
 //! 接住以后暂停显示链接、记一条错误，下一次 [`FrameClock::dispatch`] 在调用方的栈上重新抛出。
@@ -14,8 +15,13 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol};
+#[cfg(target_os = "ios")]
+use objc2::runtime::AnyObject;
+use objc2::runtime::NSObject;
+#[cfg(target_os = "macos")]
+use objc2::runtime::NSObjectProtocol;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSView;
 use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
@@ -81,25 +87,37 @@ pub(crate) struct DisplayLinkClock {
 }
 
 impl DisplayLinkClock {
-    /// 不在主线程、不是 AppKit 窗口、系统低于 macOS 14 时返回 `None`。建好时停着，[`FrameClock::start`] 后才出帧
+    /// 不在主线程、窗口句柄类型不匹配或系统不支持时返回 `None`。建好时停着，[`FrameClock::start`] 后才出帧
     pub(crate) fn new(window: &dyn HasWindowHandle, rate: FrameRateRange) -> Option<Self> {
         let mtm = MainThreadMarker::new()?;
-        let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else {
-            return None;
-        };
-        // SAFETY: raw-window-handle 保证窗口存活期间 ns_view 指向有效的 NSView；这里只在这次调用里借用
-        let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-        if !view.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
-            return None;
-        }
         let state = Rc::new(TickerState { paused: Cell::new(true), ..TickerState::default() });
         let ticker = Ticker::new(mtm, state.clone());
-        // SAFETY: Ticker 实现了 tick:，参数正是 CADisplayLink；显示链接强引用 ticker，ticker 和它一起活着
-        let link = unsafe { view.displayLinkWithTarget_selector(&ticker, sel!(tick:)) };
+        #[cfg(target_os = "macos")]
+        let link = {
+            let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else {
+                return None;
+            };
+            // SAFETY: raw-window-handle 保证窗口存活期间 ns_view 指向有效的 NSView；这里只在这次调用里借用
+            let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+            if !view.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
+                return None;
+            }
+            // SAFETY: Ticker 实现了 tick:，参数正是 CADisplayLink；显示链接强引用 ticker，ticker 和它一起活着
+            unsafe { view.displayLinkWithTarget_selector(&ticker, sel!(tick:)) }
+        };
+        #[cfg(target_os = "ios")]
+        let link = {
+            let RawWindowHandle::UiKit(_) = window.window_handle().ok()?.as_raw() else {
+                return None;
+            };
+            let target: &AnyObject = ticker.as_ref();
+            // SAFETY: Ticker 实现了 tick:，参数正是 CADisplayLink；显示链接强引用 target，并在 Drop 时 invalidate
+            unsafe { CADisplayLink::displayLinkWithTarget_selector(target, sel!(tick:)) }
+        };
         link.setPaused(true);
         let clock = Self { link, _ticker: ticker, state };
         clock.set_rate_hint(rate);
-        // 加到 common 模式，拖动、缩放窗口时也继续出帧
+        // 加到 common 模式，拖动、缩放窗口或滚动时也继续出帧
         // SAFETY: 运行循环的线程要求：开头拿到了 MainThreadMarker，这里就在主线程上，加到的正是主线程的运行循环；
         // NSRunLoopCommonModes 是 Foundation 导出的不可变常量
         unsafe { clock.link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };

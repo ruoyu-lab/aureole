@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::math::{Aabb, DVec3, Mat4, Ray, Vec2, Vec3};
+use crate::{FrameClock, FrameTime, ViewportWake};
 
 /// 眼点约束：给出这一步从哪（第一个参数）移到哪（第二个），返回实际落脚的位置和碰到的面
 pub type EyeConstraint = Arc<dyn Fn(Vec3, Vec3) -> EyeCorrection + Send + Sync>;
@@ -152,6 +153,7 @@ pub enum CameraMode {
 
 #[derive(Clone)]
 struct OrbitState {
+    clock: FrameClock,
     mode: CameraMode,
     target: Vec3,
     desired_target: Vec3,
@@ -192,7 +194,6 @@ impl OrbitState {
         self.pitch = self.desired_pitch;
         self.distance = self.desired_distance;
         self.target = self.desired_target;
-        self.revision += 1;
     }
 
     fn forward_from_angles(yaw: f32, pitch: f32) -> Vec3 {
@@ -221,9 +222,11 @@ impl OrbitState {
 
 /// 带惯性阻尼的无头轨道相机控制器（`Clone + Send + Sync`）：
 /// 既可交给 [`crate::viewport_3d`] 自动接管拖拽/右键平移/滚轮缩放，也可在业务代码或多视口中直接编程控制。
+/// 修改视角时使用该相机的所有视口会自动重画，平滑过渡期间持续出帧。
 #[derive(Clone)]
 pub struct OrbitCamera {
     inner: Arc<Mutex<OrbitState>>,
+    pub(crate) viewports: ViewportWake,
 }
 
 impl std::fmt::Debug for OrbitCamera {
@@ -247,7 +250,9 @@ impl OrbitCamera {
         let distance = 5.4_f32;
         let target = Vec3::new(0.0, 0.55, 0.0);
         Self {
+            viewports: ViewportWake::default(),
             inner: Arc::new(Mutex::new(OrbitState {
+                clock: FrameClock::default(),
                 mode: CameraMode::Orbit,
                 target,
                 desired_target: target,
@@ -273,6 +278,34 @@ impl OrbitCamera {
         }
     }
 
+    // 同时比较当前姿态和目标姿态。直接定位能中断滑行，重复写入同一目标不应反复叫醒视口。
+    fn update(&self, change: impl FnOnce(&mut OrbitState)) {
+        let state = |s: &OrbitState| {
+            (
+                (s.target, s.yaw, s.pitch, s.distance),
+                (s.desired_target, s.desired_yaw, s.desired_pitch, s.desired_distance),
+                s.mode,
+                s.orthographic,
+                s.fly_input,
+                s.fly_boost,
+            )
+        };
+        let mut s = crate::lock(&self.inner);
+        let moving = s.is_settling();
+        let before = state(&s);
+        change(&mut s);
+        if before == state(&s) {
+            return;
+        }
+        s.revision += 1;
+        let settling = s.is_settling();
+        if settling && !moving {
+            s.clock.restart();
+        }
+        drop(s);
+        self.viewports.wake(settling);
+    }
+
     /// 立即定位初始球坐标视角（无过渡，适合初始化场景构图）
     pub fn with_orbit(self, target: Vec3, yaw: f32, pitch: f32, distance: f32) -> Self {
         self.set_orbit(target, yaw, pitch, distance);
@@ -281,22 +314,23 @@ impl OrbitCamera {
 
     /// 立即摆到这个球坐标视角（没有过渡，挂着它的视口跟着重画）：转台、序列帧出图时每帧摆一次
     pub fn set_orbit(&self, target: Vec3, yaw: f32, pitch: f32, distance: f32) {
-        let mut s = crate::lock(&self.inner);
-        s.desired_target = target;
-        s.desired_yaw = yaw;
-        s.desired_pitch = pitch.clamp(-1.52, 1.52);
-        s.desired_distance = distance.clamp(s.min_distance, s.max_distance);
-        s.snap();
+        self.update(|s| {
+            s.desired_target = target;
+            s.desired_yaw = yaw;
+            s.desired_pitch = pitch.clamp(-1.52, 1.52);
+            s.desired_distance = distance.clamp(s.min_distance, s.max_distance);
+            s.snap();
+        });
     }
 
     /// 设置缩放距离上下限
     pub fn with_distance_limits(self, min: f32, max: f32) -> Self {
-        let mut s = crate::lock(&self.inner);
-        s.min_distance = min.max(0.05);
-        s.max_distance = max.max(s.min_distance);
-        s.desired_distance = s.desired_distance.clamp(s.min_distance, s.max_distance);
-        s.distance = s.distance.clamp(s.min_distance, s.max_distance);
-        drop(s);
+        self.update(|s| {
+            s.min_distance = min.max(0.05);
+            s.max_distance = max.max(s.min_distance);
+            s.desired_distance = s.desired_distance.clamp(s.min_distance, s.max_distance);
+            s.distance = s.distance.clamp(s.min_distance, s.max_distance);
+        });
         self
     }
 
@@ -319,6 +353,9 @@ impl OrbitCamera {
                 s.target -= shift;
                 s.desired_target -= shift;
                 s.revision += 1;
+                let settling = s.is_settling();
+                drop(s);
+                self.viewports.wake(settling);
             }
         }
     }
@@ -332,23 +369,25 @@ impl OrbitCamera {
     /// 碰撞漫游（可选模块 `collision` 的 [`OrbitCamera::with_collision`]）就是用它做的；传 `None` 去掉
     pub fn set_eye_constraint(&self, constraint: Option<EyeConstraint>) {
         let mut s = crate::lock(&self.inner);
-        s.constraint = constraint;
+        let old = std::mem::replace(&mut s.constraint, constraint);
         s.revision += 1;
+        drop(s);
+        drop(old);
     }
 
     /// 切换轨道 / 自由飞行模式（保持当前眼点与朝向完全不变，零跳变）
     pub fn set_mode(&self, mode: CameraMode) {
-        let mut s = crate::lock(&self.inner);
-        if s.mode != mode {
-            s.mode = mode;
-            if mode == CameraMode::Fly {
-                s.orthographic = false;
-            } else {
-                s.fly_input = [0.0; 3];
-                s.fly_boost = false;
+        self.update(|s| {
+            if s.mode != mode {
+                s.mode = mode;
+                if mode == CameraMode::Fly {
+                    s.orthographic = false;
+                } else {
+                    s.fly_input = [0.0; 3];
+                    s.fly_boost = false;
+                }
             }
-            s.revision += 1;
-        }
+        });
     }
 
     /// 读取当前操控模式
@@ -363,40 +402,42 @@ impl OrbitCamera {
 
     /// 自由飞行视角环视（绕当前眼点原地旋转视线，`delta_yaw` / `delta_pitch` 为弧度增量）
     pub fn fly_look(&self, delta_yaw: f32, delta_pitch: f32) {
-        let mut s = crate::lock(&self.inner);
-        let old_forward = OrbitState::forward_from_angles(s.desired_yaw, s.desired_pitch);
-        let eye = s.desired_target - old_forward * s.desired_distance;
-        s.desired_yaw += delta_yaw;
-        s.desired_pitch = (s.desired_pitch + delta_pitch).clamp(-1.48, 1.48);
-        let new_forward = OrbitState::forward_from_angles(s.desired_yaw, s.desired_pitch);
-        s.desired_target = eye + new_forward * s.desired_distance;
-        s.revision += 1;
+        self.update(|s| {
+            if delta_yaw == 0.0 && delta_pitch == 0.0 {
+                return;
+            }
+            let old_forward = OrbitState::forward_from_angles(s.desired_yaw, s.desired_pitch);
+            let eye = s.desired_target - old_forward * s.desired_distance;
+            s.desired_yaw += delta_yaw;
+            s.desired_pitch = (s.desired_pitch + delta_pitch).clamp(-1.48, 1.48);
+            let new_forward = OrbitState::forward_from_angles(s.desired_yaw, s.desired_pitch);
+            s.desired_target = eye + new_forward * s.desired_distance;
+        });
     }
 
     /// 沿自由飞行当前视线前后 / 左右 / 世界竖直方向即时位移一段距离
     pub fn fly_move(&self, forward_dist: f32, right_dist: f32, up_dist: f32) {
-        let mut s = crate::lock(&self.inner);
-        let fwd = OrbitState::forward_from_angles(s.desired_yaw, s.desired_pitch);
-        let right = fwd.cross(Vec3::Y).normalize_or_zero();
-        let delta = fwd * forward_dist + right * right_dist + Vec3::Y * up_dist;
-        s.desired_target += delta;
-        s.revision += 1;
+        self.update(|s| {
+            let fwd = OrbitState::forward_from_angles(s.desired_yaw, s.desired_pitch);
+            let right = fwd.cross(Vec3::Y).normalize_or_zero();
+            let delta = fwd * forward_dist + right * right_dist + Vec3::Y * up_dist;
+            s.desired_target += delta;
+        });
     }
 
     /// 设置自由飞行连续方向输入（供 WASD / Q / E 键盘按住时按 120Hz 自动飞行）
     pub fn set_fly_input(&self, forward: f32, right: f32, up: f32, boost: bool) {
-        let mut s = crate::lock(&self.inner);
-        s.fly_input = [forward.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0), up.clamp(-1.0, 1.0)];
-        s.fly_boost = boost;
+        self.update(|s| {
+            s.fly_input = [forward.clamp(-1.0, 1.0), right.clamp(-1.0, 1.0), up.clamp(-1.0, 1.0)];
+            s.fly_boost = boost;
+        });
     }
 
     /// 切换透视 / 正交投影
     pub fn set_orthographic(&self, ortho: bool) {
-        let mut s = crate::lock(&self.inner);
-        if s.orthographic != ortho {
+        self.update(|s| {
             s.orthographic = ortho;
-            s.revision += 1;
-        }
+        });
     }
 
     /// 当前是否为正交投影
@@ -406,63 +447,63 @@ impl OrbitCamera {
 
     /// 旋转轨道（`delta_yaw` / `delta_pitch` 为弧度增量）
     pub fn orbit(&self, delta_yaw: f32, delta_pitch: f32) {
-        let mut s = crate::lock(&self.inner);
-        s.desired_yaw += delta_yaw;
-        s.desired_pitch = (s.desired_pitch + delta_pitch).clamp(-1.52, 1.52);
-        s.revision += 1;
+        self.update(|s| {
+            s.desired_yaw += delta_yaw;
+            s.desired_pitch = (s.desired_pitch + delta_pitch).clamp(-1.52, 1.52);
+        });
     }
 
     /// 沿相机屏幕平面平移目标点（`dx` / `dy` 为归一化像素或逻辑像素增量）
     pub fn pan(&self, dx: f32, dy: f32) {
-        let mut s = crate::lock(&self.inner);
-        let cam = s.camera();
-        let forward = (cam.target - cam.position).normalize_or_zero();
-        let right = forward.cross(Vec3::Y).normalize_or_zero();
-        let up = right.cross(forward).normalize_or_zero();
-        let scale = s.distance * 0.0018;
-        s.desired_target += (-right * dx + up * dy) * scale;
-        s.revision += 1;
+        self.update(|s| {
+            let cam = s.camera();
+            let forward = (cam.target - cam.position).normalize_or_zero();
+            let right = forward.cross(Vec3::Y).normalize_or_zero();
+            let up = right.cross(forward).normalize_or_zero();
+            let scale = s.distance * 0.0018;
+            s.desired_target += (-right * dx + up * dy) * scale;
+        });
     }
 
     /// 指数缩放相机距离（`delta > 0` 拉远，`< 0` 拉近）
     pub fn zoom(&self, delta: f32) {
-        let mut s = crate::lock(&self.inner);
-        let factor = (1.0 + delta * 0.12).clamp(0.5, 2.0);
-        s.desired_distance = (s.desired_distance * factor).clamp(s.min_distance, s.max_distance);
-        s.revision += 1;
+        self.update(|s| {
+            let factor = (1.0 + delta * 0.12).clamp(0.5, 2.0);
+            s.desired_distance = (s.desired_distance * factor).clamp(s.min_distance, s.max_distance);
+        });
     }
 
     /// 平滑切换预设视角（正视/顶视/右视/等轴测/透视）
     pub fn set_preset(&self, preset: ViewPreset) {
-        let mut s = crate::lock(&self.inner);
-        match preset {
-            ViewPreset::Perspective => {
-                s.orthographic = false;
-                s.desired_yaw = 0.62;
-                s.desired_pitch = 0.38;
+        self.update(|s| {
+            match preset {
+                ViewPreset::Perspective => {
+                    s.orthographic = false;
+                    s.desired_yaw = 0.62;
+                    s.desired_pitch = 0.38;
+                }
+                ViewPreset::Front => {
+                    s.orthographic = true;
+                    s.desired_yaw = 0.0;
+                    s.desired_pitch = 0.0;
+                }
+                ViewPreset::Right => {
+                    s.orthographic = true;
+                    s.desired_yaw = std::f32::consts::FRAC_PI_2;
+                    s.desired_pitch = 0.0;
+                }
+                ViewPreset::Top => {
+                    s.orthographic = true;
+                    s.desired_yaw = 0.0;
+                    s.desired_pitch = 1.50;
+                }
+                ViewPreset::Isometric => {
+                    s.orthographic = true;
+                    s.desired_yaw = std::f32::consts::FRAC_PI_4;
+                    s.desired_pitch = 0.615_479_7; // atan(1/sqrt(2))
+                }
             }
-            ViewPreset::Front => {
-                s.orthographic = true;
-                s.desired_yaw = 0.0;
-                s.desired_pitch = 0.0;
-            }
-            ViewPreset::Right => {
-                s.orthographic = true;
-                s.desired_yaw = std::f32::consts::FRAC_PI_2;
-                s.desired_pitch = 0.0;
-            }
-            ViewPreset::Top => {
-                s.orthographic = true;
-                s.desired_yaw = 0.0;
-                s.desired_pitch = 1.50;
-            }
-            ViewPreset::Isometric => {
-                s.orthographic = true;
-                s.desired_yaw = std::f32::consts::FRAC_PI_4;
-                s.desired_pitch = 0.615_479_7; // atan(1/sqrt(2))
-            }
-        }
-        s.revision += 1;
+        });
     }
 
     /// 平滑把相机对准给定包围盒，让整个物体自然落在视口中心
@@ -470,19 +511,27 @@ impl OrbitCamera {
         if bounds.is_empty() {
             return;
         }
-        let mut s = crate::lock(&self.inner);
-        let sphere = bounds.bounding_sphere();
-        let r = sphere.radius.max(0.25);
-        let dist = (r / (s.fov_y * 0.5).sin()) * 1.15;
-        s.desired_target = sphere.center;
-        s.desired_distance = dist.clamp(s.min_distance, s.max_distance);
-        s.revision += 1;
+        self.update(|s| {
+            let sphere = bounds.bounding_sphere();
+            let r = sphere.radius.max(0.25);
+            let dist = (r / (s.fov_y * 0.5).sin()) * 1.15;
+            s.desired_target = sphere.center;
+            s.desired_distance = dist.clamp(s.min_distance, s.max_distance);
+        });
     }
 
     /// 推进一帧阻尼滑行与自由飞行位移；相机变了（或还在滑行）时返回 `true`。
     /// 自由飞行时眼点动了、又有约束（[`Self::set_eye_constraint`]）时，按约束给的位置落脚，贴着约束面滑过去
     pub fn advance(&self, dt: f32) -> bool {
-        let (mut moved, sweep) = self.advance_inner(dt);
+        self.advance_frame(FrameTime {
+            elapsed: std::time::Duration::ZERO,
+            delta_seconds: dt,
+            live: false,
+        })
+    }
+
+    pub(crate) fn advance_frame(&self, frame: FrameTime) -> bool {
+        let (mut moved, sweep) = self.advance_inner(frame);
         if let Some((old_eye, new_eye, constraint)) = sweep {
             // 约束可能要查场景：不拿着相机的锁调它
             let correction = constraint(old_eye, new_eye);
@@ -504,12 +553,19 @@ impl OrbitCamera {
                 moved = true;
             }
         }
+        if moved && !frame.live {
+            self.viewports.wake(self.is_settling());
+        }
         moved
     }
 
-    fn advance_inner(&self, dt: f32) -> (bool, Option<(Vec3, Vec3, EyeConstraint)>) {
+    fn advance_inner(&self, frame: FrameTime) -> (bool, Option<(Vec3, Vec3, EyeConstraint)>) {
         let mut s = crate::lock(&self.inner);
+        let Some(dt) = s.clock.step(frame, &self.viewports) else { return (false, None) };
         let dt = dt.clamp(0.0, 0.1);
+        if dt == 0.0 {
+            return (s.is_settling(), None);
+        }
         let old_eye = s.camera().position;
         let constraint = s.constraint.clone();
         let is_fly = s.mode == CameraMode::Fly;
@@ -530,16 +586,30 @@ impl OrbitCamera {
         if !s.is_settling() {
             return (moved, None);
         }
-        let alpha = 1.0 - (-s.damping * dt).exp();
-        s.yaw += (s.desired_yaw - s.yaw) * alpha;
-        s.pitch += (s.desired_pitch - s.pitch) * alpha;
-        s.distance += (s.desired_distance - s.distance) * alpha;
-        s.target = s.target.lerp(s.desired_target, alpha);
+        let alpha = -(-s.damping * dt).exp_m1();
+        // 大坐标下，最后几步可能小于当前值的浮点分辨率，阻尼会停在目标旁边一直要帧。
+        let approach = |current: f32, goal: f32| {
+            let next = current + (goal - current) * alpha;
+            if next != current || current == goal {
+                next
+            } else if current < goal {
+                current.next_up()
+            } else {
+                current.next_down()
+            }
+        };
+        s.yaw = approach(s.yaw, s.desired_yaw);
+        s.pitch = approach(s.pitch, s.desired_pitch);
+        s.distance = approach(s.distance, s.desired_distance);
+        s.target = Vec3::new(
+            approach(s.target.x, s.desired_target.x),
+            approach(s.target.y, s.desired_target.y),
+            approach(s.target.z, s.desired_target.z),
+        );
         if !s.is_settling() {
             s.snap();
-        } else {
-            s.revision += 1;
         }
+        s.revision += 1;
         let new_eye = s.camera().position;
         let sweep = constraint.filter(|_| is_fly && (new_eye - old_eye).length_squared() > 1e-10).map(|c| (old_eye, new_eye, c));
         (true, sweep)

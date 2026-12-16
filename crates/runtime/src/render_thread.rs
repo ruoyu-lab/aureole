@@ -17,9 +17,9 @@
 //! 表面平时是 8 位 sRGB；主线程决定要扩展范围的输出（画面里有广色域、HDR 的内容，显示器又支持，
 //! 见 `display`）时发 [`RenderMsg::Output`]，这里换成半精度浮点、线性扩展 sRGB 的表面，并记下显示器的余量。
 //!
-//! GPU 设备丢失（驱动重置、显卡被拔掉）时，第一个发现的渲染线程重新创建设备（整个进程只试一次，几个窗口共用新设备），
+//! GPU 设备丢失（驱动重置、显卡被拔掉）时，第一个发现的渲染线程重新创建设备（几个窗口共用新设备），
 //! 用它重建渲染器、重新配置表面，再请主线程把图集和图片的完整内容、此刻的显示列表交过来（[`RenderMsg::Refill`]），之后照常出帧。
-//! 再丢失或者重新创建失败时交给主线程说明原因后退出。
+//! 重新创建出来的设备刚用上不久又丢失、或者重新创建失败时，交给主线程说明原因后退出（[`render::Gpu::recover`]）。
 //!
 //! 渲染线程里出错（panic）时不让窗口停住：接住它，记一条错误，把渲染线程的状态（表面、设备、合成层）
 //! 连同收消息的一端交回主线程（[`take_crashed`]），线程结束。主线程为这个窗口重建渲染线程（[`Crashed::restart`]）：
@@ -37,7 +37,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use platform::PresentFeedback;
-use render::{Gpu, Renderer};
+use render::{Gpu, PresentMode, Renderer, clamp_max_frame_latency};
 use scene::{AtlasUpdate, Color, DisplayList, Viewport};
 
 use aureole_core::host::{Compositor, Handback, LayerUpdates, Scene};
@@ -50,6 +50,7 @@ use crash::{CrashHistory, SimulatedPanic, guarded};
 pub(crate) use crash::{Crashed, take_crashed};
 
 use crate::window::WindowHandle;
+use crate::latency::FrameInput;
 
 /// 分组缓存的统计（[`group_cache_stats`]）
 pub use render::CacheStats as GroupCacheStats;
@@ -68,6 +69,7 @@ pub fn set_group_cache_budget(bytes: u64) {
 pub(crate) type PresentHandoff = SyncSender<DrawnFrame>;
 
 /// 改大小之后的这一帧怎么和窗口的新大小对上
+#[cfg_attr(target_os = "ios", allow(dead_code))]
 pub(crate) enum ResizeSync {
     /// 画好的纹理交回主线程呈现，进系统改窗口大小的事务（macOS）
     Handoff(PresentHandoff),
@@ -86,6 +88,7 @@ pub(crate) struct DrawnFrame {
 
 impl DrawnFrame {
     /// 呈现：进调用线程的系统动画事务（渲染线程取纹理前设好了，见 [`render::set_surface_present_in_transaction`]）
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     pub(crate) fn present(self) {
         self.queue.present(self.texture);
     }
@@ -96,14 +99,22 @@ pub(crate) enum RenderMsg {
     /// `layers` 是合成层的变化（动画的新状态、卸载的层、改过的滚动状态、这一帧的时间；放在堆上，消息本身小）；
     /// `atlas` 是这一帧新放进字形图集的内容，必须在绘制前上传
     /// `caret` 是插入点交给系统闪烁、收回来
-    Frame { scene: Option<Scene>, layers: Box<LayerUpdates>, atlas: Vec<AtlasUpdate>, caret: Option<aureole_core::host::CaretHandoff> },
+    Frame {
+        scene: Option<Scene>,
+        layers: Box<LayerUpdates>,
+        atlas: Vec<AtlasUpdate>,
+        caret: Option<aureole_core::host::CaretHandoff>,
+        input: Option<Box<FrameInput>>,
+    },
     /// 只有外部纹理或零拷贝 GPU 表面更新、2D 显示列表未变化时的轻量合成唤醒（零堆分配、不重建 2D 图元）
-    ExternalFrame(f64),
+    ExternalFrame(f64, Option<Box<FrameInput>>),
+    LateProbe(crate::InputLatency),
     Resize(Viewport),
     /// 改大小之后这一帧的消息发完了（[`RenderMsg::Resize`] 之后到这条之前不画：新布局还没到，旧布局画在新尺寸上位置是错的）。
     /// 带着 [`ResizeSync`] 时，这一帧按它和窗口的新大小对上
     ResizeFrameDone(Option<ResizeSync>),
     /// 窗口被完全挡住 / 重新露出来
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     Occluded(bool),
     /// 表面的颜色输出：扩展范围（广色域、HDR）还是 8 位 sRGB，显示器此刻的余量（8 位时是 1）
     Output { extended: bool, headroom: f32 },
@@ -112,6 +123,30 @@ pub(crate) enum RenderMsg {
     /// 设备丢失、渲染线程出错重建后：图集和图片的完整内容（之前的增量更新作废），和此刻完整的显示列表
     /// （渲染线程上传完就放手，不留着整份列表）
     Refill { atlas: Vec<AtlasUpdate>, list: Arc<DisplayList> },
+    /// 进入后台（iOS）：清理缓存、等待在途 GPU 工作完成后交还表面并挂起，完成后经通道确认
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    Suspend(SyncSender<()>),
+    /// 回到前台（iOS）：装回已在主线程配置好的表面，恢复绘制（UIKit 要求 `CAMetalLayer` 属性修改在主线程执行）
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    Resume {
+        surface: wgpu::Surface<'static>,
+        caps: wgpu::SurfaceCapabilities,
+        config: wgpu::SurfaceConfiguration,
+        viewport: Viewport,
+    },
+    /// 旋转 / 尺寸变化前由主线程借出表面在主线程配置（iOS：`UIView` 的 `CAMetalLayer` 不允许在后台线程改属性）
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    TakeSurface(SyncSender<(Option<wgpu::Surface<'static>>, wgpu::SurfaceConfiguration)>),
+    /// 主线程配置完表面后归还渲染线程（iOS）
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    ReturnSurface {
+        surface: wgpu::Surface<'static>,
+        config: wgpu::SurfaceConfiguration,
+        viewport: Viewport,
+    },
+    /// 系统内存紧张：立即释放可重建的分组缓存与未使用离屏纹理
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    MemoryWarning,
     Quit,
 }
 
@@ -131,12 +166,19 @@ fn alpha_mode(caps: &wgpu::SurfaceCapabilities, transparent: bool) -> wgpu::Comp
     transparent.or(opaque).or_else(|| caps.alpha_modes.first().copied()).unwrap_or(wgpu::CompositeAlphaMode::Auto)
 }
 
-/// 表面重建时按当前是否开启扩展范围输出（HDR / 广色域）与透明状态更新配置，保留 HDR 格式与色彩空间
-fn apply_rebuild_capabilities(config: &mut wgpu::SurfaceConfiguration, caps: &wgpu::SurfaceCapabilities, extended: bool, transparent: bool) {
+/// 表面重建时按当前是否开启扩展范围输出（HDR / 广色域）、透明状态与期望呈现方式更新配置，保留 HDR 格式与色彩空间
+fn apply_rebuild_capabilities(
+    config: &mut wgpu::SurfaceConfiguration,
+    caps: &wgpu::SurfaceCapabilities,
+    extended: bool,
+    transparent: bool,
+    present_mode: PresentMode,
+) {
     if let Some((format, color_space, _)) = render::surface_format(caps, extended) {
         config.format = format;
         config.color_space = color_space;
     }
+    config.present_mode = present_mode.resolve(caps);
     config.alpha_mode = alpha_mode(caps, transparent);
 }
 
@@ -166,8 +208,31 @@ impl Upload {
 /// 窗口之间照常一起画，配置的那一下没人提交
 static DEVICE_GATE: RwLock<()> = RwLock::new(());
 
-/// 配置表面（见 [`DEVICE_GATE`]）
-fn configure(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
+/// 根据表面能力、视口、是否扩展色域、透明模式、呈现方式与最大帧延迟构造表面配置
+pub(crate) fn surface_config(
+    caps: &wgpu::SurfaceCapabilities,
+    viewport: Viewport,
+    extended: bool,
+    transparent: bool,
+    present_mode: PresentMode,
+    max_frame_latency: u32,
+) -> Option<wgpu::SurfaceConfiguration> {
+    let (format, color_space, _) = render::surface_format(caps, extended)?;
+    Some(wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        color_space,
+        width: viewport.width.clamp(1, scene::max_texture_size()),
+        height: viewport.height.clamp(1, scene::max_texture_size()),
+        present_mode: present_mode.resolve(caps),
+        desired_maximum_frame_latency: clamp_max_frame_latency(max_frame_latency),
+        alpha_mode: alpha_mode(caps, transparent),
+        view_formats: vec![],
+    })
+}
+
+/// 配置表面（见 [`DEVICE_GATE`]）。在 iOS 上必须在主线程调用，因为 `UIView` 的 `CAMetalLayer` 不允许后台线程改属性
+pub(crate) fn configure(surface: &wgpu::Surface<'_>, device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) {
     let _exclusive = DEVICE_GATE.write().unwrap_or_else(|e| e.into_inner());
     surface.configure(device, config);
 }
@@ -179,7 +244,8 @@ const RESIZE_GPU_WAIT: Duration = Duration::from_millis(20);
 const INITIAL_INTERVAL: Duration = Duration::from_micros(16_667);
 
 pub(crate) struct RenderThread {
-    surface: wgpu::Surface<'static>,
+    /// 窗口表面；进入后台挂起期间（iOS）释放为 `None`，回到前台后重建装回
+    surface: Option<wgpu::Surface<'static>>,
     /// 表面支持的格式和色彩空间：换输出方式时从里面选
     caps: wgpu::SurfaceCapabilities,
     gpu: Arc<Gpu>,
@@ -196,6 +262,10 @@ pub(crate) struct RenderThread {
     tick_interval: Duration,
     /// 窗口被完全挡住：只跟着主线程（它看不见时每秒最多一帧，隔得久不是卡住），不自己出帧
     occluded: bool,
+    /// 应用进入后台挂起（iOS）：表面已交还，严禁触碰 GPU，直到收到 [`RenderMsg::Resume`]
+    suspended: bool,
+    /// 挂起期间跳过了图集或显示列表更新，恢复前台时请主线程补交完整内容
+    needs_refill_on_resume: bool,
     needs_redraw: bool,
     /// 只有合成层的滚动偏移（或者纹理的内容：动图换帧）变了：重画一次，不用重新上传图元
     needs_composite: bool,
@@ -209,6 +279,8 @@ pub(crate) struct RenderThread {
     host: f64,
     /// 窗口标题：提示里分得清是哪个窗口
     label: String,
+    /// 窗口期望的呈现方式（设备丢失/表面重建时按新表面能力重新解析）
+    present_mode: PresentMode,
     /// 当前是否开启扩展范围输出（HDR / 广色域）：重建表面与渲染器时保持一致
     extended: bool,
     /// 显示器此刻的余量：换了新设备后交给新的渲染器
@@ -231,6 +303,7 @@ pub(crate) struct RenderThread {
     crashes: CrashHistory,
     /// 呈现返回后回报时刻：没有呈现回调的帧时钟（计时器）把之后的帧对齐到它
     feedback: Option<PresentFeedback>,
+    late_probe: Option<crate::InputLatency>,
     /// 投递到主线程：换了新设备时叫醒它，换不了时让它说明原因后退出
     main: MainThreadSender,
     /// 交回主线程的东西：交给系统闪烁的插入点做不了、自己停下了时退回（滚动的状态由合成器经它交回）
@@ -261,6 +334,7 @@ struct Timing {
 }
 
 impl RenderThread {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         surface: wgpu::Surface<'static>,
         caps: wgpu::SurfaceCapabilities,
@@ -268,6 +342,8 @@ impl RenderThread {
         viewport: Viewport,
         background: Color,
         transparent: bool,
+        present_mode: PresentMode,
+        max_frame_latency: u32,
         label: String,
         handback: Arc<Handback>,
         refill: Arc<AtomicBool>,
@@ -275,18 +351,9 @@ impl RenderThread {
         main: MainThreadSender,
     ) -> Result<Self, String> {
         // 先用 8 位 sRGB；要扩展范围的输出时主线程会发 `RenderMsg::Output`
-        let (format, color_space, _) = render::surface_format(&caps, false).ok_or_else(|| "表面没有可用的格式".to_owned())?;
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            color_space,
-            width: viewport.width.clamp(1, scene::max_texture_size()),
-            height: viewport.height.clamp(1, scene::max_texture_size()),
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
-            alpha_mode: alpha_mode(&caps, transparent),
-            view_formats: vec![],
-        };
+        let config = surface_config(&caps, viewport, false, transparent, present_mode, max_frame_latency)
+            .ok_or_else(|| "表面没有可用的格式".to_owned())?;
+        let format = config.format;
         configure(&surface, &gpu.device, &config);
         render::keep_surface_contents_unscaled(&surface);
         // 测试恢复用的开关：只在调试构建里读，发布的应用没有这条路
@@ -294,7 +361,7 @@ impl RenderThread {
         let simulate_panic = cfg!(debug_assertions).then(|| std::env::var("AUREOLE_SIMULATE_RENDER_PANIC").ok().and_then(|s| SimulatedPanic::parse(&s))).flatten();
         Ok(Self {
             renderer: window_renderer(&gpu, format, transparent),
-            surface,
+            surface: Some(surface),
             caps,
             gpu,
             config,
@@ -309,6 +376,8 @@ impl RenderThread {
             caret_work: None,
             tick_interval: INITIAL_INTERVAL,
             occluded: false,
+            suspended: false,
+            needs_refill_on_resume: false,
             needs_redraw: true,
             needs_composite: false,
             external: render::external_revision(),
@@ -316,6 +385,7 @@ impl RenderThread {
             anchor: None,
             host: f64::NEG_INFINITY,
             label,
+            present_mode,
             extended: false,
             headroom: 1.0,
             awaiting_refill: false,
@@ -327,6 +397,7 @@ impl RenderThread {
             simulate_panic,
             crashes: CrashHistory::default(),
             feedback,
+            late_probe: None,
             main,
             #[cfg(feature = "devtools")]
             timing: Timing::default(),
@@ -368,7 +439,23 @@ impl RenderThread {
         // 主线程在按时出帧；为假时说明它卡住了，渲染线程自己出帧
         let mut main_alive = true;
         loop {
-            let first = if self.occluded || self.surface_blocked || (!self.animating() && !self.needs_composite) {
+            // Immediate 窗口下且显示列表包含开启了 `uncapped` 的连续出帧 GPU 表面时，渲染线程不再阻塞等主线程帧时钟，
+            // 而是非阻塞顺手收消息并持续以硬件吞吐提交新帧，从而突破显示器刷新率限制；
+            // 主线程仍按显示器刷新率响应 UI 与事件，不空转 CPU。窗口被遮挡、挂起、改大小或关掉 uncapped 时立即恢复按需休眠。
+            let uncapped_wait = self.uncapped_gpu_active();
+            let first = if self.suspended || self.surface.is_none() {
+                // 后台挂起或表面借回主线程配置期间：绝不碰 GPU、不定时醒来，只等恢复/归还/退出消息
+                match receiver.recv() {
+                    Ok(msg) => Some(msg),
+                    Err(_) => return,
+                }
+            } else if uncapped_wait {
+                match receiver.try_recv() {
+                    Ok(msg) => Some(msg),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            } else if self.occluded || self.surface_blocked || (!self.animating() && !self.needs_composite) {
                 // 没有合成层动画，或者窗口看不见、表面给不出纹理：一切跟着主线程。
                 // 渲染器还留着离屏纹理时，等到它们空闲满了醒来归还显存（测试开关模拟出错时，到时也醒来）
                 let simulate = self.simulate_panic.as_ref().and_then(|s| s.wait(Instant::now()));
@@ -433,17 +520,23 @@ impl RenderThread {
             let mut resized: Option<Viewport> = None;
             // 这一轮收到了主线程的帧（没有时要画的是渲染线程自己要画的：交给系统的插入点要收回来）
             let mut from_main = false;
+            let mut frame_input = None;
             for msg in first.into_iter().chain(receiver.try_iter()) {
                 match msg {
-                    RenderMsg::Frame { scene, layers, atlas, caret } => {
+                    RenderMsg::Frame { scene, layers, atlas, caret, input } => {
+                        FrameInput::receive(&mut frame_input, input);
                         from_main = true;
                         self.caret.receive(caret);
                         if let Some(scene) = &scene {
                             self.caret_list = Some(scene.list.clone());
                         }
                         // 合并帧时也要按顺序应用每一帧的图集更新。只有纹理变了（动图换帧）时显示列表不变，重画一次。
-                        // 换了新设备、还没收到完整内容时，增量更新作废（完整内容里都有）
-                        if !self.awaiting_refill {
+                        // 换了新设备、还没收到完整内容时，增量更新作废（完整内容里都有）；挂起期间不碰 GPU，留到恢复时补交
+                        if self.suspended {
+                            if !atlas.is_empty() || scene.is_some() {
+                                self.needs_refill_on_resume = true;
+                            }
+                        } else if !self.awaiting_refill {
                             self.renderer.apply_atlas(&self.gpu.device, &self.gpu.queue, &atlas);
                         }
                         self.needs_composite |= !atlas.is_empty();
@@ -460,22 +553,26 @@ impl RenderThread {
                             if scene.patch.is_none() {
                                 self.compositor.set_layers(scene.layers.clone());
                             }
-                            if !self.awaiting_refill {
+                            if !self.suspended && !self.awaiting_refill {
                                 upload = Some(Upload::merge(upload, scene.list, scene.patch.map(|p| p.quads)));
                             }
                         }
                         self.needs_composite |= self.compositor.apply(*layers);
                     }
-                    RenderMsg::ExternalFrame(time) => {
+                    RenderMsg::ExternalFrame(time, input) => {
+                        FrameInput::receive(&mut frame_input, input);
                         from_main = true;
                         let external = render::external_revision();
                         self.needs_composite |= external != self.external;
                         self.external = external;
                         self.anchor = Some((time, Instant::now()));
                     }
+                    RenderMsg::LateProbe(probe) => self.late_probe = Some(probe),
                     RenderMsg::Resize(viewport) => {
                         resized = Some(viewport);
-                        self.awaiting_resize_frame = true;
+                        if !self.suspended {
+                            self.awaiting_resize_frame = true;
+                        }
                     }
                     RenderMsg::ResizeFrameDone(handoff) => {
                         self.awaiting_resize_frame = false;
@@ -486,13 +583,57 @@ impl RenderThread {
                     RenderMsg::Output { extended, headroom } => self.set_output(extended, headroom),
                     RenderMsg::Backdrop { transparent, background } => self.set_backdrop(transparent, background),
                     RenderMsg::Refill { atlas, list } => {
-                        self.renderer.apply_atlas(&self.gpu.device, &self.gpu.queue, &atlas);
-                        upload = Some(Upload::Full(list));
-                        self.awaiting_refill = false;
+                        if self.suspended {
+                            self.needs_refill_on_resume = true;
+                        } else {
+                            self.renderer.apply_atlas(&self.gpu.device, &self.gpu.queue, &atlas);
+                            upload = Some(Upload::Full(list));
+                            self.awaiting_refill = false;
+                            self.needs_redraw = true;
+                        }
+                    }
+                    RenderMsg::Suspend(ack) => {
+                        self.suspend(ack);
+                        upload = None;
+                        resized = None;
+                    }
+                    RenderMsg::Resume { surface, caps, config, viewport } => {
+                        self.resume(surface, caps, config, viewport);
+                        resized = None;
+                    }
+                    RenderMsg::TakeSurface(tx) => {
+                        let _ = tx.send((self.surface.take(), self.config.clone()));
+                        self.awaiting_resize_frame = true;
+                    }
+                    RenderMsg::ReturnSurface { surface, config, viewport } => {
+                        self.surface = Some(surface);
+                        self.config = config;
+                        self.scale = viewport.scale_factor;
+                        self.surface_blocked = false;
                         self.needs_redraw = true;
+                        resized = None;
+                    }
+                    RenderMsg::MemoryWarning => {
+                        if !self.suspended {
+                            self.renderer.release_caches();
+                        }
                     }
                     RenderMsg::Quit => return,
                 }
+            }
+
+            // 仍处于后台挂起状态：只记下尺寸变化，绝不碰 GPU 或提交命令
+            if self.suspended {
+                if let Some(viewport) = resized {
+                    let max = scene::max_texture_size();
+                    self.config.width = viewport.width.clamp(1, max);
+                    self.config.height = viewport.height.clamp(1, max);
+                    self.scale = viewport.scale_factor;
+                }
+                self.handoff = None;
+                #[cfg(feature = "devtools")]
+                throttle.end();
+                continue;
             }
 
             // 积压的几次改大小只按最后一次配置表面：重建交换链一次要十几毫秒，拖动窗口边缘时每秒几百次改大小，
@@ -509,11 +650,15 @@ impl RenderThread {
             {
                 self.timing.upload = uploading.elapsed();
             }
-            // 宿主时刻：跟着主线程时是它最近一帧的时刻（和主线程对同一个时刻采样，值一样）；主线程卡住时按收到那一帧之后
-            // 过去的时间往后推。卡完以后主线程的帧可能比推出来的早一点：不往回走
+            // 宿主时刻：跟着主线程时是它最近一帧的时刻（和主线程对同一个时刻采样，值一样）；主线程卡住或
+            // Immediate 窗口下不限帧率 GPU 表面自驱动出帧时按收到上一帧之后过去的时间往后推，不往回走
+            let uncapped_frame = !from_main && self.uncapped_gpu_active();
             if let Some((time, at)) = self.anchor {
-                let host = if main_alive { time } else { time + at.elapsed().as_secs_f64() };
+                let host = if main_alive && !uncapped_frame { time } else { time + at.elapsed().as_secs_f64() };
                 self.host = self.host.max(host);
+            }
+            if uncapped_frame && self.renderer.mark_uncapped_gpu_surfaces_dirty() {
+                self.needs_composite = true;
             }
             // 主线程卡住：滚动推进到这个时刻，推进到的状态交回主线程
             if !main_alive && self.anchor.is_some() {
@@ -549,7 +694,7 @@ impl RenderThread {
             // 插入点的交接：这一帧做（交出、收回）；不画时交出的退回、收回的马上藏起来。渲染线程自己要画的一帧收回交给系统的
             self.caret_work = self.caret.take_work(self.host, drawing && !from_main);
             if drawing {
-                self.render(work);
+                self.render(work, frame_input.map(|input| *input));
             }
             self.settle_caret(!from_main);
             self.caret_list = None;
@@ -574,9 +719,52 @@ impl RenderThread {
         self.compositor.is_animating() || self.shaders_animating()
     }
 
+    /// 当前窗口是否处于 `Immediate` 立即呈现模式、可见且包含开启了不限帧率连续出帧的 GPU 表面
+    fn uncapped_gpu_active(&self) -> bool {
+        self.config.present_mode == wgpu::PresentMode::Immediate
+            && !self.occluded
+            && !self.suspended
+            && !self.surface_blocked
+            && !self.awaiting_refill
+            && !self.awaiting_resize_frame
+            && self.anchor.is_some()
+            && self.renderer.has_uncapped_gpu_surface()
+    }
+
     /// 有随时间变化的自定义着色器，动画时钟也在走（暂停时它们的时间也停着，不用重画）
     fn shaders_animating(&self) -> bool {
         self.animated_shaders && self.compositor.is_clock_running()
+    }
+
+    /// 进入后台挂起（iOS）：清缓存、等在途 GPU 命令完成、释放表面并通知主线程
+    fn suspend(&mut self, ack: SyncSender<()>) {
+        if !self.suspended {
+            self.renderer.release_caches();
+            let _ = self.gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(1)) });
+            self.surface = None;
+            self.suspended = true;
+            self.present_in_transaction = false;
+            self.handoff = None;
+            self.awaiting_resize_frame = false;
+        }
+        let _ = ack.send(());
+    }
+
+    /// 回到前台恢复（iOS）：装回已在主线程配置好的表面，必要时请求主线程补交完整图集和显示列表
+    fn resume(&mut self, surface: wgpu::Surface<'static>, caps: wgpu::SurfaceCapabilities, config: wgpu::SurfaceConfiguration, viewport: Viewport) {
+        self.caps = caps;
+        self.config = config;
+        self.scale = viewport.scale_factor;
+        self.surface = Some(surface);
+        self.suspended = false;
+        self.surface_blocked = false;
+        self.awaiting_resize_frame = false;
+        self.needs_redraw = true;
+        if std::mem::take(&mut self.needs_refill_on_resume) {
+            self.awaiting_refill = true;
+            self.refill.store(true, Ordering::Release);
+            self.main.send(|| {});
+        }
     }
 
     fn resize(&mut self, viewport: Viewport) {
@@ -588,7 +776,10 @@ impl RenderThread {
         self.config.width = viewport.width.min(max);
         self.config.height = viewport.height.min(max);
         self.scale = viewport.scale_factor;
-        configure(&self.surface, &self.gpu.device, &self.config);
+        #[cfg(not(target_os = "ios"))]
+        if let Some(surface) = &self.surface {
+            configure(surface, &self.gpu.device, &self.config);
+        }
         self.needs_redraw = true;
     }
 
@@ -602,7 +793,10 @@ impl RenderThread {
         {
             self.config.format = format;
             self.config.color_space = color_space;
-            configure(&self.surface, &self.gpu.device, &self.config);
+            #[cfg(not(target_os = "ios"))]
+            if let Some(surface) = &self.surface {
+                configure(surface, &self.gpu.device, &self.config);
+            }
         }
         self.needs_redraw = true;
     }
@@ -615,7 +809,10 @@ impl RenderThread {
         let mode = alpha_mode(&self.caps, transparent);
         if mode != self.config.alpha_mode {
             self.config.alpha_mode = mode;
-            configure(&self.surface, &self.gpu.device, &self.config);
+            #[cfg(not(target_os = "ios"))]
+            if let Some(surface) = &self.surface {
+                configure(surface, &self.gpu.device, &self.config);
+            }
         }
         self.needs_redraw = true;
     }
@@ -640,11 +837,12 @@ impl RenderThread {
     /// 重新配置表面、重建渲染器，之后在等主线程交来图集和显示列表的完整内容（设备丢失、出错后的重建共用）。
     /// 保留当前扩展范围输出（HDR / 广色域）的像素格式与色彩空间，不意外回退到 SDR
     fn rebuild_renderer(&mut self) {
-        self.caps = self.surface.get_capabilities(&self.gpu.adapter);
-        apply_rebuild_capabilities(&mut self.config, &self.caps, self.extended, self.transparent);
+        let Some(surface) = &self.surface else { return };
+        self.caps = surface.get_capabilities(&self.gpu.adapter);
+        apply_rebuild_capabilities(&mut self.config, &self.caps, self.extended, self.transparent, self.present_mode);
         // 换了设备时，第一次配置还想在旧设备的交换链上改大小（DX12），失败后丢掉它；再配置一次才在新设备上建交换链
-        configure(&self.surface, &self.gpu.device, &self.config);
-        configure(&self.surface, &self.gpu.device, &self.config);
+        configure(surface, &self.gpu.device, &self.config);
+        configure(surface, &self.gpu.device, &self.config);
         self.renderer = window_renderer(&self.gpu, self.config.format, self.transparent);
         self.renderer.set_headroom(self.headroom);
         self.awaiting_refill = true;
@@ -684,7 +882,7 @@ impl RenderThread {
     /// 设备丢失后换新设备（见模块说明）：重建渲染器和计时器、重新配置表面，请主线程交来图集和显示列表的完整内容。
     /// 换不了时把原因交给主线程（说明后退出），返回 `false`
     fn recover(&mut self) -> bool {
-        let gpu = match self.gpu.recover(Some(&self.surface)) {
+        let gpu = match self.gpu.recover(self.surface.as_ref()) {
             Ok(gpu) => gpu,
             Err(error) => {
                 tracing::error!(window = %self.label, "{error}");
@@ -704,7 +902,7 @@ impl RenderThread {
     }
 
     /// `work`：这一轮的工作开始的时刻（记录每帧耗时用）
-    fn render(&mut self, work: Instant) {
+    fn render(&mut self, work: Instant, input: Option<FrameInput>) {
         let handoff = self.handoff.take();
         let viewport = Viewport { width: self.config.width, height: self.config.height, scale_factor: self.scale };
         let layers = self.compositor.transforms();
@@ -716,17 +914,28 @@ impl RenderThread {
         // 要是已经设成了进事务、又没有人提交，这一帧就丢了、画布也不还，几次以后交换链给不出画布，画面停住
         let caret = if cfg!(target_os = "macos") && handoff.is_none() { self.caret_work.take() } else { None };
         let caret = caret.and_then(|work| self.prepare_caret(work, viewport, &layers, time));
+        // 改大小（macOS：`ResizeSync::Handoff`）或系统光标交接时临时打开 `presentsWithTransaction`，
+        // 让这一帧随主线程的 `CATransaction` 同步生效；即便窗口处于 `PresentMode::Immediate`（`displaySyncEnabled = false`），
+        // CoreAnimation 的事务提交优先级仍高于 `displaySyncEnabled`，改完大小的下一帧关掉它即可恢复立即呈现。
         let in_transaction = matches!(handoff, Some(ResizeSync::Handoff(_))) || caret.is_some();
+        let Some(surface) = &self.surface else {
+            self.abandon_caret(caret);
+            return;
+        };
         if in_transaction != self.present_in_transaction {
             self.present_in_transaction = in_transaction;
-            render::set_surface_present_in_transaction(&self.surface, self.present_in_transaction);
+            render::set_surface_present_in_transaction(surface, self.present_in_transaction);
         }
         let acquire = Instant::now();
-        let mut current = self.surface.get_current_texture();
+        #[cfg(not(target_os = "ios"))]
+        let mut current = surface.get_current_texture();
+        #[cfg(target_os = "ios")]
+        let current = surface.get_current_texture();
         // 交换链过时了（Vulkan 上窗口刚改了大小）：重新配置后马上再取一次，不然这一帧丢了、要画的留到下一条消息才画
+        #[cfg(not(target_os = "ios"))]
         if matches!(current, wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) {
-            configure(&self.surface, &self.gpu.device, &self.config);
-            current = self.surface.get_current_texture();
+            configure(surface, &self.gpu.device, &self.config);
+            current = surface.get_current_texture();
         }
         let surface_texture = match current {
             wgpu::CurrentSurfaceTexture::Success(texture) | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
@@ -765,6 +974,9 @@ impl RenderThread {
         }
         #[cfg(feature = "devtools")]
         let (encode, presenting) = (encoding.elapsed(), Instant::now());
+        // 直接在三维绘制回调中消费的输入可以晚于本帧主线程消息，甚至晚于交换链等待。
+        let input = self.late_probe.as_ref().and_then(crate::InputLatency::consumed).or(input);
+        let submitted = input.map(|stamp| (stamp, Instant::now()));
         match handoff {
             Some(ResizeSync::Handoff(main)) => hand_over(&main, surface_texture, self.gpu.queue.clone()),
             Some(ResizeSync::Presented(done)) => {
@@ -777,6 +989,9 @@ impl RenderThread {
                 Some(caret) => self.present_with_caret(surface_texture, caret),
                 None => self.gpu.queue.present(surface_texture),
             },
+        }
+        if let Some((input, time)) = submitted {
+            input.presented(waited, time, Instant::now());
         }
         if let Some(feedback) = &self.feedback {
             feedback.record_present(Instant::now());

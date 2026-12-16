@@ -15,8 +15,8 @@ use platform::{LineEdgeKeys, ModifierKey, PlatformBackend, RedoKeys};
 use scene::Color;
 
 use aureole_core::host::SystemBackend;
-use aureole_core::{Appearance, Conventions, Date, DisplayInfo, FileDialogDone, FileDialogKind, FileDialogRequest, Modifiers, Time};
-use winit::raw_window_handle::HasWindowHandle;
+use aureole_core::{Appearance, Conventions, Date, DisplayInfo, FileDialogDone, FileDialogKind, FileDialogRequest, Haptic, Modifiers, Time};
+use raw_window_handle::HasWindowHandle;
 
 /// 运行时用的平台后端：进程里唯一的本机后端。平台相关的事（帧时钟、系统设置、剪贴板、对话框、通知、菜单托盘……）都从它走
 pub(crate) fn backend() -> &'static dyn PlatformBackend {
@@ -67,23 +67,11 @@ impl SystemBackend for PlatformSystem {
         backend().dialog().file_dialog(dialog_options(request), parent.as_deref().map(|w| w as &dyn HasWindowHandle), done);
     }
 
-    /// 用任意一个打开着的窗口问窗口库：每个显示器的物理坐标按它自己的缩放比例换成逻辑像素，
+    /// 用任意一个打开着的窗口问系统：每个显示器的物理坐标按它自己的缩放比例换成逻辑像素，
     /// 和窗口的 `position()`（按窗口所在显示器的比例换算）在同一个显示器上对得上
     fn displays(&self) -> Vec<DisplayInfo> {
         let Some(window) = crate::window::front_window().and_then(crate::window::native) else { return Vec::new() };
-        let primary = window.primary_monitor();
-        let mut displays: Vec<DisplayInfo> = window
-            .available_monitors()
-            .map(|monitor| {
-                let scale = monitor.scale_factor();
-                let position = monitor.position().to_logical::<f32>(scale);
-                let size = monitor.size().to_logical::<f32>(scale);
-                DisplayInfo::new(monitor.name().unwrap_or_default(), [position.x, position.y], [size.width, size.height], scale as f32)
-                    .primary(primary.as_ref() == Some(&monitor))
-            })
-            .collect();
-        displays.sort_by_key(|display| !display.primary);
-        displays
+        window.displays()
     }
 
     fn local_time(&self) -> Option<(Date, Time)> {
@@ -91,6 +79,20 @@ impl SystemBackend for PlatformSystem {
         // 闰秒可能报告 60：停在 59
         let time = Time::checked(u8::try_from(hour).ok()?, u8::try_from(minute).ok()?, u8::try_from(second).ok()?.min(59))?;
         Some((Date::checked(year, u8::try_from(month).ok()?, u8::try_from(day).ok()?)?, time))
+    }
+
+    fn haptic(&self, kind: Haptic) {
+        let kind = match kind {
+            Haptic::Light => platform::Haptic::Light,
+            Haptic::Medium => platform::Haptic::Medium,
+            Haptic::Heavy => platform::Haptic::Heavy,
+            Haptic::Selection => platform::Haptic::Selection,
+            Haptic::Success => platform::Haptic::Success,
+            Haptic::Warning => platform::Haptic::Warning,
+            Haptic::Error => platform::Haptic::Error,
+            _ => return,
+        };
+        platform::with_backend(|backend| backend.haptic(kind));
     }
 }
 
@@ -175,6 +177,7 @@ fn detect_accent() -> Option<Color> {
 
 /// 窗口库报告了外观（启动时、变化时）：以平台读到的系统设置为准。应用固定了深浅时窗口库报的是窗口自己的外观，
 /// 不是系统的；平台读不到时（没有桌面门户）才用报告的
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn reported_appearance(theme: winit::window::Theme) -> Appearance {
     match backend().appearance().is_dark_mode() {
         Some(true) => Appearance::Dark,
@@ -271,6 +274,15 @@ pub fn displays() -> Vec<DisplayInfo> {
 pub fn open_url(url: &str) -> bool {
     install();
     aureole_core::open_url(url)
+}
+
+/// 触发一次触感反馈（[`Haptic`]）。
+///
+/// 在 iOS 上映射到系统的冲击（`Light`/`Medium`/`Heavy`）、选择（`Selection`）与通知（`Success`/`Warning`/`Error`）反馈；
+/// 桌面上什么都不做。测试工具里记录调用列表（`Harness::haptics`）
+pub fn haptic(kind: Haptic) {
+    install();
+    aureole_core::haptic(kind);
 }
 
 /// 用默认应用打开文件，文件夹在访达（文件管理器）里打开。不存在时返回 `false`。

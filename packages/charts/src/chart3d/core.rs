@@ -10,7 +10,6 @@ use aureole::prelude::*;
 use aureole::theme::palette;
 use aureole::{Appearance, Cursor, PointerEvent, signal};
 use aureole_3d::prelude::*;
-use aureole_3d::pbr::color_to_linear_rgba;
 
 use crate::color_scale::ColorScale;
 use crate::data::TickFormatter;
@@ -1375,12 +1374,6 @@ fn build_colorbar_overlay(cb: ColorBarSpec) -> Element {
             .child(grad_bar)
             .child(text(cb.max_label).font_size(10.0).tabular_numbers(true).color(|| ChartPalette::from_theme().label)),
     )
-}
-
-/// 将 `Color` 转为线性 RGBA（便于实例颜色与逐顶点颜色直接复用）。
-#[inline]
-pub(crate) fn to_linear(color: Color) -> [f32; 4] {
-    color_to_linear_rgba(color)
 }
 
 /// 缎面质感图表实体 PBR 材质（高光柔和不刺眼，同时保留立体边缘层次）。

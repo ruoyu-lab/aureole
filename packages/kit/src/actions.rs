@@ -90,9 +90,17 @@ impl Actions {
         self
     }
 
-    /// 建成元素
+    /// 建成元素（脱离外壳与弹窗独立使用时自动让开底部安全区与软键盘）
     pub fn build(self) -> Element {
-        self.build_with(&Style::new())
+        let el = self.build_with(&Style::new());
+        if crate::mobile::shell_handles_bottom() {
+            el
+        } else {
+            column()
+                .shrink(0)
+                .child(el)
+                .child(rect().height(crate::mobile::bottom_clearance).shrink(0).transition(Property::Height, crate::mobile::keyboard_curve()))
+        }
     }
 
     /// 动作条上再叠一层样子（抽屉里的）
@@ -130,7 +138,11 @@ pub(crate) fn buttons(el: Element, scope: &str, confirm: Option<ConfirmButton>, 
         let b = if danger { b.danger_primary() } else { b.primary() };
         b.style(&style)
     });
-    let cancel = cancel.map(|CancelButton { label, on_click, style }| button(text(label)).name(format!("{scope}:cancel")).on_click(move || on_click()).style(&style));
+    let cancel = cancel.map(|CancelButton { label, on_click, style }| {
+        let b = button(text(label)).name(format!("{scope}:cancel")).on_click(move || on_click());
+        let b = if crate::mobile::is_touch() { b.min_height(crate::mobile::TOUCH_TARGET) } else { b };
+        b.style(&style)
+    });
     let (first, second) = if confirm_first() { (confirm, cancel) } else { (cancel, confirm) };
     [first, second].into_iter().flatten().fold(el, Element::child)
 }

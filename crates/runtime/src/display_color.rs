@@ -94,6 +94,7 @@ impl OutputState {
     }
 
     /// 下一帧马上重新问显示器（窗口挪动了，可能到了另一个显示器上）
+    #[cfg(not(target_os = "ios"))]
     pub fn repoll(&mut self) {
         self.polled = None;
     }
@@ -104,6 +105,7 @@ impl OutputState {
     }
 
     /// 离下次该问显示器还有多少秒
+    #[cfg(not(target_os = "ios"))]
     pub fn until_due(&self, now: f64) -> f64 {
         self.polled.map_or(0.0, |t| (t + POLL_INTERVAL - now).clamp(0.0, POLL_INTERVAL))
     }

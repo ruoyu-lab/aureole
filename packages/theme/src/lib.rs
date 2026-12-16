@@ -26,6 +26,8 @@ mod charts;
 mod controls;
 #[cfg(feature = "dock")]
 mod dock;
+#[cfg(feature = "media")]
+mod media;
 mod shell;
 
 use aureole::prelude::*;
@@ -192,19 +194,24 @@ impl Look {
     /// 强调色：墨黑
     pub const INK: Color = Color::hex(0x24292f);
 
-    /// 通透：偏白的透明侧栏，内容区贴着边，细线框，描边的控件，圆角 6，适中，青碧
+    /// 触摸设备默认使用大号疏密（[`Size::Large`]），桌面保持适中（[`Size::Medium`]）；应用调用 `.size(..)` 时以应用为准
+    fn default_size() -> Size {
+        if capabilities().touch_primary { Size::Large } else { Size::Medium }
+    }
+
+    /// 通透：偏白的透明侧栏，内容区贴着边，细线框，描边的控件，圆角 6，桌面适中 / 触摸屏大号，青碧
     pub fn clear() -> Self {
-        Self { sidebar: Sidebar::Light, content: Content::Flush, groups: Groups::Outlined, controls: Controls::Outlined, corners: Corners::Medium, size: Size::Medium, accent: Self::TEAL }
+        Self { sidebar: Sidebar::Light, content: Content::Flush, groups: Groups::Outlined, controls: Controls::Outlined, corners: Corners::Medium, size: Self::default_size(), accent: Self::TEAL }
     }
 
-    /// 浮起：偏白的透明侧栏，内容区是浮在窗口上的面板，浅底的分组，填充的控件，圆角 8，适中，蓝
+    /// 浮起：偏白的透明侧栏，内容区是浮在窗口上的面板，浅底的分组，填充的控件，圆角 8，桌面适中 / 触摸屏大号，蓝
     pub fn floating() -> Self {
-        Self { sidebar: Sidebar::Light, content: Content::Floating, groups: Groups::Soft, controls: Controls::Filled, corners: Corners::Large, size: Size::Medium, accent: Self::BLUE }
+        Self { sidebar: Sidebar::Light, content: Content::Floating, groups: Groups::Soft, controls: Controls::Filled, corners: Corners::Large, size: Self::default_size(), accent: Self::BLUE }
     }
 
-    /// 淡彩：强调色淡底的侧栏，内容区贴着边，只有横线的分组，填充的控件，胶囊形，适中，青碧
+    /// 淡彩：强调色淡底的侧栏，内容区贴着边，只有横线的分组，填充的控件，胶囊形，桌面适中 / 触摸屏大号，青碧
     pub fn tinted() -> Self {
-        Self { sidebar: Sidebar::Tinted, content: Content::Flush, groups: Groups::Lines, controls: Controls::Filled, corners: Corners::Pill, size: Size::Medium, accent: Self::TEAL }
+        Self { sidebar: Sidebar::Tinted, content: Content::Flush, groups: Groups::Lines, controls: Controls::Filled, corners: Corners::Pill, size: Self::default_size(), accent: Self::TEAL }
     }
 
     /// 换侧栏的底
@@ -307,6 +314,8 @@ impl From<Look> for Theme {
         let theme = charts::apply(theme, look);
         #[cfg(feature = "dock")]
         let theme = dock::apply(theme, look);
+        #[cfg(feature = "media")]
+        let theme = media::apply(theme, look);
         shell::apply(theme, look)
     }
 }

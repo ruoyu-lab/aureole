@@ -51,6 +51,8 @@ struct State {
     last_target: Cell<Duration>,
     /// 窗口看不见，见 [`FramePacer::set_hidden`]
     hidden: Cell<bool>,
+    /// 应用进入后台彻底挂起（iOS）：期间绝不恢复时钟、绝不出帧
+    suspended: Cell<bool>,
     /// 最近一帧的时刻：看不见时下一帧离它至少 [`HIDDEN_INTERVAL`]
     last_frame: Cell<Option<Instant>>,
 }
@@ -110,6 +112,9 @@ impl FramePacer {
     pub(crate) fn wake_up(&self) {
         let state = &self.state;
         state.idle.set(0);
+        if state.suspended.get() {
+            return;
+        }
         if state.hidden.get() {
             let at = state.next_hidden_frame();
             state.wake_at.set(Some(state.wake_at.get().map_or(at, |wake| wake.min(at))));
@@ -125,6 +130,7 @@ impl FramePacer {
     }
 
     /// 换一个要的帧率（低电量模式开了、关了）：下一帧起按它出
+    #[cfg(not(target_os = "ios"))]
     pub(crate) fn set_rate_hint(&self, range: platform::FrameRateRange) {
         if let Some(clock) = &self.clock {
             clock.set_rate_hint(range);
@@ -134,6 +140,7 @@ impl FramePacer {
     /// 窗口看不见了（被完全挡住）/ 又露出来了，见[模块说明](self)。看不见时暂停时钟，在出帧的话隔 [`HIDDEN_INTERVAL`] 再出一帧，
     /// 停着时留着要的时刻（到点按看不见的节奏出）。露出来时恢复时钟；调用方接着马上出一帧（[`FramePacer::frame_now_handle`]），
     /// 不等下一次刷新
+    #[cfg(not(target_os = "ios"))]
     pub(crate) fn set_hidden(&self, hidden: bool) {
         let state = &self.state;
         if state.hidden.replace(hidden) == hidden {
@@ -145,6 +152,27 @@ impl FramePacer {
         } else if !clock.is_paused() {
             clock.set_paused(true);
             state.wake_at.set(Some(state.next_hidden_frame()));
+        }
+    }
+
+    /// 应用进入后台彻底挂起 / 回到前台恢复（iOS）：挂起期间立即暂停帧时钟且绝不按定时补帧，恢复后重新启动
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    pub(crate) fn set_suspended(&self, suspended: bool) {
+        let state = &self.state;
+        if state.suspended.replace(suspended) == suspended {
+            return;
+        }
+        if suspended {
+            state.wake_at.set(None);
+            state.timed.set(false);
+            state.sleep_now.set(false);
+            if let Some(clock) = &self.clock
+                && !clock.is_paused()
+            {
+                clock.set_paused(true);
+            }
+        } else {
+            self.wake_up();
         }
     }
 
@@ -163,6 +191,7 @@ impl FramePacer {
     }
 
     /// 时钟暂停着（关掉以后也算）
+    #[cfg(not(target_os = "ios"))]
     pub(crate) fn is_paused(&self) -> bool {
         self.clock.as_ref().is_none_or(|clock| clock.is_paused())
     }
@@ -172,6 +201,9 @@ impl FramePacer {
     pub(crate) fn dispatch(&mut self, now: Instant) -> usize {
         let Some(clock) = self.clock.as_mut() else { return 0 };
         let state = &self.state;
+        if state.suspended.get() {
+            return 0;
+        }
         if state.hidden.get()
             && state.wake_at.get().is_some_and(|at| at <= now)
             && let Ok(mut frame) = self.frame.try_borrow_mut()
@@ -197,6 +229,9 @@ impl FramePacer {
     /// 事件循环最晚什么时候要为这个窗口醒来：时钟走着时是时钟的截止时间（帧会自己叫醒事件循环时是 `None`）；
     /// 暂停着时是要按时刻出的那一帧，没有时是 `None`
     pub(crate) fn deadline(&self) -> Option<Instant> {
+        if self.state.suspended.get() {
+            return None;
+        }
         let clock = self.clock.as_ref()?;
         if clock.is_paused() { self.state.wake_at.get() } else { clock.deadline() }
     }

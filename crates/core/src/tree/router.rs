@@ -209,8 +209,8 @@ impl Router {
         self.press.as_ref()
     }
 
-    pub(super) fn set_press(&mut self, press: Option<Press>) {
-        self.press = press;
+    pub(super) fn set_press(&mut self, press: Press) {
+        self.press = Some(press);
     }
 
     pub(super) fn take_press(&mut self) -> Option<Press> {
@@ -290,8 +290,10 @@ impl Router {
         clicks
     }
 
-    /// 这次按下不算点按了（手指被拿去滚动、做手势）：紧接着的下一次按下不算连击
-    pub(super) fn forget_clicks(&mut self) {
+    /// 按下时已经数过连击。手势接管或按下取消时，两处一起作废，下一次从单击开始。
+    /// 正常松开用 take_press，保留连击计数。
+    pub(super) fn cancel_click(&mut self) {
+        self.press = None;
         self.clicks = None;
     }
 
@@ -341,7 +343,11 @@ impl Router {
     /// 拖动交给了系统、窗口失去焦点：按下的状态清掉，返回收到按压反馈的元素（要通知 false）
     pub(super) fn cancel_press(&mut self) -> Vec<NodeId> {
         self.drag = None;
-        self.press = None;
+        self.cancel_click();
+        self.buttons = Buttons::empty();
+        self.control_click = false;
+        self.middle = None;
+        self.link_press = None;
         self.captured = None;
         self.selecting = None;
         self.take_press_feedback()
@@ -504,7 +510,7 @@ impl Router {
         }
         // 按下的元素没了（按下的元素所在的浮层被关掉也算）：这次按下不再算点击
         if self.press.as_ref().is_some_and(|p| p.path.iter().any(|&id| gone(id))) {
-            self.press = None;
+            self.cancel_click();
         }
         if self.captured.is_some_and(gone) {
             self.captured = None;

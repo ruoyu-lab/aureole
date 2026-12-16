@@ -473,15 +473,24 @@ fn render_custom_component(el: &ElementIr, bindings: &ViewBindings) -> Element {
     }
     let children: Vec<Element> = el.children.iter().map(|c| render_node(c, bindings)).collect();
 
+    let mut props = ComponentProps::new(args, attr_readers, event_map, children);
+    for attr in &el.attrs {
+        if let ExprIr::Ident(name, _) = &attr.value
+            && let Some(native) = bindings.native(name)
+        {
+            props.native.insert(attr.name.clone(), native);
+        }
+    }
+    let consumed = props.consumed.clone();
     let mut built = if let Some(factory) = bindings.lookup_component(&el.tag) {
-        factory(ComponentProps::new(args, attr_readers, event_map, children))
+        factory(props)
     } else {
         tracing::warn!(
             component = %el.tag,
             "调试热重载未找到开放组件工厂：请调用 `aureole::markup::register_component` 或使用 `slot(...)` 嵌入"
         );
         let mut fallback = column();
-        for ch in children {
+        for ch in props.into_children() {
             fallback = fallback.child(ch);
         }
         fallback
@@ -496,20 +505,25 @@ fn render_custom_component(el: &ElementIr, bindings: &ViewBindings) -> Element {
         let b = bindings.clone();
         built = built.class_when(cls, move || eval_expr(&cond, &b).as_bool());
     }
-    // 若 `.aur` 上指定了核心 `name`、`part`、`exit` 属性，一并挂到最终元素上
-    if let Some(name_attr) = el.attrs.iter().find(|a| a.name == "name") {
-        let expr = name_attr.value.clone();
-        let b = bindings.clone();
-        built = built.name(move || eval_expr(&expr, &b).to_display_string());
+    // 工厂读过的属性和事件由它负责，避免重复挂载或覆盖组件的自定义行为。
+    let consumed = consumed.borrow();
+    for attr in &el.attrs {
+        if matches!(attr.name.as_str(), "name" | "part" | "exit")
+            || (!consumed.contains(&attr.name) && common_attr(&attr.name))
+        {
+            built = apply_attr(built, attr, bindings);
+        }
     }
-    if let Some(part_attr) = el.attrs.iter().find(|a| a.name == "part") {
-        built = built.part(eval_expr(&part_attr.value, bindings).to_display_string());
-    }
-    if let Some(exit_attr) = el.attrs.iter().find(|a| a.name == "exit") {
-        let raw = eval_expr(&exit_attr.value, bindings).to_display_string();
-        built = apply_exit_spec(built, &raw);
+    for event in &el.events {
+        if !consumed.contains(&event.name) && schema::is_event(&event.name) {
+            built = apply_event(built, event, bindings);
+        }
     }
     built
+}
+
+fn common_attr(name: &str) -> bool {
+    schema::prop_spec(name).is_some() || schema::is_shorthand_prop(name) || schema::is_element_special_attr(name)
 }
 
 fn render_imported_aur_component(
@@ -543,10 +557,7 @@ fn render_imported_aur_component(
                     Binding::Dynamic(Rc::new(move || eval_expr(&expr, &pb))),
                 );
             }
-        } else if schema::prop_spec(&attr.name).is_some()
-            || schema::is_shorthand_prop(&attr.name)
-            || schema::is_element_special_attr(&attr.name)
-        {
+        } else if common_attr(&attr.name) {
             fallthrough_attrs.push(attr);
         } else {
             let expr = attr.value.clone();
@@ -555,6 +566,11 @@ fn render_imported_aur_component(
                 attr.name.clone(),
                 Binding::Dynamic(Rc::new(move || eval_expr(&expr, &pb))),
             );
+        }
+        if let ExprIr::Ident(source, _) = &attr.value
+            && let Some(value) = parent_bindings.native(source)
+        {
+            child_bindings.forward_native(attr.name.clone(), value);
         }
     }
 

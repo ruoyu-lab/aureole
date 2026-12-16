@@ -1,6 +1,7 @@
 //! 原始输入：窗口事件换算之后（`translate.rs`）交给窗口宿主的唯一形式。
 //! 真实窗口、测试工具、录下的输入回放都走 `WindowHost::input`，元素树只收这里的类型
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -316,7 +317,8 @@ impl KeyInput {
     }
 }
 
-/// 输入法事件。组字时先来预编辑（可能多次），确定时先来一个空的预编辑再来提交
+/// 输入法事件。组字时先来预编辑（可能多次），确定时先来一个空的预编辑再来提交；
+/// 宿主也能发设选区、替换指定范围、删除插入点前后文字等编辑命令（移动端系统文字输入协议、听写、自动纠错用）
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Ime {
@@ -328,9 +330,25 @@ pub enum Ime {
     Commit(String),
     /// 输入法关掉了
     Disabled,
+    /// 设置选区（客户端全文里的字节范围；起止相等表示移动插入点）
+    SetSelection(Range<usize>),
+    /// 把客户端全文里的 `range`（字节范围）换成 `text`（自动纠错、听写改字、替换指定文字）
+    ReplaceRange {
+        /// 要替换的字节范围（客户端全文坐标系）
+        range: Range<usize>,
+        /// 替换成的文字
+        text: String,
+    },
+    /// 删掉插入点（选区）前 `before`、后 `after` 个字节（不含预编辑文字）
+    DeleteSurrounding {
+        /// 插入点前要删的字节数
+        before: usize,
+        /// 插入点后要删的字节数
+        after: usize,
+    },
 }
 
-/// 文字输入的用途（[`crate::kinds::TextInputClient::purpose`]）：窗口按它设置系统的输入法
+/// 文字输入的用途（[`crate::kinds::TextInputClient::purpose`]）：窗口按它设置系统的输入法与屏幕键盘
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ImePurpose {
@@ -341,8 +359,16 @@ pub enum ImePurpose {
     Password,
     /// 终端：输入法照常用，有的平台的屏幕键盘会多出终端用的键
     Terminal,
-    /// 数字：有的平台的屏幕键盘只显示数字
+    /// 数字：有的平台的屏幕键盘显示数字键盘（带小数点）
     Number,
+    /// 电子邮箱：屏幕键盘优先提供 `@`、`.` 等按键，关闭自动大写与自动纠错
+    Email,
+    /// 网址：屏幕键盘优先提供 `/`、`.` 等按键，关闭自动大写与自动纠错
+    Url,
+    /// 电话号码：屏幕键盘显示拨号键盘
+    Phone,
+    /// 搜索：屏幕键盘的回车键显示为搜索
+    Search,
 }
 
 /// 窗口要怎么设系统的文字输入（有输入目标要文字输入、有焦点时）：输入法候选框要避开的区域、用途
@@ -353,6 +379,20 @@ pub struct ImeRequest {
     pub area: crate::geometry::Rect,
     /// 用途：密码不开输入法，请求安全输入
     pub purpose: ImePurpose,
+}
+
+/// 有焦点的文字输入客户端此刻的文字、选区与组字范围快照（交给需要同步应答系统文字输入协议的宿主）
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TextInputState {
+    /// 客户端交出的这一段文字（含正在组字的预编辑文字；单行时是全文，多行时通常是插入点所在段落）
+    pub text: String,
+    /// 选区在 `text` 里的字节范围（起止相等表示折叠的插入点）
+    pub selection: Range<usize>,
+    /// 组字中的预编辑文字在 `text` 里的字节范围；未组字时为 `None`
+    pub composing: Option<Range<usize>>,
+    /// `text` 在客户端全文里的起点字节偏移（单行或首段时为 0）
+    pub base: usize,
 }
 
 /// 鼠标按键

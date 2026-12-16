@@ -21,16 +21,30 @@ reactive.workspace = true
 scene.workspace = true
 render.workspace = true
 platform.workspace = true
+raw-window-handle.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 accesskit.workspace = true
-accesskit_winit.workspace = true
 # 一个窗口事件换算出的几个输入事件、按键的文字：和核心用同一版
 smallvec.workspace = true
 smol_str.workspace = true
 tracing.workspace = true
 # `tokio` 特性：TokioPlugin 收应用自己的运行时
 tokio = { workspace = true, optional = true }
+
+# 桌面平台无障碍适配器
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+accesskit_winit.workspace = true
+
+# iOS：独立 UIKit 宿主（应用与场景代理、Metal 视图、触摸、文字输入协议、外接键盘、无障碍读屏、安全区与键盘监听、主运行循环唤醒）
+[target.'cfg(target_os = "ios")'.dependencies]
+accesskit_ios.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSArray", "NSAttributedString", "NSDictionary", "NSEnumerator", "NSNotification", "NSObjCRuntime", "NSObject", "NSOperation", "NSRange", "NSRunLoop", "NSSet", "NSString", "NSURL", "NSValue", "block2"] }
+objc2-core-foundation = { workspace = true, features = ["CFCGTypes", "CFRunLoop", "CFDate", "CFBase", "CFString"] }
+objc2-quartz-core = { workspace = true, features = ["CALayer", "CAMetalLayer", "objc2-core-foundation"] }
+objc2-ui-kit = { workspace = true, features = ["NSText", "UIApplication", "UIColor", "UICommand", "UIEvent", "UIGeometry", "UIInterface", "UIKey", "UIKeyConstants", "UIOpenURLContext", "UIOrientation", "UIPress", "UIPressesEvent", "UIResponder", "UIScene", "UISceneDefinitions", "UISceneOptions", "UISceneSession", "UIScreen", "UITextInput", "UITextInputTraits", "UITouch", "UITraitCollection", "UIView", "UIViewController", "UIWindow", "UIWindowScene", "objc2-core-foundation", "objc2-quartz-core"] }
+block2.workspace = true
 
 [features]
 default = ["menus"]
@@ -41,6 +55,11 @@ tokio = ["aureole-core/tokio", "dep:tokio"]
 # 开发工具：重新编译后原地重启（`restart` 模块、`App::restarts_on_rebuild`）
 devtools = ["dep:devtools"]
 
+# 真窗口逐帧回放，限鼠标和触控板事件
+testing = []
+
+# 硬件光线查询与贴图绑定数组：由门面 `aureole` 的 `gpu-ray-tracing` 特性转发给 render
+ray-tracing = ["render/ray-tracing"]
 
 [dev-dependencies]
 # 文档里的例子按应用的写法用门面（`use aureole::prelude::*`）；原地重启的文档和 tokio 插件的测试用得到这两个特性

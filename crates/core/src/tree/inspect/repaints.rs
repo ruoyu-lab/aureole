@@ -176,7 +176,12 @@ impl Tree {
             if causes.len() >= MAX_CAUSES {
                 break;
             }
-            causes.push(if failed { cause(Some(id), PaintWhy::Unpatchable(p), false) } else { cause(Some(id), PaintWhy::Property(p), true) });
+            let why = match p {
+                None => PaintWhy::Content,
+                Some(p) if failed => PaintWhy::Unpatchable(p),
+                Some(p) => PaintWhy::Property(p),
+            };
+            causes.push(cause(Some(id), why, !failed));
         }
         self.inspector.frames.note_paint(PaintReason { rebuilt: note.rebuilt, causes, total_causes: note.total });
     }

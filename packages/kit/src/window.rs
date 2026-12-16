@@ -24,6 +24,10 @@ thread_local! {
 /// App::new(|| shell(signal(0)).item(0, "首页", text("⌂"))).window(shell_window).run();
 /// ```
 pub fn shell_window(window: Window) -> Window {
+    // 手机等无桌面窗口外框的平台直接铺满屏幕，不设置桌面无边框标题栏与窗口材质
+    if !aureole::capabilities().supports_hidden_title_bar || aureole::capabilities().touch_primary {
+        return window;
+    }
     // macOS 上侧栏的材质偏灰，用亮一些、更透的
     let backdrop = if cfg!(target_os = "macos") { WindowMaterial::Popover } else { WindowMaterial::Window };
     // 红绿灯离左边和上边都是 12：顶上一条高 38

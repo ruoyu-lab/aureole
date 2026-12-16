@@ -202,11 +202,34 @@ impl Drawer {
                 );
             let Sheet { children, actions, body_style: sheet_body_style, actions_style: sheet_actions_style } = content(handle);
             let body = children.into_iter().fold(column().style(&part::BODY.style()).style(&body_style).style(&sheet_body_style), Element::child);
+            if crate::mobile::is_narrow() {
+                let mut el = column()
+                    .style(&drawer_style)
+                    .name("drawer")
+                    .width(pct(100))
+                    .accessibility_role(Role::Dialog)
+                    .accessibility_name(title.clone())
+                    .child(header)
+                    .child(
+                        scroll_y(body)
+                            .max_height(move || (window_size()[1] - aureole::safe_area().top - crate::mobile::bottom_clearance() - 160.0).max(120.0))
+                            .min_height(0),
+                    );
+                if let Some(note) = &note {
+                    el = el.accessibility_description(note.clone());
+                }
+                if let Some(actions) = actions {
+                    el = el.child(actions.build_with(&part::ACTIONS.style().extend(&actions_style).extend(&sheet_actions_style)));
+                }
+                return el;
+            }
             let mut el = column()
                 .style(&part::ROOT.style())
                 .style(&drawer_style)
                 .name("drawer")
                 .size(move || width.min(window_size()[0]), move || window_size()[1])
+                .padding_top(move || aureole::safe_area().top)
+                .padding_right(move || aureole::safe_area().right)
                 .accessibility_role(Role::Dialog)
                 .accessibility_name(title.clone())
                 .child(header)
@@ -217,6 +240,7 @@ impl Drawer {
             if let Some(actions) = actions {
                 el = el.child(actions.build_with(&part::ACTIONS.style().extend(&actions_style).extend(&sheet_actions_style)));
             }
+            el = el.child(rect().height(crate::mobile::bottom_clearance).shrink(0).transition(Property::Height, crate::mobile::keyboard_curve()));
             crate::motion::slide_in(el, width + 24.0)
         });
         open_drawer(handle.0, view, on_close);

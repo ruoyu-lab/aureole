@@ -35,6 +35,7 @@ mod accessibility;
 mod anim;
 mod animated;
 mod canvas;
+mod canvas_patch;
 mod caret;
 mod depth;
 mod drag_drop;
@@ -222,14 +223,13 @@ pub struct FrameStats {
     pub paint_time: Duration,
     /// 显示列表里的图元数
     pub quads: usize,
-    /// 这一帧没有重新生成显示列表、只原地修补了几个图元时，修补的个数（颜色、圆角、边框、一层外投影这类不影响结构的改动）；
-    /// 重新生成了时是 0
+    /// 局部提交时修补的图元数，包括形状属性和画布内容的更新。没有绘制或整份提交时为 0
     pub patched_quads: usize,
     /// 合成层数
     pub layers: usize,
     /// 本帧结束后仍在运动的动画数（含交给渲染线程的合成层动画）
     pub animations: usize,
-    /// 这一帧重画了几个画布（[`crate::canvas()`]，读到的信号变了或者大小变了才重画），也算上别的元素种类在树外的更新
+    /// 这一帧重画了几个画布（[`crate::canvas()`]，读到的信号、大小或窗口缩放变化时重画），也算上别的元素种类在树外的更新
     /// （[`crate::kinds::ElementKind::update`]）
     pub canvas_draws: usize,
 }
@@ -330,6 +330,15 @@ impl Tree {
 
     pub(crate) fn set_viewport(&mut self, width: f32, height: f32) {
         self.layout.set_viewport(width, height);
+    }
+
+    /// 软键盘挡住窗口底部的高度变了：若当前有焦点元素，下一帧定位后把它滚到不被键盘挡住的可见区域
+    pub(crate) fn set_keyboard_inset(&mut self, inset: f32) {
+        if self.layout.set_keyboard_inset(inset)
+            && let Some(focused) = self.router.focused()
+        {
+            self.request_reveal(focused, true);
+        }
     }
 
     /// 窗口大小变了还没写进信号：返回信号和新大小（每帧开始时由 `advance` 在不借用树时写）
@@ -583,6 +592,8 @@ impl Tree {
             slots: Vec::new(),
             exit: mem::take(&mut element.exit),
             handlers: mem::take(&mut element.events.handlers),
+            #[cfg(feature = "inspect")]
+            inspection: element.inspection.take(),
         };
         let id = self.nodes.insert(node, cold);
         // 刚挂上的元素的属性不算重画的原因（挂上本身引起的布局记着"子元素变了"）

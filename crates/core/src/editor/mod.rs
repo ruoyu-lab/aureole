@@ -19,7 +19,7 @@ use scene::{Color, Quad};
 
 use crate::geometry::Affine;
 use crate::event::KeyEvent;
-use crate::input::{Key, Modifiers, NamedKey};
+use crate::input::{ImePurpose, Key, Modifiers, NamedKey};
 use crate::geometry::Rect;
 use crate::system::clipboard;
 use crate::text::{Ink, TextAlign, TextBlock, TextStyle, TextSystem};
@@ -111,6 +111,8 @@ pub(crate) struct EditorBlock {
     page: f32,
     /// 密码：真正的内容（文档里放的是一样多的圆点）；不是密码时是 `None`
     secret: Option<String>,
+    /// 文字输入的用途（[`crate::Element::purpose`]）：决定移动端键盘类型与安全输入提示；密码模式优先返回 [`ImePurpose::Password`]
+    purpose: ImePurpose,
     accept: Option<fn(char) -> bool>,
     /// 有 [`crate::Element::on_commit`]：获得焦点时记下内容，改完时和它比
     tracks_commit: bool,
@@ -226,6 +228,7 @@ impl EditorBlock {
             painted: None,
             page: 0.0,
             secret: None,
+            purpose: ImePurpose::Normal,
             accept,
             tracks_commit: false,
             baseline: None,
@@ -293,6 +296,22 @@ impl EditorBlock {
     /// 是密码
     pub fn password(&self) -> bool {
         self.secret.is_some()
+    }
+
+    /// 设定的文字输入用途（不含密码模式的覆盖，见 [`Self::effective_purpose`]）
+    pub fn purpose(&self) -> ImePurpose {
+        self.purpose
+    }
+
+    /// 改文字输入用途（只影响系统输入法与键盘类型，不用重画）
+    pub fn set_purpose(&mut self, purpose: ImePurpose) -> bool {
+        self.purpose = purpose;
+        false
+    }
+
+    /// 实际报给窗口宿主的文字输入用途：密码模式优先报 [`ImePurpose::Password`]
+    pub fn effective_purpose(&self) -> ImePurpose {
+        if self.secret.is_some() { ImePurpose::Password } else { self.purpose }
     }
 
     /// 密码：文档里的字节位置（都是圆点）换成真的内容里的字节位置
@@ -579,6 +598,8 @@ impl EditorBlock {
     pub fn set_focused(&mut self, focused: bool, now: f64) {
         self.focused = focused;
         self.typing = false;
+        // 失去焦点：回到开头（手指拖着看别处的也算看完了）
+        self.free_scroll &= focused;
         if focused && self.tracks_commit {
             self.baseline = Some(self.text());
         }
@@ -898,14 +919,21 @@ impl EditorBlock {
     }
 
     /// 把全文里的 `range`（字节范围，落在字中间时往外扩到整字）换成 `insert`，记一步撤销：
-    /// 辅助技术改值、替换选中的文字，听写改字。正在组字时先放弃组字
+    /// 辅助技术改值、替换选中的文字，听写改字。正在组字时先放弃组字，并把坐标从含预编辑映射到不含预编辑
     pub fn replace(&mut self, text: &mut TextSystem, range: Range<usize>, insert: &str, now: f64) -> EditOutcome {
         self.typing = false;
         self.doc.refresh(text);
-        self.clear_compose(text);
+        let (raw_start, raw_end) = (range.start.min(range.end), range.start.max(range.end));
+        let (mapped_start, mapped_end) = match self.doc.compose.clone() {
+            Some(compose) => {
+                self.clear_compose(text);
+                (adjust_after_clear_compose(raw_start, &compose), adjust_after_clear_compose(raw_end, &compose))
+            }
+            None => (raw_start, raw_end),
+        };
         let full = self.doc.text();
-        let start = floor_char(&full, range.start.min(full.len()));
-        let end = ceil_char(&full, range.end.clamp(start, full.len()));
+        let start = floor_char(&full, mapped_start.min(full.len()));
+        let end = ceil_char(&full, mapped_end.clamp(start, full.len()));
         let insert = self.accepted(clean(insert, self.multiline));
         // 换成一样的文字：什么都没改（不记撤销、不算改了）
         let same = match &self.secret {
@@ -915,6 +943,41 @@ impl EditorBlock {
         let changed = !same && self.edit(text, start..end, &insert, Kind::Other, now);
         self.wake(now);
         EditOutcome { handled: true, changed, ..Default::default() }
+    }
+
+    /// 宿主设选区（全文字节范围；起止相等表示移动插入点）。
+    /// 正在组字时：新选区完全落在预编辑文字内则保留组字并移动插入点；移出预编辑文字外则放弃组字并把坐标映射回不含预编辑的文档
+    pub fn set_selection_range(&mut self, text: &mut TextSystem, range: Range<usize>, now: f64) -> EditOutcome {
+        self.typing = false;
+        self.doc.refresh(text);
+        let (lo, hi) = (range.start.min(range.end), range.start.max(range.end));
+        if let Some(compose) = self.doc.compose.clone() {
+            if lo >= compose.start && hi <= compose.end {
+                let a = self.doc.clamp_char_boundary(lo);
+                let b = self.doc.clamp_char_boundary(hi).max(a);
+                self.caret_hidden = false;
+                self.doc.selection = Selection::span(a, b);
+                self.history.close();
+                self.reveal = true;
+                self.wake(now);
+                return EditOutcome { handled: true, ..Default::default() };
+            }
+            self.clear_compose(text);
+            let mapped_lo = adjust_after_clear_compose(lo, &compose);
+            let mapped_hi = adjust_after_clear_compose(hi, &compose);
+            let a = self.doc.clamp_char_boundary(mapped_lo);
+            let b = self.doc.clamp_char_boundary(mapped_hi).max(a);
+            self.move_to(Caret::at(a), false);
+            self.move_to(Caret::at(b), true);
+            self.wake(now);
+            return EditOutcome { handled: true, ..Default::default() };
+        }
+        let a = self.doc.clamp_char_boundary(lo);
+        let b = self.doc.clamp_char_boundary(hi).max(a);
+        self.move_to(Caret::at(a), false);
+        self.move_to(Caret::at(b), true);
+        self.wake(now);
+        EditOutcome { handled: true, ..Default::default() }
     }
 
     /// 删掉插入点（选区）前 `before`、后 `after` 个字节（落在字中间时往外扩到整字），记一步撤销。正在组字时不动
@@ -927,7 +990,7 @@ impl EditorBlock {
         let full = self.doc.text();
         let selected = self.doc.selection.range();
         let start = floor_char(&full, selected.start.saturating_sub(before));
-        let end = ceil_char(&full, (selected.end + after).min(full.len()));
+        let end = ceil_char(&full, selected.end.saturating_add(after).min(full.len()));
         let mut changed = false;
         // 选区本身不删：先删后面的，再删前面的（前面的偏移不受影响）
         if end > selected.end {
@@ -940,16 +1003,39 @@ impl EditorBlock {
         EditOutcome { handled: true, changed, ..Default::default() }
     }
 
-    /// 插入点所在的那一段和其中的选区（段里的字节范围）；密码不给
-    pub fn surrounding(&self) -> Option<(String, Range<usize>)> {
+    /// 插入点（含选区与组字范围）所在连续段落在全文里的字节范围；密码不给
+    fn surrounding_span(&self) -> Option<(usize, usize)> {
         if self.secret.is_some() {
             return None;
         }
-        let full = self.doc.text();
         let selected = self.doc.selection.range();
-        let start = full[..selected.start].rfind('\n').map_or(0, |i| i + 1);
-        let end = full[selected.end..].find('\n').map_or(full.len(), |i| selected.end + i);
-        Some((full[start..end].to_owned(), selected.start - start..selected.end - start))
+        let (mut lo, mut hi) = (selected.start, selected.end);
+        if let Some(compose) = &self.doc.compose {
+            lo = lo.min(compose.start);
+            hi = hi.max(compose.end);
+        }
+        let (p0, _) = self.doc.locate(lo);
+        let (p1, _) = self.doc.locate(hi);
+        Some((self.doc.paragraph_start_offset(p0), self.doc.paragraph_end_offset(p1)))
+    }
+
+    /// 插入点所在的那一段和其中的选区（含预编辑文字，段里的字节范围）；密码不给
+    pub fn surrounding(&self) -> Option<(String, Range<usize>)> {
+        let (start, end) = self.surrounding_span()?;
+        let selected = self.doc.selection.range();
+        Some((self.doc.slice(start..end), selected.start - start..selected.end - start))
+    }
+
+    /// 正在组字的预编辑文字在 [`Self::surrounding`] 文字里的字节范围
+    pub fn composing_range(&self) -> Option<Range<usize>> {
+        let (start, _) = self.surrounding_span()?;
+        let compose = self.doc.compose.as_ref()?;
+        Some(compose.start - start..compose.end - start)
+    }
+
+    /// [`Self::surrounding`] 返回的文字在全文里的起点字节偏移（单行或首段时为 0）
+    pub fn surrounding_base(&self) -> usize {
+        self.surrounding_span().map_or(0, |(start, _)| start)
     }
 
     /// 输入法候选框应该避开的区域，元素坐标（见 [`EditorBlock::ime_area`]）
@@ -1239,9 +1325,11 @@ impl EditorBlock {
                 TextAlign::Start | TextAlign::Justify => 0.0,
             };
             self.origin = [content.x + shift, content.y + (content.height - line_height) * 0.5];
-            // 让插入点留在可见范围内（手指拖着看别处时不跟）
+            // 让插入点留在可见范围内（手指拖着看别处时不跟）。没有焦点时看不到插入点，放不下的文字从开头显示
+            // （从右往左写的文字，开头在右边）
             if !self.free_scroll {
-                let caret = self.doc.caret_rect(self.doc.selection.focus, CARET_WIDTH).x0 as f32;
+                let at = if self.focused { self.doc.selection.focus } else { Caret::at(0) };
+                let caret = self.doc.caret_rect(at, CARET_WIDTH).x0 as f32;
                 if caret - self.scroll > content.width - CARET_WIDTH {
                     self.scroll = caret - content.width + CARET_WIDTH;
                 }
@@ -1312,6 +1400,17 @@ impl EditorBlock {
         };
         let index = quads.len() - usize::from(drawn && caret.is_some());
         self.painted_caret = caret.map(|q| (q, index as u32));
+    }
+}
+
+/// 放弃预编辑区间 `compose` 后，把含预编辑文档里的字节偏移 `pos` 映射回不含预编辑文档的字节偏移
+fn adjust_after_clear_compose(pos: usize, compose: &Range<usize>) -> usize {
+    if pos <= compose.start {
+        pos
+    } else if pos >= compose.end {
+        pos - compose.len()
+    } else {
+        compose.start
     }
 }
 

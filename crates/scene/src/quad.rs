@@ -154,7 +154,8 @@ impl Quad {
     pub const PATH: u32 = 6;
     /// 图片图集里的图片：`uv` 是矩形四角对应的纹理坐标（可以超出图片，超出的部分不画），
     /// `shadow_offset`、`shadow_blur`、`border_width` 依次是图片在纹理里的范围 (u0, v0, u1, v1)。
-    /// 圆角照常按距离场裁剪。编号和其他种类隔开，给以后的新种类留位置
+    /// 圆角照常按距离场裁剪。画布里画的图片（图集里的一块）`shadow_color` 是 [`Quad::sprite_flags`]：
+    /// `fill` 乘到像素上，采样往范围里收半个纹素，可以选放大时不平滑。编号和其他种类隔开，给以后的新种类留位置
     pub const IMAGE: u32 = 10;
     /// 单独纹理里的大图（由 [`crate::QuadEffect::Image`] 引用），字段同 [`Quad::IMAGE`]
     pub const IMAGE_TEXTURE: u32 = 11;
@@ -177,6 +178,18 @@ impl Quad {
     pub fn with_border_gradient(mut self, gradient: u32) -> Self {
         self.uv[0] = gradient as f32;
         self
+    }
+
+    /// 画布里画的图片的标记，放在图片图元的 `shadow_color` 里（图片没有阴影，透明度是 0）：
+    /// 绿是"画布画的"，红是放大时保持像素的硬边
+    pub const fn sprite_flags(pixelated: bool) -> Color {
+        Color([if pixelated { 255 } else { 0 }, 255, 0, 0])
+    }
+
+    /// 画布里画的图片（[`Quad::sprite_flags`]）：和 [`Quad::is_rich`] 一样，它的着色器代码只编译进用得到的管线
+    #[inline]
+    pub fn is_sprite(&self) -> bool {
+        (self.kind == Self::IMAGE || self.kind == Self::IMAGE_TEXTURE) && self.shadow_color.0[1] != 0
     }
 
     /// 单独的投影、内阴影、渐变边框：着色器里这几段代码只编译进显示列表里有它们时用的管线

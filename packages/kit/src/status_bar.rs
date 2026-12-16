@@ -128,7 +128,17 @@ impl StatusBar {
             &part::LINE
         };
         let bar = bar.style(&bar_style);
-        let el = column().shrink(0).child(rect().style(&line_part.style()).style(&line_style)).child(bar);
+        let bar_with_safe = column()
+            .shrink(0)
+            .background(move || {
+                let s = aureole::safe_area();
+                if !translucent && (s.bottom > 0.0 || s.left > 0.0 || s.right > 0.0) { palette().background } else { Color::TRANSPARENT }
+            })
+            .padding_left(move || aureole::safe_area().left)
+            .padding_right(move || aureole::safe_area().right)
+            .padding_bottom(move || aureole::safe_area().bottom)
+            .child(bar);
+        let el = column().shrink(0).child(rect().style(&line_part.style()).style(&line_style)).child(bar_with_safe);
         after.into_iter().fold(el, |el, f| f(el))
     }
 }

@@ -69,10 +69,10 @@ use scene::{AtlasUpdate, DisplayList, Quad, ShaderFeatures};
 
 use crate::element::Element;
 use crate::geometry::Rect;
-use crate::input::{ImeRequest, InputEvent, InputKind, PointerInput, PointerKind};
+use crate::input::{ImeRequest, InputEvent, InputKind, PointerInput, PointerKind, TextInputState};
 use crate::interaction::Cursor;
 use crate::kinds::NextFrame;
-use crate::tree::{self, FrameStats, Tree, TreeRef};
+use crate::tree::{self, FrameStats, NodeId, Tree, TreeRef};
 
 pub use accesskit::{ActionRequest, TreeUpdate};
 
@@ -84,6 +84,12 @@ pub use crate::task::{MainThreadWaker, main_thread_waker, run_ready_tasks, set_m
 pub use crate::text::prepare_system_fonts;
 pub use crate::timer::run_due_timers;
 pub use crate::tree::{DragOutRequest, ScenePatch};
+
+/// 清空不再被元素引用的已解码图片留存缓存（预算不变，不影响正在显示的图片）。
+/// 系统发出内存紧张通知时由宿主调用
+pub fn clear_image_cache() {
+    crate::image::clear_retained_cache();
+}
 
 /// 统一的时钟：定时器、`sleep`、帧时间、输入事件的时间戳都读它，所以几样东西之间的先后、间隔对得上。
 /// 从进程里第一次读它的时刻算起；测试工具里是虚拟时间
@@ -143,6 +149,16 @@ pub trait HostWindow {
     /// 放弃了组字（焦点换走、在别处按下、禁用、窗口失焦）：平台的输入法重置，丢掉它那边没确定的字
     /// （关一次再开一次）。在处理完一次输入、推进完一帧之后调用，平台在调用里同步送回的输入法事件会排队
     fn reset_ime(&self) {}
+    /// 是否需要接收有焦点的文字输入客户端的文字、选区与组字范围快照（[`Self::set_text_input_state`]）。
+    /// 默认返回 `false`（桌面宿主无需快照，避免在每次编辑时拼接段落文字）；需要同步应答系统文字输入协议的宿主（如 iOS）返回 `true`
+    fn wants_text_input_state(&self) -> bool {
+        false
+    }
+    /// 有焦点的文字输入客户端的文字、选区与组字范围快照；没有焦点、焦点不接文字输入或客户端不提供上下文（如密码框）时为 `None`。
+    /// 仅在 [`Self::wants_text_input_state`] 为 `true` 且焦点客户端变化或其文字、选区、组字范围真的变了时调用
+    fn set_text_input_state(&self, state: Option<&TextInputState>) {
+        let _ = state;
+    }
     /// 指针形状。每次输入之后、重新布局或重画之后调用，自己去重
     fn set_cursor(&self, cursor: Cursor);
     /// 无障碍树的增量更新（只在辅助技术打开时有）
@@ -278,6 +294,28 @@ impl WindowTree {
         }
     }
 
+    /// 窗口的安全区内缩（[`crate::safe_area`]）：移动端视图布局、旋转或安全区变化时宿主告诉界面。[`Self::attach_metrics`] 之后才有效
+    pub fn set_safe_area(&self, insets: crate::responsive::Insets) {
+        let metrics = self.0.borrow().window_metrics();
+        if let Some(metrics) = metrics {
+            metrics.set_safe_area(insets);
+        }
+    }
+
+    /// 软键盘挡住窗口底部的高度（[`crate::keyboard_inset`]）：高度变化时更新信号，
+    /// 若当前有焦点元素且被键盘挡住，下一帧自动把它滚到可见区域。[`Self::attach_metrics`] 之后才有效
+    pub fn set_keyboard_inset(&self, inset: f32) {
+        let inset = if inset.is_finite() { inset.max(0.0) } else { 0.0 };
+        let metrics = {
+            let mut t = self.0.borrow_mut();
+            t.set_keyboard_inset(inset);
+            t.window_metrics()
+        };
+        if let Some(metrics) = metrics {
+            metrics.set_keyboard_inset(inset);
+        }
+    }
+
     /// 挂载根元素，绑定建立在当前作用域里（释放作用域时一起释放）。根元素没指定高度和 `grow` 时默认占满窗口
     pub fn mount(&self, root: Element) {
         tree::mount_root(&self.0, root);
@@ -403,6 +441,8 @@ pub struct WindowHost<W> {
     pending: RefCell<std::collections::VecDeque<InputEvent>>,
     /// 主指针是一根手指：这期间不理会鼠标的移动和按键（系统把触摸转成的鼠标、真的鼠标都不该打断这根手指）
     primary_finger: Cell<bool>,
+    /// 上次推给宿主的文字输入快照（带客户端节点编号，用于焦点在同内容输入框间切换时也能同步、未变时不重复推送）
+    last_text_input: RefCell<Option<(NodeId, Rc<TextInputState>)>>,
 }
 
 /// 处理输入期间立着的标记：处理完（或者处理器 panic 了）都放倒，之后的输入不会一直排队
@@ -418,7 +458,15 @@ impl<W: HostWindow> WindowHost<W> {
     /// 元素树按窗口的缩放栅格化文字
     pub fn new(tree: WindowTree, window: W) -> Self {
         tree.set_scale(window.scale_factor());
-        Self { tree, window, recorder: RefCell::new(None), dispatching: Cell::new(false), pending: RefCell::default(), primary_finger: Cell::new(false) }
+        Self {
+            tree,
+            window,
+            recorder: RefCell::new(None),
+            dispatching: Cell::new(false),
+            pending: RefCell::default(),
+            primary_finger: Cell::new(false),
+            last_text_input: RefCell::new(None),
+        }
     }
 
     /// 这个窗口的元素树
@@ -606,9 +654,40 @@ impl<W: HostWindow> WindowHost<W> {
         self.drag_out();
         self.window_requests();
         self.reset_ime();
+        self.sync_text_input_state(true);
         let cursor = self.tree.0.borrow().cursor();
         self.window.set_cursor(cursor);
         handled
+    }
+
+    /// 文字输入快照同步：仅在宿主需要快照且焦点客户端变化或其文字、选区、组字范围真的变了时推给宿主。
+    /// 调用宿主方法前先释放元素树与缓存借用，避免宿主回调重入导致借用冲突
+    fn sync_text_input_state(&self, check_content: bool) {
+        if !self.window.wants_text_input_state() {
+            return;
+        }
+        let current_target = self.tree.0.borrow().text_input_target();
+        let last_target = self.last_text_input.borrow().as_ref().map(|(id, _)| *id);
+        if !check_content && current_target == last_target {
+            return;
+        }
+        let next = self.tree.0.borrow().text_input_state();
+        let notify = {
+            let mut last = self.last_text_input.borrow_mut();
+            let same = match (&*last, &next) {
+                (None, None) => true,
+                (Some((prev_id, prev_state)), Some((cur_id, cur_state))) => prev_id == cur_id && **prev_state == *cur_state,
+                _ => false,
+            };
+            if same {
+                return;
+            }
+            let next_rc = next.map(|(id, state)| (id, Rc::new(state)));
+            let notify = next_rc.as_ref().map(|(_, state)| Rc::clone(state));
+            *last = next_rc;
+            notify
+        };
+        self.window.set_text_input_state(notify.as_deref());
     }
 
     /// 手指放上、抬起之后：主指针是不是手指
@@ -655,6 +734,8 @@ impl<W: HostWindow> WindowHost<W> {
             self.window.accessibility(update);
         }
         self.reset_ime();
+        // 先推文字快照再设 IME，保证宿主在 becomeFirstResponder 时立刻能读到最新文字与选区
+        self.sync_text_input_state(stats.repainted || stats.laid_out);
         let ime = self.tree.0.borrow().ime_request();
         self.window.set_ime(ime);
         // 重新布局、重画后指针下的元素可能变了；指针形状的绑定变了

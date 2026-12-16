@@ -44,7 +44,10 @@ mod viewport;
 
 pub use angle::{Angle, Number, deg, rad, turns};
 pub use atlas::{AtlasKind, AtlasUpdate, GlyphAtlas, MAX_ATLAS_SIZE, max_atlas_size};
-pub use color::{BT2020_TO_SRGB, Color, P3_TO_SRGB, SRGB_TO_P3, WideColor, decode_srgb, display_peak, encode_srgb, multiply_matrix3, tone_map};
+pub use color::{
+    BT2020_TO_SRGB, Color, HLG_PEAK_NITS, P3_TO_SRGB, REFERENCE_WHITE_NITS, SRGB_TO_P3, WideColor, decode_srgb, display_peak, encode_srgb,
+    linear16_to_srgb8_table, multiply_matrix3, srgb8_to_linear16_table, tone_map,
+};
 pub use display_list::{DisplayList, EMPTY_BOUNDS, FilterChange, Group, GroupChange, GroupMask, QuadEffect};
 pub use filter::{BlendMode, ColorMatrix};
 pub use gradient::{ColorSpace, GradientPaint, GradientShape};

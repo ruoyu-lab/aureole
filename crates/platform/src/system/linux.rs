@@ -188,6 +188,11 @@ pub fn title_bar_action() -> crate::TitleBarAction {
     desktop().settings.title_bar_action.unwrap_or_default()
 }
 
+/// 窗口按钮摆在哪：GNOME 的 `button-layout`（门户的设置），读不到时三个都在右边
+pub fn window_buttons() -> crate::title_bar::WindowButtons {
+    desktop().settings.window_buttons.unwrap_or_default()
+}
+
 /// 门户的 `accent-color`（GNOME 47+、KDE）
 pub fn accent_color() -> Option<[u8; 3]> {
     desktop().settings.accent

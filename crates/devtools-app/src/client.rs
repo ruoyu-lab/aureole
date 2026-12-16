@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::{self, BufReader, Write};
 use std::net::{Shutdown, TcpStream};
+use std::rc::Rc;
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -23,10 +24,36 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const SEND_QUEUE: usize = 256;
 
 thread_local! {
-    /// 主线程上现在的模型（消息从后台线程投递回来时找到它）、连接代数（旧连接的消息不要了）与后台协调器句柄
-    static CURRENT: RefCell<Option<Model>> = const { RefCell::new(None) };
-    static GENERATION: Cell<u64> = const { Cell::new(0) };
-    static COORD: RefCell<Option<Arc<Coordinator>>> = const { RefCell::new(None) };
+    static CURRENT: RefCell<Option<Rc<Session>>> = const { RefCell::new(None) };
+}
+
+// 窗口会话和 TCP 连接是两层生命周期。新窗口的连接代数会从零开始。
+struct Session {
+    model: Model,
+    coord: Arc<Coordinator>,
+    generation: Cell<u64>,
+    continuous: bool,
+}
+
+fn current() -> Option<Rc<Session>> {
+    CURRENT.with(|slot| slot.borrow().clone())
+}
+
+fn install(model: Model, continuous: bool) -> Rc<Session> {
+    let coord = Coordinator::new(model.wanted_app.get_untracked());
+    let session = Rc::new(Session { model, coord: coord.clone(), generation: Cell::new(0), continuous });
+    if let Some(old) = CURRENT.with(|slot| slot.replace(Some(session.clone()))) {
+        old.coord.stop();
+        old.model.clear_sink();
+    }
+    aureole::on_cleanup(move || {
+        if current().is_some_and(|s| Arc::ptr_eq(&s.coord, &coord)) {
+            CURRENT.with(|slot| slot.take());
+            coord.stop();
+            model.clear_sink();
+        }
+    });
+    session
 }
 
 /// 扫描后选出的连接目标
@@ -60,6 +87,18 @@ impl Coordinator {
             state: Mutex::new(CoordState { wanted, generation: 0, active: None, scan_now: true, stopped: false }),
             wake: Condvar::new(),
         })
+    }
+
+    // 先验证窗口身份，再触碰模型。后台线程、在途连接和已经排队的消息都可能比窗口活得久。
+    fn post(self: &Arc<Self>, main: &aureole::MainThreadSender, job: impl FnOnce(&Session) + Send + 'static) {
+        let owner = self.clone();
+        main.send(move || {
+            if let Some(session) = current()
+                && Arc::ptr_eq(&session.coord, &owner)
+            {
+                job(&session);
+            }
+        });
     }
 
     fn trigger_scan(&self) {
@@ -145,24 +184,22 @@ fn version_mismatch_notice(app: &AppEntry, protocol: u32) -> String {
 
 /// 一直保持连着：后台线程周期扫描发现目录并建连，不阻塞主线程。在主线程上调用
 pub fn keep_connected(model: Model) {
-    CURRENT.with(|current| *current.borrow_mut() = Some(model));
-    let coord = Coordinator::new(model.wanted_app.get_untracked());
-    COORD.with(|slot| {
-        if let Some(prev) = slot.borrow_mut().replace(coord.clone()) {
-            prev.stop();
-        }
-    });
+    let session = install(model, true);
+    let coord = session.coord.clone();
     let main = aureole::main_thread_sender();
     let worker = coord.clone();
     let _ = thread::Builder::new().name("devtools-discovery".into()).spawn(move || discovery_loop(worker, main));
     // 用户换了要连的应用：通知后台断开当前连接并立即重连，主线程不做阻塞 I/O
     Effect::new(move || {
+        if !current().is_some_and(|s| Arc::ptr_eq(&s.coord, &coord)) {
+            return;
+        }
         let wanted = model.wanted_app.get();
         let current = model.connected.with_untracked(|c| c.as_ref().map(|c| c.pid));
         let switch = wanted.is_some() && wanted != current && current.is_some();
         coord.set_wanted(wanted, switch);
         if switch {
-            GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
+            session.generation.set(session.generation.get().wrapping_add(1));
             model.disconnected();
         }
     });
@@ -170,13 +207,12 @@ pub fn keep_connected(model: Model) {
 
 /// 触发一次异步发现与连接检查（不阻塞主线程）。在主线程上调用
 pub fn connect_if_needed(model: Model) {
-    CURRENT.with(|current| *current.borrow_mut() = Some(model));
-    let existing = COORD.with(|slot| slot.borrow().clone());
-    if let Some(coord) = existing {
-        coord.trigger_scan();
+    let session = current().filter(|s| s.model.apps == model.apps).unwrap_or_else(|| install(model, false));
+    if session.continuous {
+        session.coord.trigger_scan();
         return;
     }
-    let coord = Coordinator::new(model.wanted_app.get_untracked());
+    let coord = session.coord.clone();
     let main = aureole::main_thread_sender();
     let _ = thread::Builder::new().name("devtools-scan-once".into()).spawn(move || {
         scan_once(&coord, &main, std::process::id());
@@ -206,14 +242,17 @@ fn discovery_loop(coord: Arc<Coordinator>, main: aureole::MainThreadSender) {
 
 fn scan_once(coord: &Arc<Coordinator>, main: &aureole::MainThreadSender, self_pid: u32) {
     let apps = filter_apps(discovery::list(), self_pid);
-    let apps_for_ui = apps.clone();
-    main.send(move || update_apps(apps_for_ui));
 
     let (wanted, has_active, stopped) = {
         let state = coord.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (state.wanted, state.active.is_some(), state.stopped)
     };
-    if stopped || has_active {
+    if stopped {
+        return;
+    }
+    let apps_for_ui = apps.clone();
+    coord.post(main, move |s| s.update_apps(apps_for_ui));
+    if has_active {
         return;
     }
 
@@ -224,7 +263,7 @@ fn scan_once(coord: &Arc<Coordinator>, main: &aureole::MainThreadSender, self_pi
                 && let Some(app) = candidates.iter().find(|a| a.pid == pid)
             {
                 let msg = version_mismatch_notice(app, VERSION);
-                main.send(move || show_notice(msg));
+                coord.post(main, move |s| s.model.notice.set(Some(msg)));
                 return;
             }
             let live = candidates.iter().find(|app| {
@@ -236,7 +275,7 @@ fn scan_once(coord: &Arc<Coordinator>, main: &aureole::MainThreadSender, self_pi
             });
             if let Some(app) = live {
                 let msg = version_mismatch_notice(app, VERSION);
-                main.send(move || show_notice(msg));
+                coord.post(main, move |s| s.model.notice.set(Some(msg)));
             }
         }
         PickOutcome::Connect(app) => {
@@ -259,23 +298,24 @@ fn scan_once(coord: &Arc<Coordinator>, main: &aureole::MainThreadSender, self_pi
                         coord.mark_closed(generation);
                         return;
                     }
+                    // 先投递发送端，避免读线程先收到 Welcome。
+                    coord.post(main, move |s| s.attach_connection(generation, tx));
                     let coord_for_read = coord.clone();
                     let main_for_read = main.clone();
                     if thread::Builder::new()
                         .name("devtools-read".into())
                         .spawn(move || {
                             read_loop(reader, MAX_MESSAGE_LINE, |message| {
-                                main_for_read.send(move || deliver(generation, message));
+                                coord_for_read.post(&main_for_read, move |s| s.deliver(generation, message));
                             });
                             coord_for_read.mark_closed(generation);
-                            main_for_read.send(move || closed(generation));
+                            coord_for_read.post(&main_for_read, move |s| s.closed(generation));
                         })
                         .is_err()
                     {
                         coord.mark_closed(generation);
-                        return;
+                        coord.post(main, move |s| s.closed(generation));
                     }
-                    main.send(move || attach_connection(generation, tx));
                 }
                 Err(_) => {
                     // 连不上：崩溃后留下的发现文件
@@ -333,49 +373,35 @@ fn reachable(app: &AppEntry) -> bool {
         .is_some()
 }
 
-fn update_apps(apps: Vec<AppEntry>) {
-    if let Some(model) = CURRENT.with(|c| *c.borrow())
-        && model.apps.with_untracked(|known| *known != apps)
-    {
-        model.apps.set(apps);
+impl Session {
+    fn update_apps(&self, apps: Vec<AppEntry>) {
+        if self.model.apps.try_with(|known| *known != apps) == Some(true) {
+            self.model.apps.set(apps);
+        }
     }
-}
 
-fn show_notice(message: String) {
-    if let Some(model) = CURRENT.with(|c| *c.borrow()) {
-        model.notice.set(Some(message));
-    }
-}
-
-fn attach_connection(generation: u64, tx: SyncSender<String>) {
-    if generation < GENERATION.with(Cell::get) {
-        return;
-    }
-    GENERATION.with(|g| g.set(generation));
-    if let Some(model) = CURRENT.with(|c| *c.borrow()) {
-        model.set_sink(move |request| {
+    fn attach_connection(&self, generation: u64, tx: SyncSender<String>) {
+        if generation < self.generation.get() {
+            return;
+        }
+        self.generation.set(generation);
+        self.model.set_sink(move |request| {
             if let Ok(line) = serde_json::to_string(request) {
                 let _ = tx.try_send(line);
             }
         });
     }
-}
 
-/// 消息回到主线程
-fn deliver(generation: u64, message: Message) {
-    if generation == GENERATION.with(Cell::get)
-        && let Some(model) = CURRENT.with(|c| *c.borrow())
-    {
-        model.apply(message);
+    fn deliver(&self, generation: u64, message: Message) {
+        if generation == self.generation.get() {
+            self.model.apply(message);
+        }
     }
-}
 
-/// 连接断了（应用退出、换成新程序）：下一轮再连
-fn closed(generation: u64) {
-    if generation == GENERATION.with(Cell::get) {
-        GENERATION.with(|g| g.set(g.get().wrapping_add(1)));
-        if let Some(model) = CURRENT.with(|c| *c.borrow()) {
-            model.disconnected();
+    fn closed(&self, generation: u64) {
+        if generation == self.generation.get() {
+            self.generation.set(generation.wrapping_add(1));
+            self.model.disconnected();
         }
     }
 }

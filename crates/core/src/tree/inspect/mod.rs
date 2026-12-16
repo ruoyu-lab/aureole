@@ -963,6 +963,20 @@ impl TreeInspector {
         self.0.borrow().inspect_element(node_id(id))
     }
 
+    /// 取当前元素上的局部点。沿用指针事件的变换、偏移和滚动换算。
+    pub fn local_point(&self, id: u64, window: [f32; 2]) -> Option<[f32; 2]> {
+        let tree = self.0.borrow();
+        let id = node_id(id);
+        tree.nodes.get(id)?;
+        Some(tree.local_point(id, window))
+    }
+
+    /// 只为正在检查的元素查询附加信息。调用宿主代码前放开树的借用。
+    pub fn inspection(&self, id: u64, local: Option<[f32; 2]>) -> Option<crate::Inspection> {
+        let provider = self.0.borrow().nodes.cold(node_id(id))?.inspection.clone()?;
+        Some(reactive::untracked(|| provider(local)))
+    }
+
     /// 元素显示的名字（元素树里那样）；不在这棵树里时是 `None`
     pub fn label(&self, id: u64) -> Option<String> {
         let t = self.0.borrow();

@@ -40,8 +40,11 @@ fn build_standard_dialog(frame: StandardDialogFrame<'_>) -> Element {
         .style(frame.dialog_style)
         .name(frame.name)
         .accessibility_role(frame.role)
-        .accessibility_name(frame.title.to_owned())
-        .child(text(frame.title.to_owned()).style(&part::TITLE.style()).style(frame.title_style).accessibility_role(Role::Heading).accessibility_name(frame.title.to_owned()));
+        .accessibility_name(frame.title.to_owned());
+    if crate::mobile::is_narrow() {
+        el = el.width(pct(100)).radius(0).shadow(Shadow::new(0.0, 0.0, 0.0, Color::TRANSPARENT));
+    }
+    el = el.child(text(frame.title.to_owned()).style(&part::TITLE.style()).style(frame.title_style).accessibility_role(Role::Heading).accessibility_name(frame.title.to_owned()));
     if let Some(message) = frame.message {
         el = el
             .accessibility_description(message.to_owned())
@@ -544,18 +547,22 @@ impl Dialog {
             let (children, actions, sheet_body_style, sheet_actions_style) = content(handle).into_parts();
             let body = children.into_iter().fold(column().style(&part::BODY.style()).style(&body_style).style(&sheet_body_style), Element::child);
             let limit = move || {
-                let win_limit = (window_size()[1] - 180.0).max(140.0);
+                let win_limit = (window_size()[1] - aureole::safe_area().top - crate::mobile::bottom_clearance() - 180.0).max(140.0);
                 max_height.map_or(win_limit, |h| h.min(win_limit))
             };
+            let narrow = crate::mobile::is_narrow();
             let mut el = column()
                 .style(&part::CUSTOM.style())
                 .style(&dialog_style)
                 .name("dialog")
-                .width(move || width.min((window_size()[0] - 32.0).max(240.0)))
                 .accessibility_role(Role::Dialog)
-                .accessibility_name(title.clone())
-                .child(header)
-                .child(scroll_y(body).max_height(limit).min_height(0));
+                .accessibility_name(title.clone());
+            el = if narrow {
+                el.width(pct(100)).radius(0).border(0, Color::TRANSPARENT).shadow(Shadow::new(0.0, 0.0, 0.0, Color::TRANSPARENT))
+            } else {
+                el.width(move || width.min((window_size()[0] - 32.0).max(240.0)))
+            };
+            el = el.child(header).child(scroll_y(body).max_height(limit).min_height(0));
             if let Some(note) = &note {
                 el = el.accessibility_description(note.clone());
             }

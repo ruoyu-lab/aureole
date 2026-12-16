@@ -16,7 +16,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
-/// 协议的版本：改了消息的样子就加一
+/// 不兼容的协议变更加一。元素详情的可选字段允许版本 13 的旧端忽略或省略。
 pub const VERSION: u32 = 13;
 
 /// 单条工具发往应用的请求允许的最大字节长度（防止异常或恶意超大单行耗尽内存）
@@ -722,9 +722,25 @@ pub struct HandlerInfo {
     pub location: SourceLocation,
 }
 
+/// 选中元素内由应用解释的对象。坐标使用元素局部的逻辑像素。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InspectionInfo {
+    /// 宿主提供的对象名
+    pub title: String,
+    /// 直接在应用中点选的位置；从树里选中时为空
+    pub point: Option<[f32; 2]>,
+    /// 对象范围，依次为左、上、宽、高
+    pub bounds: Option<[f32; 4]>,
+    /// 按显示顺序排列的名称和值
+    pub fields: Vec<(String, String)>,
+}
+
 /// 选中的元素的详细信息
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ElementDetail {
+    /// 应用可选的自定义检查结果，旧应用不发送此字段
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<InspectionInfo>,
     /// 编号
     pub id: u64,
     /// 种类名

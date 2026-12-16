@@ -348,11 +348,8 @@ fn shifted(fill: Fill, shift: f32) -> Option<Fill> {
     if a == 0 {
         return None;
     }
-    let linear = |v: u8| {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
-    let luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
+    let [lr, lg, lb, _] = c.to_linear();
+    let luminance = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
     let target = if luminance > 0.06 { 0.0 } else { 255.0 };
     // 往白里调得少一点：深色的底上同样的量显得更跳
     let amount = if luminance > 0.06 { shift } else { shift * 0.75 };

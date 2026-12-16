@@ -1,12 +1,23 @@
 //! 窗口顶上的标题栏：既可交给 [`crate::Shell::top_bar`]（默认顶上单独一条，也可设成 [`TopBar::integrated`] 融进侧栏和内容区最上面），
 //! 也可以脱离 [`crate::Shell`] 直接作为独立元素放进任意自定义窗口布局（如工作台顶栏）。
 
+use std::rc::Rc;
+
 use aureole::Prop;
 use aureole::prelude::*;
 use aureole::title_bar_info;
 
-use crate::IconButton;
+use crate::{IconButton, SplitBackButton};
 use crate::parts::top_bar as part;
+
+enum TopBarSlot {
+    Static(Box<Element>),
+    Conditional { visible: Rc<dyn Fn() -> bool>, build: Rc<dyn Fn() -> Element> },
+}
+
+/// 顶栏子项的内部封装（允许条件显隐项在隐藏时不占间距），供 [`TopBarItem`] 内部使用
+#[doc(hidden)]
+pub struct TopBarEntry(TopBarSlot);
 
 /// 独立使用时顶栏最小高度，逻辑像素
 const STANDALONE_STRIP: f32 = 38.0;
@@ -17,8 +28,8 @@ const DIVIDER_SPACE: f32 = 9.0;
 pub struct TopBar {
     title: Prop<String>,
     icon: Option<Element>,
-    leading: Vec<Element>,
-    trailing: Vec<Element>,
+    leading: Vec<TopBarSlot>,
+    trailing: Vec<TopBarSlot>,
     integrated: bool,
     title_style: Style,
     icon_style: Style,
@@ -60,13 +71,13 @@ impl TopBar {
 
     /// 左边的按钮（后退、前进、搜索），排在收起侧栏的按钮后面，可以加几个。图标按钮在这里自动小一号
     pub fn leading(mut self, item: impl TopBarItem) -> Self {
-        self.leading.push(item.into_top_bar());
+        self.leading.push(item.into_top_bar_entry().0);
         self
     }
 
     /// 右边的按钮（分享、更多），可以加几个。图标按钮在这里自动小一号
     pub fn trailing(mut self, item: impl TopBarItem) -> Self {
-        self.trailing.push(item.into_top_bar());
+        self.trailing.push(item.into_top_bar_entry().0);
         self
     }
 
@@ -118,29 +129,36 @@ impl TopBar {
         let small = crate::parts::icon_button::small_size(&m);
         let strip = move || (title_bar_info().height - 2.0 * crate::window::controls_offset_y(win)).max(STANDALONE_STRIP) + extra;
         let has_leading = !leading.is_empty();
-        let left_pad = move || match title_bar_info().controls {
-            Some(c) => c.x + c.width + 11.0,
-            None if has_leading => ((strip() - small) / 2.0).max(8.0),
-            None => 0.0,
+        let left_pad = move || {
+            let base = match title_bar_info().controls {
+                Some(c) => c.x + c.width + 11.0,
+                None if has_leading => ((strip() - small) / 2.0).max(8.0),
+                None => 0.0,
+            };
+            base + aureole::safe_area().left
         };
-        let right_pad = move || if crate::window::owns_controls() { 4.0 } else { ((strip() - small) / 2.0).max(8.0) };
+        let right_pad = move || {
+            let base = if crate::window::owns_controls() { 4.0 } else { ((strip() - small) / 2.0).max(8.0) };
+            base + aureole::safe_area().right
+        };
 
         let bar_part = if integrated { &part::INTEGRATED } else { &part::ROOT };
         let line_part = if integrated { &part::INTEGRATED_LINE } else { &part::LINE };
         let mut bar = row()
             .style(&bar_part.style())
             .name("top_bar")
-            .height(strip)
+            .height(move || strip() + aureole::safe_area().top)
+            .padding_top(move || aureole::safe_area().top)
             .window_drag_area(crate::window::is_full);
         if has_leading {
-            let lead = leading.into_iter().fold(row().style(&part::LEADING.style()).style(&leading_style).padding_left(left_pad), Element::child);
+            let lead = mount_slots(row().style(&part::LEADING.style()).style(&leading_style).padding_left(left_pad), leading, None);
             bar = bar.child(lead);
         } else {
             bar = bar.child(rect().width(left_pad).shrink(0));
         }
         bar = bar
             .child(title_view(title, icon, "top_bar:title", &title_style, &icon_style))
-            .child(trailing.into_iter().fold(row().style(&part::TRAILING.style()).style(&trailing_style).padding_right(right_pad), Element::child))
+            .child(mount_slots(row().style(&part::TRAILING.style()).style(&trailing_style).padding_right(right_pad), trailing, None))
             .child_when(crate::window::owns_controls, || crate::window::controls().height(pct(100)));
         let el = column().shrink(0).child(bar).child(rect().style(&line_part.style()).style(&line_style));
         crate::apply_after(el, after)
@@ -157,7 +175,11 @@ impl TopBar {
         let TopBar { title, icon, leading, trailing, title_style, icon_style, leading_style, trailing_style, after, .. } = self;
         let used = signal(Rect::default());
         let small = crate::parts::icon_button::small_size(&aureole::theme::metrics());
-        let lead = leading.into_iter().fold(row().style(&part::LEADING.style()).style(&leading_style).padding_left(crate::window::lead).child(toggle), Element::child);
+        let lead = mount_slots(
+            row().style(&part::LEADING.style()).style(&leading_style).padding_left(move || crate::window::lead() + aureole::safe_area().left).child(toggle),
+            leading,
+            None,
+        );
         // 左边的按钮放不满侧栏的宽：补到内容区的左边；侧栏收起时平滑收到 9px（8px 间距 + 1px 竖线），竖线挂在占位盒内淡入淡出，避免显隐跳动
         let fill = move || {
             let target = if beside() { side() - used.get().width } else { DIVIDER_SPACE };
@@ -180,17 +202,21 @@ impl TopBar {
                     .exit(Property::Opacity, 0.0)
                     .on_mount(move || shown.set(true))
             });
-        // 右边距和上边距保持相等；自绘窗口按钮平台则留 4 像素空隙
-        let right_pad = move || if crate::window::owns_controls() { 4.0 } else { ((strip() - small) / 2.0).max(0.0) };
+        // 右边距和上边距保持相等；自绘窗口按钮平台则留 4 像素空隙，并叠加右侧安全区
+        let right_pad = move || {
+            let base = if crate::window::owns_controls() { 4.0 } else { ((strip() - small) / 2.0).max(0.0) };
+            base + aureole::safe_area().right
+        };
         let bar = row()
             .style(&part::ROOT.style())
             .name("shell:top")
-            .height(strip)
+            .height(move || strip() + aureole::safe_area().top)
+            .padding_top(move || aureole::safe_area().top)
             .window_drag_area(crate::window::is_full)
             .child(lead.report_bounds(used))
             .child(divider_slot)
             .child(title_view(title, icon, "shell:title", &title_style, &icon_style))
-            .child(trailing.into_iter().fold(row().style(&part::TRAILING.style()).style(&trailing_style).padding_right(right_pad), Element::child))
+            .child(mount_slots(row().style(&part::TRAILING.style()).style(&trailing_style).padding_right(right_pad), trailing, None))
             .child_when(crate::window::owns_controls, || crate::window::controls().height(pct(100)));
         crate::apply_after(bar, after)
     }
@@ -211,10 +237,12 @@ impl TopBar {
         let used = signal(Rect::default());
         let small = crate::parts::icon_button::small_size(&aureole::theme::metrics());
         let lead_state = States::new().open(visible);
-        let lead = leading
-            .into_iter()
-            .fold(row().style(&part::LEADING.style()).style(&leading_style).child(toggle), |row, item| row.child(item.style_with(&part::LEADING_ITEM.style(), &lead_state)))
-            .position(|| px(crate::window::lead()), move || px(area_rect.get().y + (strip() - small) / 2.0))
+        let lead = mount_slots(
+            row().style(&part::LEADING.style()).style(&leading_style).child(toggle),
+            leading,
+            Some((part::LEADING_ITEM.style(), lead_state)),
+        )
+            .position(move || px(crate::window::lead() + aureole::safe_area().left), move || px(area_rect.get().y + aureole::safe_area().top + (strip() - small) / 2.0))
             .report_bounds(used);
         // 与侧栏占位同步按同一 `slide()` 曲线过渡宽度，既消除 `area_rect` 滞后一帧引起的标题抖动，又把竖线收进占位盒内淡入淡出避免 9px 横跳
         let left_fill = move || {
@@ -257,16 +285,20 @@ impl TopBar {
                 0.0
             }
         };
-        // 右边按钮离上边和右边等距
-        let right_pad = move || if crate::window::owns_controls() { 4.0 } else { ((strip() - small) / 2.0).max(0.0) };
+        // 右边按钮离上边和右边等距，并让开右侧安全区
+        let right_pad = move || {
+            let base = if crate::window::owns_controls() { 4.0 } else { ((strip() - small) / 2.0).max(0.0) };
+            base + aureole::safe_area().right
+        };
         let header = row()
             .style(&part::INTEGRATED.style())
             .name("shell:top")
-            .height(strip)
+            .height(move || strip() + aureole::safe_area().top)
+            .padding_top(move || aureole::safe_area().top)
             .window_drag_area(crate::window::is_full)
             .child(divider_slot)
             .child(title_view(title, icon, "shell:title", &title_style, &icon_style))
-            .child(trailing.into_iter().fold(row().style(&part::TRAILING.style()).style(&trailing_style).padding_right(right_pad), Element::child))
+            .child(mount_slots(row().style(&part::TRAILING.style()).style(&trailing_style).padding_right(right_pad), trailing, None))
             .child_when(crate::window::owns_controls, move || rect().width(right_reserve).shrink(0));
         (lead, crate::apply_after(header, after))
     }
@@ -290,15 +322,54 @@ fn title_view(title: Prop<String>, icon: Option<Element>, name: &'static str, ti
     }
 }
 
-/// 能放进标题栏的：图标按钮（自动小一号）、任何元素（原样放）
+fn mount_slots(mut container: Element, slots: Vec<TopBarSlot>, item_style: Option<(Style, States)>) -> Element {
+    for slot in slots {
+        container = match slot {
+            TopBarSlot::Static(el) => match &item_style {
+                Some((style, states)) => container.child((*el).style_with(style, states)),
+                None => container.child(*el),
+            },
+            TopBarSlot::Conditional { visible, build } => match &item_style {
+                Some((style, states)) => {
+                    let style = style.clone();
+                    let states = states.clone();
+                    container.child_when(move || visible(), move || build().style_with(&style, &states))
+                }
+                None => container.child_when(move || visible(), move || build()),
+            },
+        };
+    }
+    container
+}
+
+/// 能放进标题栏的：图标按钮（自动小一号）、分栏返回按钮（自动按收起态显隐）、任何元素（原样放）
 pub trait TopBarItem {
     /// 建成放进标题栏的元素
     fn into_top_bar(self) -> Element;
+
+    #[doc(hidden)]
+    fn into_top_bar_entry(self) -> TopBarEntry
+    where
+        Self: Sized,
+    {
+        TopBarEntry(TopBarSlot::Static(Box::new(self.into_top_bar())))
+    }
 }
 
 impl TopBarItem for IconButton {
     fn into_top_bar(self) -> Element {
         self.compact(true).build()
+    }
+}
+
+impl TopBarItem for SplitBackButton {
+    fn into_top_bar(self) -> Element {
+        self.compact(true).build()
+    }
+
+    fn into_top_bar_entry(self) -> TopBarEntry {
+        let (visible, build) = self.into_conditional(true);
+        TopBarEntry(TopBarSlot::Conditional { visible, build })
     }
 }
 

@@ -155,16 +155,6 @@ fn push_group(list: &mut DisplayList, layers: &mut [LayerInfo], quads: std::ops:
     layers[layer as usize - 1].group = true;
 }
 
-/// 分组在屏幕上的范围由渲染线程按层变换算，这里给出每层图元在层坐标里的外接矩形（`layer_bounds` 已经是层数 + 1 项）
-pub(super) fn layer_bounds(list: &mut DisplayList) {
-    list.layer_bounds.fill(scene::EMPTY_BOUNDS);
-    for quad in &list.quads {
-        let b = quad.bounds();
-        let l = &mut list.layer_bounds[quad.layer as usize];
-        *l = [l[0].min(b[0]), l[1].min(b[1]), l[2].max(b[2]), l[3].max(b[3])];
-    }
-}
-
 /// 层 `layer`（层号，0 是根层）自己或祖先层带着 3D 设置：变换可能有透视
 pub(crate) fn may_project(layers: &[LayerInfo], mut layer: u32) -> bool {
     while layer != 0 {
@@ -358,7 +348,7 @@ impl Tree {
         list.groups.sort_by_key(|g| (g.quads.start, std::cmp::Reverse(g.quads.end), g.layers.start));
         if !list.groups.is_empty() {
             list.layer_bounds.resize(layers.len() + 1, scene::EMPTY_BOUNDS);
-            layer_bounds(&mut list);
+            self.paint.canvases.layer_bounds(&mut list, false);
         }
         #[cfg(feature = "inspect")]
         self.paint_inspector_highlight(&mut list, &layers);
@@ -570,7 +560,13 @@ impl Tree {
                 ink.gradient = gradient.push(list, bounds, &local);
             }
             let mut cx = PaintContext { tree: self, id, area: &area, layers, list, ink, placed: None, border_over_content: false };
-            kind.paint(&mut cx);
+            if let Some(canvas) = kind.downcast_mut::<crate::canvas::CanvasKind>() {
+                let start = [cx.list.quads.len(), cx.list.clips.len(), cx.list.gradients.len()];
+                crate::kinds::ElementKind::paint(canvas, &mut cx);
+                canvas.placement = super::canvas_patch::CanvasPatches::record(&mut cx, start);
+            } else {
+                kind.paint(&mut cx);
+            }
             placed = cx.placed;
             border_over_content = cx.border_over_content;
             self.nodes.put_kind(id, kind);

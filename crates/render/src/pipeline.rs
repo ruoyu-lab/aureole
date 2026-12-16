@@ -22,7 +22,7 @@ use crate::Quad;
 use crate::disk_cache::DiskCache;
 use crate::encoder::OFFSCREEN;
 
-pub(crate) const QUAD_SHADER: &str = include_str!("shaders/quad.wgsl");
+pub(crate) const QUAD_SHADER: &str = concat!(include_str!("shaders/srgb.wgsl"), include_str!("shaders/quad.wgsl"));
 const BLUR_SHADER: &str = include_str!("shaders/blur.wgsl");
 const CUSTOM_SHADER: &str = include_str!("shaders/custom.wgsl");
 
@@ -30,7 +30,7 @@ const CUSTOM_SHADER: &str = include_str!("shaders/custom.wgsl");
 pub(crate) const COMPILE_LOG: &str = "aureole::pipeline";
 
 /// 一种目标格式上，一个着色器入口（图元、合成、每个自定义着色器）最多的变体数：特性的每种组合一个
-pub(crate) const MAX_VARIANTS_PER_FORMAT: usize = 8;
+pub(crate) const MAX_VARIANTS_PER_FORMAT: usize = 16;
 const _: () = assert!(1 << ShaderFeatures::COUNT <= MAX_VARIANTS_PER_FORMAT, "着色器特性太多：变体数超过上限");
 
 /// 图元的逐实例顶点属性：和 [`Quad`] 的字段、`shaders/quad.wgsl` 里 `QuadIn` 的 `@location` 一一对应
@@ -307,7 +307,7 @@ pub(crate) fn blur_module(device: &wgpu::Device) -> wgpu::ShaderModule {
 }
 
 /// `features` 决定着色器里按透视算裁剪的那一段（`PROJECTIVE_CLIPS`）、把扩展范围的颜色放进目标的那一段
-/// （`EXTENDED_COLORS`）、单独的投影 / 内阴影 / 渐变边框（`RICH_SHAPES`）要不要编译进来
+/// （`EXTENDED_COLORS`）、单独的投影 / 内阴影 / 渐变边框（`RICH_SHAPES`）、画布里的图片（`SPRITES`）要不要编译进来
 fn create(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -322,6 +322,7 @@ fn create(
         ("PROJECTIVE_CLIPS", flag(ShaderFeatures::PROJECTIVE_CLIPS)),
         ("EXTENDED_COLORS", flag(ShaderFeatures::EXTENDED_COLORS)),
         ("RICH_SHAPES", flag(ShaderFeatures::RICH_SHAPES)),
+        ("SPRITES", flag(ShaderFeatures::SPRITES)),
     ];
     let start = Instant::now();
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

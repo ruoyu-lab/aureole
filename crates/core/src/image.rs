@@ -155,6 +155,30 @@ impl ImageSource {
     }
 }
 
+impl ImageSource {
+    /// 同一份来源（克隆出来的）：只比地址，不看路径的内容，也不管文件的修订号。画布一次画几千个图块时用它认出是同一张图
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        let data = match (&self.kind, &other.kind) {
+            (SourceKind::File(a), SourceKind::File(b)) => Arc::ptr_eq(a, b),
+            (SourceKind::Bytes(a), SourceKind::Bytes(b)) => Arc::ptr_eq(a, b),
+            (SourceKind::Static(a), SourceKind::Static(b)) => std::ptr::eq(*a, *b),
+            (SourceKind::Rgba { width: aw, pixels: a, .. }, SourceKind::Rgba { width: bw, pixels: b, .. }) => aw == bw && Arc::ptr_eq(a, b),
+            (SourceKind::RgbaF32 { width: aw, pixels: a, .. }, SourceKind::RgbaF32 { width: bw, pixels: b, .. }) => aw == bw && Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        data && self.max_size == other.max_size
+    }
+
+    /// 取得这张图片（没解码过的交给后台解码）。打开了图片监视时，文件改了修订号就变，换一个缓存条目重新解码
+    pub(crate) fn acquire(&self) -> ImageRef {
+        let mut source = self.clone();
+        if let SourceKind::File(path) = &source.kind {
+            source.revision = image_revision(path);
+        }
+        untracked(|| loader::acquire(&source))
+    }
+}
+
 impl PartialEq for ImageSource {
     fn eq(&self, other: &Self) -> bool {
         self.key() == other.key()
@@ -302,6 +326,23 @@ pub enum ImageFit {
     ScaleDown,
 }
 
+impl ImageFit {
+    /// 将原始尺寸 `natural` 放入 `area` 时的显示尺寸。两者使用同一单位，结果包含被裁掉的部分。
+    pub fn fitted_size(self, natural: [f32; 2], area: [f32; 2]) -> [f32; 2] {
+        let [iw, ih] = natural;
+        let [w, h] = area;
+        let scale = match self {
+            Self::Stretch => return area,
+            _ if iw <= 0.0 || ih <= 0.0 => return [0.0; 2],
+            Self::None => return natural,
+            Self::Contain => (w / iw).min(h / ih),
+            Self::Cover => (w / iw).max(h / ih),
+            Self::ScaleDown => (w / iw).min(h / ih).min(1.0),
+        };
+        [iw * scale, ih * scale]
+    }
+}
+
 impl IntoProp<ImageFit> for ImageFit {
     fn into_prop(self) -> Prop<ImageFit> {
         Prop::Static(self)
@@ -385,6 +426,11 @@ pub fn image_cache_stats() -> ImageCacheStats {
 /// 没人用的解码结果最多留多少字节（默认 64MB），超出时先丢最久没用的；0 表示不留
 pub fn set_image_cache_budget(bytes: u64) {
     loader::set_budget(bytes as usize);
+}
+
+/// 清空不再被元素引用的已解码图片留存缓存（预算不变，正在显示的图片不受影响）
+pub(crate) fn clear_retained_cache() {
+    loader::clear_retained();
 }
 
 /// 等这个线程提交的后台解码全部完成（测试、截图用）。按进展等：解码线程池（全进程共用）连续 `stall` 没有解完任何一张
@@ -740,6 +786,8 @@ enum Slot {
 pub(crate) enum Key {
     Image(u64),
     Player(u64),
+    /// 画布里的动图：只画第一帧，用到它的画布共用
+    Still(u64),
     #[cfg(feature = "svg")]
     Embedded(u64),
 }
@@ -927,7 +975,11 @@ impl ImageSystem {
 
     /// 这棵树里没人用了：释放单独的纹理（图集里的位置在下次重新装箱时收回）
     fn release(&mut self, image: &ImageRef) {
-        let key = Key::Image(image.id());
+        self.release_key(Key::Image(image.id()));
+    }
+
+    /// 放掉一处引用；没人用了就释放
+    fn release_key(&mut self, key: Key) {
         let Some(entry) = self.images.get_mut(&key) else { return };
         entry.users -= 1;
         if entry.users == 0 {
@@ -935,6 +987,86 @@ impl ImageSystem {
             if let Some(Slot::Texture(id)) = entry.slot {
                 self.updates.push(AtlasUpdate::Image(ImageUpdate::Release { id }));
             }
+        }
+    }
+
+    /// 画布用到的图片从 `held` 换成 `used`：新用到的占一个引用，不用了的放掉。有解码好、还没有位置的，
+    /// 下一次 [`Self::prepare`] 时分配（局部更新不会走到那里，见 [`Self::is_settled`]）
+    pub fn hold(&mut self, held: &mut Vec<HeldImage>, used: &[ImageRef]) {
+        if held.is_empty() && used.is_empty() {
+            return;
+        }
+        for image in used {
+            let still = matches!(image.status(), Status::Ready { frames: Some(_), .. });
+            if held.iter().any(|h| h.still == still && h.image.same(image)) {
+                continue;
+            }
+            self.retain(image);
+            if let (true, Status::Ready { data, .. }) = (still, image.status()) {
+                let entry = TreeImage { image: image.clone(), users: 0, slot: None, frame: Some(data) };
+                self.images.entry(Key::Still(image.id())).or_insert(entry).users += 1;
+            }
+            held.push(HeldImage { image: image.clone(), still });
+        }
+        held.retain(|h| {
+            let still = matches!(h.image.status(), Status::Ready { frames: Some(_), .. });
+            let kept = h.still == still && used.iter().any(|image| image.same(&h.image));
+            if !kept {
+                if h.still {
+                    self.release_key(Key::Still(h.image.id()));
+                }
+                self.release(&h.image);
+            }
+            kept
+        });
+        self.dirty |= used.iter().any(|image| !self.is_settled(image));
+    }
+
+    /// 画布里的一张图片放在哪。还没有位置时（画布画在 [`Self::prepare`] 之后）马上分配，不动已经放好的图片：
+    /// 图集里没有地方就单独一张纹理。没解码好、解码失败、是 SVG 文件时是 `None`
+    pub fn place(&mut self, image: &ImageRef) -> Option<PlacedImage> {
+        let Status::Ready { natural, data, frames } = image.status() else { return None };
+        if natural[0] == 0 || natural[1] == 0 {
+            return None;
+        }
+        let key = if frames.is_some() { Key::Still(image.id()) } else { Key::Image(image.id()) };
+        let slot = match self.images.get(&key)?.slot {
+            Some(slot) => slot,
+            None => {
+                self.place_now(key, data.clone());
+                self.images.get(&key)?.slot?
+            }
+        };
+        let (bounds, kind) = self.texture_range(slot, &data);
+        let texture = match slot {
+            Slot::Texture(id) => Some(id),
+            Slot::Atlas(_) => None,
+        };
+        Some(PlacedImage { natural: natural.map(|n| n as f32), bounds, kind, texture, extended: data.encoding != ImageEncoding::Srgb8 })
+    }
+
+    /// 图片已经有位置了，或者不会有（还没解码好、失败了）：局部更新时不用分配
+    pub fn is_settled(&self, image: &ImageRef) -> bool {
+        let Status::Ready { frames, .. } = image.status() else { return true };
+        let key = if frames.is_some() { Key::Still(image.id()) } else { Key::Image(image.id()) };
+        self.images.get(&key).is_some_and(|entry| entry.slot.is_some())
+    }
+
+    fn place_now(&mut self, key: Key, data: Arc<ImageData>) {
+        if !fits_atlas(&data) {
+            return self.create_texture(key, data);
+        }
+        if self.atlas_size == 0 {
+            // 图集还没建：里面没有别的图片，装箱不会挪动谁
+            return self.repack(vec![key]);
+        }
+        let [w, h] = data.storage();
+        match self.shelves.allocate(w, h) {
+            Some(at) => {
+                self.updates.push(AtlasUpdate::Image(ImageUpdate::Atlas { x: at[0], y: at[1], image: data }));
+                self.images.get_mut(&key).expect("刚查到").slot = Some(Slot::Atlas(at));
+            }
+            None => self.create_texture(key, data),
         }
     }
 
@@ -1087,6 +1219,53 @@ impl ImageSystem {
     }
 }
 
+/// 画布占着的一张图片（[`ImageSystem::hold`]）
+pub(crate) struct HeldImage {
+    image: ImageRef,
+    /// 是动图：另外占着第一帧的位置
+    still: bool,
+}
+
+/// 画布里的一张图片在 GPU 资源里的位置（[`ImageSystem::place`]）
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PlacedImage {
+    /// 原图大小，像素
+    pub natural: [f32; 2],
+    /// 整张图在纹理里的范围 `[u0, v0, u1, v1]`
+    bounds: [f32; 4],
+    /// [`Quad::IMAGE`] 或 [`Quad::IMAGE_TEXTURE`]
+    kind: u32,
+    /// 单独的纹理的编号
+    pub texture: Option<u32>,
+    /// 广色域、HDR 的图
+    pub extended: bool,
+}
+
+impl PlacedImage {
+    /// 把 `quad`（矩形、变换、透明度、裁剪都设好了）变成图片图元：原图的 `region`（像素，`[x, y, 宽, 高]`）铺满它。
+    /// 采样夹在这一块里面，不会带进图集里挨着的图块；`fill` 乘到像素上，`pixelated` 时放大不平滑
+    pub fn fill(&self, quad: &mut Quad, region: [f32; 4], flip: [bool; 2], pixelated: bool) {
+        let [u0, v0, u1, v1] = self.bounds;
+        let u = |x: f32| u0 + x / self.natural[0] * (u1 - u0);
+        let v = |y: f32| v0 + y / self.natural[1] * (v1 - v0);
+        let [x, y, w, h] = region;
+        let range = [u(x), v(y), u(x + w), v(y + h)];
+        quad.uv = range;
+        if flip[0] {
+            quad.uv.swap(0, 2);
+        }
+        if flip[1] {
+            quad.uv.swap(1, 3);
+        }
+        // 超出图片的部分重复边上的像素：图集里旁边放着别的图片
+        quad.shadow_offset = [range[0].clamp(u0, u1), range[1].clamp(v0, v1)];
+        quad.shadow_blur = range[2].clamp(u0, u1);
+        quad.border_width = range[3].clamp(v0, v1);
+        quad.kind = self.kind;
+        quad.shadow_color = Quad::sprite_flags(pixelated);
+    }
+}
+
 /// 生成图片图元需要的元素信息
 pub(crate) struct ImageArea {
     /// 元素的范围和内容区（去掉内边距），布局坐标
@@ -1153,17 +1332,8 @@ fn fits_atlas(data: &ImageData) -> bool {
 
 /// 按 fit 和对齐，图片在内容区里的位置和大小 `[x, y, w, h]`（相对内容区左上角）
 pub(crate) fn fit_rect(fit: ImageFit, position: [f32; 2], natural: [f32; 2], area: [f32; 2]) -> [f32; 4] {
-    let [iw, ih] = natural;
     let [w, h] = area;
-    let contain = (w / iw).min(h / ih);
-    let scale = match fit {
-        ImageFit::Stretch => return [0.0, 0.0, w, h],
-        ImageFit::Contain => contain,
-        ImageFit::Cover => (w / iw).max(h / ih),
-        ImageFit::None => 1.0,
-        ImageFit::ScaleDown => contain.min(1.0),
-    };
-    let (dw, dh) = (iw * scale, ih * scale);
+    let [dw, dh] = fit.fitted_size(natural, area);
     [(w - dw) * position[0], (h - dh) * position[1], dw, dh]
 }
 

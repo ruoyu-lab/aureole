@@ -4,14 +4,24 @@ use aureole::gpu::wgpu;
 
 use crate::geometry::Vertex3D;
 use crate::light::{ColorGradingOptions, DofOptions};
-use crate::renderer::shaders::{grid_shader_source, skybox_shader_source, tonemap_shader_source, wireframe_shader_source};
+use crate::renderer::shaders::{
+    grid_motion_shader_source, grid_shader_source, skybox_motion_shader_source, skybox_shader_source, tonemap_shader_source,
+    wireframe_shader_source,
+};
+use crate::renderer::taa::MOTION_FORMAT;
 
 pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// 共享给主 HDR 渲染通道的辅助管线
+/// 共享给主 HDR 渲染通道的辅助管线（运动矢量变体仅在开启 TAA 时按需构建）
 pub(crate) struct AuxPipelines {
-    pub(crate) skybox: wgpu::RenderPipeline,
-    pub(crate) grid: wgpu::RenderPipeline,
+    device: wgpu::Device,
+    layout: wgpu::PipelineLayout,
+    sample_count: u32,
+    depth_format: wgpu::TextureFormat,
+    skybox: std::sync::OnceLock<wgpu::RenderPipeline>,
+    grid: std::sync::OnceLock<wgpu::RenderPipeline>,
+    pub(crate) skybox_motion: Option<wgpu::RenderPipeline>,
+    pub(crate) grid_motion: Option<wgpu::RenderPipeline>,
 }
 
 /// 线框叠加（`ShadingMode::WireframeOverlay`）的管线：切到线框模式时才建
@@ -21,7 +31,7 @@ pub(crate) struct WirePipelines {
 }
 
 impl WirePipelines {
-    pub(crate) fn new(device: &wgpu::Device, frame_bgl: &wgpu::BindGroupLayout, sample_count: u32) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, frame_bgl: &wgpu::BindGroupLayout, sample_count: u32, depth_format: wgpu::TextureFormat) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene3d.wireframe_layout"),
             bind_group_layouts: &[Some(frame_bgl)],
@@ -57,7 +67,7 @@ impl WirePipelines {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth32Float,
+                    format: depth_format,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                     stencil: wgpu::StencilState::default(),
@@ -86,20 +96,139 @@ impl WirePipelines {
 }
 
 impl AuxPipelines {
-    pub(crate) fn new(device: &wgpu::Device, frame_bgl: &wgpu::BindGroupLayout, sample_count: u32) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, frame_bgl: &wgpu::BindGroupLayout, sample_count: u32, depth_format: wgpu::TextureFormat) -> Self {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("scene3d.aux_pipeline_layout"),
             bind_group_layouts: &[Some(frame_bgl)],
             immediate_size: 0,
         });
 
-        // 1. 全屏背景管线（Reversed-Z 深度 0.0，仅在未被不透明几何体遮挡处绘制）
+        Self {
+            device: device.clone(), layout, sample_count, depth_format,
+            skybox: Default::default(), grid: Default::default(),
+            skybox_motion: None, grid_motion: None,
+        }
+    }
+
+    pub(crate) fn skybox(&self) -> &wgpu::RenderPipeline {
+        self.skybox.get_or_init(|| {
+            let device = &self.device;
+            let layout = &self.layout;
+            let sample_count = self.sample_count;
+            let depth_format = self.depth_format;
+            // 1. 全屏背景管线（Reversed-Z 深度 0.0，仅在未被不透明几何体遮挡处绘制）
+            let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("scene3d.skybox_shader"),
+                source: wgpu::ShaderSource::Wgsl(skybox_shader_source().into()),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scene3d.skybox_pipeline"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &sky_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &sky_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    pub(crate) fn grid(&self) -> &wgpu::RenderPipeline {
+        self.grid.get_or_init(|| {
+            let device = &self.device;
+            let layout = &self.layout;
+            let sample_count = self.sample_count;
+            let depth_format = self.depth_format;
+            // 2. 无限抗锯齿参考网格 + Shadow Catcher 接触阴影管线
+            let grid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("scene3d.grid_shader"),
+                source: wgpu::ShaderSource::Wgsl(grid_shader_source().into()),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scene3d.grid_pipeline"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &grid_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &grid_shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+    }
+
+    /// 首次进入 TAA 运动矢量模式时按需创建双颜色附件（HDR + Motion）的天空与网格管线
+    pub(crate) fn ensure_motion(
+        &mut self,
+        device: &wgpu::Device,
+        frame_bgl: &wgpu::BindGroupLayout,
+        ext_bgl: &wgpu::BindGroupLayout,
+        sample_count: u32,
+        depth_format: wgpu::TextureFormat,
+    ) {
+        if self.skybox_motion.is_some() {
+            return;
+        }
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("scene3d.aux_motion_layout"),
+            bind_group_layouts: &[Some(frame_bgl), Some(ext_bgl)],
+            immediate_size: 0,
+        });
+        let motion_target = Some(wgpu::ColorTargetState {
+            format: MOTION_FORMAT,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+
         let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene3d.skybox_shader"),
-            source: wgpu::ShaderSource::Wgsl(skybox_shader_source().into()),
+            label: Some("scene3d.skybox_motion_shader"),
+            source: wgpu::ShaderSource::Wgsl(skybox_motion_shader_source().into()),
         });
-        let skybox = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scene3d.skybox_pipeline"),
+        self.skybox_motion = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scene3d.skybox_motion_pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &sky_shader,
@@ -109,7 +238,7 @@ impl AuxPipelines {
             },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
+                format: depth_format,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: wgpu::StencilState::default(),
@@ -120,23 +249,25 @@ impl AuxPipelines {
                 module: &sky_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    motion_target.clone(),
+                ],
             }),
             multiview_mask: None,
             cache: None,
-        });
+        }));
 
-        // 2. 无限抗锯齿参考网格 + Shadow Catcher 接触阴影管线
         let grid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene3d.grid_shader"),
-            source: wgpu::ShaderSource::Wgsl(grid_shader_source().into()),
+            label: Some("scene3d.grid_motion_shader"),
+            source: wgpu::ShaderSource::Wgsl(grid_motion_shader_source().into()),
         });
-        let grid = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("scene3d.grid_pipeline"),
+        self.grid_motion = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("scene3d.grid_motion_pipeline"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
                 module: &grid_shader,
@@ -146,7 +277,7 @@ impl AuxPipelines {
             },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
+                format: depth_format,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: wgpu::StencilState::default(),
@@ -157,17 +288,18 @@ impl AuxPipelines {
                 module: &grid_shader,
                 entry_point: Some("fs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    motion_target,
+                ],
             }),
             multiview_mask: None,
             cache: None,
-        });
-
-        Self { skybox, grid }
+        }));
     }
 }
 
@@ -300,7 +432,7 @@ impl TonemapPass {
             None => (0.0_f32, 0.1, 100.0),
         };
         let vals: [f32; 20] = [
-            exposure,
+            if exposure.is_finite() { exposure.min(65504.0) } else { 1.0 },
             tone_mapping_mode as f32,
             bloom_intensity,
             ssao_intensity,

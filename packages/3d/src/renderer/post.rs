@@ -720,6 +720,7 @@ impl PostPipelines {
         encoder: &mut wgpu::CommandEncoder,
         targets: &PostTargets,
         settings: BloomOptions,
+        timer: &mut crate::renderer::gpu_timer::FramePassRecorder<'_>,
     ) {
         if !settings.enabled || settings.intensity <= 1e-4 {
             return;
@@ -733,7 +734,14 @@ impl PostPipelines {
             settings.soft_knee.clamp(0.0, 1.0),
             1.0,
         );
-        run_fs_pass(encoder, &targets.bloom_mips[0].view, wgpu::LoadOp::Clear(wgpu::Color::BLACK), &self.prefilter_pipe, &targets.prefilter_bg);
+        run_fs_pass(
+            encoder,
+            &targets.bloom_mips[0].view,
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+            &self.prefilter_pipe,
+            &targets.prefilter_bg,
+            timer.render_pass_writes("后处理"),
+        );
 
         // 2. Downsample: mip[i-1] -> mip[i]
         for i in 1..BLOOM_MIPS {
@@ -752,6 +760,7 @@ impl PostPipelines {
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                 &self.downsample_pipe,
                 &targets.bloom_mips[i].down_bg,
+                timer.render_pass_writes("后处理"),
             );
         }
 
@@ -772,11 +781,13 @@ impl PostPipelines {
                 wgpu::LoadOp::Load,
                 &self.upsample_pipe,
                 &targets.bloom_mips[i].up_bg,
+                timer.render_pass_writes("后处理"),
             );
         }
     }
 
     /// 编码半分辨率边缘保持 SSAO 通道（原始半球采样 + 水平/垂直双边保边模糊）
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_ssao(
         &self,
         queue: &wgpu::Queue,
@@ -785,6 +796,7 @@ impl PostPipelines {
         view_proj: Mat4,
         inv_view_proj: Mat4,
         settings: SsaoOptions,
+        timer: &mut crate::renderer::gpu_timer::FramePassRecorder<'_>,
     ) {
         if !settings.enabled || settings.intensity <= 1e-4 {
             return;
@@ -807,9 +819,30 @@ impl PostPipelines {
         v_bytes[4..8].copy_from_slice(&(1.0 / hh).to_ne_bytes());
         queue.write_buffer(&self.ssao_blur_v_uniform, 0, &v_bytes);
 
-        run_fs_pass(encoder, &targets.ssao_raw_view, wgpu::LoadOp::Clear(wgpu::Color::WHITE), &self.ssao_raw_pipe, &targets.ssao_raw_bg);
-        run_fs_pass(encoder, &targets.ssao_tmp_view, wgpu::LoadOp::Clear(wgpu::Color::WHITE), &self.ssao_blur_pipe, &targets.ssao_blur_h_bg);
-        run_fs_pass(encoder, &targets.ssao_final_view, wgpu::LoadOp::Clear(wgpu::Color::WHITE), &self.ssao_blur_pipe, &targets.ssao_blur_v_bg);
+        run_fs_pass(
+            encoder,
+            &targets.ssao_raw_view,
+            wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+            &self.ssao_raw_pipe,
+            &targets.ssao_raw_bg,
+            timer.render_pass_writes("后处理"),
+        );
+        run_fs_pass(
+            encoder,
+            &targets.ssao_tmp_view,
+            wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+            &self.ssao_blur_pipe,
+            &targets.ssao_blur_h_bg,
+            timer.render_pass_writes("后处理"),
+        );
+        run_fs_pass(
+            encoder,
+            &targets.ssao_final_view,
+            wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+            &self.ssao_blur_pipe,
+            &targets.ssao_blur_v_bg,
+            timer.render_pass_writes("后处理"),
+        );
     }
 
     fn make_bloom_bg(&self, device: &wgpu::Device, uniform: &wgpu::Buffer, src: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -852,6 +885,7 @@ fn run_fs_pass(
     load: wgpu::LoadOp<wgpu::Color>,
     pipeline: &wgpu::RenderPipeline,
     bg: &wgpu::BindGroup,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("scene3d.post_pass"),
@@ -862,7 +896,7 @@ fn run_fs_pass(
             ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes,
         occlusion_query_set: None,
         multiview_mask: None,
     });

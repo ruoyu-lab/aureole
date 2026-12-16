@@ -24,7 +24,7 @@ use crate::frame::{FrameClock, FrameClockKind, FrameClockOptions};
 use crate::single_instance::InstanceRole;
 use crate::open::{OnOpen, Opened};
 use crate::system::{DialogDone, DialogOptions, SettingsChanged};
-use crate::title_bar::{OnTitleBarChange, TitleBarAction, TitleBarMetrics, TitleBarOptions, WindowMaterial};
+use crate::title_bar::{OnTitleBarChange, TitleBarAction, TitleBarMetrics, TitleBarOptions, WindowButtons, WindowMaterial};
 use crate::DisplayColor;
 
 /// 平台层认的窗口：能给出窗口句柄和显示句柄（窗口库的窗口两样都有）。帧时钟要显示句柄（Wayland 要用连接）
@@ -129,6 +129,30 @@ pub struct Capabilities {
     pub supports_window_backdrop: bool,
     /// 能打印：系统的打印对话框，把画好的页交给打印机（[`DialogService::print_dialog`]）
     pub supports_print: bool,
+    /// 以手指触摸为主的交互环境（手机、平板）；桌面系统即使带触控屏也以指针为主，为 `false`
+    pub touch_primary: bool,
+    /// 支持系统触感反馈（[`PlatformBackend::haptic`]）
+    pub supports_haptic: bool,
+}
+
+/// 触感反馈的种类（iOS 对应系统的冲击、选择与通知反馈，桌面上什么都不做）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Haptic {
+    /// 轻触感（轻量撞击）
+    Light,
+    /// 中等触感
+    Medium,
+    /// 重触感
+    Heavy,
+    /// 选项切换时的轻微刻度感
+    Selection,
+    /// 操作成功的反馈
+    Success,
+    /// 警告提示的反馈
+    Warning,
+    /// 操作失败的反馈
+    Error,
 }
 
 impl Capabilities {
@@ -159,6 +183,8 @@ impl Capabilities {
         supports_snap_layouts: false,
         supports_window_backdrop: false,
         supports_print: false,
+        touch_primary: false,
+        supports_haptic: false,
     };
 }
 
@@ -303,9 +329,9 @@ impl Conventions {
         pads_ime_area: true,
     };
 
-    /// 编译目标的系统的惯例（其他系统按 Linux 的）
+    /// 编译目标的系统的惯例（iOS 沿用苹果平台键盘快捷键与编辑惯例，其他系统按 Linux 的）
     pub const fn current() -> &'static Self {
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
             &Self::MACOS
         } else if cfg!(target_os = "windows") {
             &Self::WINDOWS
@@ -317,7 +343,7 @@ impl Conventions {
 
 /// 平台后端。所有服务都能从任何线程拿到；只能在主线程用的方法在说明里写着（不在主线程时什么都不做或返回"没有"）
 pub trait PlatformBackend: Send + Sync + 'static {
-    /// 后端的名字：`"macos"`、`"windows"`、`"linux"`、`"headless"` 或 `"other"`
+    /// 后端的名字：`"macos"`、`"ios"`、`"windows"`、`"linux"`、`"headless"` 或 `"other"`
     fn name(&self) -> &'static str;
 
     /// 此刻能做什么
@@ -358,6 +384,11 @@ pub trait PlatformBackend: Send + Sync + 'static {
 
     /// 单实例和应用被要求打开的网址、文件
     fn single_instance(&self) -> &dyn SingleInstanceService;
+
+    /// 触发一次系统触感反馈（仅在支持的移动平台上生效，桌面默认什么都不做）
+    fn haptic(&self, kind: Haptic) {
+        let _ = kind;
+    }
 
 }
 
@@ -515,6 +546,18 @@ pub trait WindowService: Send + Sync {
     /// 系统设置里双击标题栏该做什么
     fn title_bar_action(&self) -> TitleBarAction {
         TitleBarAction::Zoom
+    }
+
+    /// 带系统标题栏的窗口，标题栏和边框由系统（窗口管理器、合成器）画。`false` 时框架自己画标题栏：
+    /// Linux 上没有服务端装饰的 Wayland 合成器（GNOME），窗口库自己画的那一套标题不按字回退，中文显示成方块
+    fn server_side_decorations(&self, display: &dyn HasDisplayHandle) -> bool {
+        let _ = display;
+        true
+    }
+
+    /// 框架自己画标题栏时窗口按钮怎么摆：系统设置里的布局，读不到时三个都在右边
+    fn window_buttons(&self) -> WindowButtons {
+        WindowButtons::default()
     }
 
     /// 等这次系统事件处理完，在窗口库的事件回调外面执行 `f`（主线程）。

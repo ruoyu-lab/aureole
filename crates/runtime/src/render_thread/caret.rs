@@ -161,7 +161,8 @@ impl RenderThread {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[format.remove_srgb_suffix()],
         });
-        let patch = self.caret.layer(&self.surface)?.patch(&self.gpu.device, [rect[2], rect[3]])?;
+        let surface = self.surface.as_ref()?;
+        let patch = self.caret.layer(surface)?.patch(&self.gpu.device, [rect[2], rect[3]])?;
         let done = {
             let _submitting = DEVICE_GATE.read().unwrap_or_else(|e| e.into_inner());
             self.renderer.set_overlay(Some((caret.quad, caret.features)));
@@ -185,7 +186,9 @@ impl RenderThread {
             render::begin_transaction();
             match &step {
                 CaretStep::Show { caret, rect } => {
-                    if let Some(layer) = self.caret.layer(&self.surface) {
+                    if let Some(surface) = self.surface.as_ref()
+                        && let Some(layer) = self.caret.layer(surface)
+                    {
                         layer.show(*rect, self.scale, caret.epoch, caret.period);
                     }
                 }

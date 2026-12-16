@@ -10,7 +10,6 @@
 //! 把子树画了两遍……）交回调用方整个重新生成。
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use scene::DisplayList;
 
@@ -69,7 +68,7 @@ pub(super) struct Spans {
     /// 按节点在存储里的下标
     table: Vec<Span>,
     /// 生成之后又被改过的图元（祖先的滤镜直接改了它的颜色）：不能按表修补
-    folded: Vec<u32>,
+    pub(super) folded: Vec<u32>,
     /// 这一份能不能修补：拖放的影子把源元素的子树画了两遍（同一个节点两个图元）时不能
     usable: bool,
     /// 等着修补的节点；`true` 的是只改了透明度（半透明的元素还是半透明：只改它的层的透明度）
@@ -87,15 +86,14 @@ pub struct ScenePatch {
 }
 
 impl ScenePatch {
-    /// 一组图元下标（可能重复、没排序）合成几段；`indices` 清空（容量留着）
-    pub(super) fn from_indices(indices: &mut Vec<u32>) -> Self {
-        indices.sort_unstable();
-        indices.dedup();
+    /// 画布本身就是连续区间。多次写回的区间可相交，合并时不拆成逐个图元的下标。
+    pub(super) fn from_ranges(ranges: &mut Vec<Range<u32>>) -> Self {
+        ranges.sort_unstable_by_key(|r| r.start);
         let mut quads: Vec<Range<u32>> = Vec::new();
-        for i in indices.drain(..) {
+        for r in ranges.drain(..) {
             match quads.last_mut() {
-                Some(last) if last.end == i => last.end = i + 1,
-                _ => quads.push(i..i + 1),
+                Some(last) if last.end >= r.start => last.end = last.end.max(r.end),
+                _ => quads.push(r),
             }
         }
         Self { quads }
@@ -148,45 +146,31 @@ impl Spans {
         !self.pending.is_empty()
     }
 
-    /// 按表修补 `list`，改了的图元下标接在 `touched` 后面，返回改了几个；只改层的透明度的节点接在 `layers` 后面。
-    /// 改不了时返回 `None`（等着的都丢掉，调用方整个重新生成）。
-    /// 先查完能不能改，再去动列表：`list` 被渲染线程或者别处拿着时要复制一份，改不了的时候不白复制
-    pub(super) fn apply(&mut self, nodes: &NodeStore, list: &mut Arc<DisplayList>, touched: &mut Vec<u32>, layers: &mut Vec<NodeId>) -> Option<usize> {
+    /// 先检查整批节点，记下可修补的位置；检查完成前不写列表。
+    pub(super) fn prepare(&mut self, nodes: &NodeStore, layers: &mut Vec<NodeId>) -> Option<usize> {
         let mut pending = std::mem::take(&mut self.pending);
         let mut work = std::mem::take(&mut self.work);
         work.clear();
-        let start = layers.len();
         let ok = self.usable && pending.iter().all(|&(id, opacity)| if opacity { self.check_opacity(nodes, id, layers) } else { self.check(nodes, id, &mut work) });
-        if !ok {
-            layers.truncate(start);
-        }
         pending.clear();
         self.pending = pending;
-        if !ok {
-            self.work = work;
-            return None;
-        }
-        // 同一个节点一次改了几个属性（颜色和圆角……）时只改一次
         work.sort_unstable_by_key(|&(q, _)| q);
         work.dedup_by_key(|&mut (q, _)| q);
-        let count = work.len();
-        if count > 0 {
-            let list = Arc::make_mut(list);
-            let mut moved = false;
-            for &(q, id) in &work {
-                let quad = &mut list.quads[q as usize];
-                let before = quad.bounds();
-                style_quad(quad, &nodes[id].paint);
-                moved |= quad.bounds() != before;
-                touched.push(q);
-            }
-            // 有分组时每层图元的范围要跟着变（投影变了，图元的外接矩形就变了）
-            if moved && !list.groups.is_empty() {
-                super::walk::layer_bounds(list);
-            }
-        }
         self.work = work;
-        Some(count)
+        ok.then_some(self.work.len())
+    }
+
+    /// 同一个节点一次改了几个属性也只改一次。返回投影等变化是否影响了外接矩形。
+    pub(super) fn write(&self, nodes: &NodeStore, list: &mut DisplayList, touched: &mut Vec<Range<u32>>) -> bool {
+        let mut moved = false;
+        for &(q, id) in &self.work {
+            let quad = &mut list.quads[q as usize];
+            let before = quad.bounds();
+            style_quad(quad, &nodes[id].paint);
+            moved |= quad.bounds() != before;
+            touched.push(q..q + 1);
+        }
+        moved
     }
 
     /// 只改了透明度的半透明元素：这一份里它是一个层（半透明的元素都是分组的候选，有自己的层），还是半透明，就只改层的透明度

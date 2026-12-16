@@ -32,6 +32,8 @@ pub mod gpu_usage;
 pub mod gpu_warmup;
 pub mod headless;
 pub mod single_instance;
+#[cfg(target_os = "ios")]
+pub mod ios;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -48,10 +50,10 @@ pub mod title_bar;
 
 use std::path::PathBuf;
 
-pub use title_bar::{OnTitleBarChange, ResizeEdge, TitleBar, TitleBarAction, TitleBarMetrics, TitleBarOptions, WindowMaterial};
+pub use title_bar::{OnTitleBarChange, ResizeEdge, TitleBar, TitleBarAction, TitleBarMetrics, TitleBarOptions, WindowButton, WindowButtons, WindowMaterial};
 pub use backend::{
     AppearanceService, Capabilities, ClipboardService, CompositionTarget, Conventions, DialogService, EnvironmentService,
-    SingleInstanceService, LineEdgeKeys, MenuEntry, MenuItemId, MenuItemModel, MenuItemUpdate, MenuModel, MenuService, ModifierKey,
+    Haptic, SingleInstanceService, LineEdgeKeys, MenuEntry, MenuItemId, MenuItemModel, MenuItemUpdate, MenuModel, MenuService, ModifierKey,
     NotificationActivation, NotificationRequest, NotificationResponse, NotificationService, OnLiveResize, OnMenuItem, OnNotificationActivation, OnNotificationResponse, OnTrayClick, PlatformBackend, PlatformError, PlatformWindow, RedoKeys, ShellService,
     SubmenuModel, TrayIconFormat, TrayImage, TrayModel, TrayService, WindowService,
 };
@@ -104,7 +106,7 @@ impl Default for DisplayColor {
 /// 里面的东西删了也没关系，下次用到时重新生成（编译好的管线这类）
 pub fn user_cache_dir() -> Option<PathBuf> {
     let home = || std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
         home().map(|h| h.join("Library").join("Caches"))
     } else if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute())

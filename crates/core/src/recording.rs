@@ -193,6 +193,20 @@ fn to_line(event: &InputEvent) -> String {
             "ime_commit"
         }
         InputKind::Ime(Ime::Disabled) => "ime_disabled",
+        InputKind::Ime(Ime::SetSelection(range)) => {
+            put("range", json!([range.start, range.end]));
+            "ime_set_selection"
+        }
+        InputKind::Ime(Ime::ReplaceRange { range, text }) => {
+            put("range", json!([range.start, range.end]));
+            put("text", json!(text));
+            "ime_replace_range"
+        }
+        InputKind::Ime(Ime::DeleteSurrounding { before, after }) => {
+            put("before", json!(before));
+            put("after", json!(after));
+            "ime_delete_surrounding"
+        }
         InputKind::WindowFocus(focused) => {
             put("focused", json!(focused));
             "window_focus"
@@ -392,6 +406,15 @@ fn from_json(v: &Value) -> Result<InputEvent, String> {
         }
         "ime_commit" => InputKind::Ime(Ime::Commit(string(&v["text"])?)),
         "ime_disabled" => InputKind::Ime(Ime::Disabled),
+        "ime_set_selection" => {
+            let r = v["range"].as_array().filter(|a| a.len() == 2).ok_or("没有 range")?;
+            InputKind::Ime(Ime::SetSelection(index(&r[0])?..index(&r[1])?))
+        }
+        "ime_replace_range" => {
+            let r = v["range"].as_array().filter(|a| a.len() == 2).ok_or("没有 range")?;
+            InputKind::Ime(Ime::ReplaceRange { range: index(&r[0])?..index(&r[1])?, text: string(&v["text"])? })
+        }
+        "ime_delete_surrounding" => InputKind::Ime(Ime::DeleteSurrounding { before: index(&v["before"])?, after: index(&v["after"])? }),
         "window_focus" => InputKind::WindowFocus(v["focused"].as_bool().ok_or("没有 focused")?),
         "file_hover" => InputKind::FileHover(pos()),
         "file_drop" => {

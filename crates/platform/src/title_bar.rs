@@ -3,10 +3,12 @@
 //! 这里是不碰系统的那一半：选项和度量的类型、各平台材质的对应关系、双击标题栏的系统设置怎么解释、
 //! 窗口边缘和最大化按钮的命中规则、Windows 上隐藏了标题栏的窗口的内容区怎么算，在任何平台上都能单元测试。碰系统的在 `title_bar/macos.rs`、`title_bar/windows.rs`，
 //! 由 [`crate::NativeBackend`] 的 [`crate::WindowService`] 调用。Linux 上的窗口去装饰、拖动、改大小都是窗口库的，
-//! 平台层只给度量。
+//! 平台层只给度量、合成器替不替窗口画装饰（`title_bar/wayland.rs`）和窗口按钮的摆法。
 
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
@@ -126,6 +128,65 @@ impl TitleBarAction {
             Some("minimize") => Self::Minimize,
             Some(_) => Self::None,
         }
+    }
+}
+
+/// 标题栏上的一个窗口按钮
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WindowButton {
+    /// 最小化
+    Minimize,
+    /// 最大化、还原
+    Maximize,
+    /// 关闭
+    Close,
+}
+
+/// 窗口按钮摆在标题栏的哪一头、从左到右什么顺序（框架替系统画标题栏时按它摆）。一个按钮最多出现一次
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WindowButtons {
+    /// 左边的按钮，从左到右
+    pub left: [Option<WindowButton>; 3],
+    /// 右边的按钮，从左到右
+    pub right: [Option<WindowButton>; 3],
+}
+
+impl Default for WindowButtons {
+    /// 最小化、最大化、关闭都在右边
+    fn default() -> Self {
+        let all = [Some(WindowButton::Minimize), Some(WindowButton::Maximize), Some(WindowButton::Close)];
+        Self { left: [None; 3], right: all }
+    }
+}
+
+impl WindowButtons {
+    /// GNOME 的 `org.gnome.desktop.wm.preferences` 里的 `button-layout`：冒号左边是左边的按钮，右边是右边的，逗号隔开，
+    /// 比如 `appmenu:close`、`:minimize,maximize,close`、`close,minimize,maximize:`。认得 `minimize`、`maximize`、`close`，
+    /// 别的（`appmenu`、`menu`、`icon`、`spacer`）跳过；重复的只算第一个。没有冒号的格式不对，返回默认的
+    pub fn from_gnome_setting(layout: &str) -> Self {
+        let Some((left, right)) = layout.split_once(':') else { return Self::default() };
+        let mut seen: Vec<WindowButton> = Vec::new();
+        let mut side = |names: &str| {
+            let mut row = [None; 3];
+            let mut count = 0;
+            for name in names.split(',') {
+                let button = match name.trim() {
+                    "minimize" => WindowButton::Minimize,
+                    "maximize" => WindowButton::Maximize,
+                    "close" => WindowButton::Close,
+                    _ => continue,
+                };
+                if !seen.contains(&button) {
+                    seen.push(button);
+                    row[count] = Some(button);
+                    count += 1;
+                }
+            }
+            row
+        };
+        let left = side(left);
+        let right = side(right);
+        Self { left, right }
     }
 }
 

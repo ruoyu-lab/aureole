@@ -134,6 +134,26 @@ pub fn png_at(source: &IconSource, size: u32) -> Result<Vec<u8>, String> {
     encode_png(&pixels, size)
 }
 
+/// 画成 `size` x `size` 的不透明 RGB PNG（iOS 图标不允许带透明通道，由系统自己裁圆角）。
+/// 矢量图标用满幅渐变底；图片源把透明像素合成到白色底上
+pub fn png_at_opaque(source: &IconSource, size: u32) -> Result<Vec<u8>, String> {
+    let rgb: Vec<u8> = match source {
+        IconSource::Vector(icon) => render_square_opaque(icon, size),
+        IconSource::Image(path) => {
+            let image = image::open(path).map_err(|e| format!("读取图标 {} 失败：{e}", path.display()))?.into_rgba8();
+            let resized = image::imageops::resize(&image, size, size, image::imageops::FilterType::Lanczos3);
+            let mut rgb = Vec::with_capacity((size * size * 3) as usize);
+            for &[r, g, b, a] in resized.as_raw().as_chunks::<4>().0 {
+                let over_white = |c: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a))) / 255) as u8;
+                rgb.extend_from_slice(&[over_white(r), over_white(g), over_white(b)]);
+            }
+            rgb
+        }
+        IconSource::Icns(path) => return Err(format!("图标 {} 是现成的 .icns，iOS 图标要矢量图标或方形图片", path.display())),
+    };
+    encode_rgb_png(&rgb, size)
+}
+
 /// 写一张预览 PNG（`--icon-preview` 用）
 pub fn write_preview(source: &IconSource, size: u32, out: &Path) -> Result<(), String> {
     std::fs::write(out, png_at(source, size)?).map_err(|e| format!("写入 {} 失败：{e}", out.display()))
@@ -233,6 +253,45 @@ fn encode_png(rgba: &[u8], size: u32) -> Result<Vec<u8>, String> {
     encoder.set_depth(png::BitDepth::Eight);
     encoder.write_header().and_then(|mut w| w.write_image_data(rgba)).map_err(|e| format!("编码 PNG 失败：{e}"))?;
     Ok(out)
+}
+
+fn encode_rgb_png(rgb: &[u8], size: u32) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, size, size);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().and_then(|mut w| w.write_image_data(rgb)).map_err(|e| format!("编码 RGB PNG 失败：{e}"))?;
+    Ok(out)
+}
+
+/// 满幅不透明方形 RGB（sRGB），给 iOS 图标用（由系统叠加圆角遮罩）
+fn render_square_opaque(icon: &VectorIcon, size: u32) -> Vec<u8> {
+    let k = size as f32 / CANVAS;
+    let n = (size * size) as usize;
+    let center = size as f32 * 0.5;
+    let mut out = vec![[0.0f32; 4]; n];
+    let [top, bottom] = icon.background.map(Rgb::linear);
+    for y in 0..size as usize {
+        let t = ((y as f32 + 0.5) / size as f32).clamp(0.0, 1.0);
+        let color: [f32; 3] = std::array::from_fn(|i| top[i] + (bottom[i] - top[i]) * t);
+        for x in 0..size as usize {
+            out[y * size as usize + x] = [color[0], color[1], color[2], 1.0];
+        }
+    }
+    let [vx, vy, vw, vh] = icon.view_box;
+    let fit = if vw > 0.0 && vh > 0.0 { CANVAS * 0.54 * k / vw.max(vh) } else { 1.0 };
+    let offset = [center - (vx + vw * 0.5) * fit, center - (vy + vh * 0.5) * fit];
+    let transform = Transform::scale(fit, fit).then_translate(offset[0], offset[1]);
+    let glyph = coverage_svg(&icon.path, icon.stroke, transform, size);
+    let glyph_shadow = blur(&shift(&glyph, size, (8.0 * k).round() as i32), size, 12.0 * k);
+    let fg = icon.foreground.linear();
+    for ((px, &g), &s) in out.iter_mut().zip(&glyph).zip(&glyph_shadow) {
+        over(px, [0.0; 3], 0.22 * s);
+        over(px, fg, g);
+    }
+    out.iter()
+        .flat_map(|&[r, g, b, _]| [to_srgb(r), to_srgb(g), to_srgb(b)].map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))
+        .collect()
 }
 
 /// 图标的版式，按 1024 的画布：方块 824x824 居中，四周留 100 给阴影；图形占方块的一半

@@ -100,6 +100,7 @@ mod loading;
 pub mod markdown;
 mod menu;
 mod message_feed;
+mod mobile;
 mod motion;
 mod page;
 mod pagination;
@@ -151,7 +152,7 @@ pub use popover::{Popover, PopoverExt, PopoverHandle, PopoverState, popover};
 pub use shell::{Shell, ShellEntry, ShellState, shell};
 pub use shortcut::{ShortcutField, ShortcutState, kbd, shortcut_field};
 pub use sortable::{Sortable, sortable};
-pub use split::{Split, SplitPrimary, SplitState, split};
+pub use split::{Split, SplitBackButton, SplitPane, SplitPrimary, SplitState, split, split_back_button};
 pub use status::{Avatar, Badge, Tag, Tone, avatar, badge, tag};
 pub use status_bar::{StatusBar, StatusItem, status_bar, status_item};
 pub use stepper::{Step, StepInfo, StepStatus, Stepper, StepperState, step, stepper};
@@ -172,11 +173,11 @@ pub mod prelude {
         Combobox, ComboboxState, Command, CommandMatch, CommandPaletteState, Composer, ComposerState, Confirm, Dialog, DialogHandle, Drawer, DrawerHandle, Empty, Field, FieldState, Form, Group,
         IconButton, KitTexts, List, ListRow, Markdown, Menu, MenuEntryKind, MenuExt, MenuItem, MenuState, MessageFeed, MessageFeedState, MultiSelect, MultiSelectState, Page, Pagination,
         PaginationState, Popover, PopoverExt, PopoverHandle, PopoverState, Prompt, SearchField, SearchState, SelectOption, SelectionBar, Setting, Sheet, Shell, ShellEntry, ShellState, ShortcutField,
-        ShortcutState, Sortable, Split, SplitPrimary, SplitState, StatusBar, StatusItem, Step, StepInfo, StepStatus, Stepper, StepperState, TabItem, Tabs, TabsState, Tag, TagInput, TagInputState,
+        ShortcutState, Sortable, Split, SplitBackButton, SplitPane, SplitPrimary, SplitState, StatusBar, StatusItem, Step, StepInfo, StepStatus, Stepper, StepperState, TabItem, Tabs, TabsState, Tag, TagInput, TagInputState,
         Toast, ToastHandle, ToastPosition, ToastState, Tone, Toolbar, TopBar, Tree, TreeNode, TreeRow, TreeState, WindowControls, actions, avatar, badge, banner, body, breadcrumb, caption, check_list, code_block,
         collapsible, combobox, command, command_palette_view, commands, composer, confirm, dialog, drawer, empty, field, form, group, heading, host, icon_button, icon_toggle, icons, kbd, kit_texts,
         list, list_row, loading, markdown, menu, menu_item, message_feed, multi_select, muted, needs_window_controls, open_commands, page, pagination, popover, prompt,
-        search_field, selection_bar, set_kit_texts, set_toast_position, setting, sheet, shell, shell_window, shortcut_field, skeleton, skeleton_text, sortable, spinner, split, status_bar, status_item, step, stepper,
+        search_field, selection_bar, set_kit_texts, set_toast_position, setting, sheet, shell, shell_window, shortcut_field, skeleton, skeleton_text, sortable, spinner, split, split_back_button, status_bar, status_item, step, stepper,
         tabs, tag, tag_input, title, toast, toast_position, toast_view, toolbar, top_bar, tree, tree_row, window_controls,
     };
 }

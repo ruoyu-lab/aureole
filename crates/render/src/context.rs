@@ -1,4 +1,4 @@
-//! GPU 适配器和设备：按偏好和退路选适配器，按适配器的能力要设备，设备丢失后重新创建一次。
+//! GPU 适配器和设备：按偏好和退路选适配器，按适配器的能力要设备，设备丢失后重新创建（[`Gpu::recover`]）。
 //!
 //! 选适配器的先后（[`try_order`]）：主要后端（Metal、DX12、Vulkan）上偏好的那种显卡（省电：驱动窗口所在显示器的那块，
 //! 不知道时集成；高性能：独立）→ 另一种 → 主要后端上的软件适配器（WARP、lavapipe）→ 次要后端（GL）上的，同样先硬件再软件（llvmpipe）。
@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// GPU 适配器、设备和队列，所有窗口共用一份
 pub struct Gpu {
@@ -32,11 +32,17 @@ pub struct Gpu {
     /// 设备丢失后用来重新创建
     instance: wgpu::Instance,
     preference: GpuPreference,
+    requirements: GpuRequirements,
     display: Option<DisplayGpu>,
     /// 进程里第几个设备（重新创建时认出是哪一个丢了）
     id: u64,
-    /// 0：最初的设备；1：丢失后重新创建的
+    /// 0：最初的设备；之后每重新创建一次加一
     generation: u32,
+    /// 建好的时刻：重新创建出来的设备用了多久才又丢失（[`STABLE_AFTER`]）
+    created: Instant,
+    /// 这个设备丢失后接班的（[`Gpu::recover`] 的结果）：几个调用方同时发现丢失时共用一个，
+    /// 拿着更早设备的（窗口登记、打印）顺着它找到最新的
+    successor: Mutex<Option<Result<Arc<Gpu>, GpuError>>>,
     /// 这个设备的管线缓存（设了目录、后端支持时），见 `disk_cache.rs`
     pub(crate) disk: Option<Arc<crate::disk_cache::DiskCache>>,
 }
@@ -64,6 +70,70 @@ pub struct DisplayGpu {
     pub vendor: u32,
     /// PCI 设备号
     pub device: u32,
+}
+
+/// 应用对 GPU 设备能力的要求（[`Gpu::request_with_requirements`]，桌面入口为 `App::gpu_requirements`）。
+///
+/// 创建逻辑设备时：
+/// - 可选特性：在框架默认可选特性（含时间戳查询、管线缓存、`DEPTH32FLOAT_STENCIL8`、16 位归一化纹理格式等）
+///   的基础上并入 [`Self::optional_features`]，并与适配器支持的能力取交集；在 CPU 上跑的软件适配器
+///   （lavapipe、WARP 这类）不开可选的硬件光线查询（模拟出来的不比软件求交快，lavapipe 还会崩），要用就列为必须特性；
+/// - 必须特性：适配器必须全部支持 [`Self::required_features`]，不支持时跳过该适配器并在 [`GpuError::Unusable`]
+///   中列出缺失的特性名称；
+/// - 试验性特性（例如 `EXPERIMENTAL_RAY_QUERY` 等 wgpu 试验性标志）：仅在 [`Self::allow_experimental`] 为 `true`
+///   时才会请求；
+/// - 限额：若设置了 [`Self::limits`]，在框架默认限额基础上逐项取更高要求，并裁剪到适配器实际支持的上限以内。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuRequirements {
+    /// 可选的显卡特性：适配器支持才开启，不支持时静默跳过
+    pub optional_features: wgpu::Features,
+    /// 必须的显卡特性：适配器不支持时报错并跳过该适配器
+    pub required_features: wgpu::Features,
+    /// 希望提高的设备限额（与适配器实际能力取较小值）；`None` 时沿用框架默认限额
+    pub limits: Option<wgpu::Limits>,
+    /// 是否允许请求 wgpu 的试验性特性（如硬件光线查询）
+    pub allow_experimental: bool,
+}
+
+impl GpuRequirements {
+    /// 创建空的默认能力要求（与不指定任何要求时行为完全一致）
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 硬件光线查询与贴图绑定数组的预设（适配器支持才开启，并允许试验性特性；与开启 `gpu-ray-tracing` 特性时的默认行为一致）
+    pub fn ray_tracing() -> Self {
+        Self {
+            optional_features: RAY_TRACING_FEATURES,
+            required_features: wgpu::Features::empty(),
+            limits: None,
+            allow_experimental: true,
+        }
+    }
+
+    /// 追加可选的显卡特性（可多次链式调用取并集）
+    pub fn optional_features(mut self, features: wgpu::Features) -> Self {
+        self.optional_features |= features;
+        self
+    }
+
+    /// 追加必须的显卡特性（可多次链式调用取并集）
+    pub fn required_features(mut self, features: wgpu::Features) -> Self {
+        self.required_features |= features;
+        self
+    }
+
+    /// 设置希望提高的设备限额（请求时会裁剪到适配器实际支持的上限）
+    pub fn limits(mut self, limits: wgpu::Limits) -> Self {
+        self.limits = Some(limits);
+        self
+    }
+
+    /// 是否允许请求 wgpu 的试验性特性
+    pub fn allow_experimental(mut self, allow: bool) -> Self {
+        self.allow_experimental = allow;
+        self
+    }
 }
 
 impl GpuPreference {
@@ -202,7 +272,7 @@ pub enum GpuError {
     },
     /// 有适配器，但都用不了：每个适配器和原因
     Unusable(Vec<(GpuInfo, String)>),
-    /// 设备丢失后已经重新创建过一次，又丢失了
+    /// 重新创建出来的设备刚用上不久（不到 30 秒）又丢失了：驱动或显卡多半坏了，不再重试
     LostAgain,
 }
 
@@ -217,7 +287,7 @@ impl fmt::Display for GpuError {
                 write!(f, "找到 {} 个 GPU 适配器，但都用不了：", tried.len())?;
                 tried.iter().try_for_each(|(info, reason)| write!(f, "\n  · {info}：{reason}"))
             }
-            Self::LostAgain => write!(f, "GPU 设备又丢失了（丢失后已经重新创建过一次，不再重试）"),
+            Self::LostAgain => write!(f, "GPU 设备又丢失了（重新创建出来的设备刚用上不久就丢失，不再重试）"),
         }
     }
 }
@@ -226,7 +296,25 @@ impl std::error::Error for GpuError {}
 
 /// 创建 wgpu 实例，后端由环境变量 `WGPU_BACKEND` 决定（默认按平台选择）
 pub fn instance() -> wgpu::Instance {
-    wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    pick_dx12_compiler(&mut descriptor.backend_options.dx12);
+    wgpu::Instance::new(descriptor)
+}
+
+/// DX12 的着色器编译器。硬件光线查询要着色器模型 6.5，只有 DXC 编得出来；系统自带的老编译器（FXC）只到 5.1，
+/// 编路径追踪这种大着色器还要慢好几倍、吃好几 GB 内存。按这个顺序找：
+/// 1. 环境变量 `WGPU_DX12_COMPILER`（`fxc`、`dxc`、`staticdxc`）指定了就照办；
+/// 2. exe 旁边有 `dxcompiler.dll` 就用它（应用自己带的版本优先）；
+/// 3. 其余交给 wgpu：开了 `ray-tracing` 特性的 Windows x64 程序静态链接了 DXC，就用静态的；否则找 `PATH` 里的
+///    `dxcompiler.dll`，再找不到才退回 FXC（Windows ARM64 没有静态版，只能靠 dll）
+fn pick_dx12_compiler(dx12: &mut wgpu::Dx12BackendOptions) {
+    if !cfg!(target_os = "windows") || std::env::var_os("WGPU_DX12_COMPILER").is_some() {
+        return;
+    }
+    let beside_exe = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("dxcompiler.dll")));
+    if let Some(dll) = beside_exe.filter(|p| p.is_file()) {
+        dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc { dxc_path: dll.to_string_lossy().into_owned() };
+    }
 }
 
 /// 同 [`instance`]，带上窗口系统的连接（事件循环的显示句柄）：Linux 上 GL 后端（EGL）在 Wayland 上要它才能在窗口上画。
@@ -264,6 +352,7 @@ fn warmup_allowed(native_only: bool, flags: wgpu::InstanceFlags) -> bool {
 
 fn window_instance(display: impl wgpu::rwh::HasDisplayHandle + fmt::Debug + Send + Sync + 'static, native_only: bool) -> wgpu::Instance {
     let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display));
+    pick_dx12_compiler(&mut descriptor.backend_options.dx12);
     if cfg!(target_os = "windows") {
         descriptor.flags = wgpu::InstanceFlags::empty().with_env();
         if native_only && only_native_backend() {
@@ -274,8 +363,19 @@ fn window_instance(display: impl wgpu::rwh::HasDisplayHandle + fmt::Debug + Send
 }
 
 /// 支持就开启的可选功能：时间戳查询测 GPU 耗时（软件适配器、部分驱动没有，没有就不测）；
-/// 管线缓存（只有 Vulkan 有）把编译好的管线存进磁盘，下次启动用（见 `disk_cache.rs`）
-const OPTIONAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY.union(wgpu::Features::PIPELINE_CACHE);
+/// 管线缓存（只有 Vulkan 有）把编译好的管线存进磁盘，下次启动用（见 `disk_cache.rs`）；
+/// `DEPTH32FLOAT_STENCIL8` 给三维剖面盖等需要高精度反向深度加模板缓冲的通道用；
+/// 16 位归一化格式给 10 位视频的两个平面（Y 用 `R16Unorm`、CbCr 用 `Rg16Unorm`）直接当纹理采样；
+/// NV12、P010 给显卡解出的视频帧（Windows 上 D3D11 的纹理经共享句柄导入）按两个平面直接采样
+const OPTIONAL_FEATURES: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY
+    // 三维分层几何和实例剔除可直接提交各自的首槽与多绘制命令。
+    .union(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+    .union(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+    .union(wgpu::Features::PIPELINE_CACHE)
+    .union(wgpu::Features::DEPTH32FLOAT_STENCIL8)
+    .union(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+    .union(wgpu::Features::TEXTURE_FORMAT_NV12)
+    .union(wgpu::Features::TEXTURE_FORMAT_P010);
 
 /// CPU 和 GPU 共用内存的适配器（Metal 上的集成显卡：Apple 芯片）：GPU 读的缓冲区也能映射，显示列表、每帧的数据由 CPU
 /// 直接写进去，不经暂存区和拷贝命令。独立显卡上这种缓冲区在内存里、GPU 隔着总线读，慢，不开。
@@ -298,7 +398,17 @@ impl Gpu {
 
     /// 按偏好和退路选适配器、要设备（见模块说明）。`surface` 是要画上去的窗口表面，离屏时为 `None`
     pub fn request(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, preference: GpuPreference) -> Result<Self, GpuError> {
-        Self::request_for_display(instance, surface, preference, None)
+        Self::request_for_display_with_requirements(instance, surface, preference, None, &GpuRequirements::default())
+    }
+
+    /// 同 [`Gpu::request`]，附加应用声明的 GPU 能力要求（[`GpuRequirements`]）
+    pub fn request_with_requirements(
+        instance: &wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        preference: GpuPreference,
+        requirements: &GpuRequirements,
+    ) -> Result<Self, GpuError> {
+        Self::request_for_display_with_requirements(instance, surface, preference, None, requirements)
     }
 
     /// 同 [`Gpu::request`]，知道窗口所在的显示器由哪块 GPU 驱动（`display`）：省电偏好下先用它
@@ -308,7 +418,18 @@ impl Gpu {
         preference: GpuPreference,
         display: Option<DisplayGpu>,
     ) -> Result<Self, GpuError> {
-        Self::open(instance, surface, preference, display, 0)
+        Self::request_for_display_with_requirements(instance, surface, preference, display, &GpuRequirements::default())
+    }
+
+    /// 同 [`Gpu::request_for_display`]，附加应用声明的 GPU 能力要求（[`GpuRequirements`]）
+    pub fn request_for_display_with_requirements(
+        instance: &wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        preference: GpuPreference,
+        display: Option<DisplayGpu>,
+        requirements: &GpuRequirements,
+    ) -> Result<Self, GpuError> {
+        Self::open(instance, surface, preference, display, requirements, 0)
     }
 
     fn open(
@@ -316,6 +437,7 @@ impl Gpu {
         surface: Option<&wgpu::Surface<'_>>,
         preference: GpuPreference,
         display: Option<DisplayGpu>,
+        requirements: &GpuRequirements,
         generation: u32,
     ) -> Result<Self, GpuError> {
         let start = Instant::now();
@@ -325,7 +447,7 @@ impl Gpu {
             .collect();
         tracing::debug!(target: STARTUP_LOG, "枚举 GPU 适配器（{} 个能用）：{:.1} ms", adapters.len(), start.elapsed().as_secs_f64() * 1000.0);
         let candidates: Vec<Candidate> = adapters.iter().map(|a| Candidate::of(&a.get_info(), display)).collect();
-        let (chosen, failed) = choose(&candidates, preference, |i| open_device(&adapters[i]));
+        let (chosen, failed) = choose(&candidates, preference, |i| open_device(&adapters[i], requirements));
         let mut tried: Vec<(GpuInfo, String)> =
             failed.into_iter().map(|(i, reason)| (GpuInfo::of(&adapters[i].get_info()), reason)).collect();
         let mut chosen = chosen.map(|(i, device)| (adapters[i].clone(), device));
@@ -350,7 +472,7 @@ impl Gpu {
                 if tried.iter().any(|(t, _)| *t == info) || (preference == GpuPreference::Software && info.kind != GpuKind::Software) {
                     continue;
                 }
-                match open_device(&adapter) {
+                match open_device(&adapter, requirements) {
                     Ok(device) => {
                         chosen = Some((adapter, device));
                         break;
@@ -381,16 +503,37 @@ impl Gpu {
             count.fetch_add(1, Ordering::Relaxed);
             log_uncaptured(&name, &error);
         }));
-        scene::set_max_texture_size(device.limits().max_texture_dimension_2d);
+        let granted_limits = device.limits();
+        let granted_features = device.features();
+        scene::set_max_texture_size(granted_limits.max_texture_dimension_2d);
         let disk = crate::disk_cache::DiskCache::open(&adapter, &device);
         if let Ok(mut active) = ACTIVE.lock() {
             *active = Some(info.clone());
+        }
+        if let Ok(mut caps) = ACTIVE_CAPABILITIES.lock() {
+            *caps = Some((granted_features, granted_limits));
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         // 枚举时每个适配器都建了一份设备（DX12）、一份实例（Vulkan）：没用上的放掉要几百毫秒（这台机器上 8 个适配器约 450 毫秒），
         // 不放在启动的路上，交给后台线程
         release_in_background(move || drop(adapters));
-        Ok(Self { adapter, device, queue, info, lost, errors, instance: instance.clone(), preference, display, id, generation, disk })
+        Ok(Self {
+            adapter,
+            device,
+            queue,
+            info,
+            lost,
+            errors,
+            instance: instance.clone(),
+            preference,
+            requirements: requirements.clone(),
+            display,
+            id,
+            generation,
+            created: Instant::now(),
+            successor: Mutex::new(None),
+            disk,
+        })
     }
 
     /// 设备丢失了（驱动重置、显卡被拔掉、休眠唤醒后驱动出错……）：之后在它上面的操作都没有效果
@@ -404,28 +547,47 @@ impl Gpu {
         self.errors.load(Ordering::Relaxed)
     }
 
-    /// 设备丢失后重新创建（按原来的偏好重新选适配器）。**整个进程只试一次**：几个窗口同时发现丢失时
-    /// 共用同一个新设备；重新创建的设备再丢失时返回 [`GpuError::LostAgain`]。
+    /// 设备丢失后重新创建（按原来的偏好重新选适配器）。几个窗口同时发现丢失时共用同一个新设备；
+    /// 拿着更早的设备来问时，顺着接班的设备找到最新的（中间的也丢失了就接着重新创建）。
+    /// 重新创建出来的设备用过 30 秒以后再丢失（休眠唤醒、驱动复位或更新）照常再建；
+    /// 不到这么久就又丢失时返回 [`GpuError::LostAgain`]，不再重试。
     /// 调用方要用新设备重建自己的渲染器、重新配置表面、重新上传图集和图片
     pub fn recover(&self, surface: Option<&wgpu::Surface<'_>>) -> Result<Arc<Gpu>, GpuError> {
-        if self.generation > 0 {
-            return Err(GpuError::LostAgain);
+        self.recover_at(surface, Instant::now())
+    }
+
+    /// [`Gpu::recover`]，`now` 是此刻（测试里拿它模拟设备已经用了一阵）
+    fn recover_at(&self, surface: Option<&wgpu::Surface<'_>>, now: Instant) -> Result<Arc<Gpu>, GpuError> {
+        let mut successor = self.successor.lock().unwrap_or_else(|e| e.into_inner());
+        let result = match successor.as_ref() {
+            Some(result) => result.clone(),
+            None => {
+                let result = if self.generation > 0 && now.saturating_duration_since(self.created) < STABLE_AFTER {
+                    Err(GpuError::LostAgain)
+                } else {
+                    tracing::info!("GPU：重新创建设备");
+                    Self::open(&self.instance, surface, self.preference, self.display, &self.requirements, self.generation + 1).map(Arc::new)
+                };
+                *successor = Some(result.clone());
+                result
+            }
+        };
+        drop(successor);
+        match result {
+            // 接班的设备后来也丢失了：接着找它的接班
+            Ok(next) if next.is_lost() => next.recover_at(surface, now),
+            other => other,
         }
-        let mut slot = RECOVERED.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((id, result)) = slot.as_ref()
-            && *id == self.id
-        {
-            return result.clone();
-        }
-        tracing::info!("GPU：重新创建设备");
-        let result = Self::open(&self.instance, surface, self.preference, self.display, self.generation + 1).map(Arc::new);
-        *slot = Some((self.id, result.clone()));
-        result
     }
 
     /// 选适配器时的偏好
     pub fn preference(&self) -> GpuPreference {
         self.preference
+    }
+
+    /// 建设备时声明的能力要求
+    pub fn requirements(&self) -> &GpuRequirements {
+        &self.requirements
     }
 }
 
@@ -498,18 +660,29 @@ pub fn active_adapter() -> Option<GpuInfo> {
     ACTIVE.lock().ok()?.clone()
 }
 
-static ACTIVE: Mutex<Option<GpuInfo>> = Mutex::new(None);
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-/// 设备丢失后重新创建的结果：(丢失的设备, 新设备或错误)
-type Recovered = Option<(u64, Result<Arc<Gpu>, GpuError>)>;
-static RECOVERED: Mutex<Recovered> = Mutex::new(None);
+/// 最近一次建好的逻辑设备实际拿到的 GPU 特性集合；尚未创建设备时为 `None`
+pub fn granted_features() -> Option<wgpu::Features> {
+    ACTIVE_CAPABILITIES.lock().ok()?.as_ref().map(|(features, _)| *features)
+}
 
-/// 在一个适配器上要设备：能力按默认的要，适配器达不到的项按它实际的（软件、老显卡）；
-/// 达不到渲染器最低要求时不要。要设备失败时去掉可选功能再试一次。
+/// 最近一次建好的逻辑设备实际拿到的 GPU 限额；尚未创建设备时为 `None`
+pub fn granted_limits() -> Option<wgpu::Limits> {
+    ACTIVE_CAPABILITIES.lock().ok()?.as_ref().map(|(_, limits)| limits.clone())
+}
+
+static ACTIVE: Mutex<Option<GpuInfo>> = Mutex::new(None);
+static ACTIVE_CAPABILITIES: Mutex<Option<(wgpu::Features, wgpu::Limits)>> = Mutex::new(None);
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+/// 重新创建出来的设备用了这么久以后再丢失，算一次新的意外（休眠唤醒、驱动复位、驱动更新），照常再建；
+/// 刚建好不到这么久就又丢失，多半是驱动或显卡本身坏了，不再重试（不然一直在重建、闪烁）
+const STABLE_AFTER: Duration = Duration::from_secs(30);
+
+/// 在一个适配器上要设备：能力按默认的与应用要求的合并，适配器达不到的项按它实际的（软件、老显卡）；
+/// 达不到渲染器最低要求或缺少应用声明的必须特性时不要。要设备失败时逐级去掉可选功能再试。
 /// 能力打了折扣的设备先在错误范围里建一次渲染器，建不起来（着色器、绑定超出能力）就算这个适配器不能用
-fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
+fn open_device(adapter: &wgpu::Adapter, requirements: &GpuRequirements) -> Result<(wgpu::Device, wgpu::Queue), String> {
     let start = Instant::now();
-    let result = request_device(adapter);
+    let result = request_device(adapter, requirements);
     let outcome = if result.is_ok() { "成功" } else { "失败" };
     tracing::debug!(target: STARTUP_LOG, "打开 {}（{outcome}）：{:.1} ms", GpuInfo::of(&adapter.get_info()), start.elapsed().as_secs_f64() * 1000.0);
     result
@@ -541,33 +714,158 @@ fn memory_hints() -> wgpu::MemoryHints {
     wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: 8 << 20..16 << 20 }
 }
 
-fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
-    let limits = wanted_limits(&adapter.limits());
+/// 路径追踪搭配硬件光线查询一起按需请求的贴图绑定数组能力（适配器支持哪些就开哪些）
+const RAY_TRACING_BINDING_FEATURES: wgpu::Features = wgpu::Features::TEXTURE_BINDING_ARRAY
+    .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING)
+    .union(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY);
+
+/// 光追预设包含的全部可选特性（硬件光线查询 + 贴图绑定数组）
+const RAY_TRACING_FEATURES: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_QUERY.union(RAY_TRACING_BINDING_FEATURES);
+
+/// 合并应用声明的要求与门面特性预设（`ray-tracing` 特性将光追和绑定数组加入可选特性并允许试验性能力）
+fn effective_requirements(requirements: &GpuRequirements) -> GpuRequirements {
+    #[cfg(feature = "ray-tracing")]
+    {
+        let mut eff = requirements.clone();
+        eff.optional_features |= RAY_TRACING_FEATURES;
+        eff.allow_experimental = true;
+        eff
+    }
+    #[cfg(not(feature = "ray-tracing"))]
+    {
+        requirements.clone()
+    }
+}
+
+/// 合并应用请求的自定义限额与基础限额，裁剪到适配器实际支持的上限；
+/// 若应用没有显式改写 `max_non_sampler_bindings`（保持为 `wgpu::Limits::default()` 的 100 万），保留框架的描述符堆上限
+fn merge_requested_limits(base: &wgpu::Limits, adapter: &wgpu::Limits, requested: Option<&wgpu::Limits>) -> wgpu::Limits {
+    let Some(req) = requested else {
+        return base.clone();
+    };
+    let mut limits = base.clone().or_better_values_from(req).or_worse_values_from(adapter);
+    let default_non_sampler = wgpu::Limits::default().max_non_sampler_bindings;
+    if req.max_non_sampler_bindings == default_non_sampler {
+        limits.max_non_sampler_bindings = base.max_non_sampler_bindings;
+    }
+    limits
+}
+
+/// 按实际启用的光追/绑定数组特性从适配器补齐对应限额（与已有自定义限额取较好值，避免 0 限额被校验拒绝）
+fn apply_feature_limits(base: &wgpu::Limits, adapter: &wgpu::Limits, features: wgpu::Features) -> wgpu::Limits {
+    let has_rq = features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
+    let mut limits = if has_rq {
+        let accel = base.clone().using_acceleration_structure_values(adapter.clone());
+        base.clone().or_better_values_from(&accel).or_worse_values_from(adapter)
+    } else {
+        base.clone()
+    };
+    if features.contains(wgpu::Features::TEXTURE_BINDING_ARRAY) {
+        limits.max_binding_array_elements_per_shader_stage =
+            limits.max_binding_array_elements_per_shader_stage.max(adapter.max_binding_array_elements_per_shader_stage);
+        limits.max_binding_array_sampler_elements_per_shader_stage =
+            limits.max_binding_array_sampler_elements_per_shader_stage.max(adapter.max_binding_array_sampler_elements_per_shader_stage);
+        if has_rq {
+            limits.max_binding_array_acceleration_structure_elements_per_shader_stage = limits
+                .max_binding_array_acceleration_structure_elements_per_shader_stage
+                .max(adapter.max_binding_array_acceleration_structure_elements_per_shader_stage);
+        }
+    }
+    limits
+}
+
+/// 在 CPU 上跑的软件适配器（lavapipe、WARP 这类）不当作可选特性开的能力：它们的“硬件”光线查询本来就是模拟的，
+/// 不比着色器里的包围盒树求交快；Mesa 25.2 的 lavapipe 执行任何光线查询都会段错误（最简单的一个方块也崩）。
+/// 应用把它列为必须特性时照给，由应用自己负责
+const SOFTWARE_ADAPTER_SKIPPED_OPTIONAL: wgpu::Features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+
+/// 检查适配器是否满足应用要求的必须特性与试验性特性授权，规划按降级顺序排列的 `(features, limits, experimental)` 尝试序列。
+/// `software`：适配器在 CPU 上跑，可选特性里去掉 [`SOFTWARE_ADAPTER_SKIPPED_OPTIONAL`]
+fn plan_device_attempts(
+    adapter_features: wgpu::Features,
+    software: bool,
+    adapter_limits: &wgpu::Limits,
+    base_limits: &wgpu::Limits,
+    default_optional: wgpu::Features,
+    requirements: &GpuRequirements,
+) -> Result<Vec<(wgpu::Features, wgpu::Limits, bool)>, String> {
+    let eff = effective_requirements(requirements);
+    let exp_mask = wgpu::Features::all_experimental_mask();
+    let req = eff.required_features;
+    let disallowed_req = req & exp_mask;
+    if !eff.allow_experimental && !disallowed_req.is_empty() {
+        return Err(format!("需要试验性 GPU 特性 {disallowed_req:?}，但未开启 allow_experimental"));
+    }
+    let missing = req - adapter_features;
+    if !missing.is_empty() {
+        return Err(format!("缺少必须的 GPU 特性：{missing:?}"));
+    }
+
+    let optional_capable = if software { adapter_features - SOFTWARE_ADAPTER_SKIPPED_OPTIONAL } else { adapter_features };
+    let granted_default_opt = optional_capable & default_optional;
+    let app_opt = if eff.allow_experimental { eff.optional_features } else { eff.optional_features - exp_mask };
+    let granted_app_opt = optional_capable & app_opt;
+    let all_opt = granted_default_opt | granted_app_opt;
+    let exp_opt = all_opt & exp_mask;
+    let stable_opt = all_opt - exp_mask;
+
+    let merged_limits = merge_requested_limits(base_limits, adapter_limits, eff.limits.as_ref());
+    let mut attempts: Vec<(wgpu::Features, wgpu::Limits, bool)> = Vec::new();
+    let mut push = |features: wgpu::Features, limits_base: &wgpu::Limits| {
+        let limits = apply_feature_limits(limits_base, adapter_limits, features);
+        let experimental = features.intersects(exp_mask);
+        if !attempts.iter().any(|(f, l, e)| *f == features && l == &limits && *e == experimental) {
+            attempts.push((features, limits, experimental));
+        }
+    };
+
+    // 1. 完整能力（必须 + 稳定可选 + 试验性可选 + 应用自定义限额）
+    push(req | stable_opt | exp_opt, &merged_limits);
+    // 2. 去掉试验性可选特性（仅当必须特性本身不包含试验性特性时可退回）
+    if !exp_opt.is_empty() && !req.intersects(exp_mask) {
+        push(req | stable_opt, &merged_limits);
+    }
+    // 3. 退回到框架默认可选特性 + 必须特性 + 基础限额
+    push(req | granted_default_opt, base_limits);
+    // 4. 退回到仅必须特性 + 基础限额
+    push(req, base_limits);
+
+    Ok(attempts)
+}
+
+fn request_device(adapter: &wgpu::Adapter, requirements: &GpuRequirements) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    let adapter_limits = adapter.limits();
+    let base_limits = wanted_limits(&adapter_limits);
     let downlevel = adapter.get_downlevel_capabilities();
-    if let Some(reason) = unmet_requirements(&limits, downlevel.flags) {
+    if let Some(reason) = unmet_requirements(&base_limits, downlevel.flags) {
         return Err(reason);
     }
-    let mut wanted = OPTIONAL_FEATURES;
+    let mut default_wanted = OPTIONAL_FEATURES;
     if direct_upload(&adapter.get_info()) {
-        wanted |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+        default_wanted |= wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
     }
-    let optional = adapter.features() & wanted;
-    let mut attempts = vec![optional];
-    if !optional.is_empty() {
-        attempts.push(wgpu::Features::empty());
-    }
+    let software = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let attempts = plan_device_attempts(adapter.features(), software, &adapter_limits, &base_limits, default_wanted, requirements)?;
     let mut error = String::new();
-    for features in attempts {
+    for (features, limits, use_experimental) in attempts {
+        let experimental_features = if use_experimental {
+            // SAFETY: 仅在应用显式开启 `GpuRequirements::allow_experimental`（或启用 `gpu-ray-tracing` 预设）
+            // 且适配器报告支持对应试验性特性时才启用；若建设备失败会按退路序列回退到非试验性配置。
+            unsafe { wgpu::ExperimentalFeatures::enabled() }
+        } else {
+            wgpu::ExperimentalFeatures::disabled()
+        };
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("device"),
             required_features: features,
-            required_limits: limits.clone(),
+            required_limits: limits,
+            experimental_features,
             memory_hints: memory_hints(),
             ..Default::default()
         };
         match pollster::block_on(adapter.request_device(&descriptor)) {
             Ok((device, queue)) => {
-                let full = downlevel.flags.contains(wgpu::DownlevelFlags::compliant()) && limits == wanted_limits(&wgpu::Limits::default());
+                let full = downlevel.flags.contains(wgpu::DownlevelFlags::compliant()) && base_limits == wanted_limits(&wgpu::Limits::default());
                 if !full && let Some(reason) = probe(&device) {
                     return Err(reason);
                 }

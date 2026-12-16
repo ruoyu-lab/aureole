@@ -2,12 +2,15 @@
 //! 支持平移、四元数旋转、缩放与 Morph Targets 变形权重四类轨道，兼容 `Step / Linear / CubicSpline` 三种插值，
 //! 并内置平滑交叉淡入淡出（[`AnimationPlayer::crossfade_to`]）与四元数最短路径球面插值混合。
 
+mod gpu;
+pub use gpu::{GpuJoint,GpuPlayback,GpuActor,GpuAnimation};
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::camera::OrbitCamera;
 use crate::extend::FrameDriver;
-use crate::math::{Quat, Vec3};
+use crate::math::{Quat, Transform3D, Vec3};
 use crate::renderer::Renderer3D;
 use crate::scene::{NodeId, Scene3D};
 use crate::view::Viewport3D;
@@ -92,13 +95,26 @@ struct CrossfadeState {
     duration: f32,
 }
 
-#[derive(Clone, Debug)]
 struct PlayerInner {
-    clips: Vec<AnimationClip>,
+    publication: crate::frame_clock::Publication,
+    clips: Vec<Arc<AnimationClip>>,
+    scratch: Scratch,
     current: Option<ActivePlayback>,
     crossfade: Option<CrossfadeState>,
     playing: bool,
     speed: f32,
+}
+
+impl PlayerInner {
+    fn active(&self) -> bool {
+        self.playing
+            && self.speed > 0.
+            && (self.crossfade.is_some()
+                || self.current.as_ref().is_some_and(|c| {
+                    let duration = self.clips[c.clip].duration;
+                    duration > 1e-6 && (c.looping || c.time < duration)
+                }))
+    }
 }
 
 /// 无头可共享三维动画播放器（`Clone + Send + Sync`）：
@@ -106,6 +122,7 @@ struct PlayerInner {
 #[derive(Clone)]
 pub struct AnimationPlayer {
     inner: Arc<Mutex<PlayerInner>>,
+    wake: crate::ViewportWake,
 }
 
 impl std::fmt::Debug for AnimationPlayer {
@@ -130,8 +147,11 @@ impl AnimationPlayer {
     pub fn new(clips: Vec<AnimationClip>) -> Self {
         let current = (!clips.is_empty()).then_some(ActivePlayback { clip: 0, time: 0.0, looping: true });
         Self {
+            wake: Default::default(),
             inner: Arc::new(Mutex::new(PlayerInner {
-                clips,
+                publication: Default::default(),
+                clips: clips.into_iter().map(Arc::new).collect(),
+                scratch: Scratch::default(),
                 current,
                 crossfade: None,
                 playing: true,
@@ -150,68 +170,84 @@ impl AnimationPlayer {
         crate::lock(&self.inner).clips.iter().map(|c| c.name.clone()).collect()
     }
 
+    /// 读取所有动画剪辑的克隆副本（便于导出或检查）
+    pub fn clips(&self) -> Vec<AnimationClip> {
+        crate::lock(&self.inner).clips.iter().map(|clip| (**clip).clone()).collect()
+    }
+
     /// 追加一段新剪辑并返回其索引
     pub fn add_clip(&self, clip: AnimationClip) -> usize {
         let mut s = crate::lock(&self.inner);
         let idx = s.clips.len();
-        s.clips.push(clip);
+        s.clips.push(Arc::new(clip));
         if s.current.is_none() {
             s.current = Some(ActivePlayback { clip: idx, time: 0.0, looping: true });
+            s.publication.restart();
+            drop(s);
+            self.wake.request_redraw();
         }
         idx
     }
 
-    /// 立即切换到第 `clip_idx` 段剪辑并从头播放
-    pub fn play(&self, clip_idx: usize) {
+    // 先释放播放器锁，再通知全部使用者。重置发布标记，允许暂停定位立即生效。
+    fn edit(&self, f: impl FnOnce(&mut PlayerInner) -> bool) {
         let mut s = crate::lock(&self.inner);
-        if clip_idx >= s.clips.len() {
+        if !f(&mut s) {
             return;
         }
-        let looping = s.current.as_ref().is_none_or(|c| c.looping);
-        s.current = Some(ActivePlayback { clip: clip_idx, time: 0.0, looping });
-        s.crossfade = None;
-        s.playing = true;
+        s.publication.restart();
+        let moving = s.active();
+        drop(s);
+        self.wake.wake(moving);
     }
 
-    /// 在 `duration` 秒内从当前动画平滑交叉淡入淡出（Crossfade）过渡到目标剪辑 `clip_idx`
+    /// 立即切换到第 `clip_idx` 段剪辑并从头播放
+    pub fn play(&self, clip_idx: usize) {
+        self.crossfade_to(clip_idx, 0.);
+    }
+
+    /// 在 `duration` 秒内从当前动画平滑交叉淡入淡出到目标剪辑
     pub fn crossfade_to(&self, clip_idx: usize, duration: f32) {
-        let mut s = crate::lock(&self.inner);
-        if clip_idx >= s.clips.len() {
-            return;
-        }
-        if duration <= 1e-4 {
-            let looping = s.current.as_ref().is_none_or(|c| c.looping);
-            s.current = Some(ActivePlayback { clip: clip_idx, time: 0.0, looping });
-            s.crossfade = None;
-            s.playing = true;
-            return;
-        }
-        if let Some(prev) = s.current.clone() {
-            if prev.clip == clip_idx {
-                s.playing = true;
-                return;
+        self.edit(|s| {
+            if clip_idx >= s.clips.len() {
+                return false;
             }
-            s.crossfade = Some(CrossfadeState { from: prev.clone(), elapsed: 0.0, duration });
-            s.current = Some(ActivePlayback { clip: clip_idx, time: 0.0, looping: prev.looping });
-        } else {
-            s.current = Some(ActivePlayback { clip: clip_idx, time: 0.0, looping: true });
-        }
-        s.playing = true;
+            let looping = s.current.as_ref().is_none_or(|c| c.looping);
+            if duration > 1e-4 && s.current.as_ref().is_some_and(|c| c.clip == clip_idx) {
+                return !std::mem::replace(&mut s.playing, true);
+            }
+            s.crossfade = if duration > 1e-4 {
+                s.current.take().map(|from| CrossfadeState {
+                    from,
+                    elapsed: 0.,
+                    duration,
+                })
+            } else {
+                None
+            };
+            s.current = Some(ActivePlayback {
+                clip: clip_idx,
+                time: 0.,
+                looping,
+            });
+            s.playing = true;
+            true
+        });
     }
 
     /// 暂停播放
     pub fn pause(&self) {
-        crate::lock(&self.inner).playing = false;
+        self.set_playing(false);
     }
 
     /// 恢复播放
     pub fn resume(&self) {
-        crate::lock(&self.inner).playing = true;
+        self.set_playing(true);
     }
 
     /// 设置播放开关
     pub fn set_playing(&self, playing: bool) {
-        crate::lock(&self.inner).playing = playing;
+        self.edit(|s| std::mem::replace(&mut s.playing, playing) != playing);
     }
 
     /// 当前是否正在播放
@@ -219,27 +255,26 @@ impl AnimationPlayer {
         crate::lock(&self.inner).playing
     }
 
-    /// 设置倍速（默认 `1.0`）
+    /// 设置倍速（默认 `1.0`）。零速暂停时间推进。
     pub fn set_speed(&self, speed: f32) {
-        crate::lock(&self.inner).speed = speed.clamp(0.0, 8.0);
+        let speed = speed.clamp(0.0, 8.0);
+        self.edit(|s| std::mem::replace(&mut s.speed, speed) != speed);
     }
 
     /// 设置循环播放开关
     pub fn set_looping(&self, looping: bool) {
-        let mut s = crate::lock(&self.inner);
-        if let Some(cur) = s.current.as_mut() {
-            cur.looping = looping;
-        }
+        self.edit(|s| {
+            s.current.as_mut().is_some_and(|c| std::mem::replace(&mut c.looping, looping) != looping)
+        });
     }
 
-    /// 跳转到当前剪辑指定秒数
+    /// 跳转到当前剪辑指定秒数。暂停时也会在下一帧显示指定姿态。
     pub fn seek(&self, time: f32) {
-        let mut guard = crate::lock(&self.inner);
-        let s = &mut *guard;
-        if let Some(cur) = s.current.as_mut() {
-            let dur = s.clips.get(cur.clip).map_or(0.0, |c| c.duration);
-            cur.time = if dur > 0.0 { time.clamp(0.0, dur) } else { 0.0 };
-        }
+        self.edit(|s| {
+            let Some(cur) = s.current.as_mut() else { return false };
+            let next = time.clamp(0., s.clips[cur.clip].duration);
+            std::mem::replace(&mut cur.time, next) != next
+        });
     }
 
     /// 当前播放剪辑编号
@@ -254,10 +289,22 @@ impl AnimationPlayer {
 
     /// 推进 `dt` 秒并把插值/交叉淡入淡出后的结果写回 `scene`；若场景节点有变更返回 `true`
     pub fn advance(&self, dt: f32, scene: &Scene3D) -> bool {
-        let dt = dt.max(0.0);
-        let (to_eval, from_eval, blend) = {
+        self.sample(
+            crate::FrameTime {
+                delta_seconds: dt,
+                elapsed: std::time::Duration::ZERO,
+                live: false,
+            },
+            scene,
+        )
+    }
+
+    fn sample(&self, frame: crate::FrameTime, scene: &Scene3D) -> bool {
+        let (to_eval, from_eval, blend, mut scratch) = {
             let mut guard = crate::lock(&self.inner);
             let s = &mut *guard;
+            let Some(dt) = s.publication.step(frame, &self.wake, scene) else { return false };
+            let dt=dt.max(0.);
             let delta = if s.playing { dt * s.speed } else { 0.0 };
             let Some(cur) = s.current.as_mut() else { return false };
             let cur_clip_idx = cur.clip;
@@ -268,7 +315,9 @@ impl AnimationPlayer {
             let mut from_sample: Option<(usize, f32)> = None;
             let mut blend_weight = 1.0_f32;
             if let Some(cf) = s.crossfade.as_mut() {
-                cf.elapsed += dt;
+                if s.playing && s.speed > 0. {
+                    cf.elapsed += dt;
+                }
                 let from_dur = s.clips.get(cf.from.clip).map_or(0.0, |c| c.duration);
                 cf.from.time = step_time(cf.from.time, delta, from_dur, cf.from.looping);
                 let w = (cf.elapsed / cf.duration.max(1e-4)).clamp(0.0, 1.0);
@@ -282,24 +331,33 @@ impl AnimationPlayer {
                 }
             }
 
+            if s.crossfade.is_none() && s.current.as_ref().is_some_and(|c| !c.looping && c.time >= cur_dur) {
+                s.playing = false;
+            }
             let to_clip = s.clips.get(cur_clip_idx).cloned();
             let from_clip = from_sample.and_then(|(idx, t)| s.clips.get(idx).cloned().map(|c| (c, t)));
-            (to_clip.map(|c| (c, to_time)), from_clip, blend_weight)
+            (to_clip.map(|c| (c, to_time)), from_clip, blend_weight, std::mem::take(&mut s.scratch))
         };
 
         let Some((to_clip, to_time)) = to_eval else { return false };
-        let mut to_pose = PoseMap::default();
-        evaluate_clip(&to_clip, to_time, &mut to_pose);
-
+        scratch.to.clear();
+        scratch.from.clear();
+        evaluate_clip(&to_clip, to_time, &mut scratch.to);
         if let Some((from_clip, from_time)) = from_eval {
-            let mut from_pose = PoseMap::default();
-            evaluate_clip(&from_clip, from_time, &mut from_pose);
-            apply_blended_pose(scene, &from_pose, &to_pose, blend);
-        } else {
-            apply_pose(scene, &to_pose);
+            evaluate_clip(&from_clip, from_time, &mut scratch.from);
         }
+        scene.batch(|| scratch.apply(scene, blend));
+        crate::lock(&self.inner).scratch = scratch;
         true
     }
+}
+
+#[derive(Default)]
+struct Scratch {
+    to: PoseMap,
+    from: PoseMap,
+    touched: Vec<NodeId>,
+    updates: Vec<(NodeId, Transform3D)>,
 }
 
 #[derive(Default)]
@@ -313,6 +371,9 @@ struct PoseMap {
 fn step_time(cur: f32, delta: f32, duration: f32, looping: bool) -> f32 {
     if duration <= 1e-6 {
         return 0.0;
+    }
+    if delta == 0. {
+        return cur;
     }
     let next = cur + delta;
     if looping { next.rem_euclid(duration) } else { next.clamp(0.0, duration) }
@@ -351,84 +412,73 @@ fn evaluate_clip(clip: &AnimationClip, time: f32, out: &mut PoseMap) {
     }
 }
 
-fn apply_pose(scene: &Scene3D, pose: &PoseMap) {
-    let mut touched: Vec<NodeId> = pose
-        .translations
-        .keys()
-        .chain(pose.rotations.keys())
-        .chain(pose.scales.keys())
-        .copied()
-        .collect();
-    touched.sort_unstable();
-    touched.dedup();
-    for id in touched {
-        let Some(mut tf) = scene.node_transform(id) else { continue };
-        if let Some(&tr) = pose.translations.get(&id) {
-            tf.translation = tr;
-        }
-        if let Some(&rot) = pose.rotations.get(&id) {
-            tf.rotation = rot;
-        }
-        if let Some(&sc) = pose.scales.get(&id) {
-            tf.scale = sc;
-        }
-        scene.set_transform(id, tf);
+impl PoseMap {
+    fn clear(&mut self) {
+        self.translations.clear();
+        self.rotations.clear();
+        self.scales.clear();
+        self.morphs.clear();
     }
-    for (&id, weights) in &pose.morphs {
-        scene.set_morph_weights(id, weights.clone());
+
+    fn targets(&self, ids: &mut Vec<NodeId>) {
+        ids.extend(self.translations.keys().chain(self.rotations.keys()).chain(self.scales.keys()).copied());
+    }
+
+    fn resolve(&self, id: NodeId, base: Transform3D) -> Transform3D {
+        Transform3D {
+            translation: self.translations.get(&id).copied().unwrap_or(base.translation),
+            rotation: self.rotations.get(&id).copied().unwrap_or(base.rotation),
+            scale: self.scales.get(&id).copied().unwrap_or(base.scale),
+        }
     }
 }
 
-fn apply_blended_pose(scene: &Scene3D, from: &PoseMap, to: &PoseMap, w: f32) {
-    let mut touched: Vec<NodeId> = from
-        .translations
-        .keys()
-        .chain(from.rotations.keys())
-        .chain(from.scales.keys())
-        .chain(to.translations.keys())
-        .chain(to.rotations.keys())
-        .chain(to.scales.keys())
-        .copied()
-        .collect();
-    touched.sort_unstable();
-    touched.dedup();
-    for id in touched {
-        let Some(mut tf) = scene.node_transform(id) else { continue };
-        match (from.translations.get(&id), to.translations.get(&id)) {
-            (Some(&a), Some(&b)) => tf.translation = a.lerp(b, w),
-            (None, Some(&b)) => tf.translation = tf.translation.lerp(b, w),
-            (Some(&a), None) => tf.translation = a.lerp(tf.translation, w),
-            (None, None) => {}
+impl Scratch {
+    fn apply(&mut self, scene: &Scene3D, w: f32) {
+        self.touched.clear();
+        self.from.targets(&mut self.touched);
+        self.to.targets(&mut self.touched);
+        self.touched.sort_unstable();
+        self.touched.dedup();
+        self.updates.clear();
+        {
+            let state = scene.lock();
+            for &id in &self.touched {
+                let Some(node) = state.nodes.get(&id) else { continue };
+                let b = self.to.resolve(id, node.transform);
+                let tf = if w >= 1.0 {
+                    b
+                } else {
+                    let a = self.from.resolve(id, node.transform);
+                    Transform3D {
+                        translation: a.translation.lerp(b.translation, w),
+                        rotation: if a.rotation == b.rotation { a.rotation } else { a.rotation.slerp(b.rotation, w) },
+                        scale: a.scale.lerp(b.scale, w),
+                    }
+                };
+                if tf != node.transform {
+                    self.updates.push((id, tf));
+                }
+            }
         }
-        match (from.rotations.get(&id), to.rotations.get(&id)) {
-            (Some(&a), Some(&b)) => tf.rotation = a.slerp(b, w),
-            (None, Some(&b)) => tf.rotation = tf.rotation.slerp(b, w),
-            (Some(&a), None) => tf.rotation = a.slerp(tf.rotation, w),
-            (None, None) => {}
-        }
-        match (from.scales.get(&id), to.scales.get(&id)) {
-            (Some(&a), Some(&b)) => tf.scale = a.lerp(b, w),
-            (None, Some(&b)) => tf.scale = tf.scale.lerp(b, w),
-            (Some(&a), None) => tf.scale = a.lerp(tf.scale, w),
-            (None, None) => {}
-        }
-        scene.set_transform(id, tf);
-    }
+        scene.set_transforms(&self.updates);
 
-    let mut morph_nodes: Vec<NodeId> = from.morphs.keys().chain(to.morphs.keys()).copied().collect();
-    morph_nodes.sort_unstable();
-    morph_nodes.dedup();
-    for id in morph_nodes {
-        let a = from.morphs.get(&id);
-        let b = to.morphs.get(&id);
-        let len = a.map_or(0, Vec::len).max(b.map_or(0, Vec::len));
-        let mut blended = Vec::with_capacity(len);
-        for i in 0..len {
-            let va = a.and_then(|v| v.get(i).copied()).unwrap_or(0.0);
-            let vb = b.and_then(|v| v.get(i).copied()).unwrap_or(0.0);
-            blended.push(va + (vb - va) * w);
+        self.touched.clear();
+        self.touched.extend(self.from.morphs.keys().chain(self.to.morphs.keys()).copied());
+        self.touched.sort_unstable();
+        self.touched.dedup();
+        for &id in &self.touched {
+            let mut values = self.to.morphs.remove(&id).unwrap_or_default();
+            if w < 1.0 {
+                let a = self.from.morphs.get(&id).map_or(&[][..], Vec::as_slice);
+                values.resize(a.len().max(values.len()), 0.0);
+                for (i, value) in values.iter_mut().enumerate() {
+                    let start = a.get(i).copied().unwrap_or(0.0);
+                    *value = start + (*value - start) * w;
+                }
+            }
+            scene.set_morph_weights(id, values);
         }
-        scene.set_morph_weights(id, blended);
     }
 }
 
@@ -574,10 +624,12 @@ fn hermite_basis(t: f32) -> (f32, f32, f32, f32) {
 
 /// 动画播放器每帧推进一次；在播时视口连续出帧
 impl FrameDriver for AnimationPlayer {
-    fn advance(&mut self, scene: &Scene3D, _camera: &OrbitCamera, dt: f32, _elapsed: f32) -> bool {
-        let playing = self.is_playing();
-        let _ = AnimationPlayer::advance(self, dt, scene);
-        playing
+    fn wake_source(&self) -> Option<&crate::ViewportWake> {
+        Some(&self.wake)
+    }
+    fn advance(&mut self, scene: &Scene3D, _camera: &OrbitCamera, frame: crate::FrameTime) -> bool {
+        self.sample(frame, scene);
+        crate::lock(&self.inner).active()
     }
 }
 
@@ -591,7 +643,6 @@ impl Renderer3D {
 impl Viewport3D {
     /// 每帧推进这个动画播放器；在播时视口连续出帧，暂停或播完后不再出帧
     pub fn animation(self, player: AnimationPlayer) -> Self {
-        let probe = player.clone();
-        self.driver(player).active_while(move || probe.is_playing())
+        self.driver(player)
     }
 }

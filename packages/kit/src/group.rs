@@ -175,7 +175,7 @@ impl Setting {
     pub fn build(self) -> Element {
         let Setting { name, note, controls, value, label_style, name_style, note_style, controls_style, value_style, after } = self;
         let spoken = name.clone();
-        let mut label = column().style(&parts::setting::LABEL.style()).style(&label_style).child(text(move || name()).style(&parts::setting::NAME.style()).style(&name_style));
+        let mut label = column().style(&parts::setting::LABEL.style()).style(&label_style).child(text(move || name()).style(&parts::setting::NAME.style()).style(&name_style).name("setting:name"));
         if let Some(note) = note {
             label = label.child(text(note).style(&parts::setting::NOTE.style()).style(&note_style));
         }

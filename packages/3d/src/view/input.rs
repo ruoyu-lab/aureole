@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use aureole::gpu::GpuSurfaceHandle;
 use aureole::prelude::*;
-use aureole::{Builtin, Key, Modifiers, NamedKey, Prop};
+use aureole::{Builtin, Key, Modifiers, NamedKey, PointerKind, Prop};
 
 use crate::camera::{CameraMode, OrbitCamera};
 use crate::math::{Aabb, Vec2};
@@ -49,8 +49,10 @@ pub(crate) struct ViewportInput {
     pub(crate) on_pick: Option<PickHandler>,
     pub(crate) on_box_select: Option<BoxSelectHandler>,
     pub(crate) box_mode: Prop<bool>,
+    pub(crate) select_on_click: bool,
     pub(crate) interactive: bool,
     pub(crate) pointer_lock_on_fly: bool,
+    pub(crate) trackpad_scroll: super::TrackpadScroll,
     pub(crate) cursor: Signal<Cursor>,
     pub(crate) marquee: Signal<Option<[f32; 4]>>,
     drag: Cell<Drag>,
@@ -68,8 +70,10 @@ impl ViewportInput {
         on_pick: Option<PickHandler>,
         on_box_select: Option<BoxSelectHandler>,
         box_mode: Prop<bool>,
+        select_on_click: bool,
         interactive: bool,
         pointer_lock_on_fly: bool,
+        trackpad_scroll: super::TrackpadScroll,
     ) -> Self {
         Self {
             scene,
@@ -80,8 +84,10 @@ impl ViewportInput {
             on_pick,
             on_box_select,
             box_mode,
+            select_on_click,
             interactive,
             pointer_lock_on_fly,
+            trackpad_scroll,
             cursor: signal(Cursor::Grab),
             marquee: signal(None),
             drag: Cell::new(Drag::None),
@@ -93,12 +99,6 @@ impl ViewportInput {
     fn size(&self) -> Option<[f32; 2]> {
         let size = self.handle.logical_size();
         (size[0] > 1.0 && size[1] > 1.0).then_some(size)
-    }
-
-    /// 相机动了：连续出帧直到停稳
-    pub(crate) fn wake_camera(&self) {
-        self.handle.set_continuous(true);
-        self.handle.request_redraw();
     }
 
     /// 在指针位置给工具建一次上下文；工具要重画时叫视口重画
@@ -129,7 +129,8 @@ impl ViewportInput {
                 if let Some(i) = taken {
                     self.blur_surfaces();
                     self.drag.set(Drag::Tool(i));
-                    self.cursor.set_if_changed(Cursor::Grabbing);
+                    self.marquee.set(self.tools[i].marquee());
+                    self.cursor.set_if_changed(if self.tools[i].marquee().is_some() { Cursor::Crosshair } else { Cursor::Grabbing });
                     return;
                 }
                 // 2. 贴在表面上的 2D 界面：按下、拖动交给界面，相机不动；它得到键盘焦点
@@ -210,6 +211,7 @@ impl ViewportInput {
             Drag::Tool(i) => {
                 let tool = Rc::clone(&self.tools[*i]);
                 self.with_tool_cx(e.position, e.modifiers, |cx| tool.drag(cx));
+                self.marquee.set(tool.marquee());
             }
             Drag::BoxSelect { start_local, cur_local } => {
                 *cur_local = e.position;
@@ -222,21 +224,18 @@ impl ViewportInput {
                 *moved_sq += dx * dx + dy * dy;
                 if self.interactive && *moved_sq >= ORBIT_START_SQ && (dx.abs() > 1e-4 || dy.abs() > 1e-4) {
                     self.camera.orbit(-dx * 0.0075, dy * 0.0075);
-                    self.wake_camera();
                 }
             }
             Drag::Pan { last_win } => {
                 let [dx, dy] = window_delta(last_win, e.window_position);
                 if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
                     self.camera.pan(dx, dy);
-                    self.wake_camera();
                 }
             }
             Drag::FlyLook { last_win } => {
                 let [dx, dy] = window_delta(last_win, e.window_position);
                 if dx.abs() > 1e-4 || dy.abs() > 1e-4 {
                     self.camera.fly_look(-dx * 0.0052, dy * 0.0052);
-                    self.wake_camera();
                 }
             }
         }
@@ -257,6 +256,9 @@ impl ViewportInput {
             if self.surfaces.leave() {
                 self.handle.request_redraw();
             }
+            if self.select_on_click {
+                self.scene.set_hover(None);
+            }
             self.cursor.set_if_changed(cursor);
             return;
         }
@@ -265,12 +267,19 @@ impl ViewportInput {
                 if self.surfaces.hover(idx, uv) {
                     self.handle.request_redraw();
                 }
+                if self.select_on_click {
+                    self.scene.set_hover(None);
+                }
                 self.cursor.set_if_changed(self.surfaces.cursor(idx));
                 return;
             }
             if self.surfaces.leave() {
                 self.handle.request_redraw();
             }
+        }
+        if self.select_on_click && e.device == PointerKind::Mouse {
+            let hovered = self.ray_at(e.position).and_then(|ray| self.scene.pick_ray(ray)).map(|h| h.node);
+            self.scene.set_hover(hovered);
         }
         self.cursor.set_if_changed(Cursor::Grab);
     }
@@ -287,6 +296,7 @@ impl ViewportInput {
             }
             Drag::Tool(i) => {
                 let tool = Rc::clone(&self.tools[i]);
+                self.marquee.set(None);
                 self.with_tool_cx(e.position, e.modifiers, |cx| tool.release(cx));
             }
             Drag::BoxSelect { start_local, cur_local } => {
@@ -315,7 +325,6 @@ impl ViewportInput {
         let bounds = self.tools.iter().find_map(|t| t.focus_bounds(&self.scene)).unwrap_or_else(|| self.scene.world_bounds());
         if bounds != Aabb::EMPTY && !bounds.is_empty() {
             self.camera.focus_bounds(bounds);
-            self.wake_camera();
         }
     }
 
@@ -328,8 +337,16 @@ impl ViewportInput {
             }
             hit
         });
-        if let (Some(hit), Some(cb)) = (hit, &self.on_pick) {
-            cb(hit);
+        if let Some(hit) = hit {
+            if self.select_on_click {
+                match hit {
+                    Some(h) => self.scene.set_selection(&[h.node]),
+                    None => self.scene.set_selection(&[]),
+                }
+            }
+            if let Some(cb) = &self.on_pick {
+                cb(hit);
+            }
         }
     }
 
@@ -353,6 +370,9 @@ impl ViewportInput {
     pub(crate) fn pointer_leave(&self) {
         if self.surfaces.leave() {
             self.handle.request_redraw();
+        }
+        if self.select_on_click {
+            self.scene.set_hover(None);
         }
     }
 
@@ -393,9 +413,19 @@ impl ViewportInput {
                 win.set_cursor_locked(false);
                 return;
             }
+            // 正拖着手柄或拉着框：先取消这次拖动（手柄拖的东西放回原处、不进历史），不往下当取消选中
+            if matches!(self.drag.get(), Drag::Tool(_) | Drag::BoxSelect { .. }) {
+                self.pointer_cancel();
+                return;
+            }
             if self.tools.iter().any(|t| t.escape()) {
                 self.handle.request_redraw();
             }
+            return;
+        }
+        if self.tools.iter().any(|t| t.key_down(&self.scene, e)) {
+            e.stop_propagation();
+            self.handle.request_redraw();
             return;
         }
         self.fly_key(e, true);
@@ -417,7 +447,6 @@ impl ViewportInput {
         if keys.set_key(e, down) {
             let (forward, right, up, boost) = keys.axes();
             self.camera.set_fly_input(forward, right, up, boost);
-            self.wake_camera();
         }
     }
 
@@ -439,6 +468,37 @@ impl ViewportInput {
         }
         e.stop_propagation();
         e.prevent_builtin(Builtin::SCROLL);
+        // 触控板（手指在板上，`touch`）：双指滑动按设置转视角或平移，按住修饰键换成另一种；鼠标滚轮照旧缩放——
+        // 平滑滚动的鼠标也报像素位移，但没有手势的开始和结束，不能按“像素就是触控板”判断。
+        // 松手后系统接着发的惯性不跟：相机自己有阻尼，惯性再推一段会转过头
+        if let WheelDelta::Pixels([x, y]) = e.delta
+            && e.touch
+            && self.camera.mode() != CameraMode::Fly
+        {
+            use super::TrackpadScroll;
+            let zoom_key = e.modifiers.contains(Modifiers::SUPER) || e.modifiers.contains(Modifiers::CONTROL);
+            let swap_key = e.modifiers.contains(Modifiers::SHIFT);
+            let action = match (self.trackpad_scroll, zoom_key, swap_key) {
+                (_, true, _) | (TrackpadScroll::Zoom, _, _) => TrackpadScroll::Zoom,
+                (TrackpadScroll::Orbit, false, false) | (TrackpadScroll::Pan, false, true) => TrackpadScroll::Orbit,
+                _ => TrackpadScroll::Pan,
+            };
+            if action != TrackpadScroll::Zoom {
+                if e.inertial {
+                    return;
+                }
+                // 滚动量是内容的偏移（手指往右滑偏移变小），取反就是手指挪动的方向，和按住拖动一样处理
+                let [fx, fy] = [-x, -y];
+                if fx.abs() > 1e-4 || fy.abs() > 1e-4 {
+                    if action == TrackpadScroll::Orbit {
+                        self.camera.orbit(-fx * 0.0075, fy * 0.0075);
+                    } else {
+                        self.camera.pan(fx, fy);
+                    }
+                }
+                return;
+            }
+        }
         let dy = match e.delta {
             WheelDelta::Lines([_, y]) => y * 1.1,
             WheelDelta::Pixels([_, y]) => y * 0.025,
@@ -449,7 +509,6 @@ impl ViewportInput {
             } else {
                 self.camera.zoom(dy);
             }
-            self.wake_camera();
         }
     }
 
@@ -460,7 +519,6 @@ impl ViewportInput {
                 let zoom = (1.0 - e.delta) * 7.5;
                 if zoom.abs() > 1e-4 {
                     self.camera.zoom(zoom);
-                    self.wake_camera();
                 }
             }
             _ => {}

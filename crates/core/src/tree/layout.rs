@@ -197,6 +197,8 @@ pub(super) struct LayoutState {
     /// 内部根节点，大小等于窗口；用户的根元素挂在它下面
     root: taffy::NodeId,
     viewport: [f32; 2],
+    /// 软键盘挡住窗口底部的高度，逻辑像素（滚动聚焦元素到可见区域时扣除）
+    keyboard_inset: f32,
     /// 根节点默认字号（`rem` 参照值）
     root_font_size: f32,
     /// 窗口大小的信号（[`crate::window_size_class`] 等读它），每帧开始时把新大小写进去
@@ -229,6 +231,7 @@ impl LayoutState {
             tree,
             root,
             viewport: [width, height],
+            keyboard_inset: 0.0,
             root_font_size: 14.0,
             metrics: None,
             viewport_write: false,
@@ -246,6 +249,21 @@ impl LayoutState {
     /// 窗口内容区的大小，逻辑像素
     pub(super) fn viewport(&self) -> [f32; 2] {
         self.viewport
+    }
+
+    /// 软键盘挡住窗口底部的高度，逻辑像素
+    pub(super) fn keyboard_inset(&self) -> f32 {
+        self.keyboard_inset
+    }
+
+    /// 更新软键盘挡住底部的高度，返回是否发生变化
+    pub(super) fn set_keyboard_inset(&mut self, inset: f32) -> bool {
+        let inset = if inset.is_finite() { inset.max(0.0) } else { 0.0 };
+        if self.keyboard_inset == inset {
+            return false;
+        }
+        self.keyboard_inset = inset;
+        true
     }
 
     /// 窗口大小变了：内部根节点跟着变，下一帧重新布局、把新大小写进信号

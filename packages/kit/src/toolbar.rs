@@ -53,22 +53,32 @@ impl IconButton {
     pub fn build(self) -> Element {
         use crate::parts::icon_button as part;
         let IconButton { icon, label, on, on_change, compact, icon_style, after } = self;
-        let mut el = row().style(&part::ROOT.style());
-        if compact {
-            el = el.style(&part::COMPACT.style());
-        }
+        let m = aureole::theme::metrics();
+        let visual_size = if compact { part::small_size(&m) } else { m.control_height };
         let icon = if compact { icon.style(&part::COMPACT_ICON.style()) } else { icon };
-        let mut el = el
+        let mut visual = row().style(&part::ROOT.style());
+        if compact {
+            visual = visual.style(&part::COMPACT.style());
+        }
+        if let Some(on) = on {
+            visual = visual.style_with(&part::TOGGLE.style(), &States::new().checked(on));
+        }
+        let visual = visual.child(icon.style(&icon_style));
+        // 触摸设备上保持视觉尺寸不变，同时用透明外框加负外边距把可点热区撑到至少 44×44 逻辑像素
+        let mut el = if crate::mobile::is_touch() && visual_size < crate::mobile::TOUCH_TARGET {
+            crate::mobile::touch_hit_box(visual, visual_size, visual_size)
+        } else {
+            visual
+        };
+        el = el
             .focusable(true)
             .accessibility_role(Role::Button)
             .accessibility_name(label.clone())
             .tooltip(label)
             // 在能点的一行里时，点它不连带点到那一行
-            .on_click(|e: &ClickEvent| e.stop_propagation())
-            .child(icon.style(&icon_style));
+            .on_click(|e: &ClickEvent| e.stop_propagation());
         if let Some(on) = on {
             el = el
-                .style_with(&part::TOGGLE.style(), &States::new().checked(on))
                 .accessibility_checked(move || Toggled::from(on.get()))
                 .on_click(move || {
                     let next = !on.get_untracked();

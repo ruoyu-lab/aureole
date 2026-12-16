@@ -72,6 +72,16 @@ inspect = ["reactive/inspect"]
 [target.'cfg(target_os = "linux")'.dependencies]
 fontique = { workspace = true, features = ["fontconfig-dlopen"] }
 
+# Apple 平台枚举系统字体时，用局部自动释放池回收 CoreText 的临时对象。
+[target.'cfg(target_vendor = "apple")'.dependencies]
+objc2.workspace = true
+
+# iOS 上 Apple Color Emoji 的 sbix 位图是私有压缩格式（emjc），用系统 CoreText 光栅化为 RGBA
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-core-foundation = { workspace = true, features = ["CFBase", "CFString", "CFCGTypes"] }
+objc2-core-graphics = { workspace = true, features = ["CGBitmapContext", "CGColorSpace", "CGContext", "CGFont", "CGImage"] }
+objc2-core-text = { workspace = true, features = ["CTFont", "CTFontDescriptor", "objc2-core-graphics"] }
+
 [dev-dependencies]
 # 文档里的例子按应用的写法用门面（`use aureole::prelude::*`）
 # 只写路径不写版本：发布时 cargo 会去掉这条开发依赖，门面依赖这个 crate，写了版本就成了发布不了的循环

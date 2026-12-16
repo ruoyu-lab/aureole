@@ -4,10 +4,9 @@ use std::sync::Arc;
 
 use aureole::Color;
 
-use crate::pbr::color_to_linear_rgba;
 use crate::math::Vec3;
 
-/// 解码后的线性浮点 HDR 环境贴图（等距柱状投影 Equirectangular RGBE → RGBA32F）
+/// 线性浮点 HDR 图像（RGBA32F，直通 alpha）。作为环境贴图时使用等距柱状投影。
 #[derive(Clone, Debug)]
 pub struct HdrImage {
     /// 像素宽
@@ -26,6 +25,16 @@ impl PartialEq for HdrImage {
 }
 
 impl HdrImage {
+    /// 构造一张处处同色的均匀线性 HDR 环境贴图（常用于均匀环境照明或白炉能量守恒校验）
+    pub fn uniform(rgb: [f32; 3]) -> Self {
+        let (width, height) = (4u32, 2u32);
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            rgba.extend_from_slice(&[rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0), 1.0]);
+        }
+        Self { width, height, rgba: rgba.into() }
+    }
+
     /// 从标准 Radiance `.hdr`（RGBE，兼容旧版 RLE 与未压缩格式）字节流解码线性 HDR 环境贴图，零第三方依赖
     pub fn from_radiance_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut cursor = 0usize;
@@ -235,8 +244,8 @@ pub struct FogOptions {
 
 impl Default for FogOptions {
     fn default() -> Self {
-        let base = color_to_linear_rgba(Color::hex(0xc8dcf0));
-        let sun = color_to_linear_rgba(Color::hex(0xffe6bd));
+        let base = Color::hex(0xc8dcf0).to_linear();
+        let sun = Color::hex(0xffe6bd).to_linear();
         Self {
             enabled: false,
             color: [base[0], base[1], base[2]],
@@ -254,7 +263,7 @@ impl Default for FogOptions {
 impl FogOptions {
     /// 构造纯指数距离大气雾并启用
     pub fn distance(color: Color, density: f32, start: f32) -> Self {
-        let lin = color_to_linear_rgba(color);
+        let lin = color.to_linear();
         Self {
             enabled: true,
             color: [lin[0], lin[1], lin[2]],
@@ -267,7 +276,7 @@ impl FogOptions {
 
     /// 构造指数距离 + 低洼高度大气雾（适合云海、峡谷晨雾与大景深氛围）
     pub fn height(color: Color, density: f32, start: f32, height_base: f32, height_falloff: f32) -> Self {
-        let lin = color_to_linear_rgba(color);
+        let lin = color.to_linear();
         Self {
             enabled: true,
             color: [lin[0], lin[1], lin[2]],
@@ -281,7 +290,7 @@ impl FogOptions {
 
     /// 设置 sRGB 雾色
     pub fn with_color(mut self, color: Color) -> Self {
-        let lin = color_to_linear_rgba(color);
+        let lin = color.to_linear();
         self.color = [lin[0], lin[1], lin[2]];
         self
     }
@@ -294,7 +303,7 @@ impl FogOptions {
 
     /// 设置迎光方向太阳前向散射色与强度
     pub fn with_inscattering(mut self, color: Color, intensity: f32) -> Self {
-        let lin = color_to_linear_rgba(color);
+        let lin = color.to_linear();
         self.inscattering_color = [lin[0], lin[1], lin[2]];
         self.inscattering_intensity = intensity.max(0.0);
         self
@@ -441,6 +450,111 @@ impl ColorGradingOptions {
     }
 }
 
+/// 光栅视口的混合光追效果配置（试验性；设备支持硬件光线查询时生效，不支持时自动回退到常规光栅实现）
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RayTracedEffects {
+    /// 用光线查询替代级联与局部光阴影图，按光源角直径或半径生成软阴影（默认 `false`）
+    pub shadows: bool,
+    /// 方向光软阴影角直径（弧度，默认约 `0.53°`；越大半影越柔）
+    pub sun_angular_diameter: f32,
+    /// 点光源与聚光灯软阴影的光源球半径（世界单位，默认 `0.15`）
+    pub local_light_radius: f32,
+    /// 用短光线查询替代屏幕空间环境光遮蔽（默认 `false`）
+    pub ambient_occlusion: bool,
+    /// 光追环境光遮蔽的短光线检测半径（世界单位，默认 `0.8`）
+    pub ao_radius: f32,
+    /// 光追环境光遮蔽的压暗强度（默认 `1.0`）
+    pub ao_intensity: f32,
+    /// 用光线查询替代屏幕空间反射（默认 `false`）
+    pub reflections: bool,
+    /// 参与光追反射的最大表面粗糙度阈值（高于此值退回环境贴图，默认 `0.55`）
+    pub reflection_max_roughness: f32,
+    /// 光追反射叠加强度（默认 `1.0`）
+    pub reflection_intensity: f32,
+}
+
+impl Default for RayTracedEffects {
+    fn default() -> Self {
+        Self {
+            shadows: false,
+            sun_angular_diameter: 0.53_f32.to_radians(),
+            local_light_radius: 0.15,
+            ambient_occlusion: false,
+            ao_radius: 0.8,
+            ao_intensity: 1.0,
+            reflections: false,
+            reflection_max_roughness: 0.55,
+            reflection_intensity: 1.0,
+        }
+    }
+}
+
+impl RayTracedEffects {
+    /// 启用全部混合光追效果（软阴影、环境光遮蔽与镜面反射）
+    pub fn all() -> Self {
+        Self { shadows: true, ambient_occlusion: true, reflections: true, ..Self::default() }
+    }
+
+    /// 是否有任意一项混合光追效果开启
+    pub fn any_enabled(&self) -> bool {
+        self.shadows || self.ambient_occlusion || self.reflections
+    }
+
+    /// 开关光追软阴影
+    pub fn with_shadows(mut self, enabled: bool) -> Self {
+        self.shadows = enabled;
+        self
+    }
+
+    /// 设置方向光软阴影角直径（弧度，`0.0..=0.5`）
+    pub fn with_sun_angular_diameter(mut self, radians: f32) -> Self {
+        self.sun_angular_diameter = radians.clamp(0.0, 0.5);
+        self
+    }
+
+    /// 设置点光源与聚光灯软阴影的光源球半径（世界单位，`0.0..=4.0`）
+    pub fn with_local_light_radius(mut self, radius: f32) -> Self {
+        self.local_light_radius = radius.clamp(0.0, 4.0);
+        self
+    }
+
+    /// 开关光追环境光遮蔽
+    pub fn with_ambient_occlusion(mut self, enabled: bool) -> Self {
+        self.ambient_occlusion = enabled;
+        self
+    }
+
+    /// 设置光追环境光遮蔽的短光线检测半径（世界单位，`0.05..=20.0`）
+    pub fn with_ao_radius(mut self, radius: f32) -> Self {
+        self.ao_radius = radius.clamp(0.05, 20.0);
+        self
+    }
+
+    /// 设置光追环境光遮蔽的压暗强度（`0.0..=4.0`）
+    pub fn with_ao_intensity(mut self, intensity: f32) -> Self {
+        self.ao_intensity = intensity.clamp(0.0, 4.0);
+        self
+    }
+
+    /// 开关光追反射
+    pub fn with_reflections(mut self, enabled: bool) -> Self {
+        self.reflections = enabled;
+        self
+    }
+
+    /// 设置参与光追反射的最大表面粗糙度阈值（`0.04..=0.95`）
+    pub fn with_reflection_max_roughness(mut self, max_roughness: f32) -> Self {
+        self.reflection_max_roughness = max_roughness.clamp(0.04, 0.95);
+        self
+    }
+
+    /// 设置光追反射强度（`0.0..=2.0`）
+    pub fn with_reflection_intensity(mut self, intensity: f32) -> Self {
+        self.reflection_intensity = intensity.clamp(0.0, 2.0);
+        self
+    }
+}
+
 /// 场景环境光与后处理外观配置
 #[derive(Clone, Debug, PartialEq)]
 pub struct Environment3D {
@@ -462,6 +576,8 @@ pub struct Environment3D {
     pub ssao: SsaoOptions,
     /// 屏幕空间局部反射配置（默认关闭，开启后按需懒分配）
     pub ssr: SsrOptions,
+    /// 混合光追阴影、环境光遮蔽与反射配置（试验性，默认全关；设备不支持光线查询时自动回退到常规光栅实现）
+    pub ray_traced: RayTracedEffects,
     /// 线性 HDR 物理景深配置（默认关闭）
     pub dof: DofOptions,
     /// 色彩分级与镜头暗角配置
@@ -488,6 +604,7 @@ impl Default for Environment3D {
             bloom: BloomOptions::default(),
             ssao: SsaoOptions::default(),
             ssr: SsrOptions::default(),
+            ray_traced: RayTracedEffects::default(),
             dof: DofOptions::default(),
             color_grading: ColorGradingOptions::default(),
             fog: FogOptions::default(),
@@ -528,7 +645,7 @@ impl Default for DirectionalLight {
 impl DirectionalLight {
     /// 按 sRGB 颜色与强度构造方向光
     pub fn new(direction: Vec3, color: Color, intensity: f32) -> Self {
-        let lin = color_to_linear_rgba(color);
+        let lin = color.to_linear();
         Self { direction: direction.normalize_or_zero(), color: [lin[0], lin[1], lin[2]], intensity, cast_shadows: true, shadow_distance: 32.0 }
     }
 }
@@ -551,7 +668,7 @@ pub struct PointLight {
 impl PointLight {
     /// 按位置、颜色、强度与影响半径构造点光源（默认不投射阴影，可链式 `.with_shadows(true)` 开启）
     pub fn new(position: Vec3, color: Color, intensity: f32, range: f32) -> Self {
-        let lin = color_to_linear_rgba(color);
+        let lin = color.to_linear();
         Self { position, color: [lin[0], lin[1], lin[2]], intensity, range: range.max(0.1), cast_shadows: false }
     }
 
@@ -586,7 +703,7 @@ pub struct SpotLight {
 impl SpotLight {
     /// 构造聚光灯（默认不投射阴影，可链式 `.with_shadows(true)` 开启）
     pub fn new(position: Vec3, direction: Vec3, color: Color, intensity: f32, range: f32, inner_angle: f32, outer_angle: f32) -> Self {
-        let lin = color_to_linear_rgba(color);
+        let lin = color.to_linear();
         Self {
             position,
             direction: direction.normalize_or_zero(),
@@ -615,7 +732,7 @@ pub struct GroundGrid {
     pub y: f32,
     /// 细网格单元格大小（世界单位，默认 `1.0`）
     pub cell_size: f32,
-    /// 网格淡出距离（默认 `28.0`）
+    /// 网格淡出距离（默认 `28.0`）；相机离网格越高淡出越远（至少离地高度的 6 倍），拉远看全貌时网格不会消失
     pub fade_distance: f32,
     /// 是否在同一平面接收柔和的阴影投影（Shadow Catcher，无实体地板时也能投射干净阴影！）
     pub shadow_catcher: bool,

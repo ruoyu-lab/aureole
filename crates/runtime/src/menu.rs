@@ -9,6 +9,8 @@
 //! 原生的实现在平台层（macOS、Windows：muda 和 tray-icon，Windows 的菜单栏挂在每个有边框的窗口上；
 //! Linux：托盘走 D-Bus 上的 StatusNotifierItem，没有菜单栏）。没有原生菜单栏的平台上菜单项的快捷键登记成全应用的快捷键，照样起作用。
 
+#![cfg_attr(target_os = "ios", allow(dead_code))]
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;

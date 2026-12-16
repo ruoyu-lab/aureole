@@ -66,23 +66,30 @@ mod uploads;
 pub use scene::{
     AtlasKind, AtlasUpdate, BT2020_TO_SRGB, BlendMode, Clip, Color, ColorMatrix, ColorSpace, DisplayList, EMPTY_BOUNDS, FilterChange, GlyphAtlas,
     GradientPaint, GradientShape, Group, GroupChange, GroupMask, IMAGE_ATLAS_ALIGN, IMAGE_ATLAS_LEVELS, ImageData, ImageEncoding, ImageLevel, ImageUpdate,
-    LayerTransform, MAX_ATLAS_SIZE, P3_TO_SRGB, Quad, QuadEffect, SRGB_TO_P3, Viewport, WideColor, decode_srgb, display_peak, encode_srgb,
+    HLG_PEAK_NITS, LayerTransform, MAX_ATLAS_SIZE, P3_TO_SRGB, Quad, QuadEffect, REFERENCE_WHITE_NITS, SRGB_TO_P3, Viewport, WideColor,
+    decode_srgb, display_peak, encode_srgb,
     max_atlas_size, max_texture_size, multiply_matrix3, tone_map,
 };
 
+/// 界面、透明窗口和视频管线共享的 WGSL 片段，提供非负 RGB 的 `decode_srgb` 和 `encode_srgb`。
+pub const SRGB_WGSL: &str = include_str!("shaders/srgb.wgsl");
+
 pub use cache::DEFAULT_CACHE_BUDGET;
 pub use context::{
-    DisplayGpu, Gpu, GpuBackend, GpuError, GpuInfo, GpuKind, GpuPreference, active_adapter, gpu_warmup_allowed, instance, instance_with_all_backends, instance_with_display,
-    only_native_backend, release_in_background,
+    DisplayGpu, Gpu, GpuBackend, GpuError, GpuInfo, GpuKind, GpuPreference, GpuRequirements, active_adapter, gpu_warmup_allowed, granted_features,
+    granted_limits, instance, instance_with_all_backends, instance_with_display, only_native_backend, release_in_background,
 };
 pub use disk_cache::set_pipeline_cache_dir;
 pub use external::{ExternalTexture, external_revision};
-pub use gpu_surface::{GpuFrameContext, GpuSurface, GpuSurfaceOptions, GpuSurfaceRenderer, OffscreenSurface, SurfaceFormat};
+pub use gpu_surface::{GpuFrameContext, GpuSurface, GpuSurfaceOptions, GpuSurfaceRenderer, OffscreenSurface, OffscreenTimings, SurfaceFormat};
 pub use image::{IMAGE_FLOAT_FORMAT, IMAGE_FORMAT};
 pub use wgpu;
 pub use memory::{GpuMemory, gpu_memory};
 pub use offscreen::{Offscreen, render_to_extended_image, render_to_image};
-pub use presentation::{flush_surface_transaction, keep_surface_contents_unscaled, set_surface_present_in_transaction};
+pub use presentation::{
+    DEFAULT_MAX_FRAME_LATENCY, PresentMode, clamp_max_frame_latency, flush_surface_transaction, keep_surface_contents_unscaled,
+    set_surface_present_in_transaction,
+};
 pub use output::{EXTENDED_FORMAT, SurfaceOutput, supports_extended, surface_format, transparent_alpha_mode};
 pub use renderer::{CacheStats, IDLE_RELEASE, RenderStats, Renderer, cache_stats, set_cache_budget};
 pub use system_caret::{caret_overlay_fits, caret_patch_rect, caret_visible};

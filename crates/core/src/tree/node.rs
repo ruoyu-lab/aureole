@@ -101,6 +101,8 @@ pub(super) struct Cold {
     pub(super) exit: Vec<(PropId, PropertyValue, Option<Curve>)>,
     /// 元素上登记的处理器（见 `handlers.rs`）
     pub(super) handlers: HandlerList,
+    #[cfg(feature = "inspect")]
+    pub(super) inspection: Option<crate::inspection::Provider>,
 }
 
 impl Node {

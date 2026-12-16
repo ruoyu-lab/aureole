@@ -361,7 +361,9 @@ fn expand_view_attr(attr: TokenStream, item: TokenStream) -> Result<TokenStream,
     let mut hot_binds = String::from("let mut __bindings = ::aureole::markup::ViewBindings::new();");
     for f in &info.fields {
         hot_binds.push_str(&format!(
-            "if let ::core::option::Option::Some(__b) = (&&&::aureole::markup::BindProbe::new(self.{f}.clone())).probe_bind() {{ __bindings = __bindings.bind({f:?}, __b); }}"
+            "let __probe = ::aureole::markup::BindProbe::new(self.{f}.clone());
+             let __binding = (&&&__probe).probe_bind();
+             __bindings = __bindings.__bind_field({f:?}.into(), __probe.0.take().unwrap_or_else(|| self.{f}.clone()), __binding);"
         ));
     }
     hot_binds.push_str("__bindings = self.__aureole_register_methods(__bindings);");
@@ -389,6 +391,14 @@ impl ::aureole::View for {struct_name} {{
                 }}
                 impl<__T> __AureoleDefaultViewMethods for __T {{}}
                 {hot_binds}
+                #[allow(unused_imports)]
+                use ::aureole::markup::ViewMethodsBridge as _;
+                #[allow(dead_code)]
+                trait __DefaultViewBindings {{
+                    fn register_view_methods(&self, b: ::aureole::markup::ViewBindings) -> ::aureole::markup::ViewBindings {{ b }}
+                }}
+                impl __DefaultViewBindings for &{struct_name} {{}}
+                __bindings = (&self).register_view_methods(__bindings);
                 ::aureole::markup::live_view(
                     {aur_abs:?},
                     ::core::include_str!({aur_abs:?}),
@@ -512,7 +522,9 @@ fn expand_view_fn_macro(input: TokenStream) -> Result<TokenStream, String> {
             ));
         } else {
             hot_binds.push_str(&format!(
-                "if let ::core::option::Option::Some(__b) = (&&&::aureole::markup::BindProbe::new({expr})).probe_bind() {{ __bindings = __bindings.bind({name:?}, __b); }}"
+                "let __probe = ::aureole::markup::BindProbe::new({expr});
+                 if let ::core::option::Option::Some(__b) = (&&&__probe).probe_bind() {{ __bindings = __bindings.bind({name:?}, __b); }}
+                 else if let ::core::option::Option::Some(__v) = __probe.0.take() {{ __bindings = __bindings.bind_typed({name:?}, __v); }}"
             ));
         }
     }

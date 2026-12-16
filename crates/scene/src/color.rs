@@ -2,11 +2,15 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::{Angle, turns};
 
+mod transfer;
+pub use transfer::{decode_srgb, encode_srgb, linear16_to_srgb8_table, srgb8_to_linear16_table};
+
 /// sRGB 颜色，直通 alpha（未预乘），每通道 8 位。广色域（Display P3、OKLCh）和比 SDR 白亮的颜色用 [`WideColor`]
 /// （[`Color::p3`]、[`Color::oklch`]、[`Color::hdr`] 返回它）。
 ///
 /// 数值的约定：**按 8 位值构造用 0..=255 的整数**（[`Color::rgb`]、[`Color::hex`]，和设计稿、取色器里的写法一样）；
 /// **透明度和别的分量一律是 0..=1 的比例**（[`Color::rgba`] 的透明度、[`Color::with_alpha`]、[`Color::hsv`] 的饱和度和明度）。
+/// 颜色本来就是 0..=1 的小数时用 [`Color::srgba`]（编码值）或 [`Color::from_linear`]（线性值）。
 /// 半透明的白色写 `Color::rgba(255, 255, 255, 0.5)` 或 `Color::WHITE.with_alpha(0.5)`。
 ///
 /// CPU 端保持紧凑；着色器里再转到线性空间并预乘，混合在线性空间进行。
@@ -30,6 +34,12 @@ impl Color {
     /// 带透明度的颜色：各通道 0..=255，透明度 `a` 是比例，在 0..=1（未预乘，超出范围截断）
     pub const fn rgba(r: u8, g: u8, b: u8, a: f32) -> Self {
         Self([r, g, b, unorm8(a)])
+    }
+
+    /// 各分量都是 0..=1 的小数（sRGB 编码值，和 [`Color::rgb`] 除以 255 一样；未预乘，超出范围截断、四舍五入到 8 位）。
+    /// 颜色在别处用浮点存着时（材质、存档、别的库）直接接上；线性值用 [`Color::from_linear`]
+    pub const fn srgba(r: f32, g: f32, b: f32, a: f32) -> Self {
+        Self([unorm8(r), unorm8(g), unorm8(b), unorm8(a)])
     }
 
     /// `0xRRGGBB`
@@ -131,6 +141,11 @@ impl Color {
         [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a as f32 / 255.0]
     }
 
+    /// 从线性空间 RGBA（未预乘）转回，[`Color::to_linear`] 的反过来；超出 0..=1 的分量截断（比白亮的用 [`WideColor`]）
+    pub fn from_linear([r, g, b, a]: [f32; 4]) -> Self {
+        Self([linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b), unorm8(a)])
+    }
+
     /// OKLab（L、a、b、alpha，未预乘）。OKLab 是感知均匀的色彩空间，
     /// 在里面插值，颜色过渡的亮度和色相变化看起来是匀速的
     pub fn to_oklab(self) -> [f32; 4] {
@@ -173,20 +188,10 @@ fn srgb_to_linear(c: u8) -> f32 {
     decode_srgb(c as f32 / 255.0)
 }
 
-/// sRGB 编码值 -> 线性光。0..=1 之外按原点对称延伸（扩展范围：负数是 sRGB 色域外的分量，大于 1 比 SDR 白亮），
-/// 和系统的扩展 sRGB 一样
-pub fn decode_srgb(c: f32) -> f32 {
-    let a = c.abs();
-    let l = if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) };
-    l.copysign(c)
-}
-
-/// 线性光 -> sRGB 编码值，0..=1 之外同样对称延伸，见 [`decode_srgb`]
-pub fn encode_srgb(c: f32) -> f32 {
-    let a = c.abs();
-    let e = if a <= 0.003_130_8 { a * 12.92 } else { 1.055 * a.powf(1.0 / 2.4) - 0.055 };
-    e.copysign(c)
-}
+/// HDR 内容的参考白，单位为尼特。线性工作空间的 1.0 对应这一亮度。
+pub const REFERENCE_WHITE_NITS: f32 = 203.0;
+/// BT.2100 HLG 参考显示器的标称峰值，单位为尼特。
+pub const HLG_PEAK_NITS: f32 = 1000.0;
 
 /// 3x3 矩阵（行主序）乘列向量
 pub fn multiply_matrix3(m: &[[f32; 3]; 3], [x, y, z]: [f32; 3]) -> [f32; 3] {

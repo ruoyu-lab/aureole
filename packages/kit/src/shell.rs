@@ -498,34 +498,31 @@ impl<K: Clone + PartialEq + 'static> Shell<K> {
         let strip = move || (title_bar_info().height - 2.0 * crate::window::controls_offset_y(win)).max(STRIP) + extra;
         let size = crate::parts::icon_button::small_size(&m);
         let toggle_states = States::new().open(move || state.is_sidebar_visible() && !has_separate_bar);
-        let toggle = row()
-            .name("shell:toggle")
+        let toggle_visual = row()
             .style_with(&part::TOGGLE.style(), &toggle_states)
             .style_with(&styles.toggle, &toggle_states)
+            .child(crate::glyphs::sidebar(crate::parts::icon_button::small_icon(&m)));
+        let toggle = crate::mobile::touch_hit_box(toggle_visual, size, size)
+            .name("shell:toggle")
             .focusable(true)
             .accessibility_role(Role::Button)
             .accessibility_name(move || crate::texts::with_kit_texts(|t| if state.is_sidebar_visible() { t.collapse_sidebar.clone() } else { t.expand_sidebar.clone() }))
             .accessibility_expanded(move || state.is_sidebar_visible())
             .tooltip(move || crate::texts::with_kit_texts(|t| if state.is_sidebar_visible() { t.collapse_sidebar.clone() } else { t.expand_sidebar.clone() }))
-            .on_click(move || state.toggle_collapsed())
-            .child(crate::glyphs::sidebar(crate::parts::icon_button::small_icon(&m)));
+            .on_click(move || state.toggle_collapsed());
         // 侧栏藏起来是整个滑出窗口：里面的东西不重新排；按住右边界可左右拖动调整宽度
+        // 安全区缩进放在内层唯一容器上，既保留 `part::SIDEBAR` 自身内边距，又不引入多余 gap
         let sidebar_states = States::new().open(move || state.is_floating());
-        let mut sidebar = column()
-            .style_with(&part::SIDEBAR.style(), &sidebar_states)
-            .style_with(&styles.sidebar, &sidebar_states)
-            .position(0, 0)
-            .width(move || px(state.sidebar_width()))
-            .height(pct(100))
-            .translation_x(move || if state.is_sidebar_visible() { 0.0 } else { -state.sidebar_width() - 24.0 })
-            .transition(Property::TranslationX, crate::motion::slide())
-            .disabled(move || !state.is_sidebar_visible())
-            .accessibility_hidden(move || !state.is_sidebar_visible())
-            .accessibility_role(Role::Navigation)
-            .child(row().style(&part::STRIP.style()).window_drag_area(crate::window::is_full).height(move || if has_separate_bar { 4.0 } else { area_rect.get().y + strip() }));
+        let mut sidebar_inner = column()
+            .grow(1)
+            .min_width(0)
+            .gap(2)
+            .padding_left(move || aureole::safe_area().left)
+            .padding_bottom(move || aureole::safe_area().bottom)
+            .child(row().style(&part::STRIP.style()).window_drag_area(crate::window::is_full).height(move || if has_separate_bar { 4.0 } else { area_rect.get().y + aureole::safe_area().top + strip() }));
         let mut icon_iter = icons.into_iter();
         for entry in state.entries() {
-            sidebar = sidebar.child(match entry {
+            sidebar_inner = sidebar_inner.child(match entry {
                 ShellEntry::Section(title) => text(title).style(&part::SECTION.style()).style(&styles.section),
                 ShellEntry::Item { key, label } => {
                     let icon = icon_iter.next().map_or_else(rect, |(_, ic)| ic);
@@ -534,8 +531,20 @@ impl<K: Clone + PartialEq + 'static> Shell<K> {
             });
         }
         if !footer.is_empty() {
-            sidebar = sidebar.child(footer.into_iter().fold(row().style(&part::FOOTER.style()).style(&styles.footer), Element::child));
+            sidebar_inner = sidebar_inner.child(footer.into_iter().fold(row().style(&part::FOOTER.style()).style(&styles.footer), Element::child));
         }
+        let sidebar = column()
+            .style_with(&part::SIDEBAR.style(), &sidebar_states)
+            .style_with(&styles.sidebar, &sidebar_states)
+            .position(0, 0)
+            .width(move || px(state.sidebar_width() + aureole::safe_area().left))
+            .height(pct(100))
+            .translation_x(move || if state.is_sidebar_visible() { 0.0 } else { -state.sidebar_width() - aureole::safe_area().left - 24.0 })
+            .transition(Property::TranslationX, crate::motion::slide())
+            .disabled(move || !state.is_sidebar_visible())
+            .accessibility_hidden(move || !state.is_sidebar_visible())
+            .accessibility_role(Role::Navigation)
+            .child(sidebar_inner);
         // ↑↓ 在侧栏的项之间换页
         let sidebar = sidebar.on_key_down(move |e: &KeyEvent| {
             if state.handle_nav_key(e) {
@@ -543,17 +552,29 @@ impl<K: Clone + PartialEq + 'static> Shell<K> {
             }
         });
 
-        let page = column().grow(1).min_height(0).report_bounds(page_rect).child_keyed(move || state.selected(), move |key| crate::motion::enter(state.page(key).grow(1), 4.0, 1.0, 160));
-        // 内容上面一条：给自己画的窗口按钮、侧栏不在旁边时的收起按钮让开；平时只留一点，能拖动窗口。有单独标题栏时这些都在标题栏里
+        let page = column()
+            .grow(1)
+            .min_height(0)
+            .padding_right(move || aureole::safe_area().right)
+            .report_bounds(page_rect)
+            .child_keyed(move || state.selected(), move |key| {
+                let built = crate::mobile::with_shell_bottom(|| state.page(key));
+                crate::motion::enter(built.grow(1), 4.0, 1.0, 160)
+            });
+        // 内容上面一条：给自己画的窗口按钮、侧栏不在旁边时的收起按钮以及顶部安全区让开；平时只留一点，能拖动窗口。有单独标题栏时这些都在标题栏里
         let above = move || {
+            let safe_top = aureole::safe_area().top;
             let full = if crate::window::owns_controls() { CONTROLS } else if crate::window::is_full() { 8.0 } else { 0.0 };
             match (has_separate_bar, state.is_beside()) {
                 (true, _) => 0.0,
-                (false, true) => full,
-                (false, false) => (strip() - 8.0).max(full),
+                (false, true) => full + safe_top,
+                (false, false) => (strip() - 8.0).max(full) + safe_top,
             }
         };
-        let space = rect().width(move || if state.is_beside() { state.sidebar_width() } else { 0.0 }).shrink(0).transition(Property::Width, crate::motion::slide());
+        let space = rect()
+            .width(move || if state.is_beside() { state.sidebar_width() + aureole::safe_area().left } else { 0.0 })
+            .shrink(0)
+            .transition(Property::Width, crate::motion::slide());
         let edge = rect().style_with(&part::EDGE.style(), &States::new().open(move || state.is_beside())).transition(Property::Width, crate::motion::slide());
         let scrim_style = styles.scrim.clone();
         let scrim = move || {
@@ -567,13 +588,19 @@ impl<K: Clone + PartialEq + 'static> Shell<K> {
         let top_gap = || row().height(above).shrink(0).transition(Property::Height, crate::motion::slide()).window_drag_area(crate::window::is_full);
         let content_style = styles.content.clone();
         let line_style = styles.line.clone();
+        let has_status_bar = status_bar.is_some();
         let area = |top: Element| {
             let area_states = States::new().open(has_separate_bar);
-            let mut el = column().style_with(&part::CONTENT.style(), &area_states).style_with(&content_style, &area_states).child(top);
+            let mut el = column().style_with(&part::CONTENT.style(), &area_states).style_with(&content_style, &area_states).name("shell:content").child(top);
             if is_integrated {
                 el = el.child(rect().style(&crate::parts::top_bar::INTEGRATED_LINE.style()).style(&bar_line_style));
             }
-            el.child(page).report_bounds(area_rect)
+            el = el.child(page);
+            // 无状态栏时把底部安全区与软键盘留白放进内容区内，使内容区底色无缝铺满底部横条后方，同时内容与动作条自动让开
+            if !has_status_bar {
+                el = el.child(rect().height(crate::mobile::bottom_clearance).shrink(0).transition(Property::Height, crate::mobile::keyboard_curve()));
+            }
+            el.report_bounds(area_rect)
         };
         let body = |area: Element| {
             row()
@@ -622,7 +649,10 @@ impl<K: Clone + PartialEq + 'static> Shell<K> {
                         );
                         (header, lead)
                     }
-                    None => (top_gap(), toggle.position(|| px(crate::window::lead()), move || px((strip() - size) / 2.0))),
+                    None => (
+                        top_gap(),
+                        toggle.position(move || px(crate::window::lead() + aureole::safe_area().left), move || px(aureole::safe_area().top + (strip() - size) / 2.0)),
+                    ),
                 };
                 // 收起按钮（或一体标题栏左边那组按钮）挨着系统的窗口按钮，侧栏藏起来它也不动
                 // 自己画的窗口按钮贴着窗口的角：内容区浮起来时它们也不缩进去，鼠标甩到角上就点得到
@@ -638,11 +668,16 @@ impl<K: Clone + PartialEq + 'static> Shell<K> {
                     })
             }
         };
-        // `part::ROOT` 铺在最外层（含状态栏），让系统材质在侧栏、顶栏与透底状态栏之间连成一整块
+        // `part::ROOT` 铺在最外层（含状态栏），让系统材质在侧栏、顶栏与透底状态栏之间连成一整块；
+        // 有状态栏时软键盘顶起状态栏（状态栏自身已让开底部安全区）；无状态栏时已在内容区内部底端让开安全区与软键盘
         let status_rect = signal(Rect::default());
         let root = match status_bar {
-            Some(bar) => column().style(&part::ROOT.style()).child(main).child(bar.report_bounds(status_rect)),
-            None => main.style(&part::ROOT.style()),
+            Some(bar) => column()
+                .style(&part::ROOT.style())
+                .child(main)
+                .child(bar.report_bounds(status_rect))
+                .child(rect().height(aureole::keyboard_inset).shrink(0).transition(Property::Height, crate::mobile::keyboard_curve())),
+            None => column().style(&part::ROOT.style()).child(main),
         };
         let root = root.on_key_down(move |e: &KeyEvent| {
             if state.handle_root_key(e) {
@@ -651,18 +686,20 @@ impl<K: Clone + PartialEq + 'static> Shell<K> {
         });
         let toast_insets = move || {
             let [w, h] = window_size();
+            let safe = aureole::safe_area();
+            let kbd = aureole::keyboard_inset();
             let p = page_rect.get();
             let status_h = status_rect.get().height;
             if p.width > 0.0 && p.height > 0.0 {
                 [
-                    p.y.max(title_bar_info().height),
-                    (w - (p.x + p.width)).max(0.0),
-                    (h - (p.y + p.height)).max(status_h),
-                    p.x.max(0.0),
+                    p.y.max(title_bar_info().height).max(safe.top),
+                    (w - (p.x + p.width)).max(safe.right).max(0.0),
+                    (h - (p.y + p.height)).max(status_h).max(safe.bottom).max(kbd),
+                    p.x.max(safe.left).max(0.0),
                 ]
             } else {
-                let top = (if has_separate_bar || is_integrated { strip() + 1.0 } else { title_bar_info().height }).max(title_bar_info().height);
-                [top, 0.0, status_h, 0.0]
+                let top = (if has_separate_bar || is_integrated { strip() + 1.0 + safe.top } else { title_bar_info().height.max(safe.top) }).max(title_bar_info().height);
+                [top, safe.right, status_h.max(safe.bottom).max(kbd), safe.left]
             }
         };
         crate::apply_after(crate::host::host_with_insets(root, toast_insets), after)
@@ -692,6 +729,9 @@ fn item<K: Clone + PartialEq + 'static>(state: ShellState<K>, key: K, label: Str
         .accessibility_selected(selected)
         .child(row().style_with(&part::ICON.style(), &states).style_with(&styles.nav_icon, &states).child(icon))
         .child(text(label).style(&part::LABEL.style()).style(&styles.nav_label));
+    if crate::mobile::is_touch() {
+        el = el.min_height(crate::mobile::TOUCH_TARGET);
+    }
     if state.has_badge(&key) {
         let k_show = key.clone();
         let k_text = key.clone();

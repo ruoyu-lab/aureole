@@ -3,7 +3,7 @@
 //!
 //! - **时钟**：声明了 `TICK` 的种类和有焦点的元素，每帧在布局之前调用 `tick`，返回的脏标记照办；
 //!   它们的 `next_frame` 决定画面静止时要不要继续出帧
-//! - **树外更新**：声明了 `UPDATE` 的种类，元素有了大小以后、这次读到的信号变了或者大小变了时，在树外面调用
+//! - **树外更新**：声明了 `UPDATE` 的种类，元素有了大小以后、这次读到的信号、大小或窗口缩放变了时，在树外面调用
 //!   `update`（借着树时执行用户代码不安全）：先把种类对象从节点上取下来，放进一个副作用里执行（读到的信号就是它的依赖），
 //!   再放回去。信号变了时副作用只做标记，下一帧开始时（已经释放了树的借用）统一再更新，一帧里改多少次信号都只更新一次。
 //!   大小变了的在布局之后发现：这一遍先不生成显示列表，写回时更新完再生成，免得同一帧生成两次
@@ -26,9 +26,8 @@ pub(crate) use text::LINK_KEY;
 pub(crate) use text_runs::clusters;
 
 use super::{NodeId, Tree, TreeRef};
-use crate::canvas::{CanvasTextMetrics, TextMeasurer};
+use crate::canvas::TextMeasurer;
 use crate::gradient::Fill;
-use crate::text::TextStyle;
 use crate::kinds::{ElementKind, KindHooks, NextFrame, PaintContext, TickContext, UpdateContext};
 use crate::property::registry::Dirty;
 
@@ -52,8 +51,8 @@ struct Tracked {
     effect: Option<Effect>,
     /// 元素所在的作用域：副作用归它，元素卸载时一起释放
     scope: Option<Scope>,
-    /// 上次更新时元素的大小；还没更新过是 `None`
-    size: Option<[f32; 2]>,
+    /// 上次传给 UpdateContext 的逻辑大小和窗口缩放。倍率变化也会改变画布的物理像素宽度。
+    recorded: Option<([f32; 2], f32)>,
 }
 
 /// 要参与每帧步骤的种类
@@ -82,7 +81,7 @@ impl Kinds {
         }
         if hooks.contains(KindHooks::UPDATE) {
             let invalid = Rc::new(Cell::new(true));
-            self.tracked.push(Tracked { id, invalid, effect: None, scope: Scope::current(), size: None });
+            self.tracked.push(Tracked { id, invalid, effect: None, scope: Scope::current(), recorded: None });
         }
     }
 
@@ -203,10 +202,10 @@ impl Tree {
         (size[0] > 0.0 && size[1] > 0.0).then_some(size)
     }
 
-    /// 有种类要在树外更新：读到的信号变了，或者大小变了（布局之后检查：这一遍先不生成显示列表）
+    /// 有种类要在树外更新：读到的信号、大小或窗口缩放变了（布局之后检查：这一遍先不生成显示列表）
     pub(super) fn updates_pending(&self) -> bool {
         !self.kinds.tracked.is_empty()
-            && self.kinds.tracked.iter().any(|t| self.laid_out_size(t.id).is_some_and(|size| t.invalid.get() || t.size != Some(size)))
+            && self.kinds.tracked.iter().any(|t| self.laid_out_size(t.id).is_some_and(|size| t.invalid.get() || t.recorded != Some((size, self.text.scale()))))
     }
 
     /// 要在树外更新的种类（种类对象更新时才一个个取下来）
@@ -217,7 +216,11 @@ impl Tree {
             let id = self.kinds.tracked[i].id;
             let Some(size) = self.laid_out_size(id) else { continue };
             let t = &self.kinds.tracked[i];
-            if !t.invalid.get() && t.size == Some(size) {
+            if !t.invalid.get() && t.recorded == Some((size, scale)) {
+                continue;
+            }
+            // 跨显示器时逻辑大小和倍率可能一起变，等布局后再用最终尺寸录制一次。
+            if self.layout.pending().is_some() && t.recorded.is_some_and(|(_, old)| old != scale) {
                 continue;
             }
             if self.nodes.element_kind(id).is_none() {
@@ -225,7 +228,7 @@ impl Tree {
             }
             let t = &mut self.kinds.tracked[i];
             t.invalid.set(false);
-            t.size = Some(size);
+            t.recorded = Some((size, scale));
             jobs.push(Job { id, size, scale, scope: t.scope, invalid: t.invalid.clone(), old: t.effect.take() });
         }
         jobs
@@ -239,13 +242,20 @@ impl Tree {
             kind.unmount(&mut crate::kinds::UnmountContext { text: &mut self.text, images: self.images.system_mut() });
             return;
         }
+        if let Some(canvas) = kind.downcast_mut::<crate::canvas::CanvasKind>() {
+            canvas.drawing.hold_images(self.images.system_mut());
+        }
+        let patched = dirty == Dirty::PAINT && kind.downcast_ref::<crate::canvas::CanvasKind>()
+            .is_some_and(|canvas| self.paint.patch_canvas(id, canvas.placement));
         self.nodes.put_kind(id, kind);
         match self.kinds.tracked.iter_mut().find(|t| t.id == id) {
             Some(t) => t.effect = Some(effect),
             None => effect.dispose(),
         }
         self.kinds.updates += 1;
-        self.apply_dirty(id, dirty);
+        if !patched {
+            self.apply_dirty(id, dirty);
+        }
     }
 
     /// 继承的文字颜色（[`PaintContext::color`]）
@@ -269,12 +279,7 @@ pub(crate) fn flush_updates(tree: &TreeRef) -> bool {
     // 画布在树外画，量文字时才短暂借一下树里的文字系统（这时没有别的借用）
     let measure: TextMeasurer = {
         let tree = tree.clone();
-        Rc::new(move |content: &str, style: &TextStyle| {
-            let mut layout = tree.borrow_mut().text.build(content, style);
-            layout.break_all_lines(None);
-            let baseline = layout.lines().next().map_or(0.0, |line| line.metrics().baseline);
-            CanvasTextMetrics { width: layout.width(), height: layout.height(), baseline }
-        })
+        Rc::new(move |cache, content, style| cache.measure(&mut tree.borrow_mut().text, content, style))
     };
     for job in jobs {
         let Job { id, size, scale, scope, invalid, old } = job;

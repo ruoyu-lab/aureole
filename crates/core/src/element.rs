@@ -219,6 +219,8 @@ pub struct Element {
     /// 按顺序用了的样式对象（开发工具用）
     #[cfg(feature = "inspect")]
     pub(crate) styles: Vec<crate::style::Style>,
+    #[cfg(feature = "inspect")]
+    pub(crate) inspection: Option<crate::inspection::Provider>,
 }
 
 impl Default for Element {
@@ -250,6 +252,8 @@ impl Default for Element {
             location: std::panic::Location::caller(),
             #[cfg(feature = "inspect")]
             styles: Vec::new(),
+            #[cfg(feature = "inspect")]
+            inspection: None,
         }
     }
 }

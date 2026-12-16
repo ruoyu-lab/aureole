@@ -97,6 +97,7 @@ fn blocks(model: Model, id: u64) -> Element {
     column()
         .font_family(mono())
         .font_size(12.8)
+        .child_when(move || model.detail.with(|d| d.as_ref().is_some_and(|d| d.inspection.is_some())), move || inspection_block(model))
         .child(own_block(model, id))
         .child(column().child_keyed(move || styles.get(), move |styles| {
             let count = styles.len();
@@ -111,6 +112,31 @@ fn blocks(model: Model, id: u64) -> Element {
                 column().child(divider()).child(block(format!("block-inherited-{from}"), header, rect(), column().children(names.into_iter().map(move |name| inherited_line(model, name)))))
             }))
         }))
+}
+
+// 自定义对象的字段可能跟随动画变化。值更新时保留行和滚动位置。
+fn inspection_block(model: Model) -> Element {
+    let detail = move || model.detail.get();
+    let title = move || detail().as_ref().and_then(|d| d.inspection.as_ref()).map(|i| i.title.clone()).unwrap_or_default();
+    let point = move || detail().as_ref().and_then(|d| d.inspection.as_ref()?.point)
+        .map(|[x, y]| format!("局部坐标 ({x:.1}, {y:.1})")).unwrap_or_default();
+    let bounds = move || detail().as_ref().and_then(|d| d.inspection.as_ref()?.bounds);
+    let count = move || detail().as_ref().and_then(|d| d.inspection.as_ref()).map_or(0, |i| i.fields.len());
+    let lines = column().gap(4)
+        .child_when(move || bounds().is_some(), move || {
+            text(move || bounds().map(|[x, y, w, h]| format!("范围 ({x:.1}, {y:.1})  {w:.1} × {h:.1}")).unwrap_or_default())
+                .name("inspection-bounds").color(ink2)
+        })
+        .child_keyed(count, move |n| {
+            column().gap(4).children((0..n).map(move |k| {
+                let field = move || detail().as_ref().and_then(|d| d.inspection.as_ref()?.fields.get(k)).cloned().unwrap_or_default();
+                row().gap(8).align(Align::Baseline)
+                    .child(text(move || field().0).color(ink2).max_width(160).min_width(0))
+                    .child(text(move || field().1).name(format!("inspection-value-{k}")).grow(1).min_width(0).color(theme::code_number))
+            }))
+        });
+    let heading = text(title).name("inspection-title").min_width(0).max_lines(1).color(ink);
+    column().child(block("block-inspection".into(), heading, text(point).name("inspection-point").shrink(0), lines)).child(divider())
 }
 
 /// 一组：顶上一行淡色的说明（左边从哪来，右边代码的位置），下面一行行从最左边开始；组和组之间一条细线

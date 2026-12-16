@@ -873,15 +873,17 @@ impl Aabb {
         if self.is_empty() {
             return self;
         }
-        let mut out = Self::EMPTY;
-        for ix in [self.min.x, self.max.x] {
-            for iy in [self.min.y, self.max.y] {
-                for iz in [self.min.z, self.max.z] {
-                    out.include(m.transform_point3(Vec3::new(ix, iy, iz)));
-                }
-            }
+        // 每个输出轴都是三个独立区间的线性和。保持与 transform_point3 相同的运算顺序，
+        // 在负缩放、剪切和大坐标下无需中心与半径之间的往返舍入。
+        let axis = |i: usize| Vec3::new(m.cols[i][0], m.cols[i][1], m.cols[i][2]);
+        let (x, y, z, t) = (axis(0), axis(1), axis(2), axis(3));
+        let (x0, x1) = (x * self.min.x, x * self.max.x);
+        let (y0, y1) = (y * self.min.y, y * self.max.y);
+        let (z0, z1) = (z * self.min.z, z * self.max.z);
+        Self {
+            min: x0.min(x1) + y0.min(y1) + z0.min(z1) + t,
+            max: x0.max(x1) + y0.max(y1) + z0.max(z1) + t,
         }
-        out
     }
 }
 
@@ -963,6 +965,12 @@ impl Frustum {
         Vec4::new(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w)
     }
 
+    /// 获取内部裁剪平面数组与有效平面个数（供 GPU 计算着色器打包上传）
+    #[inline]
+    pub(crate) fn raw_planes(&self) -> ([Vec4; 6], usize) {
+        (self.planes, self.plane_count)
+    }
+
     /// 判断包围球是否与视锥体相交或位于其内部
     pub fn intersects_sphere(&self, s: BoundingSphere) -> bool {
         for i in 0..self.plane_count {
@@ -973,6 +981,17 @@ impl Frustum {
             }
         }
         true
+    }
+
+    /// 保守判断整个包围盒都在视锥内。边界不确定时仍逐实例检查。
+    pub(crate) fn contains_aabb(&self, bounds: Aabb) -> bool {
+        !bounds.is_empty() && self.planes[..self.plane_count].iter().all(|p| {
+            let x = p.x * if p.x >= 0.0 { bounds.min.x } else { bounds.max.x };
+            let y = p.y * if p.y >= 0.0 { bounds.min.y } else { bounds.max.y };
+            let z = p.z * if p.z >= 0.0 { bounds.min.z } else { bounds.max.z };
+            let scale = x.abs() + y.abs() + z.abs() + p.w.abs();
+            x + y + z + p.w > (1e-6 * scale).max(1e-5)
+        })
     }
 
     /// 判断轴对齐包围盒（AABB）是否与视锥体相交或位于其内部（正顶点精确测试，比包围球更紧凑）

@@ -15,7 +15,7 @@ pub mod sheet;
 pub use bindings::{
     ActionFn, BindProbe, BindProbeFallback, BindProbeHit, BindProbeSlot, Binding, ClosureReturn,
     ComponentFactory, ComponentProps, DEFAULT_SLOT, FromVal, IntoBinding, MaybeIntoBinding, PropFn,
-    PropVal, ReadPropValue, SlotFn, Val, ViewBindings, ViewMethodsBridge, apply_exit_spec,
+    PropVal, ReadPropValue, SlotFn, TypedPropError, Val, ViewBindings, ViewMethodsBridge, apply_exit_spec,
     build_radio_group, build_select, build_segmented, key_event_name, lookup_component,
     parse_placement, register_component,
 };

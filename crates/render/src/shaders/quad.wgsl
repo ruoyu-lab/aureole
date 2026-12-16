@@ -34,6 +34,8 @@ struct Layer {
 override PROJECTIVE_CLIPS: bool = false;
 // 显示列表里有单独的投影、内阴影、渐变边框：这几段代码也只编译进这种管线
 override RICH_SHAPES: bool = false;
+// 显示列表里有画布画的图片（图集里的一块、硬边、乘色）：同样只编译进这种管线
+override SPRITES: bool = false;
 
 // 显示列表里有扩展范围的内容（广色域、HDR 的渐变和浮点纹理）：把它们放进目标能显示的范围的那几段
 // 只编译进这种管线（只有 sRGB 内容时没有它，渐变不多占寄存器）
@@ -162,21 +164,9 @@ struct VsOut {
     @location(14) gradient: vec3<f32>,
 }
 
-fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
-    let lo = c / 12.92;
-    let hi = pow((c + 0.055) / 1.055, vec3(2.4));
-    return select(hi, lo, c <= vec3(0.04045));
-}
-
-fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
-    let lo = c * 12.92;
-    let hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
-    return select(hi, lo, c <= vec3(0.0031308));
-}
-
 // sRGB 直通 alpha -> 线性预乘
 fn premultiply(c: vec4<f32>) -> vec4<f32> {
-    return vec4(srgb_to_linear(c.rgb) * c.a, c.a);
+    return vec4(decode_srgb(c.rgb) * c.a, c.a);
 }
 
 // 滤镜：颜色矩阵在 sRGB 编码、未预乘的颜色上算（和调色的习惯一致），再换回线性预乘。
@@ -185,7 +175,7 @@ fn color_filter(c: vec4<f32>, index: u32) -> vec4<f32> {
     if c.a <= 0.0 {
         return c;
     }
-    let s = vec4(srgb_encode(clamp(c.rgb / c.a, vec3(0.0), vec3(1.0))), c.a);
+    let s = vec4(encode_srgb(clamp(c.rgb / c.a, vec3(0.0), vec3(1.0))), c.a);
     var rows: array<vec4<f32>, 5>;
     if index >= FRAME_FILTERS {
         let i = index - FRAME_FILTERS;
@@ -195,12 +185,12 @@ fn color_filter(c: vec4<f32>, index: u32) -> vec4<f32> {
     }
     let v = vec4(dot(rows[0], s), dot(rows[1], s), dot(rows[2], s), dot(rows[3], s));
     let o = clamp(v + rows[4], vec4(0.0), vec4(1.0));
-    return vec4(srgb_to_linear(o.rgb) * o.a, o.a);
+    return vec4(decode_srgb(o.rgb) * o.a, o.a);
 }
 
 // 扩展范围的 sRGB 编码值 -> 线性：0..1 之外按原点对称延伸
-fn srgb_to_linear_extended(c: vec3<f32>) -> vec3<f32> {
-    return sign(c) * srgb_to_linear(abs(c));
+fn decode_srgb_extended(c: vec3<f32>) -> vec3<f32> {
+    return sign(c) * decode_srgb(abs(c));
 }
 
 // HDR 的色调映射，和 Rust 里的 `tone_map` 一致：把最亮为 peak 的内容放进余量 headroom。
@@ -383,7 +373,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, quad: QuadIn) -> VsOut {
     out.opacity = quad.opacity * layer_opacity;
     out.kind = quad.kind;
     out.uv = mix(quad.uv.xy, quad.uv.zw, corner);
-    let luminance = dot(srgb_to_linear(quad.fill.rgb), vec3(0.2126, 0.7152, 0.0722));
+    let luminance = dot(decode_srgb(quad.fill.rgb), vec3(0.2126, 0.7152, 0.0722));
     out.lightness = pow(luminance, 1.0 / 3.0);
     out.clip = quad.clip;
     out.extra = quad.uv;
@@ -431,6 +421,7 @@ fn projected_stretch(layer: Layer, p: vec2<f32>) -> mat2x2<f32> {
 //   params       = 图片在纹理里的范围 (u0, v0, u1, v1)，采样时夹在里面，不会采到图集里的邻居
 //   border_color = 图片在局部坐标里的矩形 (x0, y0, x1, y1)，contain 等留白的边缘做抗锯齿
 //   lightness    = mip 级别：每个物理像素对应几个纹素（取两个方向里大的那个）
+//   shadow_color = 画布里画的图片的标记（`Quad::sprite_flags`）：g 是"画布画的"，r 是放大时保持硬边（这时 lightness 可以是负的）
 fn image_vertex(quad: QuadIn, local: vec2<f32>, half_size: vec2<f32>, m: mat2x2<f32>, out: ptr<function, VsOut>) {
     let size = max(quad.rect.zw, vec2(1e-6));
     let span = quad.uv.zw - quad.uv.xy;
@@ -454,7 +445,43 @@ fn image_vertex(quad: QuadIn, local: vec2<f32>, half_size: vec2<f32>, m: mat2x2<
     let pixels = vec2(length(m[0]), length(m[1])) * globals.scale;
     let texels = abs(span) * texture_size / size;
     let rate = texels / max(pixels, vec2(1e-6));
-    (*out).lightness = clamp(log2(max(max(rate.x, rate.y), 1e-6)), 0.0, f32(levels - 1u));
+    let level = min(log2(max(max(rate.x, rate.y), 1e-6)), f32(levels - 1u));
+    (*out).shadow_color = vec4(quad.shadow_color.rgb, 0.0);
+    (*out).lightness = select(max(level, 0.0), level, quad.shadow_color.r > 0.5);
+}
+
+// 画布里画的图片的颜色（预乘）。每次采样都夹在自己那一块往里半个纹素，不会带进挨着的图块。
+// - 放大、保持硬边时每个纹素是一块纯色，只在纹素交界处一个物理像素宽的地方过渡：倍数不是整数时也不闪、不会有的像素宽有的窄；
+// - 缩小时一个物理像素盖住好几个纹素：粗的几级 mip 在图块的边上混进了邻居，所以用细两级的、在盖住的范围里多采几点平均。
+//   缩小到四分之一以内只用原图，完全不混；倍数接近 1 时几个采样点收拢到一起，和直接采样连得上
+fn sprite_color(in: VsOut, lod: f32) -> vec4<f32> {
+    let atlas = in.kind == IMAGE;
+    let size = select(vec2<f32>(textureDimensions(image_texture)), vec2<f32>(textureDimensions(image_atlas)), atlas);
+    var uv = in.uv;
+    if in.shadow_color.r > 0.5 && lod < 0.0 {
+        let texel = in.uv * size;
+        let edge = floor(texel + 0.5);
+        uv = (edge + clamp((texel - edge) / exp2(lod), vec2(-0.5), vec2(0.5))) / size;
+    }
+    let taps = select(select(1, 2, lod > 0.0), 4, lod > 1.0);
+    let level = max(lod - 2.0, 0.0);
+    let texel = exp2(level);
+    let spacing = (exp2(max(lod, 0.0)) - texel) / f32(max(taps - 1, 1)) / size;
+    let half = 0.5 * exp2(ceil(level)) / size;
+    let middle = (in.params.xy + in.params.zw) * 0.5;
+    let lo = min(in.params.xy + half, middle);
+    let hi = max(in.params.zw - half, middle);
+    let first = uv - spacing * f32(taps - 1) * 0.5;
+    var sum = vec4(0.0);
+    for (var i = 0; i < taps * taps; i++) {
+        let at = clamp(first + spacing * vec2(f32(i % taps), f32(i / taps)), lo, hi);
+        if atlas {
+            sum += textureSampleLevel(image_atlas, image_sampler, at, level);
+        } else {
+            sum += textureSampleLevel(image_texture, image_sampler, at, level);
+        }
+    }
+    return sum / f32(taps * taps);
 }
 
 // 片元在屏幕上的位置，逻辑像素
@@ -586,7 +613,7 @@ fn gradient_color(header: u32, p: vec2<f32>, pixel: vec2<f32>) -> vec4<f32> {
     if space == 0u {
         rgb = oklab_to_linear(v);
     } else if space == 2u {
-        rgb = srgb_to_linear_extended(v);
+        rgb = decode_srgb_extended(v);
     }
     // 有扩展范围的色标（广色域、HDR）：放进目标能显示的范围；普通的渐变逐个分量截到 0..1
     if EXTENDED_COLORS && (flags & 16u) != 0u {
@@ -624,6 +651,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 精细的导数：只说 dpdx 时驱动可以按 2×2 的像素块算一个（DX12、Intel 的 Vulkan 这样做），距离场在角上分段变化，
     // 同一块里的像素落在角的两侧时导数算偏，角附近的像素覆盖率不到 1
     let aa = max(length(vec2(dpdxFine(d), dpdyFine(d))), 1e-4);
+    // 画布里画的图片按两个方向分别算覆盖率：距离场在角上拐弯，导数偏大，四块图的交点上会透出一点底色
+    var sprite_aa = vec2(1.0);
+    if SPRITES {
+        let dx = dpdxFine(p);
+        let dy = dpdyFine(p);
+        sprite_aa = max(vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y))), vec2(1e-6));
+    }
     var clip = 1.0;
     if in.clip != 0u {
         clip = clip_coverage(in.clip, screen_position(in.position));
@@ -661,16 +695,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     if in.kind == IMAGE || in.kind == IMAGE_TEXTURE {
         // 元素的圆角矩形 × 图片自己的矩形（contain、none 时图片比元素小，边缘也要抗锯齿）
-        let shape = clamp(0.5 - d / aa, 0.0, 1.0);
+        var shape = clamp(0.5 - d / aa, 0.0, 1.0);
         let r = in.border_color;
         let outside = max(max(r.x - p.x, p.x - r.z), max(r.y - p.y, p.y - r.w));
-        let inside = clamp(0.5 - outside / aa, 0.0, 1.0);
+        var inside = clamp(0.5 - outside / aa, 0.0, 1.0);
         var lod = in.lightness;
         if in.gradient.y > 0.5 {
             lod = in.gradient.x;
         }
         var c: vec4<f32>;
-        if in.kind == IMAGE {
+        if SPRITES && in.shadow_color.g > 0.5 {
+            // 画布里画的：填充色（已经预乘）乘到像素上
+            c = sprite_color(in, lod) * fill;
+            let covered = clamp(0.5 + (in.half_size - abs(p)) / sprite_aa, vec2(0.0), vec2(1.0));
+            shape = covered.x;
+            inside = covered.y;
+        } else if in.kind == IMAGE {
             // 夹在图片范围往里半个纹素（按较粗的那一级算），双线性过滤不会采到图集里的邻居
             let half = 0.5 * exp2(ceil(lod)) / vec2<f32>(textureDimensions(image_atlas));
             let uv = clamp(in.uv, in.params.xy + half, max(in.params.zw - half, in.params.xy + half));
@@ -678,10 +718,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else {
             let uv = clamp(in.uv, in.params.xy, in.params.zw);
             c = textureSampleLevel(image_texture, image_sampler, uv, lod);
-            // 浮点纹理（广色域、HDR 的图片）：放进这一帧的目标能显示的范围
-            if EXTENDED_COLORS && image_info.peak > 0.0 {
-                c = fit_image(c, image_info.peak);
-            }
+        }
+        // 浮点纹理（广色域、HDR 的图片）：放进这一帧的目标能显示的范围
+        if EXTENDED_COLORS && in.kind == IMAGE_TEXTURE && image_info.peak > 0.0 {
+            c = fit_image(c, image_info.peak);
         }
         // 只有一张图片的元素带滤镜时不离屏，逐像素在这里算
         let matrix = u32(max(-round(in.gradient.z), 0.0));

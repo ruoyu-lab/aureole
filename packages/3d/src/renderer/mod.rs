@@ -6,20 +6,47 @@
 //! 5 级物理金字塔 HDR Bloom、半分辨率边缘保持 SSAO、AgX/ACES 色调映射与自定义扩展通道于一体。
 
 mod batches;
+mod cpu_timer;
+pub use cpu_timer::CpuTimings3D;
+mod clip;
 mod demand;
+mod execute;
 pub(crate) mod frame;
-mod grid;
-mod ibl;
+mod gpu_cull;
+mod instance_upload;
+pub use instance_upload::InstanceUploadStats;
+pub(crate) mod gpu_timer;
+pub(crate) mod grid;
+#[cfg(feature = "raytracing")]
+mod hybrid_rt;
+pub(crate) mod ibl;
 mod lighting;
+mod morph;
+use morph::NodeMorphCache;
+mod oit;
+mod outline;
 mod pick;
 mod passes;
 mod post;
+mod prepare;
+mod worker;
+mod quality;
+pub(crate) mod refraction;
+pub use refraction::RefractionMode;
+pub use quality::{QualityPolicy, QualityTier};
 mod resources;
+mod resident;
+mod setup;
 mod shaders;
 mod shapes;
 mod shadow;
 #[cfg(feature = "reflections")]
 mod ssr;
+mod taa;
+mod virtual_geometry;
+mod hierarchy;
+#[cfg(feature="animation")]
+mod animation;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -29,37 +56,108 @@ use aureole::gpu::{GpuFrameContext, GpuSurfaceHandle, GpuSurfaceRenderer, wgpu};
 use crate::camera::{Camera3D, OrbitCamera, Projection3D};
 use crate::geometry::{SkinVertex, Vertex3D};
 use crate::renderer::frame::FrameData;
-use crate::light::{DirectionalLight, Environment3D, EnvironmentBackdrop, GroundGrid, ToneMapping};
-use crate::math::{DVec3, Frustum, Mat4, Vec3};
-use crate::pbr::{AlphaMode, Material3D, ShadingMode, color_to_linear_rgba};
+use crate::light::{GroundGrid, ToneMapping};
+use crate::math::{DVec3, Frustum, Mat4};
+use crate::pbr::{Material3D, ShadingMode};
 use crate::picking::GpuPickQueue;
 use crate::renderer::grid::{AuxPipelines, HDR_FORMAT, TonemapPass, WirePipelines};
 use crate::renderer::ibl::IblResources;
-use crate::renderer::lighting::{
-    ClusteredLightFrame, LOCAL_LIGHT_STRIDE, LOCAL_SHADOW_VP_UNIFORM_SIZE,
-    LocalShadowResources, TOTAL_CLUSTERS, build_clustered_lights,
-};
+use crate::renderer::lighting::{LocalShadowResources, build_clustered_lights};
 use crate::renderer::pick::GpuPickPass;
 use crate::renderer::post::{PostPipelines, PostTargets};
-use crate::renderer::shaders::pbr_shader_source;
-use crate::renderer::shadow::{SHADOW_MAP_SIZE, ShadowResources, compute_cascades};
+use crate::renderer::shadow::{ShadowResources, compute_cascades};
 #[cfg(feature = "reflections")]
 use crate::renderer::ssr::SsrResources;
 use crate::extend::{CustomPassHook, CustomPassStage, FrameDriver};
 use crate::scene::{LinesId, MaterialId, MeshId, NodeId, PointsId, Scene3D, TextureId};
 
-pub(crate) use batches::DrawBatch;
-pub(crate) use shaders::custom_pbr_shader_source;
+pub(crate) use batches::{DrawBatch, tile_bits};
+pub(crate) use shaders::{custom_deform_shader_source, custom_pbr_shader_source};
+#[cfg(feature = "raytracing")]
+pub(crate) use shaders::{RAY_TEXEL_WGSL, TILE_UV_WGSL};
+pub use demand::MaterialWarmup;
 pub use resources::GpuUsage3D;
 pub(crate) use resources::{GpuMesh, GpuTexture, RELEASE_GRACE, SharedGpu};
+pub(crate) use setup::*;
+
+/// 光栅视口的抗锯齿方式
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Antialiasing {
+    /// 多重采样抗锯齿（参数为采样数，通常为 `4`，按显卡支持自动回退；线框与细线清晰，默认）
+    Msaa(u32),
+    /// 时间抗锯齿（投影抖动、运动矢量重投影与邻域颜色夹取；相机静止时收敛到超采样效果）
+    Taa,
+    /// 关闭抗锯齿（单采样直出）
+    None,
+}
+
+impl Default for Antialiasing {
+    fn default() -> Self {
+        Self::Msaa(4)
+    }
+}
+
+impl aureole::IntoProp<Antialiasing> for Antialiasing {
+    fn into_prop(self) -> aureole::Prop<Antialiasing> {
+        aureole::Prop::Static(self)
+    }
+}
+
+/// 半透明物体的混合模式
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TransparencyMode {
+    /// 按批次由远及近排序后混合（默认）
+    #[default]
+    Sorted,
+    /// 次序无关的加权混合，适合互相穿插或大量重叠的半透明物体（不透明物体与透射玻璃不受影响）
+    WeightedBlended,
+    /// 逐像素按深度合成。每像素记录 1 到 8 个片元，超出容量的像素使用全部片元的加权混合。
+    /// 分条复用存储，不支持片元存储写入的设备使用加权混合。
+    PerPixel {
+        /// 每个像素最多精确排序的片元数量，限制在 1 到 8 之间。
+        layers: u8,
+    },
+}
+
+impl aureole::IntoProp<TransparencyMode> for TransparencyMode {
+    fn into_prop(self) -> aureole::Prop<TransparencyMode> {
+        aureole::Prop::Static(self)
+    }
+}
 
 /// 单帧实时渲染性能与几何规模遥测快照
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct RenderStats3D {
+    /// 虚拟几何页的上传、驻留和提交。
+    pub geometry: crate::GeometryStats,
+    /// 光追与光栅共享的几何资源及本帧传输量。
+    #[cfg(feature = "raytracing")]
+    pub ray_geometry: crate::raytrace::RayGeometryStats,
+    /// 本帧 GPU 实际计算的骨骼矩阵数，静止且复用的姿态不计。
+    pub evaluated_joints:u64,
+    /// 角色状态、轨道和时钟上传的字节数，不含模型变换。
+    pub animation_upload_bytes:u64,
+    /// 本帧因设备容量限制无法求值的动画批次数。
+    pub rejected_animations:u32,
+    /// 当前视口实际采用的光栅画质上限。
+    pub quality_tier: QualityTier,
+    /// 本视口正在等待后台管线，其他统计仍属于最近一次完成的帧。
+    pub pipelines_pending: bool,
+    /// 本视口已经接收的完整后台管线次数。
+    pub pipeline_preparations: u64,
+    /// 本帧实际执行的屏幕空间玻璃折射层数
+    pub refraction_layers: usize,
+    /// 本帧是否实际使用了逐采样点折射。
+    pub per_pixel_refraction: bool,
+    /// 本帧透明片元的逐像素容量。零表示本帧没有走逐像素路径。
+    pub transparency_layers: u8,
     /// 平滑估算帧率（FPS）
     pub fps: f32,
     /// 最近一帧间隔耗时（毫秒）
     pub frame_ms: f32,
+    /// 当前帧渲染器 CPU 分段耗时，单位为毫秒。
+    pub cpu: CpuTimings3D,
     /// 当帧主几何通道提交的 Draw Call 次数
     pub draw_calls: u32,
     /// 当帧主通道渲染的总三角形面数（含全部 GPU 实例）
@@ -76,15 +174,62 @@ pub struct RenderStats3D {
     pub local_shadow_casters: u32,
     /// 当帧物理像素分辨率 `[width, height]`
     pub resolution: [u32; 2],
-    /// 三维内部按多大画（物理像素）：平时和 `resolution` 一样；连续改视口尺寸时（拖停靠布局的分隔条）暂时沿用之前的，
-    /// 画的时候拉伸，停下来以后按准确尺寸补画
+    /// 三维内部按多大画（物理像素）：平时和 `resolution` 一样；连续改视口尺寸（拖停靠布局的分隔条）
+    /// 或路径追踪相机移动降分辨率预览期间可能小于 `resolution`，停下来以后按全分辨率补画
     pub render_resolution: [u32; 2],
+    /// 路径追踪已累积的每像素样本数（光栅模式或软件 BVH 后台构建期间为 `0`）
+    pub path_trace_samples: u32,
+    /// 路径追踪目标每像素样本数（光栅模式时为 `0`）
+    pub path_trace_target: u32,
+    /// 当前帧路径追踪是否运行在硬件光线查询上
+    pub path_trace_hardware: bool,
+    /// 当前帧路径追踪是否运行在软件包围盒树求交上
+    pub path_trace_software: bool,
+    /// 路径追踪已收敛的像素块比例（`0.0..=1.0`；开启自适应采样时按 8×8 块收敛情况更新，全部收敛或达目标样本时为 `1.0`，光栅模式为 `0.0`）
+    pub path_trace_converged_ratio: f32,
+    /// 路径追踪全图每像素平均实际样本数（关闭自适应采样时等于 `path_trace_samples`；开启后已收敛块停止采样，平均样本数可低于 `path_trace_samples`）
+    pub path_trace_avg_samples: f32,
+    /// 当前帧混合光追软阴影是否实际运行在硬件光线查询上
+    pub ray_traced_shadows: bool,
+    /// 当前帧混合光追环境光遮蔽是否实际运行在硬件光线查询上
+    pub ray_traced_ao: bool,
+    /// 当前帧混合光追反射是否实际运行在硬件光线查询上
+    pub ray_traced_reflections: bool,
+    /// 当前帧请求了混合光追但设备不支持硬件光线查询、已自动回退到常规光栅实现
+    pub ray_traced_fallback: bool,
+    /// 当前帧是否启用了 GPU 驱动剔除与间接绘制（试验性）
+    pub gpu_culling: bool,
+    /// GPU 剔除后主通道实际绘制的实例数（包含两遍遮挡剔除通过的全部实例）
+    pub gpu_drawn_instances: u32,
+    /// GPU 剔除后主通道实际绘制的三角形数
+    pub gpu_drawn_triangles: u32,
+    /// GPU 视锥剔除掉的实例数
+    pub gpu_frustum_culled: u32,
+    /// GPU 在细粒度调度前剔除的 128 槽实例页数。其槽位已计入视锥剔除数。
+    pub gpu_skipped_pages: u32,
+    /// 主通道整页预留输出区间的可见页数（包含最后不足 128 个槽位的页）。
+    pub gpu_dense_pages: u32,
+    /// 显式绘制中保持原始槽序、跨帧复用 GPU 缓冲的实例数。
+    pub resident_instances: u64,
+    /// 上述实例本帧写入的字节数，含 GPU 散写的槽号和使用 TAA 时的运动历史。
+    pub resident_upload_bytes: u64,
+    /// GPU 层级深度遮挡剔除掉的实例数
+    pub gpu_occlusion_culled: u32,
+    /// 本渲染器的提交序号。与 CPU 分段使用相同的帧号。
+    pub frame_id: u64,
+    /// 最近一次 GPU 读回所属帧。可能比当前帧早，也可能连续多帧不变。
+    pub pass_frame_id: Option<u64>,
+    /// 首个有效时间戳到最后一个有效时间戳的跨度，包含通道之间的间隔。各通道可能重叠。
+    pub gpu_span_ms: Option<f32>,
+    /// 各渲染/计算通道的 GPU 耗时，未请求计时或设备不支持时为空。
+    pub pass_timings: Vec<(String, f32)>,
 }
 
 /// 跨线程实时渲染遥测句柄（`Clone + Send + Sync`）：
 /// 绑定到 [`Renderer3D::with_stats`] 或 [`crate::Viewport3D::stats`] 后，可随时在 UI HUD 中展示实时 FPS、Draw Call 与三角面统计。
 #[derive(Clone, Default)]
 pub struct RenderStatsHandle {
+    timing_interval: Option<u32>,
     inner: Arc<Mutex<RenderStats3D>>,
 }
 
@@ -100,9 +245,16 @@ impl RenderStatsHandle {
         Self::default()
     }
 
+    /// 选择 GPU 通道计时的间隔。默认每帧，0 关闭通道计时，CPU 统计与几何计数不变。
+    /// 自动画质需要 GPU 反馈，启用时保持逐帧测量。
+    pub fn gpu_timing_interval(mut self, frames: u32) -> Self {
+        self.timing_interval = Some(frames);
+        self
+    }
+
     /// 读取最近一帧的遥测快照
     pub fn snapshot(&self) -> RenderStats3D {
-        *crate::lock(&self.inner)
+        crate::lock(&self.inner).clone()
     }
 
     pub(crate) fn update(&self, stats: RenderStats3D) {
@@ -110,9 +262,12 @@ impl RenderStatsHandle {
     }
 }
 
-const FRAME_UNIFORM_SIZE: u64 = 624;
+const FRAME_UNIFORM_SIZE: u64 = 624 + shadow::CLIP_UNIFORM_SIZE;
 /// 连续改尺寸时渲染目标最多这么久（秒）重建一次，见 [`ResizeLag`]
 const RESIZE_SETTLE: f32 = 0.15;
+/// 路径追踪相机停止移动多久（秒）后退出降分辨率预览并按全分辨率重累积
+#[cfg(feature = "raytracing")]
+const PT_PREVIEW_SETTLE: f32 = 0.15;
 const MAT_UNIFORM_SIZE: u64 = 192;
 const INSTANCE_STRIDE: u64 = 96;
 
@@ -165,11 +320,13 @@ pub(crate) fn skin_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
-pub(crate) struct NodeMorphCache {
-    pub(crate) mesh_id: MeshId,
-    pub(crate) mesh_version: u64,
-    pub(crate) weights: Vec<f32>,
-    pub(crate) vertex_buf: wgpu::Buffer,
+pub(crate) fn prev_pos_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: &[wgpu::VertexAttribute] = &[wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 14 }];
+    wgpu::VertexBufferLayout {
+        array_stride: Vertex3D::STRIDE,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: ATTRS,
+    }
 }
 
 pub(crate) struct GpuMaterial {
@@ -181,21 +338,34 @@ pub(crate) struct GpuMaterial {
 
 pub(crate) struct FrameTargets {
     pub(crate) size: [u32; 2],
+    /// `hdr_resolved` 是否带 `STORAGE_BINDING` 用途（路径追踪按需开启，切回光栅时保留）
+    pub(crate) hdr_storage: bool,
     _hdr_msaa: Option<wgpu::Texture>,
     pub(crate) hdr_msaa_view: Option<wgpu::TextureView>,
     pub(crate) hdr_resolved: wgpu::Texture,
     pub(crate) hdr_resolved_view: wgpu::TextureView,
+    /// 屏幕空间运动矢量目标（`Rg16Float`）：仅在开启 `Antialiasing::Taa` 时按需创建
+    pub(crate) _motion_tex: Option<wgpu::Texture>,
+    pub(crate) motion_view: Option<wgpu::TextureView>,
     /// 透射玻璃折射时采样的不透明背景副本：这一帧有透射物体时才建
     pub(crate) scene_color_copy: Option<(wgpu::Texture, wgpu::TextureView)>,
     _depth_tex: wgpu::Texture,
+    /// 深度模板全视图（`TextureAspect::All`，供渲染通道深度/模板附件绑定）
     pub(crate) depth_view: wgpu::TextureView,
+    /// 仅深度视图（`TextureAspect::DepthOnly`，供 SSAO / SSR / 色调映射 DOF / 轮廓着色器采样）
+    pub(crate) depth_sample_view: wgpu::TextureView,
     /// 泛光、环境光遮蔽的目标：开了其中一个才建
     pub(crate) post: Option<PostTargets>,
 }
 
 pub(crate) struct GpuState {
+    geometry: virtual_geometry::Geometry,
+    hierarchy: hierarchy::Scheduler,
+    #[cfg(feature="animation")]
+    animator: animation::Animator,
     pub(crate) gpu_id: u64,
     pub(crate) sample_count: u32,
+    pub(crate) depth_format: wgpu::TextureFormat,
     pub(crate) frame_bgl: wgpu::BindGroupLayout,
     pub(crate) mat_bgl: wgpu::BindGroupLayout,
     pub(crate) frame_uniform_buf: wgpu::Buffer,
@@ -211,6 +381,8 @@ pub(crate) struct GpuState {
     pub(crate) aux: AuxPipelines,
     /// 线框叠加：切到线框模式时才建
     pub(crate) wire: Option<WirePipelines>,
+    /// 剖切面模板封盖：第一次出现带盖的剖切平面时才建
+    pub(crate) clip_cap: Option<clip::ClipCapPipelines>,
     pub(crate) shadow: ShadowResources,
     pub(crate) ibl: IblResources,
     /// 泛光、环境光遮蔽：开了其中一个才建
@@ -221,12 +393,15 @@ pub(crate) struct GpuState {
     pub(crate) tonemap: TonemapPass,
     /// 按像素拾取：第一次有查询时才建
     pub(crate) pick_pass: Option<GpuPickPass>,
+    /// 选中与悬停轮廓：第一次有选中或悬停节点时才建
+    pub(crate) outline: Option<outline::OutlinePass>,
     /// 没开的效果在色调映射里绑这张 1×1 黑图
     _fallback_black: wgpu::Texture,
     pub(crate) fallback_black_view: wgpu::TextureView,
     pub(crate) smoothed_dt: f32,
     pub(crate) env_version: u64,
     pub(crate) mat_sampler: wgpu::Sampler,
+    pub(crate) mat_sampler_pixelated: wgpu::Sampler,
     _default_white_srgb: wgpu::Texture,
     pub(crate) default_white_srgb_view: wgpu::TextureView,
     _default_white_lin: wgpu::Texture,
@@ -234,6 +409,10 @@ pub(crate) struct GpuState {
     _default_normal: wgpu::Texture,
     pub(crate) default_normal_view: wgpu::TextureView,
     pub(crate) meshes: HashMap<MeshId, GpuMesh>,
+    /// 本视口 `gpu.meshes` 的单调同步代数（流式/分片网格完成上传或被预算驱逐时自增，通知 GPU 剔除器重建分组）
+    pub(crate) mesh_sync_gen: u64,
+    pub(crate) uploading_meshes: bool,
+    pub(crate) shared_generation: u64,
     pub(crate) node_morphs: HashMap<NodeId, NodeMorphCache>,
     pub(crate) textures: HashMap<TextureId, GpuTexture>,
     pub(crate) lines: HashMap<LinesId, resources::GpuShape>,
@@ -243,6 +422,7 @@ pub(crate) struct GpuState {
     pub(crate) materials: HashMap<MaterialId, GpuMaterial>,
     pub(crate) instance_buf: wgpu::Buffer,
     pub(crate) instance_capacity: u64,
+    resident: resident::Stream<INSTANCE_STRIDE>,
     pub(crate) skin_buf: wgpu::Buffer,
     pub(crate) skin_capacity: u64,
     /// 自定义着色器画没有自定义顶点数据的网格时绑的全零数据（按要画的最大网格长）
@@ -253,16 +433,53 @@ pub(crate) struct GpuState {
     /// 连续改尺寸时渲染目标晚一点重建
     pub(crate) resize: ResizeLag,
     pub(crate) mipmaps: resources::MipGenerator,
+    /// `@group(2)` 扩展帧资源（运动矢量上一帧缓冲与混合光追屏幕纹理）：仅在开启 TAA 或混合光追时按需创建
+    pub(crate) ext_frame: Option<taa::ExtFrameResources>,
+    /// 时间抗锯齿通道与历史目标：仅在开启 `Antialiasing::Taa` 时按需创建
+    pub(crate) taa: Option<taa::TaaPass>,
+    /// 按需创建的次序无关透明目标与合成管线。
+    pub(crate) wboit: Option<oit::WboitResources>,
+    pub(crate) glass: Option<refraction::Depths>,
+    /// 路径追踪与混合光追共享的几何池、动画变形与硬件加速结构（按需创建，场景不动不重建）
+    #[cfg(feature = "raytracing")]
+    pub(crate) rt_accel: Option<crate::raytrace::SharedRtAccel>,
+    /// 混合光追通道（G-Buffer 预通道 + 光追软阴影/AO/反射 + 时空降噪）：仅在启用混合光追且设备支持光线查询时按需创建
+    #[cfg(feature = "raytracing")]
+    pub(crate) hybrid_rt: Option<hybrid_rt::HybridRayTracer>,
+    /// 试验性路径追踪器（第一次切入路径追踪时按需建，切回光栅时保留）
+    #[cfg(feature = "raytracing")]
+    pub(crate) raytrace: Option<crate::raytrace::PathTracer>,
+    /// 上一帧是否走了路径追踪（切回光栅再切回来时重置累积）
+    #[cfg(feature = "raytracing")]
+    pub(crate) was_path_traced: bool,
 }
 
 type CameraFrameHook = Box<dyn FnMut(Camera3D, [f32; 2], f32) + Send>;
+
+/// GPU 驱动剔除启用策略（内部使用）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GpuCullingPolicy {
+    /// 自动：存在独立实例批次或静态实例数达到阈值（64）时自动启用，极小场景免去额外 Hi-Z 通道开销
+    #[default]
+    Auto,
+    /// 强制开启（硬件支持间接绘制时始终走 GPU 剔除）
+    Enabled,
+    /// 强制关闭（始终走 CPU 剔除路径）
+    Disabled,
+}
+
+/// 自动启用 GPU 驱动剔除的静态实例数门槛
+const AUTO_GPU_CULL_THRESHOLD: usize = 64;
 
 /// 面向 [`aureole::gpu::gpu_surface`] 的核心 3D PBR 渲染器（第 3 层无头渲染内核）：
 /// 可由 [`crate::viewport_3d`] 自动装配，也可直接传给 `aureole::gpu::gpu_surface(Renderer3D::new(scene, camera))` 完全自定交互。
 pub struct Renderer3D {
     scene: Scene3D,
     camera: OrbitCamera,
-    /// 每帧推进的东西（动画、粒子、应用自己的）
+    warmup: std::collections::VecDeque<MaterialWarmup>,
+    preparation: prepare::Preparation,
+    #[cfg(feature = "simulation")]
+    pub(crate) simulation: Option<crate::Simulation3D>,
     drivers: Vec<Box<dyn FrameDriver>>,
     /// 只属于这个视口的自定义通道（变换手柄等）
     passes: Vec<Box<dyn CustomPassHook>>,
@@ -284,6 +501,70 @@ pub struct Renderer3D {
     max_step: f32,
     /// 连续改尺寸时渲染目标最多多久重建一次（视口 [`RESIZE_SETTLE`]；离屏出图 0：每张都按准确尺寸画）
     resize_settle: f32,
+    /// 当前光栅视口的抗锯齿设置（支持运行中通过共享槽从主线程切换）
+    antialiasing: Arc<Mutex<Antialiasing>>,
+    geometry_budget: crate::GeometryBudget,
+    quality: quality::QualityState,
+    /// 上一帧实际执行的抗锯齿模式（用于检测运行中切换并清空 TAA 历史）
+    last_aa: Antialiasing,
+    /// 当前半透明混合模式（支持运行中切换）
+    refraction_layers: u8,
+    refraction_mode: RefractionMode,
+    transparency_mode: Arc<Mutex<TransparencyMode>>,
+    /// 跨帧运动矢量与 TAA 历史状态（仅在开启 TAA 时分配内容，关闭时为空）
+    motion_history: taa::MotionHistory,
+    /// GPU 驱动剔除启用策略（默认 `Auto`：大场景或独立实例批次自动开启，极小场景免去额外通道开销）
+    gpu_culling_policy: GpuCullingPolicy,
+    /// 是否在 GPU 剔除中启用两遍层级深度（Hi-Z）遮挡剔除（默认开启）
+    occlusion_culling_enabled: bool,
+    /// 仅测试用：强制退回逐个 `draw_indexed_indirect` 提交（校验多重间接绘制退路）
+    force_single_indirect: bool,
+    /// 持久化 GPU 驱动剔除器（设备支持间接执行时按需初始化）
+    gpu_culler: Option<gpu_cull::GpuCuller>,
+    /// 是否已探测过当前设备的 GPU 剔除能力
+    gpu_culler_probed: bool,
+    /// 上一帧拷贝了 GPU 剔除统计但尚未发起 `map_async` 的读回槽
+    pending_cull_rb_slot: Option<usize>,
+    /// 上一帧 CPU 侧补充批次（透明/蒙皮等）的实例与三角面数，用于与 GPU 剔除统计合算
+    last_extra_instances: u32,
+    last_extra_triangles: u32,
+    /// 各通道 GPU 时间戳计时器（仅设备启用 `TIMESTAMP_QUERY` 时初始化，未启用时为 `None` 零开销）
+    pass_timer: Option<gpu_timer::PassGpuTimer>,
+    pass_timer_probed: bool,
+    frame_id: u64,
+    /// 当前视口的渲染方式（支持在运行中通过共享槽从主线程切换）
+    #[cfg(feature = "raytracing")]
+    render_mode: Arc<Mutex<crate::raytrace::RenderMode>>,
+    /// 是否由离屏渲染器驱动（决定自动样本批次策略）
+    #[cfg(feature = "raytracing")]
+    offscreen_mode: bool,
+    /// 当前设备不支持硬件光线查询、改走软件求交时是否已经记过一次日志
+    #[cfg(feature = "raytracing")]
+    warned_no_ray_query: bool,
+    /// 最近一帧路径追踪是否已经达到目标样本数（或未处于路径追踪状态）
+    #[cfg(feature = "raytracing")]
+    pt_converged: bool,
+    /// 最近一帧路径追踪的目标样本上限（供离屏自适应回读同步更新收敛状态）
+    #[cfg(feature = "raytracing")]
+    pt_last_target: u32,
+    /// 仅测试用：强制绕过硬件光线查询，走软件 BVH 求交
+    #[cfg(feature = "raytracing")]
+    force_software_tracing: bool,
+    /// 路径追踪上一次观察到的相机版本号（用于判定相机是否正在移动）
+    #[cfg(feature = "raytracing")]
+    last_pt_cam_rev: Option<u64>,
+    /// 路径追踪最近一次观察到相机版本号变化的宿主时间戳（秒）
+    #[cfg(feature = "raytracing")]
+    last_pt_cam_change_time: Option<f32>,
+    /// 离屏路径追踪同一时间戳下的后续样本累积轮次（跳过 drivers 与相机步进，防止推进器每轮改场景重置累积）
+    #[cfg(feature = "raytracing")]
+    offscreen_accumulating: bool,
+    /// 路径追踪运动模糊的上一帧实例变换与相机姿态缓存（未开快门时零开销）
+    #[cfg(feature = "raytracing")]
+    pt_motion: crate::raytrace::MotionState,
+    /// 仅测试用：路径追踪方差缩减对照开关
+    #[cfg(feature = "raytracing")]
+    pt_debug_flags: crate::raytrace::PathTraceDebugFlags,
 }
 
 impl Renderer3D {
@@ -292,6 +573,10 @@ impl Renderer3D {
         Self {
             scene,
             camera,
+            #[cfg(feature = "simulation")]
+            simulation: None,
+            warmup: Default::default(),
+            preparation: Default::default(),
             drivers: Vec::new(),
             passes: Vec::new(),
             pick_queue: None,
@@ -307,7 +592,70 @@ impl Renderer3D {
             readbacks: Vec::new(),
             max_step: 0.1,
             resize_settle: RESIZE_SETTLE,
+            antialiasing: Arc::new(Mutex::new(Antialiasing::default())),
+            geometry_budget: crate::GeometryBudget::default(),
+            quality: quality::QualityState::default(),
+            last_aa: Antialiasing::default(),
+            refraction_layers: refraction::DEFAULT_LAYERS,
+            refraction_mode: RefractionMode::default(),
+            transparency_mode: Arc::new(Mutex::new(TransparencyMode::default())),
+            motion_history: taa::MotionHistory::default(),
+            gpu_culling_policy: GpuCullingPolicy::Auto,
+            occlusion_culling_enabled: true,
+            force_single_indirect: false,
+            gpu_culler: None,
+            gpu_culler_probed: false,
+            pending_cull_rb_slot: None,
+            last_extra_instances: 0,
+            last_extra_triangles: 0,
+            pass_timer: None,
+            pass_timer_probed: false,
+            frame_id: 0,
+            #[cfg(feature = "raytracing")]
+            render_mode: Arc::new(Mutex::new(crate::raytrace::RenderMode::Raster)),
+            #[cfg(feature = "raytracing")]
+            offscreen_mode: false,
+            #[cfg(feature = "raytracing")]
+            warned_no_ray_query: false,
+            #[cfg(feature = "raytracing")]
+            pt_converged: true,
+            #[cfg(feature = "raytracing")]
+            pt_last_target: 0,
+            #[cfg(feature = "raytracing")]
+            force_software_tracing: false,
+            #[cfg(feature = "raytracing")]
+            last_pt_cam_rev: None,
+            #[cfg(feature = "raytracing")]
+            last_pt_cam_change_time: None,
+            #[cfg(feature = "raytracing")]
+            offscreen_accumulating: false,
+            #[cfg(feature = "raytracing")]
+            pt_motion: crate::raytrace::MotionState::default(),
+            #[cfg(feature = "raytracing")]
+            pt_debug_flags: crate::raytrace::PathTraceDebugFlags::default(),
         }
+    }
+
+    /// 在后台预热主光栅通道材质，每个视口最多一项在途。传编号或 [`MaterialWarmup`]。
+    /// 采样数、着色器或输出模式改变后可重新请求。
+    pub fn prewarm_materials(mut self, requests: impl IntoIterator<Item = impl Into<MaterialWarmup>>) -> Self {
+        self.queue_materials(requests);
+        self
+    }
+
+    /// 运行中追加预热请求。
+    pub fn queue_materials(&mut self, requests: impl IntoIterator<Item = impl Into<MaterialWarmup>>) {
+        self.warmup.extend(requests.into_iter().map(Into::into));
+    }
+
+    /// 尚未完成的预热数量，含后台任务与未去重的请求。绘制下一帧时收取结果。
+    pub fn pending_warmup(&self) -> usize {
+        self.warmup.len() + usize::from(self.gpu.as_ref().is_some_and(|g| g.pbr.compiling()))
+    }
+
+    /// 当前渲染器实际缓存的主光栅材质管线变体数。
+    pub fn pbr_pipeline_count(&self) -> usize {
+        self.gpu.as_ref().map_or(0, |gpu| gpu.pbr.count())
     }
 
     /// 加一个每帧在渲染线程上推进的东西（动画、粒子、自己写的自转……，见 [`FrameDriver`]）。
@@ -343,6 +691,281 @@ impl Renderer3D {
         self
     }
 
+    /// 限制此视口的可选效果，不修改共享场景。
+    pub fn with_quality(mut self, policy: QualityPolicy) -> Self {
+        self.set_quality(policy);
+        self
+    }
+
+    /// 切换档位或重新开始估算本视口的 GPU 预算。
+    pub fn set_quality(&mut self, policy: QualityPolicy) {
+        self.quality = quality::QualityState::new(policy);
+        self.motion_history.clear();
+    }
+
+    /// 当前使用的光栅质量档位。自动模式在首次渲染时选档。
+    pub fn quality_tier(&self) -> QualityTier {
+        self.quality.tier
+    }
+
+    /// 设置光栅视口的抗锯齿方式（多重采样、时间抗锯齿或关闭）
+    pub fn with_antialiasing(self, aa: Antialiasing) -> Self {
+        *crate::lock(&self.antialiasing) = aa;
+        self
+    }
+
+    /// 运行时切换光栅视口的抗锯齿方式（切换时按需重建渲染目标与管线）
+    pub fn set_antialiasing(&mut self, aa: Antialiasing) {
+        *crate::lock(&self.antialiasing) = aa;
+    }
+
+    /// 读取当前抗锯齿设置
+    pub fn antialiasing(&self) -> Antialiasing {
+        *crate::lock(&self.antialiasing)
+    }
+
+    /// 设置半透明物体的混合模式（按批排序或次序无关加权混合）
+    pub fn with_transparency_mode(self, mode: TransparencyMode) -> Self {
+        *crate::lock(&self.transparency_mode) = mode;
+        self
+    }
+
+    /// 运行时切换半透明物体的混合模式
+    pub fn set_transparency_mode(&mut self, mode: TransparencyMode) {
+        *crate::lock(&self.transparency_mode) = mode;
+    }
+
+    /// 读取当前半透明物体的混合模式
+    pub fn transparency_mode(&self) -> TransparencyMode {
+        *crate::lock(&self.transparency_mode)
+    }
+
+    /// 选择光栅玻璃的分层方式。复杂相交面可使用 [`RefractionMode::PerPixel`]。
+    pub fn with_refraction_mode(mut self, mode: RefractionMode) -> Self {
+        self.set_refraction_mode(mode);
+        self
+    }
+
+    /// 运行时切换光栅折射方式。
+    pub fn set_refraction_mode(&mut self, mode: RefractionMode) {
+        self.refraction_mode = mode;
+    }
+
+    /// 玻璃折射层数上限（1 到 8，默认 4）。每层需要一次全屏颜色拷贝。
+    /// 中档最多两层，经济档一层，路径追踪由反弹次数控制。
+    pub fn with_refraction_layers(mut self, layers: u8) -> Self {
+        self.set_refraction_layers(layers);
+        self
+    }
+
+    /// 运行时修改本视口的光栅折射层数上限。
+    pub fn set_refraction_layers(&mut self, layers: u8) {
+        self.refraction_layers = layers;
+    }
+
+    /// 开关试验性 GPU 驱动剔除（默认按场景规模自动启用；传 `true` 强制开启、`false` 强制退回 CPU 剔除）
+    pub fn with_gpu_culling(mut self, enabled: bool) -> Self {
+        self.gpu_culling_policy = if enabled { GpuCullingPolicy::Enabled } else { GpuCullingPolicy::Disabled };
+        self
+    }
+
+    /// 运行时开关试验性 GPU 驱动剔除
+    pub fn set_gpu_culling(&mut self, enabled: bool) {
+        self.gpu_culling_policy = if enabled { GpuCullingPolicy::Enabled } else { GpuCullingPolicy::Disabled };
+        if let Some(c) = self.gpu_culler.as_mut() {
+            c.invalidate_hiz();
+        }
+    }
+
+    /// 读取当前是否允许启用 GPU 驱动剔除
+    pub fn gpu_culling(&self) -> bool {
+        self.gpu_culling_policy != GpuCullingPolicy::Disabled
+    }
+
+    /// 开关两遍层级深度（Hi-Z）遮挡剔除（仅在开启 GPU 驱动剔除时生效，默认开启）
+    pub fn with_occlusion_culling(mut self, enabled: bool) -> Self {
+        self.occlusion_culling_enabled = enabled;
+        self
+    }
+
+    /// 运行时开关两遍层级深度遮挡剔除
+    pub fn set_occlusion_culling(&mut self, enabled: bool) {
+        self.occlusion_culling_enabled = enabled;
+        if let Some(c) = self.gpu_culler.as_mut() {
+            c.invalidate_hiz();
+        }
+    }
+
+    /// 读取当前是否开启两遍遮挡剔除
+    pub fn occlusion_culling(&self) -> bool {
+        self.occlusion_culling_enabled
+    }
+
+    /// 仅测试用：强制退回逐个 `draw_indexed_indirect` 提交（用于校验多重间接绘制退路）
+    #[doc(hidden)]
+    pub fn set_force_single_indirect(&mut self, single: bool) {
+        self.force_single_indirect = single;
+    }
+
+    /// 读取本视口最近一次 GPU 剔除实例表上传的统计。
+    pub fn instance_upload_stats(&self) -> InstanceUploadStats {
+        self.gpu_culler.as_ref().map_or_else(Default::default, |c| c.uploads)
+    }
+
+    /// 离屏提交后同步读回本帧 GPU 剔除统计并立即更新到遥测句柄
+    pub(crate) fn finish_gpu_cull_stats(&mut self, device: &wgpu::Device) {
+        if let (Some(gpu), Some(stats)) = (&self.gpu, &self.stats)
+            && gpu.geometry.stats.scheduled_instances != 0
+        {
+            let mut snap = stats.snapshot();
+            let old = snap.geometry.scheduled_triangles;
+            gpu.hierarchy.read_stats(&mut snap.geometry);
+            self.last_extra_triangles = self.last_extra_triangles.saturating_sub(old).saturating_add(snap.geometry.scheduled_triangles);
+            snap.triangles = snap.triangles.saturating_sub(old).saturating_add(snap.geometry.scheduled_triangles);
+            stats.update(snap);
+        }
+        let Some(culler) = self.gpu_culler.as_mut() else { return };
+        let slot = self.pending_cull_rb_slot.take();
+        let cs = culler.poll_stats(device, slot, true);
+        if let Some(stats) = &self.stats {
+            let mut snap = stats.snapshot();
+            if snap.gpu_culling {
+                snap.gpu_drawn_instances = cs.drawn_instances;
+                snap.gpu_drawn_triangles = cs.drawn_triangles;
+                snap.gpu_frustum_culled = cs.frustum_culled;
+                snap.gpu_skipped_pages = cs.skipped_pages;
+                snap.gpu_dense_pages = cs.dense_pages;
+                snap.gpu_occlusion_culled = cs.occlusion_culled;
+                snap.instances = self.last_extra_instances.saturating_add(cs.drawn_instances);
+                snap.triangles = self.last_extra_triangles.saturating_add(cs.drawn_triangles);
+                snap.culled_nodes = snap.culled_nodes.saturating_add(cs.frustum_culled).saturating_add(cs.occlusion_culled);
+                stats.update(snap);
+            }
+        }
+    }
+
+    pub(crate) fn with_shared_antialiasing(mut self, aa: Arc<Mutex<Antialiasing>>) -> Self {
+        self.antialiasing = aa;
+        self
+    }
+
+    pub(crate) fn with_shared_transparency_mode(mut self, mode: Arc<Mutex<TransparencyMode>>) -> Self {
+        self.transparency_mode = mode;
+        self
+    }
+
+    /// 设置初始渲染方式
+    #[cfg(feature = "raytracing")]
+    pub fn with_render_mode(self, mode: crate::raytrace::RenderMode) -> Self {
+        *crate::lock(&self.render_mode) = mode;
+        self
+    }
+
+    /// 运行时切换渲染方式（光栅化与试验性路径追踪之间可随时切换）
+    #[cfg(feature = "raytracing")]
+    pub fn set_render_mode(&mut self, mode: crate::raytrace::RenderMode) {
+        *crate::lock(&self.render_mode) = mode;
+    }
+
+    /// 读取当前渲染方式
+    #[cfg(feature = "raytracing")]
+    pub fn render_mode(&self) -> crate::raytrace::RenderMode {
+        crate::lock(&self.render_mode).clone()
+    }
+
+    /// 仅测试用：强制路径追踪走软件 BVH 求交路径，用于硬件/软件一致性对照与无光追退路回归测试
+    #[cfg(feature = "raytracing")]
+    #[doc(hidden)]
+    pub fn force_software_tracing(mut self, enabled: bool) -> Self {
+        self.force_software_tracing = enabled;
+        self
+    }
+
+    /// 仅测试用：运行时切换是否强制路径追踪走软件 BVH 求交路径
+    #[cfg(feature = "raytracing")]
+    #[doc(hidden)]
+    pub fn set_force_software_tracing(&mut self, enabled: bool) {
+        self.force_software_tracing = enabled;
+    }
+
+    /// 记录当前场景节点与相机姿态作为下一帧路径追踪运动模糊的“上一帧”基准（不执行 GPU 渲染）。
+    #[cfg(feature = "raytracing")]
+    pub fn record_motion_frame(&mut self, time: f32) {
+        let mut tmp = FrameData::default();
+        let _ = tmp.capture(&self.scene, |_| false, false);
+        let cam_rev = self.camera.revision();
+        let camera = self.camera.snapshot();
+        self.pt_motion.record_baseline(&tmp, camera, tmp.revision, cam_rev, time);
+    }
+
+    /// 仅测试用：关闭大量局部光源的 Light BVH 重要性采样，退回均匀随机选光源（供均方误差对照测试）
+    #[cfg(feature = "raytracing")]
+    #[doc(hidden)]
+    pub fn set_force_uniform_light_sampling(&mut self, enabled: bool) {
+        self.pt_debug_flags.force_uniform_lights = enabled;
+    }
+
+    /// 仅测试用：关闭发光网格三角形的直接采样与 MIS，只靠 BSDF 弹射随机打中发光体（供均方误差对照测试）
+    #[cfg(feature = "raytracing")]
+    #[doc(hidden)]
+    pub fn set_disable_emissive_sampling(&mut self, enabled: bool) {
+        self.pt_debug_flags.disable_emissive_nee = enabled;
+    }
+
+    /// 仅测试用：强制路径追踪贴图采样固定在多级纹理第 0 级，关闭光锥细节层级（供远距方差对照测试）
+    #[cfg(feature = "raytracing")]
+    #[doc(hidden)]
+    pub fn set_force_texture_mip0(&mut self, enabled: bool) {
+        self.pt_debug_flags.force_mip0 = enabled;
+    }
+
+    /// 仅测试用：关闭体积介质与全局雾中点/聚光的等角采样，退回纯自由程采样（供均方误差对照测试）
+    #[cfg(feature = "raytracing")]
+    #[doc(hidden)]
+    pub fn set_disable_volume_equiangular(&mut self, enabled: bool) {
+        self.pt_debug_flags.disable_equiangular = enabled;
+    }
+
+    /// 离屏出图每轮提交后同步读回自适应采样 8×8 块统计，并立即更新收敛标志与统计快照
+    #[cfg(feature = "raytracing")]
+    pub(crate) fn poll_path_trace_adaptive(&mut self, device: &wgpu::Device) {
+        let Some(gpu) = self.gpu.as_mut() else { return };
+        let Some(pt) = gpu.raytrace.as_mut() else { return };
+        let (ratio, avg, all_tiles) = pt.poll_adaptive_readback(device, true);
+        if pt.is_adaptive_enabled() {
+            let acc = pt.accumulated_samples();
+            self.pt_converged = all_tiles || acc >= self.pt_last_target.max(1);
+            if let Some(stats) = &self.stats {
+                let mut snap = stats.snapshot();
+                snap.path_trace_converged_ratio = ratio;
+                snap.path_trace_avg_samples = if avg > 0.0 { avg } else { acc as f32 };
+                stats.update(snap);
+            }
+        }
+    }
+
+    #[cfg(feature = "raytracing")]
+    pub(crate) fn with_shared_render_mode(mut self, mode: Arc<Mutex<crate::raytrace::RenderMode>>) -> Self {
+        self.render_mode = mode;
+        self
+    }
+
+    #[cfg(feature = "raytracing")]
+    pub(crate) fn with_offscreen_mode(mut self, enabled: bool) -> Self {
+        self.offscreen_mode = enabled;
+        self
+    }
+
+    #[cfg(feature = "raytracing")]
+    pub(crate) fn path_trace_converged(&self) -> bool {
+        self.pt_converged
+    }
+
+    #[cfg(feature = "raytracing")]
+    pub(crate) fn set_offscreen_accumulating(&mut self, accumulating: bool) {
+        self.offscreen_accumulating = accumulating;
+    }
+
     pub(crate) fn with_max_step(mut self, max_step: f32) -> Self {
         self.max_step = max_step;
         self
@@ -353,7 +976,8 @@ impl Renderer3D {
         self
     }
 
-    pub(crate) fn with_damping_handle(mut self, handle: GpuSurfaceHandle) -> Self {
+    pub(crate) fn with_damping_handle(mut self, handle: GpuSurfaceHandle, token: u64) -> Self {
+        self.watch = Some(token);
         self.damping_handle = Some(handle);
         self
     }
@@ -374,1221 +998,10 @@ impl Renderer3D {
     }
 }
 
-impl GpuSurfaceRenderer for Renderer3D {
-    fn render(&mut self, cx: &mut GpuFrameContext<'_>) {
-        // 渲染线程上推进动画改场景时不再叫这个视口自己（自己连续出帧），同一个场景的别的视口照常叫
-        if self.watch.is_none()
-            && let Some(handle) = &self.damping_handle
-        {
-            self.watch = Some(self.scene.watch(handle.clone()));
-        }
-        let scene_handle = self.scene.clone();
-        let _rendering = scene_handle.rendering_scope(self.watch);
-
-        // 1. 推进动画、粒子、相机；都停稳后放掉连续出帧
-        let step_dt = cx.dt.clamp(0.0, self.max_step);
-        let mut any_driver_active = false;
-        for driver in &mut self.drivers {
-            any_driver_active |= driver.advance(&self.scene, &self.camera, step_dt, cx.time);
-        }
-        let _ = self.camera.advance(step_dt);
-        // 大坐标：开了自动挪原点、相机走远了时把场景原点挪过去；相机跟着场景原点（画面不跳）
-        // （先认下当前的原点：新挂上的相机的坐标本来就相对它）
-        let (origin, auto_origin) = self.scene.origin_settings();
-        self.camera.follow_origin(origin);
-        let target = self.camera.snapshot().target;
-        if auto_origin.is_some_and(|limit| target.length() > limit) {
-            let moved = origin + DVec3::from(target);
-            self.scene.set_origin(moved);
-            self.camera.follow_origin(moved);
-        }
-        let cam_rev = self.camera.revision();
-        let has_pending_picks = self.pick_queue.as_ref().is_some_and(GpuPickQueue::has_pending) || !self.readbacks.is_empty();
-        if let Some(handle) = &self.damping_handle {
-            let need_continuous = self.camera.is_settling() || any_driver_active || has_pending_picks;
-            if need_continuous {
-                handle.set_continuous(true);
-            } else if self.camera.revision() == cam_rev {
-                // 只在没有新输入写进相机时放掉，不吞掉正在进行的拖动
-                handle.set_continuous(false);
-            }
-        }
-        let camera = self.camera.snapshot();
-        let scale = if cx.scale_factor.is_finite() && cx.scale_factor > 0.0 { cx.scale_factor } else { 1.0 };
-        let logical_size = [cx.size[0] as f32 / scale, cx.size[1] as f32 / scale];
-        if let Some(hook) = self.on_camera_frame.as_mut() {
-            // 场景改了也算（标注跟着的节点挪了、挡住标注的物体动了），相机没动也要重新摆标注
-            let scene_rev = self.scene.revision();
-            if cam_rev != self.last_cam_rev
-                || scene_rev != self.last_scene_rev
-                || any_driver_active
-                || (logical_size[0] - self.last_logical_size[0]).abs() > 0.25
-                || (logical_size[1] - self.last_logical_size[1]).abs() > 0.25
-            {
-                self.last_cam_rev = cam_rev;
-                self.last_scene_rev = scene_rev;
-                self.last_logical_size = logical_size;
-                hook(camera, logical_size, cx.time);
-            }
-        }
-
-        // 2. GPU 对象：第一次或设备换了时重建，场景重新整份取一次（资源要重新传到新设备上）
-        let target_format = cx.format;
-        if self.gpu.as_ref().is_none_or(|g| cx.device_changed || g.gpu_id != cx.gpu_id) {
-            crate::lock(&self.scene.shared.gpu).join(cx.gpu_id);
-            if let Some(old) = &self.gpu {
-                self.scene.leave_gpu(old.gpu_id);
-            }
-            self.frame = FrameData::default();
-            let changes = self.frame.capture(&self.scene, |_| true);
-            let mut gpu = init_gpu_state(cx, target_format, &self.frame.environment, self.frame.env_version);
-            resources::sync_resources(&mut gpu, cx, &self.scene, changes);
-            self.gpu = Some(gpu);
-        }
-        let Self { gpu, frame, scene, passes, pick_queue, readbacks, stats, damping_handle, resize_settle, .. } = self;
-        let Some(gpu) = gpu.as_mut() else { return };
-
-        // 3. 取这一帧的场景（只锁一下；场景没改时什么都不抄），同步资源
-        let changes = frame.capture(scene, |id| gpu.meshes.get(&id).is_none_or(|m| m.wire_index_buf.is_none()));
-        resources::sync_resources(gpu, cx, scene, changes);
-        resources::sync_ui_textures(gpu, cx, &frame.ui_textures);
-        gpu.tonemap.ensure_target_format(cx.device, target_format);
-        // 渲染分辨率：平时就是目标的尺寸；连续改尺寸时（拖停靠布局的分隔条、拖窗口边）沿用现有的渲染目标，
-        // 投影按新的宽高比算、色调映射时拉到新尺寸（画面不变形，只是这几帧略糊），停下来以后按准确尺寸重建、补画一帧
-        let current = gpu.targets.as_ref().map(|t| t.size);
-        let render_size = gpu.resize.render_size(cx.size, current, cx.time, *resize_settle);
-        if render_size != cx.size
-            && let Some(handle) = damping_handle
-        {
-            handle.set_continuous(true);
-        }
-        let targets_rebuilt = ensure_frame_targets(gpu, cx.device, render_size);
-        let mut need_rebind_frame_bg = targets_rebuilt;
-        if gpu.env_version != frame.env_version {
-            gpu.ibl.rebuild_environment(cx.device, cx.queue, &frame.environment);
-            gpu.env_version = frame.env_version;
-            need_rebind_frame_bg = true;
-        }
-
-        // 4. 剔除、分批（锁外面）
-        let aspect = (cx.size[0].max(1) as f32) / (cx.size[1].max(1) as f32);
-        let view = camera.view_matrix();
-        let proj = camera.projection_matrix(aspect);
-        let view_proj = proj * view;
-        let inv_view_proj = view_proj.inverse().unwrap_or(Mat4::IDENTITY);
-        let frustum = Frustum::from_view_proj_reverse_z(view_proj);
-        let mut batches = batches::build_batches(gpu, cx.device, cx.queue, frame, &camera, &frustum);
-        let env = &frame.environment;
-        let (dir_light, grid, shading) = (frame.directional_light, frame.grid, frame.shading);
-
-        // 后处理开关（建模用的着色方式不做）
-        let lit = matches!(shading, ShadingMode::Pbr | ShadingMode::WireframeOverlay);
-        let allow_ssao = lit && env.ssao.enabled;
-        let allow_bloom = lit && env.bloom.enabled && env.bloom.intensity > 1e-4;
-        let allow_ssr = cfg!(feature = "reflections") && lit && env.ssr.enabled && env.ssr.intensity > 1e-4;
-        let allow_dof = lit && env.dof.enabled && env.dof.max_blur > 0.05;
-
-        // 这一帧要用、还没建的管线和目标现在建
-        let needs = demand::FrameNeeds {
-            post: allow_ssao || allow_bloom,
-            reflections: allow_ssr,
-            wireframe: shading == ShadingMode::WireframeOverlay,
-            picking: pick_queue.as_ref().is_some_and(GpuPickQueue::has_pending),
-        };
-        let rebind = demand::prepare(gpu, cx.device, cx.queue, &batches, &needs);
-        for (id, version, message) in rebind.shader_errors {
-            scene.record_shader_error(id, version, message);
-        }
-        let (shape_batches, shape_bytes) = shapes::build_shape_batches(gpu, frame, &frustum, cx.scale_factor.max(0.5));
-        if !shape_batches.is_empty() {
-            let pipelines = gpu.shapes.get_or_insert_with(|| shapes::ShapePipelines::new(cx.device, &gpu.frame_bgl, gpu.sample_count));
-            pipelines.upload(cx.device, cx.queue, &shape_bytes);
-        }
-        need_rebind_frame_bg |= rebind.frame;
-        let rebind_tonemap = targets_rebuilt || rebind.tonemap;
-
-        // 5. 这一帧的缓冲：实例、蒙皮矩阵、分簇光源、局部光阴影矩阵
-        need_rebind_frame_bg |= upload_frame_buffers(gpu, cx, &mut batches);
-        let clustered = build_clustered_lights(camera, view, proj, &frame.point_lights, &frame.spot_lights);
-        need_rebind_frame_bg |= upload_light_buffers(gpu, cx, &clustered);
-        if need_rebind_frame_bg
-            && let Some(targets) = gpu.targets.as_ref()
-        {
-            let scene_copy = targets.scene_color_copy.as_ref().map_or(&gpu.fallback_black_view, |(_, view)| view);
-            gpu.frame_bind_group = build_frame_bind_group(
-                cx.device,
-                &gpu.frame_bgl,
-                &gpu.frame_uniform_buf,
-                &gpu.ibl,
-                &gpu.shadow,
-                &gpu.skin_buf,
-                scene_copy,
-                &gpu.local_lights_buf,
-                &gpu.cluster_buf,
-                gpu.local_shadow.array_view(),
-                &gpu.local_shadow_vp_buf,
-            );
-        }
-
-        // 方向光三级阴影矩阵和这一帧的统一参数
-        let dir_shadows = dir_light.is_some_and(|l| l.cast_shadows && l.intensity > 1e-4);
-        let cascades = match dir_light.filter(|_| dir_shadows) {
-            Some(dl) => {
-                let data = compute_cascades(camera, aspect, dl.direction, dl.shadow_distance);
-                gpu.shadow.write_cascades(cx.queue, &data);
-                data
-            }
-            None => shadow::CascadeData::default(),
-        };
-        let frame_bytes =
-            pack_frame_uniform(&FrameInputs {
-            camera,
-            view,
-            view_proj,
-            inv_view_proj,
-            time: cx.time,
-            viewport_px: render_size,
-            env,
-            dir_light,
-            clustered: &clustered,
-            grid,
-            shading,
-            max_env_mip: gpu.ibl.max_mip,
-            cascades: &cascades,
-            origin: frame.origin,
-        });
-        cx.queue.write_buffer(&gpu.frame_uniform_buf, 0, &frame_bytes);
-
-        // 色调映射的输入（泛光、环境光遮蔽、屏幕空间反射的结果）变了就重新绑
-        #[cfg(feature = "reflections")]
-        let ssr_rebuilt = match (gpu.ssr.as_mut(), gpu.targets.as_ref()) {
-            (Some(ssr), Some(targets)) => {
-                ssr.ensure_targets(cx.device, targets.size, &targets.hdr_resolved_view, &targets.depth_view, allow_ssr, targets_rebuilt)
-            }
-            _ => false,
-        };
-        #[cfg(not(feature = "reflections"))]
-        let ssr_rebuilt = false;
-        if (rebind_tonemap || ssr_rebuilt || gpu.tonemap_bg.is_none())
-            && let Some(targets) = gpu.targets.as_ref()
-        {
-            gpu.tonemap_bg = Some(demand::tonemap_bind_group(gpu, cx.device, targets));
-        }
-        let tm_mode = match env.tone_mapping {
-            ToneMapping::AgX => 0u32,
-            ToneMapping::Aces => 1u32,
-            ToneMapping::None => 2u32,
-        };
-        let (cam_near, ortho_range) = match camera.projection {
-            Projection3D::Perspective { near, .. } => (near, None),
-            Projection3D::Orthographic { near, far, .. } => (near.abs().max(0.05), Some((near, far))),
-        };
-        gpu.tonemap.write_params(
-            cx.queue,
-            env.exposure.max(0.01),
-            tm_mode,
-            if allow_bloom { env.bloom.intensity } else { 0.0 },
-            if allow_ssao { env.ssao.intensity } else { 0.0 },
-            if allow_ssr { env.ssr.intensity } else { 0.0 },
-            if allow_dof { env.dof } else { crate::light::DofOptions::default() },
-            env.color_grading,
-            cam_near,
-            ortho_range,
-            render_size,
-        );
-
-        // 6. 通道：投影 → 主通道（+ 透射）→ 自定义 → 环境光遮蔽 / 屏幕空间反射 / 泛光 → 色调映射 → 变换手柄 → 自定义
-        passes::encode_shadow_passes(gpu, cx, &batches, dir_shadows, &clustered);
-        let Some(targets) = gpu.targets.as_ref() else { return };
-        passes::encode_geometry_passes(gpu, targets, cx, &batches, &shape_batches, &passes::SceneLook::new(&env.backdrop, grid, shading, dir_shadows));
-        let after_geometry = passes::PassTarget {
-            stage: CustomPassStage::AfterGeometry,
-            size: targets.size,
-            color_view: &targets.hdr_resolved_view,
-            color_format: HDR_FORMAT,
-            depth_view: if gpu.sample_count == 1 { Some(&targets.depth_view) } else { None },
-            camera,
-            view_proj,
-        };
-        passes::run_custom_passes(scene, &frame.custom_passes, passes, cx, &after_geometry);
-        if allow_ssao
-            && let (Some(post), Some(post_targets)) = (gpu.post.as_ref(), targets.post.as_ref())
-        {
-            post.encode_ssao(cx.queue, cx.encoder, post_targets, view_proj, inv_view_proj, env.ssao);
-        }
-        #[cfg(feature = "reflections")]
-        if allow_ssr && let Some(ssr) = gpu.ssr.as_ref() {
-            ssr.encode(
-                cx.queue,
-                cx.encoder,
-                &gpu.frame_bind_group,
-                &gpu.instance_buf,
-                &gpu.meshes,
-                &gpu.materials,
-                &gpu.node_morphs,
-                &batches.opaque,
-                camera.position,
-                view_proj,
-                inv_view_proj,
-                env.ssr,
-            );
-        }
-        if allow_bloom
-            && let (Some(post), Some(post_targets)) = (gpu.post.as_ref(), targets.post.as_ref())
-        {
-            post.encode_bloom(cx.queue, cx.encoder, post_targets, env.bloom);
-        }
-        {
-            let mut pass = cx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene3d.tonemap_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: cx.target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&gpu.tonemap.pipeline);
-            if let Some(bg) = &gpu.tonemap_bg {
-                pass.set_bind_group(0, bg, &[]);
-            }
-            pass.draw(0..3, 0..1);
-        }
-        let after_tonemap = passes::PassTarget {
-            stage: CustomPassStage::AfterTonemap,
-            size: cx.size,
-            color_view: cx.target_view,
-            color_format: target_format,
-            depth_view: None,
-            camera,
-            view_proj,
-        };
-        passes::run_custom_passes(scene, &frame.custom_passes, passes, cx, &after_tonemap);
-
-        // 7. 按像素拾取：这一帧排上 ID 通道和回读，结果到了的交出去（不等 GPU）
-        if let Some(pick_queue) = pick_queue {
-            let queries = pick_queue.drain_pending();
-            if !queries.is_empty() {
-                let batch_slices: [&[DrawBatch]; 3] = [&batches.opaque, &batches.transmission, &batches.blend];
-                let Some(pick_pass) = gpu.pick_pass.as_mut() else { return };
-                let (done, pending) = pick_pass.submit_queries(
-                    cx.device,
-                    cx.queue,
-                    cx.size,
-                    cx.scale_factor,
-                    view_proj,
-                    &gpu.instance_buf,
-                    &gpu.skin_buf,
-                    &gpu.meshes,
-                    &gpu.node_morphs,
-                    &batch_slices,
-                    queries,
-                );
-                for (id, items, cb) in done {
-                    pick_queue.finish(id, items, cb);
-                }
-                readbacks.extend(pending);
-            }
-            for (id, items, cb) in pick::poll_readbacks(cx.device, readbacks) {
-                pick_queue.finish(id, items, cb);
-            }
-        }
-
-        // 8. 这一帧的统计
-        if let Some(stats) = stats {
-            if cx.dt > 1e-4 && cx.dt < 0.25 {
-                gpu.smoothed_dt = if gpu.smoothed_dt <= 1e-5 { cx.dt } else { gpu.smoothed_dt * 0.88 + cx.dt * 0.12 };
-            }
-            let frame_ms = if gpu.smoothed_dt > 1e-5 { gpu.smoothed_dt * 1000.0 } else { 0.0 };
-            let fps = if gpu.smoothed_dt > 1e-5 { (1.0 / gpu.smoothed_dt).min(999.0) } else { 0.0 };
-            let (mut draw_calls, mut triangles, mut instances) = (0u32, 0u32, 0u32);
-            for b in batches.opaque.iter().chain(&batches.transmission).chain(&batches.blend) {
-                draw_calls += 1;
-                instances += b.instance_count;
-                if let Some(gm) = gpu.meshes.get(&b.mesh) {
-                    triangles = triangles.saturating_add((gm.index_count / 3).saturating_mul(b.instance_count));
-                }
-            }
-            stats.update(RenderStats3D {
-                fps,
-                frame_ms,
-                draw_calls,
-                triangles,
-                instances,
-                visible_nodes: draw_calls,
-                culled_nodes: batches.culled,
-                active_lights: clustered.active_lights,
-                local_shadow_casters: clustered.local_shadow_casters,
-                resolution: cx.size,
-                render_resolution: render_size,
-            });
-        }
-    }
-}
-
 impl Drop for Renderer3D {
     fn drop(&mut self) {
-        if let Some(token) = self.watch.take() {
-            self.scene.unwatch(token);
-        }
         if let Some(gpu) = &self.gpu {
             self.scene.leave_gpu(gpu.gpu_id);
         }
     }
-}
-
-/// 传这一帧的实例、蒙皮矩阵（缓冲不够大时翻倍重建）。返回帧绑定组要不要重建
-fn upload_frame_buffers(gpu: &mut GpuState, cx: &GpuFrameContext<'_>, batches: &mut batches::FrameBatches) -> bool {
-    let mut rebind = false;
-    if !batches.instance_bytes.is_empty() {
-        let needed = batches.instance_bytes.len() as u64;
-        if needed > gpu.instance_capacity {
-            let next_cap = needed.next_power_of_two().max(4096);
-            gpu.instance_buf = cx.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("scene3d.instance_buf"),
-                size: next_cap,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            gpu.instance_capacity = next_cap;
-        }
-        cx.queue.write_buffer(&gpu.instance_buf, 0, &batches.instance_bytes);
-    }
-    if batches.skin_bytes.is_empty() {
-        Mat4::IDENTITY.write_bytes(&mut batches.skin_bytes);
-    }
-    let skin_needed = batches.skin_bytes.len() as u64;
-    if skin_needed > gpu.skin_capacity {
-        let next_cap = skin_needed.next_power_of_two().max(4096);
-        gpu.skin_buf = cx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene3d.skin_matrices_buf"),
-            size: next_cap,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.skin_capacity = next_cap;
-        gpu.shadow.rebind_skin(cx.device, &gpu.skin_buf);
-        gpu.local_shadow.rebind_skin(cx.device, &gpu.shadow.bgl, &gpu.skin_buf);
-        rebind = true;
-    }
-    cx.queue.write_buffer(&gpu.skin_buf, 0, &batches.skin_bytes);
-    rebind
-}
-
-/// 传分簇光源表和局部光阴影矩阵（缓冲不够大时重建）。返回帧绑定组要不要重建
-fn upload_light_buffers(gpu: &mut GpuState, cx: &GpuFrameContext<'_>, clustered: &ClusteredLightFrame) -> bool {
-    let mut rebind = false;
-    let lights_needed = clustered.light_bytes.len() as u64;
-    if lights_needed > gpu.local_lights_capacity {
-        let next_cap = lights_needed.next_power_of_two().max(4096);
-        gpu.local_lights_buf = cx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene3d.local_lights_buf"),
-            size: next_cap,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.local_lights_capacity = next_cap;
-        rebind = true;
-    }
-    cx.queue.write_buffer(&gpu.local_lights_buf, 0, &clustered.light_bytes);
-    let mut cluster_bytes = Vec::with_capacity(clustered.cluster_u32s.len() * 4);
-    for &u in &clustered.cluster_u32s {
-        cluster_bytes.extend_from_slice(&u.to_ne_bytes());
-    }
-    let cluster_needed = cluster_bytes.len() as u64;
-    if cluster_needed > gpu.cluster_capacity {
-        let next_cap = cluster_needed.next_power_of_two().max(65536);
-        gpu.cluster_buf = cx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene3d.cluster_data_buf"),
-            size: next_cap,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.cluster_capacity = next_cap;
-        rebind = true;
-    }
-    cx.queue.write_buffer(&gpu.cluster_buf, 0, &cluster_bytes);
-    cx.queue.write_buffer(&gpu.local_shadow_vp_buf, 0, &clustered.shadow_vp_bytes);
-    if gpu.local_shadow.ensure_atlas(cx.device, &gpu.shadow.bgl, &gpu.skin_buf, !clustered.shadow_slots.is_empty()) {
-        rebind = true;
-    }
-    rebind
-}
-
-fn init_gpu_state(
-    cx: &GpuFrameContext<'_>,
-    target_format: wgpu::TextureFormat,
-    env: &Environment3D,
-    env_version: u64,
-) -> GpuState {
-    let device = cx.device;
-    let queue = cx.queue;
-
-    let hdr_msaa = cx.adapter.get_texture_format_features(HDR_FORMAT).flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
-    let depth_msaa = cx
-        .adapter
-        .get_texture_format_features(wgpu::TextureFormat::Depth32Float)
-        .flags
-        .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
-    let sample_count = if hdr_msaa && depth_msaa { 4 } else { 1 };
-
-    let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("scene3d.frame_bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(FRAME_UNIFORM_SIZE),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 5,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 7,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(64),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 8,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 9,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(LOCAL_LIGHT_STRIDE as u64),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 10,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(4),
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 11,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 12,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(LOCAL_SHADOW_VP_UNIFORM_SIZE),
-                },
-                count: None,
-            },
-        ],
-    });
-
-    let tex_2d = |binding| wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    };
-    let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("scene3d.mat_bgl"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(MAT_UNIFORM_SIZE),
-                },
-                count: None,
-            },
-            tex_2d(1),
-            tex_2d(2),
-            tex_2d(3),
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-            tex_2d(5),
-            tex_2d(6),
-            // 给自定义着色器自己采样的两张贴图和采样器
-            tex_2d(7),
-            tex_2d(8),
-            wgpu::BindGroupLayoutEntry {
-                binding: 9,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    });
-
-    let frame_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scene3d.frame_uniform"),
-        size: FRAME_UNIFORM_SIZE,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let local_lights_capacity = 4096u64;
-    let local_lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scene3d.local_lights_buf"),
-        size: local_lights_capacity,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let cluster_capacity = ((TOTAL_CLUSTERS * 2 + 1) * 4).next_power_of_two().max(65536) as u64;
-    let cluster_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scene3d.cluster_data_buf"),
-        size: cluster_capacity,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let local_shadow_vp_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scene3d.local_shadow_vp_uniform"),
-        size: LOCAL_SHADOW_VP_UNIFORM_SIZE,
-        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    let skin_capacity = 4096u64;
-    let skin_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scene3d.skin_matrices_buf"),
-        size: skin_capacity,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let mut id_bytes = Vec::with_capacity(64);
-    Mat4::IDENTITY.write_bytes(&mut id_bytes);
-    queue.write_buffer(&skin_buf, 0, &id_bytes);
-
-    let ibl = IblResources::new(device, queue, env);
-    let shadow = ShadowResources::new(device, instance_layout(), skin_layout(), &skin_buf);
-    let local_shadow = LocalShadowResources::new(device);
-    let (fallback_black, fallback_black_view) = create_1x1_texture(device, queue, [0, 0, 0, 255], false, "scene3d.fallback_black");
-    let frame_bind_group = build_frame_bind_group(
-        device,
-        &frame_bgl,
-        &frame_uniform_buf,
-        &ibl,
-        &shadow,
-        &skin_buf,
-        &fallback_black_view,
-        &local_lights_buf,
-        &cluster_buf,
-        local_shadow.array_view(),
-        &local_shadow_vp_buf,
-    );
-
-    let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("scene3d.pbr_shader"),
-        source: wgpu::ShaderSource::Wgsl(pbr_shader_source().into()),
-    });
-    let pbr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("scene3d.pbr_pipeline_layout"),
-        bind_group_layouts: &[Some(&frame_bgl), Some(&mat_bgl)],
-        immediate_size: 0,
-    });
-
-    let pbr = demand::PbrPipelines::new(pbr_layout, pbr_shader, sample_count);
-    let aux = AuxPipelines::new(device, &frame_bgl, sample_count);
-    let tonemap = TonemapPass::new(device, target_format, sample_count);
-
-    let mat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("scene3d.mat_sampler"),
-        address_mode_u: wgpu::AddressMode::Repeat,
-        address_mode_v: wgpu::AddressMode::Repeat,
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        mipmap_filter: wgpu::MipmapFilterMode::Linear,
-        anisotropy_clamp: 16,
-        ..Default::default()
-    });
-
-    let (default_white_srgb, default_white_srgb_view) = create_1x1_texture(device, queue, [255, 255, 255, 255], true, "scene3d.white_srgb");
-    let (default_white_lin, default_white_lin_view) = create_1x1_texture(device, queue, [255, 255, 255, 255], false, "scene3d.white_lin");
-    let (default_normal, default_normal_view) = create_1x1_texture(device, queue, [128, 128, 255, 255], false, "scene3d.flat_normal");
-
-    let instance_capacity = 4096u64;
-    let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("scene3d.instance_buf"),
-        size: instance_capacity,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-
-    GpuState {
-        gpu_id: cx.gpu_id,
-        sample_count,
-        frame_bgl,
-        mat_bgl,
-        frame_uniform_buf,
-        local_lights_buf,
-        local_lights_capacity,
-        cluster_buf,
-        cluster_capacity,
-        local_shadow_vp_buf,
-        local_shadow,
-        frame_bind_group,
-        pbr,
-        aux,
-        wire: None,
-        shadow,
-        ibl,
-        post: None,
-        #[cfg(feature = "reflections")]
-        ssr: None,
-        tonemap,
-        pick_pass: None,
-        _fallback_black: fallback_black,
-        fallback_black_view,
-        smoothed_dt: 0.0,
-        env_version,
-        mat_sampler,
-        _default_white_srgb: default_white_srgb,
-        default_white_srgb_view,
-        _default_white_lin: default_white_lin,
-        default_white_lin_view,
-        _default_normal: default_normal,
-        default_normal_view,
-        meshes: HashMap::new(),
-        node_morphs: HashMap::new(),
-        textures: HashMap::new(),
-        lines: HashMap::new(),
-        points: HashMap::new(),
-        shapes: None,
-        materials: HashMap::new(),
-        instance_buf,
-        instance_capacity,
-        skin_buf,
-        skin_capacity,
-        zero_custom: None,
-        targets: None,
-        tonemap_bg: None,
-        resize: ResizeLag::default(),
-        mipmaps: resources::MipGenerator::new(),
-    }
-}
-
-/// 材质管线的一个变体（`shader` 是标准或这个变体的自定义着色器模块）。
-/// 顶点缓冲：0 顶点、1 实例、2 蒙皮（蒙皮时）、3 自定义顶点数据（自定义着色器时）
-fn create_pbr_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &wgpu::ShaderModule, sample_count: u32, key: demand::PbrKey) -> wgpu::RenderPipeline {
-    let demand::PbrKey { shader: custom, skinned, blend, double_sided } = key;
-    let custom = custom.is_some();
-    let cull_mode = if double_sided { None } else { Some(wgpu::Face::Back) };
-    let buffers = [Some(vertex_layout()), Some(instance_layout()), skinned.then(skin_layout), custom.then(custom_layout)];
-    let used = if custom { 4 } else if skinned { 3 } else { 2 };
-    let buffers = &buffers[..used];
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(if blend { "scene3d.pbr_blend" } else { "scene3d.pbr_opaque" }),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: shader,
-            entry_point: Some(if skinned { "vs_skinned" } else { "vs_main" }),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers,
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode,
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(!blend),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
-        multisample: wgpu::MultisampleState { count: sample_count, mask: !0, alpha_to_coverage_enabled: false },
-        fragment: Some(wgpu::FragmentState {
-            module: shader,
-            entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: HDR_FORMAT,
-                blend: Some(if blend { wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING } else { wgpu::BlendState::REPLACE }),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
-}
-
-fn build_frame_bind_group(
-    device: &wgpu::Device,
-    bgl: &wgpu::BindGroupLayout,
-    uniform_buf: &wgpu::Buffer,
-    ibl: &IblResources,
-    shadow: &ShadowResources,
-    skin_buf: &wgpu::Buffer,
-    scene_color_view: &wgpu::TextureView,
-    local_lights_buf: &wgpu::Buffer,
-    cluster_buf: &wgpu::Buffer,
-    local_shadow_view: &wgpu::TextureView,
-    local_shadow_vp_buf: &wgpu::Buffer,
-) -> wgpu::BindGroup {
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("scene3d.frame_bg"),
-        layout: bgl,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&ibl.env_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&ibl.env_sampler) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&ibl.brdf_view) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&ibl.brdf_sampler) },
-            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&shadow.array_view) },
-            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&shadow.sampler) },
-            wgpu::BindGroupEntry { binding: 7, resource: skin_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(scene_color_view) },
-            wgpu::BindGroupEntry { binding: 9, resource: local_lights_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 10, resource: cluster_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(local_shadow_view) },
-            wgpu::BindGroupEntry { binding: 12, resource: local_shadow_vp_buf.as_entire_binding() },
-        ],
-    })
-}
-
-/// 连续改尺寸时渲染目标晚一点重建：重建一套（4 倍抗锯齿的 HDR、深度、后处理目标）在大视口上要十几毫秒，
-/// 拖停靠布局的分隔条时每帧都重建会卡。上次重建以后不到 `settle` 秒又变了尺寸时沿用现有的（画的时候拉伸），
-/// 拖着时最多每 `settle` 秒重建一次，停下来以后再按准确尺寸重建
-#[derive(Default)]
-pub(crate) struct ResizeLag {
-    last_rebuild: Option<f32>,
-}
-
-impl ResizeLag {
-    /// 这一帧按多大画：`wanted` 是目标尺寸，`current` 是现有渲染目标的尺寸，`now` 是秒
-    pub(crate) fn render_size(&mut self, wanted: [u32; 2], current: Option<[u32; 2]>, now: f32, settle: f32) -> [u32; 2] {
-        let wanted = wanted.map(|v| v.max(1));
-        match current {
-            Some(current) if current == wanted => wanted,
-            Some(current) if self.last_rebuild.is_some_and(|t| now >= t && now - t < settle) => current,
-            _ => {
-                self.last_rebuild = Some(now);
-                wanted
-            }
-        }
-    }
-}
-
-fn ensure_frame_targets(gpu: &mut GpuState, device: &wgpu::Device, size: [u32; 2]) -> bool {
-    let size = [size[0].max(1), size[1].max(1)];
-    if gpu.targets.as_ref().is_some_and(|t| t.size == size) {
-        return false;
-    }
-    let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
-
-    let (hdr_msaa, hdr_msaa_view) = if gpu.sample_count > 1 {
-        let tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("scene3d.hdr_msaa"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: gpu.sample_count,
-            dimension: wgpu::TextureDimension::D2,
-            format: HDR_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        (Some(tex), Some(view))
-    } else {
-        (None, None)
-    };
-
-    let hdr_resolved = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("scene3d.hdr_resolved"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: HDR_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let hdr_resolved_view = hdr_resolved.create_view(&wgpu::TextureViewDescriptor::default());
-
-    let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("scene3d.depth_reverse_z"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: gpu.sample_count,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-    });
-    let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-    gpu.targets = Some(FrameTargets {
-        size,
-        _hdr_msaa: hdr_msaa,
-        hdr_msaa_view,
-        hdr_resolved,
-        hdr_resolved_view,
-        scene_color_copy: None,
-        _depth_tex: depth_tex,
-        depth_view,
-        post: None,
-    });
-    true
-}
-
-fn create_1x1_texture(device: &wgpu::Device, queue: &wgpu::Queue, rgba: [u8; 4], srgb: bool, label: &str) -> (wgpu::Texture, wgpu::TextureView) {
-    let format = if srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        tex.as_image_copy(),
-        &rgba,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
-        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-    );
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (tex, view)
-}
-
-pub(crate) fn create_mat_buffer(device: &wgpu::Device, queue: &wgpu::Queue, mat: &Material3D) -> wgpu::Buffer {
-    let bytes = pack_mat_uniform(mat);
-    create_buffer_init(device, queue, "scene3d.mat_ub", &bytes, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST)
-}
-
-pub(crate) fn build_mat_bind_group(device: &wgpu::Device, gpu: &GpuState, uniform_buf: &wgpu::Buffer, mat: &Material3D) -> wgpu::BindGroup {
-    let base_view = mat
-        .base_color_texture
-        .and_then(|id| gpu.textures.get(&id))
-        .map_or(&gpu.default_white_srgb_view, |t| &t.view);
-    let mr_view = mat
-        .metallic_roughness_texture
-        .and_then(|id| gpu.textures.get(&id))
-        .map_or(&gpu.default_white_lin_view, |t| &t.view);
-    let nrm_view = mat
-        .normal_texture
-        .and_then(|id| gpu.textures.get(&id))
-        .map_or(&gpu.default_normal_view, |t| &t.view);
-    let occ_view = mat
-        .occlusion_texture
-        .and_then(|id| gpu.textures.get(&id))
-        .map_or(&gpu.default_white_lin_view, |t| &t.view);
-    let em_view = mat
-        .emissive_texture
-        .and_then(|id| gpu.textures.get(&id))
-        .map_or(&gpu.default_white_srgb_view, |t| &t.view);
-    let shader_view = |slot: usize| mat.shader_textures[slot].and_then(|id| gpu.textures.get(&id)).map_or(&gpu.default_white_lin_view, |t| &t.view);
-
-    device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("scene3d.mat_bg"),
-        layout: &gpu.mat_bgl,
-        entries: &[
-            wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
-            wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(base_view) },
-            wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(mr_view) },
-            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(nrm_view) },
-            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&gpu.mat_sampler) },
-            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(occ_view) },
-            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(em_view) },
-            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(shader_view(0)) },
-            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(shader_view(1)) },
-            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&gpu.mat_sampler) },
-        ],
-    })
-}
-
-pub(crate) fn pack_mat_uniform(mat: &Material3D) -> [u8; MAT_UNIFORM_SIZE as usize] {
-    let mut out = Vec::with_capacity(MAT_UNIFORM_SIZE as usize);
-    let alpha_cutoff = match mat.alpha_mode {
-        AlphaMode::Mask(c) => c,
-        _ => -1.0,
-    };
-    let (sin_r, cos_r) = mat.uv_rotation.sin_cos();
-    let floats: [f32; 32] = [
-        mat.base_color[0],
-        mat.base_color[1],
-        mat.base_color[2],
-        mat.base_color[3],
-        mat.emissive[0],
-        mat.emissive[1],
-        mat.emissive[2],
-        alpha_cutoff,
-        mat.metallic,
-        mat.roughness,
-        mat.reflectance,
-        mat.clearcoat,
-        mat.clearcoat_roughness,
-        mat.normal_scale,
-        if mat.unlit { 1.0 } else { 0.0 },
-        if mat.normal_texture.is_some() { 1.0 } else { 0.0 },
-        mat.transmission,
-        mat.ior,
-        mat.thickness,
-        mat.occlusion_strength,
-        mat.attenuation_color[0],
-        mat.attenuation_color[1],
-        mat.attenuation_color[2],
-        0.0,
-        mat.uv_scale[0],
-        mat.uv_scale[1],
-        mat.uv_offset[0],
-        mat.uv_offset[1],
-        cos_r,
-        sin_r,
-        if mat.emissive_texture.is_some() { 1.0 } else { 0.0 },
-        0.0,
-    ];
-    // 后面接自定义着色器的四组参数
-    for f in floats.into_iter().chain(mat.params.into_iter().flatten()) {
-        out.extend_from_slice(&f.to_ne_bytes());
-    }
-    let mut arr = [0u8; MAT_UNIFORM_SIZE as usize];
-    arr.copy_from_slice(&out);
-    arr
-}
-
-/// 这一帧的统一参数要用到的东西
-struct FrameInputs<'a> {
-    camera: Camera3D,
-    view: Mat4,
-    view_proj: Mat4,
-    inv_view_proj: Mat4,
-    time: f32,
-    viewport_px: [u32; 2],
-    env: &'a Environment3D,
-    dir_light: Option<DirectionalLight>,
-    clustered: &'a ClusteredLightFrame,
-    grid: GroundGrid,
-    shading: ShadingMode,
-    max_env_mip: f32,
-    cascades: &'a shadow::CascadeData,
-    /// 场景原点（网格对齐世界用）
-    origin: DVec3,
-}
-
-fn pack_frame_uniform(input: &FrameInputs<'_>) -> Vec<u8> {
-    let FrameInputs { camera, view, view_proj, inv_view_proj, time, viewport_px, env, dir_light, clustered, grid, shading, max_env_mip, cascades, origin } =
-        *input;
-    let mut out = Vec::with_capacity(FRAME_UNIFORM_SIZE as usize);
-    let push_f4 = |buf: &mut Vec<u8>, v: [f32; 4]| {
-        for f in v {
-            buf.extend_from_slice(&f.to_ne_bytes());
-        }
-    };
-    let push_u4 = |buf: &mut Vec<u8>, v: [u32; 4]| {
-        for u in v {
-            buf.extend_from_slice(&u.to_ne_bytes());
-        }
-    };
-
-    view_proj.write_bytes(&mut out);
-    inv_view_proj.write_bytes(&mut out);
-    view.write_bytes(&mut out);
-    push_f4(&mut out, [camera.position.x, camera.position.y, camera.position.z, time]);
-
-    let (dl_to_light, dl_intensity, dl_color, dl_cast) = match dir_light {
-        Some(l) => ((-l.direction).normalize_or_zero(), l.intensity, l.color, if l.cast_shadows { 1.0 } else { 0.0 }),
-        None => (Vec3::Y, 0.0, [0.0, 0.0, 0.0], 0.0),
-    };
-    push_f4(&mut out, [dl_to_light.x, dl_to_light.y, dl_to_light.z, dl_intensity]);
-    push_f4(&mut out, [dl_color[0], dl_color[1], dl_color[2], dl_cast]);
-
-    push_f4(&mut out, [env.ibl_intensity, env.rotation, max_env_mip, env.exposure]);
-
-    let (bg_lin, bg_mode) = if env.hdr.is_some()
-        && matches!(env.backdrop, EnvironmentBackdrop::Studio | EnvironmentBackdrop::Sky | EnvironmentBackdrop::Gradient { .. })
-    {
-        ([0.0, 0.0, 0.0, 1.0], 4.0)
-    } else {
-        match env.backdrop {
-            EnvironmentBackdrop::Studio => {
-                let c = if env.dark_backdrop { env.dark_studio_color } else { env.light_studio_color };
-                (color_to_linear_rgba(c), 0.0)
-            }
-            EnvironmentBackdrop::Sky | EnvironmentBackdrop::Gradient { .. } => ([0.0, 0.0, 0.0, 1.0], 1.0),
-            EnvironmentBackdrop::Solid(c) => (color_to_linear_rgba(c), 2.0),
-            EnvironmentBackdrop::Transparent => ([0.0, 0.0, 0.0, 0.0], 3.0),
-        }
-    };
-    push_f4(&mut out, [bg_lin[0], bg_lin[1], bg_lin[2], bg_mode]);
-
-    let tm_mode_f = match env.tone_mapping {
-        ToneMapping::AgX => 0.0,
-        ToneMapping::Aces => 1.0,
-        ToneMapping::None => 2.0,
-    };
-    push_f4(&mut out, [if env.dark_backdrop { 1.0 } else { 0.0 }, tm_mode_f, grid.y, grid.cell_size]);
-    push_f4(
-        &mut out,
-        [
-            if grid.visible { 1.0 } else { 0.0 },
-            grid.fade_distance,
-            if grid.shadow_catcher { 1.0 } else { 0.0 },
-            grid.shadow_opacity,
-        ],
-    );
-
-    for m in &cascades.light_vp {
-        m.write_bytes(&mut out);
-    }
-    push_f4(
-        &mut out,
-        [cascades.splits[0], cascades.splits[1], cascades.splits[2], 1.0 / SHADOW_MAP_SIZE as f32],
-    );
-
-    let shading_u32 = match shading {
-        ShadingMode::Pbr => 0u32,
-        ShadingMode::MatCap => 1u32,
-        ShadingMode::WireframeOverlay => 2u32,
-        ShadingMode::Normals => 3u32,
-        ShadingMode::XRay => 4u32,
-    };
-    let is_ortho = u32::from(matches!(camera.projection, Projection3D::Orthographic { .. }));
-    push_u4(
-        &mut out,
-        [clustered.active_lights, clustered.shadow_slots.len() as u32, shading_u32, is_ortho],
-    );
-
-    let fog = env.fog;
-    let fog_density = if fog.enabled { fog.density.max(0.0) } else { 0.0 };
-    push_f4(&mut out, [fog.color[0], fog.color[1], fog.color[2], fog_density]);
-    push_f4(
-        &mut out,
-        [
-            fog.start.max(0.0),
-            fog.height_base,
-            fog.height_falloff.max(0.0),
-            fog.max_opacity.clamp(0.0, 1.0),
-        ],
-    );
-    push_f4(
-        &mut out,
-        [
-            fog.inscattering_color[0],
-            fog.inscattering_color[1],
-            fog.inscattering_color[2],
-            if fog.enabled { fog.inscattering_intensity.max(0.0) } else { 0.0 },
-        ],
-    );
-
-    push_f4(&mut out, [clustered.z_near, clustered.z_far, clustered.inv_depth_scale, 0.0]);
-    let w = viewport_px[0].max(1) as f32;
-    let h = viewport_px[1].max(1) as f32;
-    push_f4(&mut out, [w, h, 1.0 / w, 1.0 / h]);
-    // 原点除以大格的余数：双精度里算，余数很小，放进单精度不丢精度
-    let major = f64::from(grid.cell_size.max(0.01)) * 10.0;
-    push_f4(&mut out, [origin.x.rem_euclid(major) as f32, origin.z.rem_euclid(major) as f32, -origin.x as f32, -origin.z as f32]);
-
-    debug_assert_eq!(out.len(), FRAME_UNIFORM_SIZE as usize);
-    out
-}
-
-pub(crate) fn create_buffer_init(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    let padded_len = (bytes.len() as u64).max(4).next_multiple_of(4);
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: padded_len,
-        usage: usage | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    if bytes.len() as u64 == padded_len {
-        queue.write_buffer(&buf, 0, bytes);
-    } else {
-        let mut padded = vec![0u8; padded_len as usize];
-        padded[..bytes.len()].copy_from_slice(bytes);
-        queue.write_buffer(&buf, 0, &padded);
-    }
-    buf
 }

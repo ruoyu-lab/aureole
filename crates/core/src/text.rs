@@ -132,11 +132,11 @@ fn family_list(names: &str) -> FontFamily<'static> {
 
 /// 符号的回退字体，排在系统给的回退字体后面（系统里有哪个用哪个）。
 /// 系统的回退按文字种类找，问的是这种文字的样例，几何图形、箭头、技术符号、装饰符号这些问不到，所以自己列
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const SYMBOL_FAMILIES: &[&str] = &["Menlo", "Apple Symbols", "STIX Two Math", "Hiragino Sans", "Zapf Dingbats", "Apple Braille"];
 #[cfg(target_os = "windows")]
 const SYMBOL_FAMILIES: &[&str] = &["Consolas", "Segoe UI Symbol", "Cambria Math", "MS Gothic"];
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 const SYMBOL_FAMILIES: &[&str] = &["DejaVu Sans Mono", "DejaVu Sans", "Noto Sans Symbols", "Noto Sans Symbols2", "Noto Sans Symbols 2", "Noto Sans Math", "FreeSerif", "Symbola"];
 
 /// 把符号的回退字体接到汉字这一项后面：parley 每段文字都会查这一项（不管这段是什么文字），
@@ -1637,6 +1637,17 @@ pub(crate) struct TextSystem {
     pub generated: usize,
 }
 
+/// 没有系统事件循环的线程也会扫描字体（测试、后台预热）。Apple 平台枚举字体产生的
+/// 临时对象应在扫描结束时释放，不能依赖窗口事件循环或等线程退出才回收。
+fn scan_system_fonts() -> FontContext {
+    #[cfg(target_vendor = "apple")]
+    {
+        objc2::rc::autoreleasepool(|_| FontContext::new())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    FontContext::new()
+}
+
 /// 在后台扫好的系统字体列表，第一个建文字系统的拿走（见 [`prepare_system_fonts`]）
 static PREPARED_FONTS: std::sync::Mutex<Option<std::thread::JoinHandle<FontContext>>> = std::sync::Mutex::new(None);
 
@@ -1645,14 +1656,14 @@ static PREPARED_FONTS: std::sync::Mutex<Option<std::thread::JoinHandle<FontConte
 pub fn prepare_system_fonts() {
     let mut prepared = PREPARED_FONTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if prepared.is_none() {
-        *prepared = std::thread::Builder::new().name("aureole-fonts".into()).spawn(FontContext::new).ok();
+        *prepared = std::thread::Builder::new().name("aureole-fonts".into()).spawn(scan_system_fonts).ok();
     }
 }
 
 /// 系统字体列表：后台扫好了（或者还在扫，等它扫完）就用它，没有就当场扫
 fn system_fonts() -> FontContext {
     let prepared = PREPARED_FONTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-    prepared.and_then(|scan| scan.join().ok()).unwrap_or_default()
+    prepared.and_then(|scan| scan.join().ok()).unwrap_or_else(scan_system_fonts)
 }
 
 impl TextSystem {
@@ -1674,6 +1685,11 @@ impl TextSystem {
         add_symbol_fallbacks(&mut system.fonts.collection);
         system.sync_fonts();
         system
+    }
+
+    /// 已经同步到这个文字系统的字体版本。字体只追加，不覆盖已有的登记。
+    pub(crate) fn font_revision(&self) -> usize {
+        self.fonts_loaded
     }
 
     /// 把之后加载的自定义字体登记进自己的字体库，有新字体时返回 true（已经排好的文字要重新排）
@@ -1725,6 +1741,11 @@ impl TextSystem {
 
     pub fn atlas_snapshot(&self) -> Vec<AtlasUpdate> {
         self.atlas.snapshot()
+    }
+
+    /// 局部更新时图集放不下：交回完整的绘制流程扩容、重新生成所有引用。
+    pub(crate) fn atlas_full(&self) -> bool {
+        self.full.is_some()
     }
 
     /// 本次绘制中图集满了：扩大图集（最大时清空），丢掉这一种的缓存。没满时返回 `None`；满了要重画，

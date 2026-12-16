@@ -1,11 +1,12 @@
 //! 可拖动分栏：两栏并排（左右）或上下排列，按住中间分界线拖动改变大小，双击恢复初始大小，键盘方向键也能微调。
 //! 嵌套就能搭出三栏或上中下复杂工作区。
+//! 在窄屏或触摸设备上支持自动收成单栏：一次只显示一个面板，切到第二栏时从右侧滑入，支持左边缘右滑跟手返回与 [`split_back_button`] 返回按钮。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use aureole::prelude::*;
-use aureole::{Cursor, Direction, DragEvent, GesturePhase, KeyEvent, Number, RangeValue, State, without_animation};
+use aureole::{Cursor, Direction, DragEvent, GesturePhase, HitTest, KeyEvent, Number, RangeValue, State, window_size, without_animation};
 
 use crate::parts::split as part;
 
@@ -15,6 +16,10 @@ const GRAB: f32 = 4.0;
 const KEY_STEP: f32 = 16.0;
 /// 按住 Shift 时键盘每次调整的步长
 const KEY_STEP_LARGE: f32 = 48.0;
+/// 收起态左边缘右滑返回的触发区宽度（逻辑像素）
+const EDGE_SWIPE_WIDTH: f32 = 28.0;
+/// 左边缘右滑松手触发返回的速度阈值（逻辑像素/秒）
+const SWIPE_BACK_VELOCITY: f32 = 420.0;
 
 /// 拖动时改哪一栏的大小
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -26,6 +31,80 @@ pub enum SplitPrimary {
     Second,
 }
 
+/// 分栏在窄屏收起为单栏时当前显示的面板
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SplitPane {
+    /// 第一栏（左栏或上栏，默认；常用于列表）
+    #[default]
+    First,
+    /// 第二栏（右栏或下栏；常用于详情或编辑区）
+    Second,
+}
+
+struct CollapseEntry {
+    id: u64,
+    showing: Signal<SplitPane>,
+    collapsed: Rc<dyn Fn() -> bool>,
+}
+
+thread_local! {
+    static COLLAPSE_ENTRIES: RefCell<Vec<CollapseEntry>> = const { RefCell::new(Vec::new()) };
+    static NEXT_ENTRY_ID: Cell<u64> = const { Cell::new(1) };
+    static COLLAPSE_VERSION: Cell<Option<Signal<u64>>> = const { Cell::new(None) };
+}
+
+fn collapse_version() -> Signal<u64> {
+    COLLAPSE_VERSION.with(|cell| {
+        cell.get().unwrap_or_else(|| {
+            let s = aureole::detached(|| signal(0u64));
+            cell.set(Some(s));
+            s
+        })
+    })
+}
+
+fn register_split(showing: Signal<SplitPane>, collapsed: Rc<dyn Fn() -> bool>) -> u64 {
+    let id = NEXT_ENTRY_ID.with(|next| {
+        let cur = next.get();
+        next.set(cur.wrapping_add(1).max(1));
+        cur
+    });
+    COLLAPSE_ENTRIES.with(|list| list.borrow_mut().push(CollapseEntry { id, showing, collapsed }));
+    collapse_version().update(|v| *v = v.wrapping_add(1));
+    id
+}
+
+fn unregister_split(id: u64) {
+    let removed = COLLAPSE_ENTRIES.with(|list| {
+        let mut list = list.borrow_mut();
+        let before = list.len();
+        list.retain(|e| e.id != id);
+        list.len() != before
+    });
+    if removed {
+        let _ = COLLAPSE_VERSION.try_with(|cell| {
+            if let Some(s) = cell.get() {
+                s.update(|v| *v = v.wrapping_add(1));
+            }
+        });
+    }
+}
+
+/// 查询绑定到 `showing` 的分栏当前是否处于收起态（响应式；对应分栏卸载后自动返回 `false`）
+fn is_split_collapsed(showing: Signal<SplitPane>) -> bool {
+    let _ = collapse_version().get();
+    let reader = COLLAPSE_ENTRIES.with(|list| {
+        list.borrow().iter().rev().find(|e| e.showing == showing).map(|e| e.collapsed.clone())
+    });
+    reader.is_some_and(|f| f())
+}
+
+/// 判断左边缘右滑返回手势在松手时是否应返回第一栏（纯函数，供单元测试覆盖）
+pub(crate) fn should_swipe_back(translation_x: f32, velocity_x: f32, width: f32) -> bool {
+    let threshold = (width * 0.35).clamp(72.0, 140.0);
+    velocity_x > SWIPE_BACK_VELOCITY || (translation_x > threshold && velocity_x >= -80.0)
+}
+
 struct SplitShared {
     direction: Direction,
     primary: SplitPrimary,
@@ -33,16 +112,19 @@ struct SplitShared {
     min: f32,
     max: f32,
     min_second: f32,
+    /// `None` 表示未显式配置（走默认：触摸设备横向 640，桌面与纵向不收）；`Some(v)` 表示显式配置
+    collapse_below: Option<Option<f32>>,
     on_resize: Option<Rc<dyn Fn(f32)>>,
     first: RefCell<Option<Element>>,
     second: RefCell<Option<Element>>,
 }
 
-/// 可拖动分栏的无头状态（`Copy`）：管理主栏尺寸、容器边界约束、拖拽/双击还原/方向键逻辑；
+/// 可拖动分栏的无头状态（`Copy`）：管理主栏尺寸、容器边界约束、窄屏收起态与当前面板、拖拽/双击还原/方向键逻辑；
 /// 默认分栏界面也只调用这里的公开方法。通过 [`Split::view`] 完全替换默认界面时可直接用 [`SplitState::attach_container`] 与 [`SplitState::attach_handle`] 接入交互
 #[derive(Clone, Copy)]
 pub struct SplitState {
     size: Signal<f32>,
+    showing: Signal<SplitPane>,
     bounds: Signal<Rect>,
     hovered: Signal<bool>,
     dragging: Signal<bool>,
@@ -112,6 +194,50 @@ impl SplitState {
     /// 是否正在拖动分界把手，响应式
     pub fn is_dragging(self) -> bool {
         self.dragging.get()
+    }
+
+    /// 当前是否处于窄屏单栏收起态（横向按宽度、纵向按高度与阈值比较），响应式
+    pub fn is_collapsed(self) -> bool {
+        let shared = self.shared.get();
+        let threshold = match shared.collapse_below {
+            Some(v) => v,
+            None if shared.direction == Direction::Row && crate::mobile::is_touch() => Some(crate::mobile::NARROW_WIDTH),
+            None => None,
+        };
+        let Some(limit) = threshold else {
+            return false;
+        };
+        let rect = self.bounds.get();
+        let measured = match shared.direction {
+            Direction::Row => rect.width,
+            Direction::Column => rect.height,
+        };
+        // 首帧尚未回传容器尺寸时回退窗口尺寸估算，避免宽屏/窄屏首帧闪跳
+        let total = if measured > 0.0 {
+            measured
+        } else {
+            let win = window_size();
+            match shared.direction {
+                Direction::Row => win[0],
+                Direction::Column => win[1],
+            }
+        };
+        total > 0.0 && total < limit
+    }
+
+    /// 收起态下当前显示的面板（[`SplitPane::First`] 或 [`SplitPane::Second`]），响应式
+    pub fn showing(self) -> SplitPane {
+        self.showing.get()
+    }
+
+    /// 切换收起态下显示的面板
+    pub fn set_showing(self, pane: SplitPane) {
+        self.showing.set(pane);
+    }
+
+    /// 返回绑定当前显示面板的信号（便于传给 [`split_back_button`]）
+    pub fn showing_signal(self) -> Signal<SplitPane> {
+        self.showing
     }
 
     /// 把主栏设为 `value`（自动钳制并跳过过渡动画）；实际变化时触发 `on_resize`
@@ -237,6 +363,8 @@ pub struct Split {
     min: f32,
     max: f32,
     min_second: f32,
+    collapse_below: Option<Option<f32>>,
+    showing: Option<Signal<SplitPane>>,
     on_resize: Option<Rc<dyn Fn(f32)>>,
     pane_style: Style,
     handle_style: Style,
@@ -264,6 +392,8 @@ pub fn split(first: impl View, second: impl View) -> Split {
         min: 120.0,
         max: f32::INFINITY,
         min_second: 120.0,
+        collapse_below: None,
+        showing: None,
         on_resize: None,
         pane_style: Style::new(),
         handle_style: Style::new(),
@@ -322,6 +452,22 @@ impl Split {
         self
     }
 
+    /// 容器尺寸小于 `px`（横向分栏按宽度、纵向分栏按高度）时收成单栏，一次只显示一个面板；
+    /// 传 `0` 关闭自动收起。未显式调用时：触摸设备的横向分栏默认 `640`，桌面端与纵向分栏默认不收起
+    pub fn collapse_below(mut self, px: impl Number) -> Self {
+        let v = px.to_f32();
+        self.collapse_below = Some((v > 0.0).then_some(v));
+        self
+    }
+
+    /// 绑定收起成单栏时显示哪一个面板（[`SplitPane::First`] 或 [`SplitPane::Second`]）；
+    /// 应用点列表项时可设为 `SplitPane::Second`，左边缘右滑或点击 [`split_back_button`] 时自动设回 `SplitPane::First`。
+    /// 不传时收起状态默认显示第一栏
+    pub fn showing(mut self, showing: Signal<SplitPane>) -> Self {
+        self.showing = Some(showing);
+        self
+    }
+
     /// 大小变了（拖动、键盘微调或双击还原）时回调，参数是新的逻辑像素值
     pub fn on_resize(mut self, handler: impl Fn(f32) + 'static) -> Self {
         self.on_resize = Some(Rc::new(handler));
@@ -354,11 +500,13 @@ impl Split {
 
     /// 建成元素。一般不用调用：直接放进 `.child(..)`
     pub fn build(self) -> Element {
-        let Split { first, second, direction, primary, size, initial, min, max, min_second, on_resize, pane_style, handle_style, line_style, view, after } = self;
+        let Split { first, second, direction, primary, size, initial, min, max, min_second, collapse_below, showing, on_resize, pane_style, handle_style, line_style, view, after } = self;
         let reset_to = initial.unwrap_or_else(|| size.map_or(240.0, |s| s.get_untracked()));
         let size = size.unwrap_or_else(|| signal(reset_to));
+        let showing = showing.unwrap_or_else(|| signal(SplitPane::First));
         let state = SplitState {
             size,
+            showing,
             bounds: signal(Rect::default()),
             hovered: signal(false),
             dragging: signal(false),
@@ -370,43 +518,240 @@ impl Split {
                 min,
                 max,
                 min_second,
+                collapse_below,
                 on_resize,
                 first: RefCell::new(Some(first)),
                 second: RefCell::new(Some(second)),
             }),
         };
+        let reg_id = register_split(showing, Rc::new(move || state.is_collapsed()));
+        aureole::on_cleanup(move || unregister_split(reg_id));
+
         if let Some(custom) = view {
             return crate::apply_after(custom(state), after);
         }
+
         let horizontal = state.direction() == Direction::Row;
-        let sized = |el: Element| {
-            let pane = column().style(&part::PANE.style()).style(&pane_style).shrink(0).child(el.grow(1));
-            if horizontal { pane.width(move || px(state.size())) } else { pane.height(move || px(state.size())) }
-        };
-        let flex = |el: Element| column().style(&part::PANE.style()).style(&pane_style).grow(1).child(el.grow(1));
-        let line_states = States::new().when(State::Hovered, move || state.is_handle_hovered()).selected(move || state.is_dragging());
-        let active = move || state.is_handle_hovered() || state.is_dragging();
-        let line = rect().style_with(&part::LINE.style(), &line_states).style_with(&line_style, &line_states);
-        let thickness = move || px(if active() { 2.0 } else { 1.0 });
-        let line = if horizontal { line.width(thickness).height(pct(100)) } else { line.height(thickness).width(pct(100)) };
-        let handle_base = if horizontal {
-            row().style(&part::HANDLE.style()).style(&handle_style).width(1.0 + GRAB * 2.0).margin_x(-GRAB).height(pct(100))
-        } else {
-            column().style(&part::HANDLE.style()).style(&handle_style).height(1.0 + GRAB * 2.0).margin_y(-GRAB).width(pct(100))
-        };
-        let handle = state.attach_handle(handle_base.name("split:handle").stack_order(2)).child(line);
-        let (left, right) = match state.primary() {
-            SplitPrimary::First => (sized(state.first()), flex(state.second())),
-            SplitPrimary::Second => (flex(state.first()), sized(state.second())),
-        };
-        let root = state.attach_container(if horizontal { row() } else { column() }).style(&part::ROOT.style()).child(left).child(handle).child(right);
-        crate::apply_after(root, after)
+        let is_collapsed = move || state.is_collapsed();
+        let first_pane = build_first_pane(state, horizontal, &pane_style);
+        let second_pane = build_second_pane(state, horizontal, &pane_style);
+        let build_handle = move || build_split_handle(state, horizontal, &handle_style, &line_style);
+
+        let mut root = state
+            .attach_container(if horizontal { row() } else { column() })
+            .style(&part::ROOT.style())
+            .clip(is_collapsed)
+            .child(first_pane)
+            .child_when(move || !is_collapsed(), build_handle);
+        // 第二栏为主栏时，流里为它留出占位，确保第一栏与把手位置精确对齐
+        if state.primary() == SplitPrimary::Second {
+            let space = if horizontal {
+                rect().width(move || if is_collapsed() { px(0.0) } else { px(state.size()) }).shrink(0)
+            } else {
+                rect().height(move || if is_collapsed() { px(0.0) } else { px(state.size()) }).shrink(0)
+            };
+            root = root.child(space);
+        }
+        crate::apply_after(root.child(second_pane), after)
     }
+}
+
+fn build_first_pane(state: SplitState, horizontal: bool, pane_style: &Style) -> Element {
+    let is_collapsed = move || state.is_collapsed();
+    let showing_second = move || state.showing() == SplitPane::Second;
+    let base = column().style(&part::PANE.style()).style(pane_style);
+    let sized = match state.primary() {
+        SplitPrimary::First => {
+            let p = base.shrink(0);
+            if horizontal {
+                p.width(move || if is_collapsed() { pct(100) } else { px(state.size()) }).height(pct(100))
+            } else {
+                p.height(move || if is_collapsed() { pct(100) } else { px(state.size()) }).width(pct(100))
+            }
+        }
+        SplitPrimary::Second => {
+            let p = base.grow(1);
+            if horizontal { p.height(pct(100)) } else { p.width(pct(100)) }
+        }
+    };
+    sized
+        .disabled(move || is_collapsed() && showing_second())
+        .accessibility_hidden(move || is_collapsed() && showing_second())
+        .hit_test(move || if is_collapsed() && showing_second() { HitTest::None } else { HitTest::Normal })
+        .child(state.first().grow(1))
+}
+
+fn build_split_handle(state: SplitState, horizontal: bool, handle_style: &Style, line_style: &Style) -> Element {
+    let line_states = States::new().when(State::Hovered, move || state.is_handle_hovered()).selected(move || state.is_dragging());
+    let active = move || state.is_handle_hovered() || state.is_dragging();
+    let line = rect().style_with(&part::LINE.style(), &line_states).style_with(line_style, &line_states);
+    let thickness = move || px(if active() { 2.0 } else { 1.0 });
+    let line = if horizontal { line.width(thickness).height(pct(100)) } else { line.height(thickness).width(pct(100)) };
+    let handle_base = if horizontal {
+        row().style(&part::HANDLE.style()).style(handle_style).width(1.0 + GRAB * 2.0).margin_x(-GRAB).height(pct(100))
+    } else {
+        column().style(&part::HANDLE.style()).style(handle_style).height(1.0 + GRAB * 2.0).margin_y(-GRAB).width(pct(100))
+    };
+    state.attach_handle(handle_base.name("split:handle").stack_order(2)).child(line)
+}
+
+fn build_second_pane(state: SplitState, horizontal: bool, pane_style: &Style) -> Element {
+    let is_collapsed = move || state.is_collapsed();
+    let showing_second = move || state.showing() == SplitPane::Second;
+    let pane_width = move || {
+        let w = state.bounds.get().width;
+        if w > 0.0 { w } else { window_size()[0].max(320.0) }
+    };
+    let drag_x = signal(0.0f32);
+    let collapse_bg = Style::new().background(move || if is_collapsed() { aureole::theme::palette().background } else { Color::TRANSPARENT });
+    let base = column().style(&collapse_bg).style(&part::PANE.style()).style(pane_style);
+    let positioned = match (horizontal, state.primary()) {
+        (true, SplitPrimary::First) => base
+            .inset_top(0)
+            .inset_bottom(0)
+            .inset_right(0)
+            .inset_left(move || if is_collapsed() { px(0.0) } else { px(state.size() + 1.0) }),
+        (true, SplitPrimary::Second) => base
+            .inset_top(0)
+            .inset_bottom(0)
+            .inset_right(0)
+            .width(move || if is_collapsed() { pct(100) } else { px(state.size()) }),
+        (false, SplitPrimary::First) => base
+            .inset_left(0)
+            .inset_right(0)
+            .inset_bottom(0)
+            .inset_top(move || if is_collapsed() { px(0.0) } else { px(state.size() + 1.0) }),
+        (false, SplitPrimary::Second) => base
+            .inset_left(0)
+            .inset_right(0)
+            .inset_bottom(0)
+            .height(move || if is_collapsed() { pct(100) } else { px(state.size()) }),
+    };
+    positioned
+        .translation_x(move || {
+            if !is_collapsed() {
+                0.0
+            } else if showing_second() {
+                drag_x.get()
+            } else {
+                pane_width()
+            }
+        })
+        .transition(Property::TranslationX, crate::motion::slide())
+        .disabled(move || is_collapsed() && !showing_second())
+        .accessibility_hidden(move || is_collapsed() && !showing_second())
+        .hit_test(move || if is_collapsed() && !showing_second() { HitTest::None } else { HitTest::Normal })
+        .on_drag_capture(move |e: &DragEvent| match e.phase {
+            GesturePhase::Start => {
+                let collapsed = aureole::untracked(|| state.is_collapsed());
+                let on_second = aureole::untracked(|| state.showing() == SplitPane::Second);
+                let container = state.bounds.get_untracked();
+                let from_edge = e.start_position[0] <= container.x + EDGE_SWIPE_WIDTH;
+                if collapsed && on_second && from_edge && e.delta[0] > 0.0 && e.delta[0].abs() >= e.delta[1].abs() {
+                    e.claim_gesture();
+                    let w = if container.width > 0.0 { container.width } else { window_size()[0].max(320.0) };
+                    without_animation(|| drag_x.set(e.translation[0].clamp(0.0, w)));
+                }
+            }
+            GesturePhase::Move => {
+                let w = aureole::untracked(pane_width);
+                without_animation(|| drag_x.set(e.translation[0].clamp(0.0, w)));
+            }
+            GesturePhase::End => {
+                let w = aureole::untracked(pane_width);
+                if should_swipe_back(e.translation[0], e.velocity[0], w) {
+                    aureole::batch(|| {
+                        drag_x.set(0.0);
+                        state.set_showing(SplitPane::First);
+                    });
+                } else {
+                    drag_x.set(0.0);
+                }
+            }
+            GesturePhase::Cancel => {
+                drag_x.set(0.0);
+            }
+        })
+        .child(state.second().grow(1))
 }
 
 element_methods!([] Split);
 
 impl View for Split {
+    fn into_element(self) -> Element {
+        self.build()
+    }
+}
+
+/// 条件挂载槽位：`(是否显示, 构建元素)`
+pub(crate) type ConditionalSlot = (Rc<dyn Fn() -> bool>, Rc<dyn Fn() -> Element>);
+
+/// 分栏在窄屏收起态显示第二栏时的返回按钮，[`split_back_button`] 建。
+/// 仅在与 `showing` 绑定的 [`Split`] 处于收起态且显示 [`SplitPane::Second`] 时出现，点击后切回 [`SplitPane::First`]；
+/// 既可直接放进 [`crate::TopBar::leading`]（自动小一号且隐藏时不占任何间距），也可放入页面或工具栏。
+pub struct SplitBackButton {
+    showing: Signal<SplitPane>,
+    label: Option<String>,
+    compact: bool,
+    after: crate::ElementCalls,
+}
+
+/// 分栏窄屏收起时的返回按钮：只在对应分栏收起且显示第二栏时出现，点击把 `showing` 设回 [`SplitPane::First`]
+pub fn split_back_button(showing: Signal<SplitPane>) -> SplitBackButton {
+    SplitBackButton { showing, label: None, compact: false, after: Vec::new() }
+}
+
+impl SplitBackButton {
+    /// 覆写无障碍名称与悬停提示文字（默认读 [`crate::KitTexts::back`]）
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// 是否使用小一号图标按钮（放入 [`crate::TopBar::leading`] 时自动开启）
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
+        self
+    }
+
+    /// 供 [`crate::TopBar`] 条件挂载，隐藏时不产生额外子节点与间距
+    pub(crate) fn into_conditional(self, force_compact: bool) -> ConditionalSlot {
+        let SplitBackButton { showing, label, compact, after } = self;
+        let compact = compact || force_compact;
+        let after = RefCell::new(Some(after));
+        let visible: Rc<dyn Fn() -> bool> = Rc::new(move || is_split_collapsed(showing) && showing.get() == SplitPane::Second);
+        let build: Rc<dyn Fn() -> Element> = Rc::new(move || {
+            let initial_label = label.clone().unwrap_or_else(|| aureole::untracked(|| crate::texts::with_kit_texts(|t| t.back.clone())));
+            let mut btn = crate::icon_button(crate::glyphs::chevron_left(16.0), initial_label)
+                .compact(compact)
+                .name("split:back")
+                .on_click(move || showing.set(SplitPane::First))
+                .build();
+            if label.is_none() {
+                btn = btn
+                    .accessibility_name(|| crate::texts::with_kit_texts(|t| t.back.clone()))
+                    .tooltip(|| crate::texts::with_kit_texts(|t| t.back.clone()));
+            }
+            if let Some(calls) = after.borrow_mut().take() {
+                crate::apply_after(btn, calls)
+            } else {
+                btn
+            }
+        });
+        (visible, build)
+    }
+
+    /// 建成元素。一般不用调用：直接放进 `.child(..)` 或 `top_bar(..).leading(..)`
+    pub fn build(self) -> Element {
+        let SplitBackButton { showing, label, compact, after } = self;
+        let (visible, build) = SplitBackButton { showing, label, compact, after: Vec::new() }.into_conditional(false);
+        crate::apply_after(row().shrink(0).child_when(move || visible(), move || build()), after)
+    }
+}
+
+element_methods!([] SplitBackButton);
+
+impl View for SplitBackButton {
     fn into_element(self) -> Element {
         self.build()
     }

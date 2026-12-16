@@ -19,11 +19,21 @@
 mod app;
 pub mod clipboard;
 mod debug_log;
+#[cfg(not(target_os = "ios"))]
+mod desktop;
 mod display_color;
 mod external_drag;
 pub mod gpu_surface;
+#[cfg(target_os = "ios")]
+mod ios;
+#[cfg(target_os = "ios")]
+mod ios_text;
+#[cfg(target_os = "ios")]
+mod ios_touch;
 #[cfg(feature = "menus")]
 mod menu;
+mod native_window;
+mod latency;
 mod notification;
 mod open;
 mod pacing;
@@ -31,6 +41,7 @@ pub mod performance;
 mod plugin;
 mod print;
 mod render_thread;
+mod session;
 #[cfg(feature = "devtools")]
 mod inspect;
 #[cfg(feature = "devtools")]
@@ -40,12 +51,13 @@ pub mod restart;
 mod system;
 mod title_bar;
 pub mod testing;
+#[cfg(not(target_os = "ios"))]
 mod translate;
 pub mod ui_texture;
 mod window;
 
 pub use app::App;
-pub use aureole_core::FileDialog;
+pub use aureole_core::{FileDialog, Haptic};
 pub use display_color::{ColorOutput, DisplayColor, display_color};
 pub use external_drag::accept_drop_format;
 #[cfg(feature = "menus")]
@@ -54,10 +66,11 @@ pub use notification::Notification;
 pub use open::{OpenRequest, OpenSource, SingleInstance};
 #[cfg(feature = "tokio")]
 pub use plugin::TokioPlugin;
-pub use plugin::{FrameInfo, PlatformEvent, PlatformEventKind, Plugin, at_exit};
+pub use plugin::{FrameInfo, LifecycleEvent, PlatformEvent, PlatformEventKind, Plugin, at_exit};
 pub use print::{PageSetup, PrintJob, PrintOutcome, shared_gpu};
 pub use render_thread::{GroupCacheStats, group_cache_stats, set_group_cache_budget};
-pub use render::{GpuError, GpuPreference};
+pub use render::{GpuError, GpuPreference, GpuRequirements, PresentMode};
 pub use platform::{Capabilities, FrameClockKind, PlatformError, TitleBar, WindowMaterial};
-pub use system::{appearance, beep, capabilities, displays, notify, open_path, open_url, is_low_power_mode, is_motion_reduced, reveal_path, system_accent_color, system_appearance};
+pub use system::{appearance, beep, capabilities, displays, haptic, notify, open_path, open_url, is_low_power_mode, is_motion_reduced, reveal_path, system_accent_color, system_appearance};
+pub use latency::{InputLatency, InputLatencySample};
 pub use window::{CloseRequest, Window, WindowHandle, current_window, quit, windows};

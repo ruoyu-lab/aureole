@@ -433,6 +433,9 @@ pub struct WheelEvent {
     pub delta: WheelDelta,
     /// 触控板手势进行到哪一步（鼠标滚轮总是 `Move`）
     pub phase: GesturePhase,
+    /// 来自触控板（或能触摸的鼠标表面）上的手指，或者手指抬起后系统接着发的惯性。按格的鼠标滚轮、
+    /// 平滑滚动的鼠标（精确的像素位移，但没有手势的开始和结束）都是 `false`：位移是像素不等于是触控板
+    pub touch: bool,
     /// 是系统在手指抬起后接着发的惯性
     pub inertial: bool,
     /// 元素自己的坐标，逻辑像素
@@ -447,10 +450,11 @@ pub struct WheelEvent {
 }
 
 impl WheelEvent {
-    pub(crate) fn new(delta: WheelDelta, phase: GesturePhase, inertial: bool, window_position: [f32; 2], modifiers: Modifiers) -> Self {
+    pub(crate) fn new(delta: WheelDelta, phase: GesturePhase, touch: bool, inertial: bool, window_position: [f32; 2], modifiers: Modifiers) -> Self {
         Self {
             delta,
             phase,
+            touch,
             inertial,
             position: window_position,
             window_position,

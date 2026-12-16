@@ -119,19 +119,26 @@ impl ListInfo {
             })
             .collect();
         let features = list.feature_ranges();
+        // 外部纹理可以先于下一次主线程重画切换格式。合成必须从第一帧起识别浮点纹理，
+        // 窗口是否需要扩展输出则由当前实际内容决定。
+        let mut external = false;
         let effect_info = list
             .quad_effects
             .iter()
             .map(|e| {
                 let pass = quad_effect_pass(e);
-                let shader_features = features_at(&features, e.quad());
+                let mut shader_features = features_at(&features, e.quad());
+                if matches!(e, QuadEffect::Image { texture, .. } if *texture >= scene::EXTERNAL_TEXTURE_BASE) {
+                    external = true;
+                    shader_features |= ShaderFeatures::EXTENDED_COLORS;
+                }
                 QuadEffectInfo { quad: quads[e.quad() as usize], pass, features: pass.features(e), shader_features }
             })
             .collect();
         let signatures = if groups.iter().any(|g| g.key != 0) { crate::cache::signatures(list) } else { vec![None; groups.len()] };
-        // 整页选管线：扩展范围只看列表的标记，透视的裁剪看列表里有没有这种裁剪
+        // 整页选管线时也要保留外部纹理可能用到的色调映射。
         let mut all_features = features.iter().fold(ShaderFeatures::NONE, |all, range| all | range.features);
-        if list.extended {
+        if list.extended || external {
             all_features |= ShaderFeatures::EXTENDED_COLORS;
         }
         if list.clips.iter().any(|c| c.layer & crate::Clip::PROJECTIVE != 0) {
@@ -210,8 +217,9 @@ pub(crate) enum Step {
     Draw { quads: Range<u32>, features: ShaderFeatures },
     /// 合成一个离屏分组（下标同 [`ListInfo::groups`]）
     Composite { group: usize, features: ShaderFeatures },
-    /// 一个特效图元（下标同 [`ListInfo::quad_effects`]）
-    QuadEffect { index: usize, features: ShaderFeatures },
+    /// 一个特效图元（下标同 [`ListInfo::quad_effects`]）。`count` 大于 1 时是紧挨着的几个单独纹理的图片，
+    /// 同一张纹理、同样的管线，一次画完（画布里用大图集画的图块地图）
+    QuadEffect { index: usize, count: u32, features: ShaderFeatures },
 }
 
 /// 一个目标要画的步骤
@@ -498,8 +506,16 @@ impl Planner<'_> {
             }
             self.draw(cursor..quad, steps);
             let features = self.pick(self.list.effect_info[i].shader_features);
-            self.push(steps, Step::QuadEffect { index: i, features });
             cursor = quad + 1;
+            if let QuadEffect::Image { texture, .. } = *effect
+                && let Some(Step::QuadEffect { index, count, features: same }) = steps.steps.last_mut()
+                && *same == features
+                && matches!(effects[*index], QuadEffect::Image { quad: first, texture: before } if before == texture && first + *count == quad)
+            {
+                *count += 1;
+                continue;
+            }
+            self.push(steps, Step::QuadEffect { index: i, count: 1, features });
         }
         self.draw(cursor..range.end, steps);
     }

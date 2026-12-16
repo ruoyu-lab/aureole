@@ -283,7 +283,7 @@ impl ElementKind for WebViewKind {
 
     fn paint(&mut self, cx: &mut PaintContext) {
         if let Some(texture) = self.shared.page.texture() {
-            cx.external_texture(texture);
+            cx.external_texture(texture, false);
         }
     }
 

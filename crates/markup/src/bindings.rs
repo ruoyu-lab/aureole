@@ -3,8 +3,9 @@
 //! 所有的 [`Signal`] 均由 `.rs` 持有，热重载 `.aur` 或 `.aurs` 时只替换视图描述，
 //! 绑定表里的信号句柄保持原样，确保状态零丢失。
 
+use std::any::{Any, type_name};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -247,12 +248,45 @@ pub type SlotFn = Rc<dyn Fn() -> Element>;
 /// 开放自定义组件工厂类型：供官方包或第三方组件接入调试期热重载。
 pub type ComponentFactory = Rc<dyn Fn(ComponentProps) -> Element>;
 
+// 限于视图的 UI 线程，不把句柄放进可展开、可遍历的 Val。
+#[derive(Clone)]
+pub(crate) struct NativeValue {
+    value: Rc<dyn Any>,
+    ty: &'static str,
+}
+
+/// 原生组件需要的具名属性无法按指定的 Rust 类型读取。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedPropError {
+    /// 调用方的属性名。
+    pub name: String,
+    /// 工厂请求的 Rust 类型。
+    pub expected: &'static str,
+    /// 实际绑定的 Rust 类型；非直接绑定或没有原生值时为 None。
+    pub actual: Option<&'static str>,
+}
+
+impl std::fmt::Display for TypedPropError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "属性 {} 需要 {}，", self.name, self.expected)?;
+        match self.actual {
+            Some(ty) => write!(f, "实际绑定为 {ty}"),
+            None => f.write_str("请直接引用已登记的原生绑定"),
+        }
+    }
+}
+
+impl std::error::Error for TypedPropError {}
+
 /// 传给开放自定义组件工厂的属性、事件与子元素上下文。
+/// 工厂在构建时读取的布局属性和事件由工厂处理，未读取的通用属性和事件由解释器应用到根元素。
 pub struct ComponentProps {
     args: Vec<Val>,
     attrs: HashMap<String, Rc<dyn Fn() -> Val>>,
     events: HashMap<String, ActionFn>,
     children: Vec<Element>,
+    pub(crate) native: HashMap<String, NativeValue>,
+    pub(crate) consumed: Rc<RefCell<HashSet<String>>>,
 }
 
 impl ComponentProps {
@@ -263,7 +297,7 @@ impl ComponentProps {
         events: HashMap<String, ActionFn>,
         children: Vec<Element>,
     ) -> Self {
-        Self { args, attrs, events, children }
+        Self { args, attrs, events, children, native: HashMap::new(), consumed: Rc::default() }
     }
 
     /// 位置参数列表。
@@ -276,14 +310,33 @@ impl ComponentProps {
         self.args.get(index)
     }
 
+    /// 借用直接绑定的原生值，不复制数据、不提前读取信号。未声明属性时返回 Ok(None)。
+    /// 可用 `props.typed::<Signal<T>>("data")?.copied()` 保留信号身份，在绘制或响应式闭包里再读取。
+    /// 需要标量表达式时仍使用 [Self::reader]。
+    pub fn typed<T: 'static>(&self, name: &str) -> Result<Option<&T>, TypedPropError> {
+        if !self.attrs.contains_key(name) {
+            return Ok(None);
+        }
+        let native = self.native.get(name);
+        let value = native.and_then(|v| v.value.downcast_ref::<T>()).ok_or_else(|| TypedPropError {
+            name: name.to_owned(),
+            expected: type_name::<T>(),
+            actual: native.map(|v| v.ty),
+        })?;
+        self.consumed.borrow_mut().insert(name.to_owned());
+        Ok(Some(value))
+    }
+
     /// 按名字读取具名属性的当前值（在响应式闭包内调用会建立信号依赖）。
     pub fn val(&self, name: &str) -> Option<Val> {
-        self.attrs.get(name).map(|f| f())
+        self.reader(name).map(|f| f())
     }
 
     /// 取出具名属性的响应式读取闭包。
     pub fn reader(&self, name: &str) -> Option<Rc<dyn Fn() -> Val>> {
-        self.attrs.get(name).cloned()
+        let read = self.attrs.get(name)?;
+        self.consumed.borrow_mut().insert(name.to_owned());
+        Some(read.clone())
     }
 
     /// 按名字读取字符串属性。
@@ -318,7 +371,9 @@ impl ComponentProps {
 
     /// 取出具名事件处理器（如 `"on_click"`）。
     pub fn event(&self, name: &str) -> Option<ActionFn> {
-        self.events.get(name).cloned()
+        let event = self.events.get(name)?;
+        self.consumed.borrow_mut().insert(name.to_owned());
+        Some(event.clone())
     }
 
     /// 取出全部子元素。
@@ -805,6 +860,7 @@ where
 #[derive(Clone, Default)]
 pub struct ViewBindings {
     entries: Rc<HashMap<String, Binding>>,
+    native: Rc<HashMap<String, NativeValue>>,
     components: Rc<HashMap<String, ComponentFactory>>,
     aur_components: Rc<HashMap<String, CompiledAurComponent>>,
     rust_aliases: Rc<HashMap<String, String>>,
@@ -818,33 +874,66 @@ impl ViewBindings {
         Self::default()
     }
 
+    /// 按原始 Rust 类型绑定视图局部的值或信号句柄，供 [ComponentProps::typed] 读取。
+    /// 只传递标识符，不对原生值求表达式或序列化。绑定表释放后随之丢弃。
+    pub fn bind_typed<T: 'static>(self, name: impl Into<String>, value: T) -> Self {
+        self.__bind_field(name.into(), value, None)
+    }
+
+    /// 宏生成的视图同时保留原生句柄和可用的标量读取器。
+    #[doc(hidden)]
+    pub fn __bind_field<T: 'static>(mut self, name: String, value: T, scalar: Option<Binding>) -> Self {
+        let native = NativeValue { value: Rc::new(value), ty: type_name::<T>() };
+        Rc::make_mut(&mut self.native).insert(name.clone(), native);
+        Rc::make_mut(&mut self.entries).insert(name, scalar.unwrap_or(Binding::Value(Val::None)));
+        self
+    }
+
+    pub(crate) fn native(&self, name: &str) -> Option<NativeValue> {
+        if self.locals.iter().any(|(key, _)| key == name) {
+            return None;
+        }
+        self.native.get(name).cloned()
+    }
+
+    pub(crate) fn forward_native(&mut self, name: String, value: NativeValue) {
+        Rc::make_mut(&mut self.native).insert(name, value);
+    }
+
+    fn insert(&mut self, name: String, binding: Binding) {
+        if self.native.contains_key(&name) {
+            Rc::make_mut(&mut self.native).remove(&name);
+        }
+        Rc::make_mut(&mut self.entries).insert(name, binding);
+    }
+
     /// 绑定一个信号、派生值或静态值。
     pub fn bind(mut self, name: impl Into<String>, value: impl IntoBinding) -> Self {
-        Rc::make_mut(&mut self.entries).insert(name.into(), value.into_binding());
+        self.insert(name.into(), value.into_binding());
         self
     }
 
     /// 绑定一个响应式派生闭包。
     pub fn bind_fn<V: Into<Val>>(mut self, name: impl Into<String>, f: impl Fn() -> V + 'static) -> Self {
-        Rc::make_mut(&mut self.entries).insert(name.into(), Binding::Dynamic(Rc::new(move || f().into())));
+        self.insert(name.into(), Binding::Dynamic(Rc::new(move || f().into())));
         self
     }
 
     /// 绑定一个无参事件回调（如 `on_click: save`）。
     pub fn bind_action(mut self, name: impl Into<String>, f: impl Fn() + 'static) -> Self {
-        Rc::make_mut(&mut self.entries).insert(name.into(), Binding::Action(Rc::new(move |_| f())));
+        self.insert(name.into(), Binding::Action(Rc::new(move |_| f())));
         self
     }
 
     /// 绑定一个带参数切片的事件回调（如 `on_click: remove(item.id)` 或 `on_change: set_text`）。
     pub fn bind_action_args(mut self, name: impl Into<String>, f: impl Fn(&[Val]) + 'static) -> Self {
-        Rc::make_mut(&mut self.entries).insert(name.into(), Binding::Action(Rc::new(f)));
+        self.insert(name.into(), Binding::Action(Rc::new(f)));
         self
     }
 
     /// 绑定一个视图插槽（供 `slot(name)` / `<slot of={name} />` 嵌入任意 `impl View`）。
     pub fn bind_slot<V: View>(mut self, name: impl Into<String>, f: impl Fn() -> V + 'static) -> Self {
-        Rc::make_mut(&mut self.entries).insert(name.into(), Binding::Slot(Rc::new(move || f().into_element())));
+        self.insert(name.into(), Binding::Slot(Rc::new(move || f().into_element())));
         self
     }
 
@@ -890,6 +979,7 @@ impl ViewBindings {
     ) -> Self {
         Self {
             entries: Rc::default(),
+            native: Rc::default(),
             components: self.components.clone(),
             aur_components,
             rust_aliases,
@@ -935,9 +1025,8 @@ impl ViewBindings {
     }
 }
 
-/// 供 `#[aureole::view]` 与 `#[aureole::view_methods]` 宏生成的方法绑定桥接特征。
-///
-/// 实现 `#[aureole::view_methods]` 的结构体会自动覆盖默认实现，把 `impl` 块里的方法注册到热重载绑定表中。
+/// 为 `#[aureole::view]` 配置视图实例专属的热重载绑定。
+/// 在字段及 `#[aureole::view_methods]` 完成登记后调用，可用 [ViewBindings::component] 追加本地工厂。
 pub trait ViewMethodsBridge: Clone + 'static {
     /// 把结构体的方法注册进绑定表（默认无操作）。
     fn register_view_methods(&self, bindings: ViewBindings) -> ViewBindings {

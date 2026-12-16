@@ -63,7 +63,6 @@ pub(crate) fn next_id() -> u64 {
 pub(crate) fn open_dialog(id: u64, view: Rc<dyn Fn() -> Element>, cancel: Rc<dyn Fn()>) {
     warn_unhosted();
     let window = current_window();
-    let view = Rc::new(move || crate::motion::enter(view(), 0.0, 0.96, 160));
     queue(&DIALOGS).update(|d| d.push(Modal { id, window, view, closed: cancel }));
 }
 
@@ -175,10 +174,14 @@ fn front(modals: Signal<Vec<Modal>>, here: Option<WindowHandle>) -> Option<Modal
     modals.with(|m| m.iter().find(|m| belongs(m.window, here)).cloned())
 }
 
-/// 显示队列里属于这个窗口的第一个，换了一个时旧的先退场
-fn modal_view(modals: Signal<Vec<Modal>>, here: Option<WindowHandle>) -> Element {
+/// 显示队列里属于这个窗口的第一个，换了一个时旧的先退场；按需要套入外层过渡或底部弹出壳
+fn modal_view(modals: Signal<Vec<Modal>>, here: Option<WindowHandle>, wrap: impl Fn(&Modal, Element) -> Element + 'static) -> Element {
+    let wrap = Rc::new(wrap);
     column().child_keyed(move || front(modals, here).map(|m| m.id), move |id| match untracked(|| front(modals, here)) {
-        Some(m) if Some(m.id) == id => (m.view)(),
+        Some(m) if Some(m.id) == id => {
+            let content = (m.view)();
+            wrap(&m, content)
+        }
         _ => column(),
     })
 }
@@ -186,7 +189,10 @@ fn modal_view(modals: Signal<Vec<Modal>>, here: Option<WindowHandle>) -> Element
 /// 对话框、抽屉、命令面板、轻提示显示在 `content` 所在的窗口里：把它包一层，挂上浮层。
 /// [`crate::shell`] 已经包好（并自动对齐内容区上下左右安全边距）；不用外壳时包住根元素：`App::new(|| host(my_view()))`
 pub fn host(content: impl View) -> Element {
-    host_with_insets(content, || [title_bar_info().height, 0.0, 0.0, 0.0])
+    host_with_insets(content, || {
+        let safe = aureole::safe_area();
+        [title_bar_info().height.max(safe.top), safe.right, safe.bottom.max(aureole::keyboard_inset()), safe.left]
+    })
 }
 
 /// 内部带四边安全区偏移（`[top, right, bottom, left]`）的宿主，由 [`crate::shell`] 调用，
@@ -197,31 +203,77 @@ pub(crate) fn host_with_insets(content: impl View, insets: impl Fn() -> [f32; 4]
     let insets: Rc<dyn Fn() -> [f32; 4]> = Rc::new(insets);
     let (dialogs, drawers, toasts) = (queue(&DIALOGS), queue(&DRAWERS), queue(&TOASTS));
 
-    let drawer_layer = Overlay::new(move || modal_view(drawers, here))
+    let dismiss_drawer = move || {
+        if let Some(d) = untracked(|| front(drawers, here)) {
+            close_drawer(d.id);
+        }
+    };
+    let drawer_wide_layer = Overlay::new(move || modal_view(drawers, here, |_, el| el))
         .at(|| [window_size()[0], 0.0])
         .placement(Placement::bottom().end())
         .margin(0)
         .modal(true)
         .backdrop(Color::rgba(0, 0, 0, 0.18))
         .backdrop_transition(crate::motion::fade(200))
-        .on_dismiss(move |_| {
-            if let Some(d) = untracked(|| front(drawers, here)) {
-                close_drawer(d.id);
-            }
-        });
+        .on_dismiss(move |_| dismiss_drawer());
 
-    let dialog_layer = Overlay::new(move || modal_view(dialogs, here))
-        .centered(true)
-        .modal(true)
-        .backdrop(Color::rgba(0, 0, 0, 0.24))
-        .backdrop_transition(crate::motion::fade(150))
-        .on_dismiss(move |_| {
-            if let Some(d) = untracked(|| front(dialogs, here)) {
-                close_dialog(d.id);
-                // 回调在所有作用域之外执行（见 `dialog.rs`）
-                aureole::detached(|| (d.closed)());
-            }
-        });
+    let drawer_sheet_layer = Overlay::new(move || {
+        modal_view(drawers, here, |m, el| {
+            let id = m.id;
+            crate::mobile::bottom_sheet(el, Rc::new(move || close_drawer(id)))
+        })
+    })
+    .at(|| [0.0, window_size()[1]])
+    .placement(Placement::top().start())
+    .margin(0)
+    .modal(true)
+    .backdrop(Color::rgba(0, 0, 0, 0.24))
+    .backdrop_transition(crate::motion::fade(200))
+    .on_dismiss(move |_| dismiss_drawer());
+
+    let dismiss_dialog = move || {
+        if let Some(d) = untracked(|| front(dialogs, here)) {
+            close_dialog(d.id);
+            // 回调在所有作用域之外执行（见 `dialog.rs`）
+            aureole::detached(|| (d.closed)());
+        }
+    };
+    let dialog_wide_layer = Overlay::new(move || {
+        modal_view(dialogs, here, |_, el| {
+            let entered = crate::motion::enter(el, 0.0, 0.96, 160);
+            column()
+                .translation_y(move || -aureole::keyboard_inset() * 0.5)
+                .transition(Property::TranslationY, crate::mobile::keyboard_curve())
+                .child(entered)
+        })
+    })
+    .centered(true)
+    .modal(true)
+    .backdrop(Color::rgba(0, 0, 0, 0.24))
+    .backdrop_transition(crate::motion::fade(150))
+    .on_dismiss(move |_| dismiss_dialog());
+
+    let dialog_sheet_layer = Overlay::new(move || {
+        modal_view(dialogs, here, |m, el| {
+            let id = m.id;
+            let closed = m.closed.clone();
+            crate::mobile::bottom_sheet(
+                el,
+                Rc::new(move || {
+                    close_dialog(id);
+                    let closed = closed.clone();
+                    aureole::detached(move || closed());
+                }),
+            )
+        })
+    })
+    .at(|| [0.0, window_size()[1]])
+    .placement(Placement::top().start())
+    .margin(0)
+    .modal(true)
+    .backdrop(Color::rgba(0, 0, 0, 0.24))
+    .backdrop_transition(crate::motion::fade(150))
+    .on_dismiss(move |_| dismiss_dialog());
 
     let toast_views = queue(&TOAST_VIEWS);
     let (commands_open, commands_layer) = crate::palette::layer(here);
@@ -231,9 +283,11 @@ pub(crate) fn host_with_insets(content: impl View, insets: impl Fn() -> [f32; 4]
         .min_height(0)
         .min_width(0)
         .child(content)
-        .overlay(move || front(drawers, here).is_some(), drawer_layer)
+        .overlay(move || !crate::mobile::is_narrow() && front(drawers, here).is_some(), drawer_wide_layer)
+        .overlay(move || crate::mobile::is_narrow() && front(drawers, here).is_some(), drawer_sheet_layer)
         .overlay(commands_open, commands_layer)
-        .overlay(move || front(dialogs, here).is_some(), dialog_layer);
+        .overlay(move || !crate::mobile::is_narrow() && front(dialogs, here).is_some(), dialog_wide_layer)
+        .overlay(move || crate::mobile::is_narrow() && front(dialogs, here).is_some(), dialog_sheet_layer);
 
     for pos in ToastPosition::ALL {
         let visible_at = move || toasts.with(|t| t.iter().filter(|t| t.position == pos && belongs(t.window, here)).cloned().collect::<Vec<_>>());

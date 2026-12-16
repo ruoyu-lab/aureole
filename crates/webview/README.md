@@ -48,8 +48,8 @@ Linux 上在 Ubuntu 24.04（arm64，GNOME 46 的 Wayland 和 Xwayland）上跑�
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.5"
-aureole-webview = "0.0.1-beta.5"
+aureole = "0.0.1-beta.6"
+aureole-webview = "0.0.1-beta.6"
 ```
 
 ## 开发时运行

@@ -53,7 +53,7 @@
 //!   [`spawn`]、[`spawn_blocking`]、[`spawn_local`] 异步任务，[`after`]、[`every`] 定时器，[`resource`] 数据加载；
 //!   `tokio` 特性的 `spawn_tokio`、`resource_tokio` 在 tokio 运行时上跑（reqwest、sqlx 这些库要它）
 //! - **测试**（`testing` 特性）：`testing::Harness` 不开窗口、不用 GPU 地挂载视图，手动推进帧、模拟指针和键盘、读文字；
-//!   `testing::Harness::screenshot` 离屏截图
+//!   `testing::Harness::screenshot` 离屏截图，`testing::replay_frame` 向真窗口逐帧回放鼠标和触控板输入
 //! - **开发工具**（`devtools` 特性）：`devtools::DevtoolsPlugin` 让工具窗口（`cargo devtools`）查看、现场修改运行中的应用，
 //!   `devtools::watch_file` 文件保存后界面跟着变，`App::restarts_on_rebuild` 重新编译后原地重启
 //! - **自己的宿主**：把界面接到自己的窗口、事件循环、渲染器上，见 [`host`]；真实窗口和测试工具也是这样接的
@@ -72,12 +72,15 @@
 //! | `devtools` | 关 | 开发工具 `aureole::devtools`（工具窗口连得上的插件、热加载）、`App::restarts_on_rebuild`。发布的应用不开 |
 //! | `markup` | 关 | 声明式视图（`.aur`）与样式表（`.aurs`）：`#[aureole::view]`、`#[aureole::view_methods]`、`aureole::aur!`、`aureole::style_sheet!` |
 //! | `gpu` | 关 | 零拷贝 GPU 渲染表面与低层 `wgpu` 接入：`aureole::gpu`（`gpu_surface`、`GpuSurfaceHandle`、`GpuFrameContext`、`GpuSurfaceRenderer`） |
+//! | `gpu-ray-tracing` | 关 | 在 `gpu` 基础上按需请求硬件光线查询与贴图绑定数组（供三维路径追踪使用） |
+//! | `media` | 关 | 音视频播放：`aureole::media`（`Player`、`video` 画面元素、自定义文件读取、解码器和媒体源） |
+//! | `media-network` | 关 | 启用 `media`、HTTP/HTTPS 渐进播放、HLS 和 DASH，支持直播回看、自适应码率和可替换的传输 |
 //!
 //! 特性关着时对应的 API 不存在。测试里用测试工具：
 //!
 //! ```toml
 //! [dev-dependencies]
-//! aureole = { version = "0.0.1-beta.5", features = ["testing"] }
+//! aureole = { version = "0.0.1-beta.6", features = ["testing"] }
 //! ```
 //!
 //! 这个 crate 是门面：只重新导出，加上特性开关。元素树、布局、文字、输入、动画在 `aureole-core`，应用、窗口、
@@ -112,8 +115,8 @@ pub use aureole_core::{
     // 图片、填充、矢量
     ImageCacheStats, ImageFit, PlaybackHandle, ImageSource, ImageState, RgbaImage, image, image_cache_stats, set_image_cache_budget,
     Fill, Gradient, StopColor, ColorSpace, LineCap, LineJoin, VectorPath, VectorPathBuilder, Stroke,
-    // 数据加载、按窗口大小切换、系统外观
-    Resource, debounced, resource, SizeClass, TitleBarInfo, is_window_at_least, responsive, set_size_class_widths, title_bar_info, window_size_class, window_size, Appearance, AppearanceMode, appearance_mode, set_appearance_mode, Conventions, conventions, DisplayInfo,
+    // 数据加载、按窗口大小切换、安全区和软键盘、系统外观
+    Resource, debounced, resource, Insets, SizeClass, TitleBarInfo, is_window_at_least, keyboard_inset, responsive, safe_area, set_size_class_widths, title_bar_info, window_size_class, window_size, Appearance, AppearanceMode, appearance_mode, set_appearance_mode, Conventions, conventions, DisplayInfo,
     // 任务和定时器、时间线
     LocalTask, Sleep, Task, sleep, spawn, spawn_blocking, spawn_local, Timer, after, every,
     // 后台执行器：内置的线程池，或者应用换上的
@@ -132,13 +135,13 @@ pub use aureole_core::{
     KeyUpListener, is_key_down, key_up_listener,
     // 按键、修饰键，窗口交给元素树的输入事件（测试工具、录制回放也用它们）
     Buttons, GestureInput, Ime, ImePurpose, ImeRequest, InputEvent, InputKind, Key, KeyInput, Modifiers, NamedKey, PhysicalKey, PointerId, PointerInput, PointerKind,
-    WheelDelta, WheelInput,
+    TextInputState, WheelDelta, WheelInput,
     // 属性的值、响应式
     IntoProp, Prop, Effect, Memo, Scope, Signal, StoredValue, batch, detached, effect, flush_effects, live_node_count, memo, on_cleanup, signal, stored_value, untracked,
     // 颜色、滚动、虚拟列表、样式的值、画布
-    Color, WideColor, ElementHandle, ScrollHandle, scroll, scroll_x, scroll_y, scroll_y_fit,
+    Color, WideColor, decode_srgb, encode_srgb, ElementHandle, ScrollHandle, scroll, scroll_x, scroll_y, scroll_y_fit,
     IntoListSource, ListReader, ListSource, Measured, IntoRowHeights, RowHeights, measured, virtual_list,
-    Align, Direction, Justify, Rect, Shadow, Shadows, Canvas, CanvasHits, CanvasTextMetrics, CanvasTextStyle, Drawing, canvas, FrameStats, without_animation,
+    Align, Direction, Justify, Rect, Shadow, Shadows, Canvas, CanvasHits, CanvasImageStyle, CanvasTextMetrics, CanvasTextStyle, Drawing, canvas, FrameStats, without_animation,
     // 元素种类：自己定义带内容的元素（见 `kinds` 模块）
     ElementKind,
     // 动画的时钟（暂停、慢放、拖动时间）
@@ -186,9 +189,28 @@ pub mod gpu {
     //! 用 [`offscreen_gpu`] 的设备画一帧、读回像素。
 
     pub use runtime::gpu_surface::{
-        Gpu, GpuFrameContext, GpuSurface, GpuSurfaceOptions, GpuSurfaceHandle, GpuSurfaceRenderer, GpuSurfaceView, OffscreenSurface, SurfaceFormat,
-        SurfaceTextInput, UiTexture, UiTextureTarget, gpu_surface, offscreen_gpu, wgpu,
+        Gpu, GpuFrameContext, GpuRequirements, GpuSurface, GpuSurfaceHandle, GpuSurfaceOptions, GpuSurfaceRenderer, GpuSurfaceView, OffscreenSurface,
+        OffscreenTimings, SurfaceFormat, SurfaceTextInput, UiTexture, UiTextureTarget, gpu_surface, granted_features, granted_limits, offscreen_gpu,
+        offscreen_gpu_with_requirements, wgpu,
     };
+}
+
+// 音视频播放
+#[cfg(feature = "media")]
+pub mod media {
+    //! 音视频播放：[`Player`] 播放句柄、[`video`] 画面元素，
+    //! 通过 [`ByteSource`] 自定义文件读取，通过 [`register_video_decoder`] / [`register_audio_decoder`] 扩展解码，
+    //! 也可以实现 [`MediaSource`] 直接提供解码后的画面和声音。
+    //!
+    //! ```no_run
+    //! use aureole::media::{Player, video};
+    //! let player = Player::new();
+    //! player.open("movie.mp4");
+    //! player.play();
+    //! let view = video(&player);
+    //! ```
+
+    pub use media::*;
 }
 
 // 基础控件
@@ -201,15 +223,15 @@ pub use controls::{
 };
 
 pub use runtime::{
-    App, Capabilities, CloseRequest, ColorOutput, DisplayColor, FileDialog, FrameClockKind, GpuError, GpuPreference, GroupCacheStats, Notification, OpenRequest, OpenSource, accept_drop_format,
-    PageSetup, PlatformError, PrintJob, PrintOutcome, SingleInstance, TitleBar, Window, WindowHandle, WindowMaterial, beep, capabilities, clipboard, current_window, display_color, displays, group_cache_stats, notify,
+    App, Capabilities, CloseRequest, ColorOutput, DisplayColor, FileDialog, FrameClockKind, GpuError, GpuPreference, GpuRequirements, GroupCacheStats, Haptic, Notification, OpenRequest, OpenSource, PresentMode, accept_drop_format,
+    PageSetup, PlatformError, PrintJob, PrintOutcome, SingleInstance, TitleBar, Window, WindowHandle, WindowMaterial, beep, capabilities, clipboard, current_window, display_color, displays, group_cache_stats, haptic, notify,
     open_path, open_url, quit, is_low_power_mode, is_motion_reduced, reveal_path, set_group_cache_budget, system_accent_color, system_appearance, appearance, windows,
 };
 // 菜单栏和托盘
 #[cfg(feature = "menus")]
 pub use runtime::{Menu, MenuItem, Submenu, Tray};
-// 插件：钩子、平台事件、每帧的信息
-pub use runtime::{FrameInfo, PlatformEvent, PlatformEventKind, Plugin, at_exit};
+// 插件与生命周期：钩子、平台事件、每帧的信息、应用生命周期事件
+pub use runtime::{FrameInfo, LifecycleEvent, PlatformEvent, PlatformEventKind, Plugin, at_exit};
 
 #[cfg(feature = "devtools")]
 pub mod devtools {
@@ -234,6 +256,7 @@ pub mod devtools {
 
     pub use devtools::{watch_file, watch_file_with, set_image_watching};
     pub use devtools::{edit_value, show_value};
+    pub use aureole_core::Inspection;
     pub use runtime::DevtoolsPlugin;
     pub use runtime::restart::{HotReloadPlugin, is_restored, persist, restart};
 }
@@ -255,6 +278,7 @@ pub mod performance {
     //! 资源用量只用不需要权限的系统接口（见 `platform::process`），这个平台拿不到的项是 `None`。
 
     pub use aureole_core::performance::{FrameTimes, percentile, set_frame_recording, take_frame_times};
+    pub use runtime::{InputLatency, InputLatencySample};
     pub use runtime::performance::{
         GpuBackend, GpuInfo, GpuKind, GpuMemory, Usage, event_loop_wakeup_count, first_present, gpu_info, gpu_memory, scheduled_wakeup_count, since_start, usage,
     };
@@ -263,9 +287,9 @@ pub mod performance {
 #[cfg(feature = "testing")]
 pub mod testing {
     //! 测试工具（`testing` 特性，只在开发依赖里打开）：不开窗口、不用 GPU 地挂载视图，手动推进帧、模拟输入、读状态、离屏截图；
-    //! 录下的输入回放。
+    //! 录下的输入回放。用 [`replay_frame`] 和 [`WindowInput`] 在真窗口回放鼠标与触控板输入。
 
-    pub use runtime::testing::*;
+    pub use runtime::testing::{WindowInput, replay_frame, simulate_open};
     pub use testing::*;
 }
 
@@ -279,8 +303,8 @@ pub mod prelude {
     pub use runtime::{App, Window, WindowHandle, current_window};
     // 系统设置：先装上平台的实现再读（同门面上的同名函数）
     pub use runtime::{appearance, is_motion_reduced, system_appearance};
-    // 选 GPU（`App::gpu`）
-    pub use runtime::GpuPreference;
+    // 选 GPU 和呈现方式（`App::gpu`、`App::gpu_requirements`、`Window::present_mode`）
+    pub use runtime::{GpuPreference, GpuRequirements, PresentMode};
     // 外观（`App::theme`）
     pub use aureole_core::theme::Theme;
 }

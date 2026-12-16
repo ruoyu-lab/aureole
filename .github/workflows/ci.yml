@@ -37,6 +37,13 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: 官方库（单独的工作区）
         run: cargo clippy --manifest-path packages/Cargo.toml --all-targets -- -D warnings
+      - name: iOS（门面和官方库，真机与模拟器）
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          cargo clippy -p aureole --target aarch64-apple-ios -- -D warnings
+          cargo clippy -p aureole --target aarch64-apple-ios-sim -- -D warnings
+          cargo clippy --manifest-path packages/Cargo.toml --workspace --target aarch64-apple-ios-sim -- -D warnings
       - name: 文档里的例子
         run: |
           cargo test --workspace --doc

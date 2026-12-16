@@ -130,6 +130,44 @@ pub fn responsive<T: Clone + 'static>(compact: T, regular: T, wide: T) -> impl F
     move || window_size_class().pick(compact.clone(), regular.clone(), wide.clone())
 }
 
+/// 四边的内缩距离，逻辑像素（[`safe_area`]）
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Insets {
+    /// 上边（例如状态栏、刘海、灵动岛）
+    pub top: f32,
+    /// 右边
+    pub right: f32,
+    /// 下边（例如底部指示条）
+    pub bottom: f32,
+    /// 左边
+    pub left: f32,
+}
+
+impl Insets {
+    /// 把非有限数和负值规整为 0
+    pub(crate) fn sanitized(self) -> Self {
+        let clean = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        Self { top: clean(self.top), right: clean(self.right), bottom: clean(self.bottom), left: clean(self.left) }
+    }
+}
+
+/// 当前窗口的安全区内缩，逻辑像素（响应式）。
+///
+/// 移动端上表示刘海、圆角、状态栏、底部指示条等系统区域占用的边距，应用可让背景铺满屏幕、
+/// 再用这个值把内容让开；旋转或分屏时自动更新。桌面上恒为零
+pub fn safe_area() -> Insets {
+    metrics().map_or_else(Insets::default, |m| m.safe_area.get())
+}
+
+/// 当前窗口底部被软键盘挡住的高度，逻辑像素（响应式）。
+///
+/// 软键盘弹出、收起或高度变化时，这个值在系统动画开始时就设成最终高度；需要跟着键盘平滑移动的
+/// 元素（例如底部操作栏）请自己加约 0.25 秒的过渡（如 `Tween::new(ms(250)).ease_out()`）。
+/// 获得焦点的输入框被键盘挡住时，外层的滚动视口会自动把它滚到可见区域。桌面上恒为零
+pub fn keyboard_inset() -> f32 {
+    metrics().map_or(0.0, |m| m.keyboard_inset.get())
+}
+
 /// 隐藏了的标题栏占了多少（[`title_bar_info`]）。都是窗口内容区里的逻辑像素
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
@@ -161,11 +199,13 @@ pub fn title_bar_info() -> TitleBarInfo {
     metrics().map_or_else(TitleBarInfo::default, |m| m.title_bar.get())
 }
 
-/// 一个窗口（或测试工具）的大小和由它派生的档位、隐藏了的标题栏的度量
+/// 一个窗口（或测试工具）的大小和由它派生的档位、隐藏了的标题栏、安全区与软键盘遮挡高度
 pub(crate) struct Inner {
     size: Signal<[f32; 2]>,
     class: Memo<SizeClass>,
     title_bar: Signal<TitleBarInfo>,
+    safe_area: Signal<Insets>,
+    keyboard_inset: Signal<f32>,
     breakpoints: RefCell<Vec<(u32, Memo<bool>)>>,
     scope: Scope,
     /// 作用域释放后不能再读里面的信号
@@ -183,7 +223,18 @@ impl WindowMetrics {
         let size = signal(size);
         let class = memo(move || SizeClass::from_width(size.get()[0]));
         let title_bar = signal(TitleBarInfo::default());
-        let inner = Rc::new(Inner { size, class, title_bar, breakpoints: RefCell::new(Vec::new()), scope, alive: Cell::new(true) });
+        let safe_area = signal(Insets::default());
+        let keyboard_inset = signal(0.0);
+        let inner = Rc::new(Inner {
+            size,
+            class,
+            title_bar,
+            safe_area,
+            keyboard_inset,
+            breakpoints: RefCell::new(Vec::new()),
+            scope,
+            alive: Cell::new(true),
+        });
         let metrics = Self(inner);
         reactive::provide_context(metrics.clone());
         let weak = Rc::downgrade(&metrics.0);
@@ -211,6 +262,21 @@ impl WindowMetrics {
     pub fn set_title_bar(&self, info: TitleBarInfo) {
         if self.0.alive.get() {
             self.0.title_bar.set_if_changed(info);
+        }
+    }
+
+    /// 安全区内缩变了（不借用元素树时调用）
+    pub fn set_safe_area(&self, insets: Insets) {
+        if self.0.alive.get() {
+            self.0.safe_area.set_if_changed(insets.sanitized());
+        }
+    }
+
+    /// 软键盘挡住底部的高度变了（不借用元素树时调用）
+    pub fn set_keyboard_inset(&self, inset: f32) {
+        if self.0.alive.get() {
+            let inset = if inset.is_finite() { inset.max(0.0) } else { 0.0 };
+            self.0.keyboard_inset.set_if_changed(inset);
         }
     }
 }

@@ -6,10 +6,10 @@
 //! 广色域、HDR 的图（换到工作空间后超出 sRGB 色域或比白亮）在线性浮点里做同样的事，最后存成半精度浮点。
 
 use std::io::Cursor;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use image::AnimationDecoder;
-use scene::{IMAGE_ATLAS_ALIGN, IMAGE_ATLAS_LEVELS, ImageData, ImageEncoding, ImageLevel};
+use scene::{IMAGE_ATLAS_ALIGN, IMAGE_ATLAS_LEVELS, ImageData, ImageEncoding, ImageLevel, linear16_to_srgb8_table, srgb8_to_linear16_table};
 
 use super::color::{Conversion, Converted, Samples};
 
@@ -379,36 +379,10 @@ impl Float {
     }
 }
 
-/// sRGB 8 位 -> 线性 16 位
-fn to_linear() -> &'static [u16; 256] {
-    static LUT: OnceLock<[u16; 256]> = OnceLock::new();
-    LUT.get_or_init(|| {
-        std::array::from_fn(|i| {
-            let c = i as f64 / 255.0;
-            let l = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-            (l * 65535.0).round() as u16
-        })
-    })
-}
-
-/// 线性 16 位 -> sRGB 8 位（65536 项，64KB，一次建好）
-pub(super) fn to_srgb() -> &'static [u8] {
-    static LUT: OnceLock<Box<[u8]>> = OnceLock::new();
-    LUT.get_or_init(|| {
-        (0..=u16::MAX)
-            .map(|i| {
-                let l = i as f64 / 65535.0;
-                let s = if l <= 0.003_130_8 { l * 12.92 } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
-                (s * 255.0).round().clamp(0.0, 255.0) as u8
-            })
-            .collect()
-    })
-}
-
 /// 在线性空间预乘，再编码回 sRGB：存进 sRGB 纹理后，采样得到的就是线性预乘的颜色。
 /// 不透明像素（绝大多数照片）原样不动
 fn premultiply(pixels: &mut [u8]) {
-    let (linear, srgb) = (to_linear(), to_srgb());
+    let (linear, srgb) = (srgb8_to_linear16_table(), linear16_to_srgb8_table());
     for p in pixels.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;
         if a == 255 {
@@ -433,7 +407,7 @@ struct Linear {
 
 impl Linear {
     fn from(level: &ImageLevel) -> Self {
-        let linear = to_linear();
+        let linear = srgb8_to_linear16_table();
         let data = level.pixels.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| {
             [linear[r as usize], linear[g as usize], linear[b as usize], a as u16 * 257]
         });
@@ -441,7 +415,7 @@ impl Linear {
     }
 
     fn encode(&self) -> ImageLevel {
-        let srgb = to_srgb();
+        let srgb = linear16_to_srgb8_table();
         let pixels = self.data.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| {
             [srgb[r as usize], srgb[g as usize], srgb[b as usize], ((a as u32 + 128) / 257) as u8]
         });
@@ -487,7 +461,7 @@ fn tent_half(src: &Linear) -> Linear {
 
 /// 2x2 平均（线性空间），只用来把很大的图先对半缩小。奇数边长时最后一行 / 列重复使用
 fn box_half(src: &ImageLevel) -> ImageLevel {
-    let (linear, srgb) = (to_linear(), to_srgb());
+    let (linear, srgb) = (srgb8_to_linear16_table(), linear16_to_srgb8_table());
     let (sw, sh) = (src.width as usize, src.height as usize);
     let (w, h) = ((sw / 2).max(1), (sh / 2).max(1));
     let mut pixels = vec![0u8; w * h * 4];
@@ -516,7 +490,7 @@ fn resize(mut src: ImageLevel, width: u32, height: u32) -> ImageLevel {
     if (src.width, src.height) == (width, height) {
         return src;
     }
-    let (linear, srgb) = (to_linear(), to_srgb());
+    let (linear, srgb) = (srgb8_to_linear16_table(), linear16_to_srgb8_table());
     let columns = area_weights(src.width, width);
     let rows = area_weights(src.height, height);
     let sw = src.width as usize;

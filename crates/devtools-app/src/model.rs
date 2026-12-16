@@ -528,6 +528,10 @@ impl Model {
         self.sink.set(Some(sink));
     }
 
+    pub(crate) fn clear_sink(&self) {
+        self.sink.set(None);
+    }
+
     /// 发一个请求。没连着时什么都不做
     pub fn send(&self, request: &Request) {
         if let Some(sink) = self.sink.get_untracked() {
@@ -702,7 +706,7 @@ impl Model {
                 self.signal_total.set(total);
             }
             Message::SignalDetail { detail } => {
-                self.signal_detail_at.set(detail.as_ref().map(|_| aureole::host::clock::now()));
+                self.signal_detail_at.set(Some(aureole::host::clock::now()));
                 self.signal_detail.set(detail.map(Rc::from));
             }
             Message::Failed { message, edit: Some(edit) } => self.value_failed(edit, message),
@@ -783,6 +787,7 @@ impl Model {
         }
         if signal(selection) != signal(before) {
             self.signal_detail.set(None);
+            self.signal_detail_at.set(None);
             self.send(&Request::SelectSignal { id: signal(selection) });
         }
     }

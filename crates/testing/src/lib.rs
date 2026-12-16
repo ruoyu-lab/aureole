@@ -48,6 +48,8 @@ pub enum Platform {
     Windows,
     /// Linux：窗口按钮要应用自己画，剪贴板只有文字、图片、文件，拖不到应用外面，不能打印
     Linux,
+    /// iOS：以手指触摸为主、支持触感反馈；无菜单栏、托盘、窗口材质、打印、单实例和外部拖放
+    Ios,
 }
 
 impl Platform {
@@ -78,6 +80,26 @@ impl Platform {
                 caps.supports_low_power_detection = false;
                 caps.supports_print = false;
             }
+            Self::Ios => {
+                caps.supports_menu_bar = false;
+                caps.supports_tray = false;
+                caps.supports_clipboard_files = false;
+                caps.supports_clipboard_rich_text = false;
+                caps.supports_clipboard_custom = false;
+                caps.supports_drag_out = false;
+                caps.supports_external_drop = false;
+                caps.supports_pointer_position = false;
+                caps.supports_display_color = false;
+                caps.supports_open_events = true;
+                caps.supports_single_instance = false;
+                caps.supports_hidden_title_bar = false;
+                caps.supports_title_bar_controls = false;
+                caps.supports_snap_layouts = false;
+                caps.supports_window_backdrop = false;
+                caps.supports_print = false;
+                caps.touch_primary = true;
+                caps.supports_haptic = true;
+            }
         }
         caps
     }
@@ -85,7 +107,7 @@ impl Platform {
     /// 这个平台的惯例（主修饰键、编辑键、滚轮步长）
     pub fn conventions(self) -> aureole_core::Conventions {
         match self {
-            Self::Macos => aureole_core::Conventions::MACOS,
+            Self::Macos | Self::Ios => aureole_core::Conventions::MACOS,
             Self::Windows => aureole_core::Conventions::WINDOWS,
             Self::Linux => aureole_core::Conventions::LINUX,
         }
@@ -712,6 +734,26 @@ impl Harness {
         HeadlessSystem::with(|s| s.backend.beep_count())
     }
 
+    /// 这个测试工具创建以来触发过的触感反馈（`aureole::haptic`）：测试里不触发硬件
+    pub fn haptics(&self) -> Vec<aureole_core::Haptic> {
+        HeadlessSystem::with(|s| {
+            s.backend
+                .haptics()
+                .into_iter()
+                .filter_map(|kind| match kind {
+                    platform::Haptic::Light => Some(aureole_core::Haptic::Light),
+                    platform::Haptic::Medium => Some(aureole_core::Haptic::Medium),
+                    platform::Haptic::Heavy => Some(aureole_core::Haptic::Heavy),
+                    platform::Haptic::Selection => Some(aureole_core::Haptic::Selection),
+                    platform::Haptic::Success => Some(aureole_core::Haptic::Success),
+                    platform::Haptic::Warning => Some(aureole_core::Haptic::Warning),
+                    platform::Haptic::Error => Some(aureole_core::Haptic::Error),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
     /// 模拟用户点了第 `index` 条通知本身（从 0 数）。回调投递回主线程，下一次 [`Self::frame`] 时调用处理器。
     /// 没有这一条、它没有回调时返回 `false`
     pub fn click_notification(&self, index: usize) -> bool {
@@ -785,6 +827,16 @@ impl Harness {
     pub fn resize(&self, width: f32, height: f32) {
         let scale = self.probe.scale();
         self.send(InputKind::Resize { size: [width, height], scale_factor: scale });
+    }
+
+    /// 模拟窗口安全区内缩变化（刘海、灵动岛、底部横条，逻辑像素）；更新 `aureole::safe_area()` 信号
+    pub fn set_safe_area(&self, insets: aureole_core::Insets) {
+        self.host.tree().set_safe_area(insets);
+    }
+
+    /// 模拟软键盘遮挡底部的高度变化（逻辑像素）；更新 `aureole::keyboard_inset()` 信号并在焦点输入项被遮挡时滚动
+    pub fn set_keyboard_inset(&self, inset: f32) {
+        self.host.tree().set_keyboard_inset(inset);
     }
 
     /// 鼠标移到窗口坐标 (x, y)，逻辑像素
@@ -1611,5 +1663,19 @@ impl aureole_core::host::SystemBackend for HeadlessSystem {
 
     fn displays(&self) -> Vec<aureole_core::DisplayInfo> {
         self.displays.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn haptic(&self, kind: aureole_core::Haptic) {
+        let kind = match kind {
+            aureole_core::Haptic::Light => platform::Haptic::Light,
+            aureole_core::Haptic::Medium => platform::Haptic::Medium,
+            aureole_core::Haptic::Heavy => platform::Haptic::Heavy,
+            aureole_core::Haptic::Selection => platform::Haptic::Selection,
+            aureole_core::Haptic::Success => platform::Haptic::Success,
+            aureole_core::Haptic::Warning => platform::Haptic::Warning,
+            aureole_core::Haptic::Error => platform::Haptic::Error,
+            _ => return,
+        };
+        self.backend.haptic(kind);
     }
 }

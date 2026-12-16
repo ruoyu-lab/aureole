@@ -12,7 +12,7 @@ use aureole_3d::prelude::*;
 use crate::chart3d::core::{
     AxesLabels3D, AxesWalls3D, Axis3DOptions, BoxSize3D, Chart3DShellConfig, Chart3DState, ColorBarSpec, HoverHitFn,
     SceneSyncFn, Tick3D, apply_chart3d_studio_environment, build_chart3d_shell, build_line_beams_mesh,
-    resolve_numeric_axis, satin_chart_mat3d, to_linear,
+    resolve_numeric_axis, satin_chart_mat3d,
 };
 use crate::color_scale::ColorScale;
 use crate::legend::{LegendEntry, LegendPosition};
@@ -484,10 +484,10 @@ impl Scatter3DChart {
                         rotation: Quat::IDENTITY,
                         scale: Vec3::splat(p.radius),
                     })
-                    .with_color(to_linear(p.color))
+                    .with_color(p.color.to_linear())
                 })
                 .collect();
-            scene.set_instances(s_node, instances);
+            scene.set_node_instances(s_node, instances);
             node_to_series.insert(s_node, si);
 
             let (drop_node, disc_node) = if draw_drops && !pts.is_empty() {
@@ -498,7 +498,7 @@ impl Scatter3DChart {
                     if p.world_pos.y > p.radius + 0.02 {
                         segs.push((foot, Vec3::new(p.world_pos.x, p.world_pos.y - p.radius, p.world_pos.z), 0.0042, [1.0; 4]));
                     }
-                    let mut c_lin = to_linear(p.color);
+                    let mut c_lin = p.color.to_linear();
                     c_lin[0] *= 0.72;
                     c_lin[1] *= 0.72;
                     c_lin[2] *= 0.72;
@@ -521,7 +521,7 @@ impl Scatter3DChart {
                 };
                 let fn_node = scene.add_mesh_node(format!("charts3d:scatter-discs-{si}"), disc_mesh, disc_mat, Transform3D::IDENTITY);
                 scene.set_cast_shadows(fn_node, false);
-                scene.set_instances(fn_node, discs);
+                scene.set_node_instances(fn_node, discs);
                 (dn, Some(fn_node))
             } else {
                 (None, None)
@@ -649,7 +649,7 @@ impl Scatter3DChart {
             }
             let drop_col = if is_dark { Color::hex(0x4a4d55) } else { Color::hex(0xc4ccd8) };
             sc.update_material3d(drop_mat, |m| {
-                m.base_color = to_linear(drop_col);
+                m.base_color = drop_col.to_linear();
             });
         }));
 

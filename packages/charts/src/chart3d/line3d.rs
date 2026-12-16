@@ -12,7 +12,7 @@ use aureole_3d::prelude::*;
 use crate::chart3d::core::{
     AxesLabels3D, AxesWalls3D, Axis3DOptions, BoxSize3D, Chart3DShellConfig, Chart3DState, ColorBarSpec, HoverHitFn,
     SceneSyncFn, Tick3D, apply_chart3d_studio_environment, build_chart3d_shell, build_tube_mesh, catmull_rom_3d,
-    resolve_numeric_axis, satin_chart_mat3d, to_linear,
+    resolve_numeric_axis, satin_chart_mat3d,
 };
 use crate::color_scale::ColorScale;
 use crate::legend::{LegendEntry, LegendPosition};
@@ -256,7 +256,7 @@ pub fn solve_line3d(
                 base_color
             };
             world_pts.push(wp);
-            lin_cols.push(to_linear(col));
+            lin_cols.push(col.to_linear());
             pts.push(SolvedLine3DPoint {
                 index: pi,
                 coords: (p.x, p.y, p.z),
@@ -526,10 +526,10 @@ impl Line3DChart {
                             rotation: Quat::IDENTITY,
                             scale: Vec3::splat(mr),
                         })
-                        .with_color(to_linear(p.color))
+                        .with_color(p.color.to_linear())
                     })
                     .collect();
-                scene.set_instances(mn, insts);
+                scene.set_node_instances(mn, insts);
                 node_to_series.insert(mn, si);
                 Some(mn)
             } else {

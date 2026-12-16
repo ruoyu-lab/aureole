@@ -9,12 +9,17 @@ use super::{clamped_radius, icon_button, inner_radius, lerp, words};
 pub mod page {
     use super::*;
 
+    /// 页头横向间距，供 [`crate::Page`] 包装动作区时与页头保持同一密度梯度
+    pub(crate) fn header_gap(m: &Metrics) -> f32 {
+        lerp(m, 10.0, 12.0)
+    }
+
     /// 整页：窗口底色，占满
     pub static ROOT: Part = Part::new("kit.page", |_| Style::new().grow(1).min_height(0).min_width(0).background(tone(|p| p.background)));
     /// 滚动的内容：四边的留白、块之间的间距
     pub static BODY: Part = Part::new("kit.page.body", |m| Style::new().padding_x(lerp(m, 20.0, 28.0)).padding_y(lerp(m, 16.0, 22.0)).gap(lerp(m, 14.0, 18.0)));
-    /// 页头：标题、说明、右上角的动作
-    pub static HEADER: Part = Part::new("kit.page.header", |m| Style::new().gap(lerp(m, 10.0, 12.0)).align(Align::Center));
+    /// 页头：标题、说明、右上角的动作（一行放不下时动作自动换到下一行左对齐）
+    pub static HEADER: Part = Part::new("kit.page.header", |m| Style::new().gap(header_gap(m)).gap_y(lerp(m, 8.0, 10.0)).wrap(true).align(Align::Center));
     /// 标题
     pub static TITLE: Part = Part::new("kit.page.title", |m| words(lerp(m, 20.0, 24.0), 650.0).color(tone(|p| p.text)));
     /// 标题下面的说明
@@ -27,8 +32,8 @@ pub mod page {
 pub mod actions {
     use super::*;
 
-    /// 动作条：按钮靠右
-    pub static ROOT: Part = Part::new("kit.actions", |m| Style::new().gap(8).align(Align::Center).padding_x(lerp(m, 20.0, 28.0)).padding_y(lerp(m, 10.0, 12.0)).background(tone(|p| p.background)));
+    /// 动作条：按钮靠右（极窄屏自动换行）
+    pub static ROOT: Part = Part::new("kit.actions", |m| Style::new().gap(8).wrap(true).align(Align::Center).padding_x(lerp(m, 20.0, 28.0)).padding_y(lerp(m, 10.0, 12.0)).background(tone(|p| p.background)));
     /// 动作条上面的细线
     pub static LINE: Part = Part::new("kit.actions.line", |_| Style::new().height(1).shrink(0).background(tone(|p| p.line)));
 }
@@ -53,16 +58,16 @@ pub mod group {
 pub mod setting {
     use super::*;
 
-    /// 一行：左边名字、右边控件（上下呼吸留白由外层 [`group::ROW`] 统一承载）
-    pub static ROOT: Part = Part::new("kit.setting", |m| Style::new().min_height(lerp(m, 24.0, 32.0)).gap(lerp(m, 14.0, 20.0)).align(Align::Center).justify(Justify::SpaceBetween));
+    /// 一行：左边名字、右边控件（上下呼吸留白由外层 [`group::ROW`] 统一承载；窄屏放不下时控件换到下一行左对齐）
+    pub static ROOT: Part = Part::new("kit.setting", |m| Style::new().min_height(lerp(m, 24.0, 32.0)).gap(lerp(m, 14.0, 20.0)).gap_y(lerp(m, 8.0, 10.0)).wrap(true).align(Align::Center).justify(Justify::SpaceBetween));
     /// 名字和说明
-    pub static LABEL: Part = Part::new("kit.setting.label", |_| Style::new().gap(2).shrink(1).min_width(0));
+    pub static LABEL: Part = Part::new("kit.setting.label", |_| Style::new().gap(2).shrink(1).min_width(0).max_width(pct(100)));
     /// 名字
     pub static NAME: Part = Part::new("kit.setting.name", |m| words(m.font_size, 400.0).color(tone(|p| p.text)));
     /// 说明
     pub static NOTE: Part = Part::new("kit.setting.note", |m| words(m.small_font_size, 400.0).color(tone(|p| p.muted)));
-    /// 右边的控件
-    pub static CONTROLS: Part = Part::new("kit.setting.controls", |_| Style::new().gap(14).align(Align::Center).shrink(0));
+    /// 右边的控件（多个控件窄屏自动换行，不撑出卡片）
+    pub static CONTROLS: Part = Part::new("kit.setting.controls", |_| Style::new().gap(14).gap_y(8).wrap(true).align(Align::Center).shrink(0).max_width(pct(100)));
     /// 控件后面的值（`value`）
     pub static VALUE: Part = Part::new("kit.setting.value", |m| words(m.font_size, 400.0).color(tone(|p| p.muted)).min_width(40).tabular_numbers(true));
 }

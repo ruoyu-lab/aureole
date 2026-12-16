@@ -5,7 +5,7 @@
 
 use std::cell::Cell;
 
-use aureole::{Cursor, Modifiers};
+use aureole::{Cursor, KeyEvent, Modifiers};
 
 use crate::camera::Camera3D;
 use crate::math::{Aabb, Ray, Vec2};
@@ -58,6 +58,11 @@ pub enum Hover {
 
 /// 视口里的一个交互工具。方法都有什么都不做的默认实现，只写要用的
 pub trait ViewportTool: 'static {
+    /// 可选的外部通知源。挂到视口时自动登记，卸载时解除。
+    fn wake_source(&self) -> Option<&crate::ViewportWake> {
+        None
+    }
+
     /// 指针移动（没按住拖动时）
     fn hover(&self, cx: &ToolContext<'_>) -> Hover {
         let _ = cx;
@@ -91,6 +96,17 @@ pub trait ViewportTool: 'static {
     /// 按了 `Esc`：返回 `true` 表示用掉了（比如取消选中）
     fn escape(&self) -> bool {
         false
+    }
+
+    /// 视口聚焦时收到键盘按下事件：返回 `true` 表示用掉了（阻止后续工具与相机继续处理）
+    fn key_down(&self, scene: &Scene3D, event: &KeyEvent) -> bool {
+        let _ = (scene, event);
+        false
+    }
+
+    /// 工具正在框选时返回当前屏幕选框 `[x, y, width, height]`（供视口复用选框外观显示）
+    fn marquee(&self) -> Option<[f32; 4]> {
+        None
     }
 
     /// 双击聚焦时想让相机看的范围（比如选中的物体）；`None` 时看整个场景

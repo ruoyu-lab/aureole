@@ -29,6 +29,7 @@ mod associations;
 mod deb;
 mod exe_icon;
 mod installers;
+mod ios;
 mod options;
 mod icon;
 mod plist;
@@ -50,27 +51,32 @@ const UNIVERSAL_TARGETS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darw
 const UNIVERSAL: &str = "universal-apple-darwin";
 
 const HELP: &str = "\
-把应用打包：macOS 的 .app 和 .dmg，Windows 的安装程序，Linux 的 .deb 和 AppImage
+把应用打包：macOS 的 .app 和 .dmg，iOS 的 .app（模拟器与真机），Windows 的安装程序，Linux 的 .deb 和 AppImage
 
 用法：cargo bundle -p <包> [选项]
 
   -p, --package <包>       要打包的包（工作区里只有一个能打包的包时可以省略）
       --bin <名字>         包里有多个可执行文件时选一个
+      --example <名字>     打包包里的一个示例程序（不能和 --bin 同时用）
   -r, --release            用 release 配置编译（发给别人用的应用都应该加）
-      --target <三元组>    编译到别的架构，例如 x86_64-apple-darwin
+      --target <三元组>    编译目标：桌面三元组，或者 iOS 短名 ios-sim（aarch64-apple-ios-sim）、
+                           ios（aarch64-apple-ios）
+      --run                iOS 模拟器：打包后直接装进已启动的模拟器并启动（xcrun simctl）
+      --profile <文件>     iOS 真机：.mobileprovision 描述文件路径（打包成 embedded.mobileprovision，
+                           并从中提取权限清单供 codesign 签名）
       --universal          macOS：同时编 arm64 和 x86_64，合成一个通用二进制
       --format <种类>      要打的包，逗号分开：app、deb、appimage、nsis、installer。默认按系统：macOS 是 app，
                            Linux 是 deb 和 appimage，Windows 是 nsis。除 app 以外要在目标系统上打；
                            deb、appimage、nsis 要先装 cargo-packager，installer 不用（用 Aureole 画的安装程序）
       --keep-symbols       --release 时默认去掉包里可执行文件的符号和调试信息（target 里的不动），加了就不去
       --features <特性>    传给 cargo build
-      --name <名字>        应用名：访达、程序坞、菜单栏里显示，可以是中文
+      --name <名字>        应用名：访达、程序坞、菜单栏或手机主屏里显示，可以是中文
       --id <包标识符>      例如 com.example.todo
       --version <版本>     默认用 Cargo.toml 里的版本
-      --icon <文件>        图标：方形的 PNG（建议 1024x1024）或现成的 .icns
+      --icon <文件>        图标：方形的 PNG（建议 1024x1024）或现成的 .icns（iOS 需图片或矢量图标）
       --out <目录>         输出目录，默认 <target>/<配置>/bundle
-      --dmg                再做一个 .dmg 磁盘映像（拖进\"应用程序\"安装）
-      --sign <身份>        代码签名的身份，默认 \"-\"（临时签名，只在本机有效）
+      --dmg                macOS：再做一个 .dmg 磁盘映像（拖进\"应用程序\"安装）
+      --sign <身份>        代码签名的身份：macOS / iOS 模拟器默认 \"-\"（临时签名）；iOS 真机必须指定证书名
       --no-sign            不签名
       --icon-preview <png> 只把图标画成一张 1024x1024 的 PNG，不编译、不打包
       --emit <种类>        不编译、不打包，只生成安装程序要用的文件，放进输出目录：
@@ -79,6 +85,10 @@ const HELP: &str = "\
       --exe <路径>         --emit 时命令行里的可执行文件（默认 Windows 是 C:\\Program Files\\<应用名>\\<可执行文件>.exe，
                            Linux 是 <可执行文件>）
   -h, --help               显示这段说明
+
+iOS 示例：
+  cargo bundle -p my-app --target ios-sim --run
+  cargo bundle -p my-app --target ios --release --sign \"Apple Development: ...\" --profile dev.mobileprovision
 
 设置也可以写在包的 Cargo.toml 的 [package.metadata.bundle] 里，见 README。";
 
@@ -90,6 +100,10 @@ struct Args {
     features: Option<String>,
     out: Option<PathBuf>,
     dmg: bool,
+    /// `--run`（iOS 模拟器打包后直接安装并启动）
+    run_sim: bool,
+    /// `--profile`（iOS 真机描述文件路径）
+    profile: Option<PathBuf>,
     /// `--universal`
     universal: bool,
     /// `--format`；`None` 时按系统选
@@ -98,6 +112,8 @@ struct Args {
     keep_symbols: bool,
     /// `None` 表示不签名
     sign: Option<String>,
+    /// 用户是否显式传入了 `--sign`
+    explicit_sign: bool,
     icon_preview: Option<PathBuf>,
     emit: Option<Emit>,
     exe: Option<String>,
@@ -125,8 +141,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
             "-h" | "--help" => return Ok(None),
             "-p" | "--package" => parsed.package = Some(value()?),
             "--bin" => parsed.overrides.bin = Some(value()?),
+            "--example" => parsed.overrides.example = Some(value()?),
             "-r" | "--release" => parsed.release = true,
             "--target" => parsed.target = Some(value()?),
+            "--run" => parsed.run_sim = true,
+            "--profile" => parsed.profile = Some(value()?.into()),
             "--features" => parsed.features = Some(value()?),
             "--name" => parsed.overrides.name = Some(value()?),
             "--id" | "--identifier" => parsed.overrides.identifier = Some(value()?),
@@ -137,8 +156,14 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
             "--universal" => parsed.universal = true,
             "--keep-symbols" => parsed.keep_symbols = true,
             "--format" => parsed.formats = Some(Format::parse_list(&value()?)?),
-            "--sign" => parsed.sign = Some(value()?),
-            "--no-sign" => parsed.sign = None,
+            "--sign" => {
+                parsed.sign = Some(value()?);
+                parsed.explicit_sign = true;
+            }
+            "--no-sign" => {
+                parsed.sign = None;
+                parsed.explicit_sign = false;
+            }
             "--icon-preview" => parsed.icon_preview = Some(value()?.into()),
             "--emit" => {
                 parsed.emit = Some(match value()?.as_str() {
@@ -197,7 +222,10 @@ fn run(args: Args) -> Result<(), String> {
     if args.universal && args.target.is_some() {
         return Err("--universal 已经定了要编哪两个架构，不用再写 --target".into());
     }
-    let triple = if args.universal { Some(UNIVERSAL) } else { args.target.as_deref() };
+    let resolved_ios = args.target.as_deref().map(ios::IosTarget::resolve);
+    let resolved_target = resolved_ios.map(|(triple, _)| triple);
+    let ios_target = resolved_ios.and_then(|(_, kind)| kind);
+    let triple = if args.universal { Some(UNIVERSAL) } else { resolved_target };
     let out_dir = |metadata: &Value| -> Result<PathBuf, String> {
         if let Some(out) = &args.out {
             return Ok(out.clone());
@@ -213,6 +241,48 @@ fn run(args: Args) -> Result<(), String> {
         let path = emit(kind, &options, args.exe.as_deref(), &out_dir(&metadata)?)?;
         println!("已生成：{}", path.display());
         return Ok(());
+    }
+
+    if let Some(target_kind) = ios_target {
+        let target_triple = resolved_target.unwrap_or(ios::SIM_TRIPLE);
+        if args.dmg {
+            return Err("iOS 目标不支持 --dmg".into());
+        }
+        if args.run_sim && target_kind.is_device() {
+            return Err("--run 只支持 iOS 模拟器（--target ios-sim），真机安装请用 Xcode 或 devicectl".into());
+        }
+        if options.webview.is_some() {
+            return Err("iOS 不允许内嵌 CEF 视图（aureole-webview），无法打包到 iOS".into());
+        }
+        let signing = ios::validate_signing(target_kind, args.sign.as_deref(), args.explicit_sign, args.profile.as_deref())?;
+        let package_name = package["name"].as_str().unwrap_or_default();
+        let out_dir = out_dir(&metadata)?;
+        let strip = args.release && !args.keep_symbols;
+        let exe = build_target(package_name, &options.bin, options.is_example, args.release, Some(target_triple), args.features.as_deref())?;
+        let exe = packaged_exe(&exe, &options, "macos", strip, &out_dir)?;
+        let embed_profile = signing.and_then(|(_, profile)| profile).or(args.profile.as_deref());
+        let app = ios::assemble(&options, &exe, &out_dir, embed_profile)?;
+        if let Some((identity, profile)) = signing {
+            if cfg!(target_os = "macos") {
+                ios::sign(&app, identity, profile, options.entitlements.as_deref(), &out_dir)?;
+            } else {
+                eprintln!("提示：当前不是 macOS，已生成 iOS .app 结构但跳过 codesign 签名");
+            }
+        }
+        println!("已打包 iOS 应用：{}（{}）", app.display(), human_size(dir_size(&app)));
+        if args.run_sim {
+            ios::run_in_simulator(&app, &options.identifier)?;
+        }
+        if !args.release {
+            eprintln!("提示：这是 debug 版，发布请加 --release");
+        }
+        return Ok(());
+    }
+    if args.run_sim {
+        return Err("--run 只用于 iOS 模拟器（加 --target ios-sim）".into());
+    }
+    if args.profile.is_some() {
+        return Err("--profile 只用于 iOS 真机打包（加 --target ios）".into());
     }
     let os = std::env::consts::OS;
     let formats = args.formats.clone().unwrap_or_else(|| if args.dmg { vec![Format::App] } else { Format::default_for(os) });
@@ -256,7 +326,7 @@ fn run(args: Args) -> Result<(), String> {
         let dir = exe.parent().map(Path::to_path_buf);
         (exe, dir, None)
     } else {
-        let exe = build(package_name, &options.bin, args.release, args.target.as_deref(), args.features.as_deref())?;
+        let exe = build_target(package_name, &options.bin, options.is_example, args.release, args.target.as_deref(), args.features.as_deref())?;
         let dir = exe.parent().map(Path::to_path_buf);
         (exe, dir, None)
     };
@@ -386,14 +456,27 @@ const STATIC_CRT: &str = r#"target.'cfg(all(windows, target_env = "msvc"))'.rust
 
 /// 编译的命令
 fn build_command(package: &str, bin: &str, release: bool, target: Option<&str>, features: Option<&str>) -> Command {
-    build_command_linking(package, bin, release, target, features, &[])
+    build_command_for(package, bin, false, release, target, features, &[])
 }
 
 /// 同 [`build_command`]，链接这个程序时多给链接器 `link_args`（只给它，依赖照常编：用 `cargo rustc`）
 fn build_command_linking(package: &str, bin: &str, release: bool, target: Option<&str>, features: Option<&str>, link_args: &[String]) -> Command {
+    build_command_for(package, bin, false, release, target, features, link_args)
+}
+
+fn build_command_for(
+    package: &str,
+    bin: &str,
+    is_example: bool,
+    release: bool,
+    target: Option<&str>,
+    features: Option<&str>,
+    link_args: &[String],
+) -> Command {
     let mut command = Command::new(cargo());
     let subcommand = if link_args.is_empty() { "build" } else { "rustc" };
-    command.args([subcommand, "-p", package, "--bin", bin, "--message-format=json-render-diagnostics", "--config", STATIC_CRT]);
+    let target_flag = if is_example { "--example" } else { "--bin" };
+    command.args([subcommand, "-p", package, target_flag, bin, "--message-format=json-render-diagnostics", "--config", STATIC_CRT]);
     if release {
         command.arg("--release");
     }
@@ -414,10 +497,14 @@ fn build_command_linking(package: &str, bin: &str, release: bool, target: Option
 
 /// 编译，返回可执行文件的路径（从 cargo 的 JSON 消息里读，`--target`、自定义配置都对）
 fn build(package: &str, bin: &str, release: bool, target: Option<&str>, features: Option<&str>) -> Result<PathBuf, String> {
+    build_target(package, bin, false, release, target, features)
+}
+
+fn build_target(package: &str, bin: &str, is_example: bool, release: bool, target: Option<&str>, features: Option<&str>) -> Result<PathBuf, String> {
     if cfg!(windows) && std::env::var_os("RUSTFLAGS").is_some() {
         eprintln!("提示：设了 RUSTFLAGS 环境变量，cargo 不再读 --config 里的 rustflags：要自己加上 -C target-feature=+crt-static，不然程序依赖 vcruntime140.dll");
     }
-    run_build(build_command(package, bin, release, target, features), bin)
+    run_build(build_command_for(package, bin, is_example, release, target, features, &[]), bin)
 }
 
 /// 运行编译命令，返回可执行文件的路径

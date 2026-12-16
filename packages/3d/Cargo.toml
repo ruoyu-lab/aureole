@@ -15,22 +15,31 @@ workspace = true
 
 # 可选模块默认全开（开箱即用）；只要核心时 `default-features = false`，再按需打开
 [features]
-default = ["animation", "collision", "gizmo", "gltf", "particles", "reflections"]
+default = ["animation", "collision", "editing", "formats", "gizmo", "gltf", "particles", "raytracing", "reflections", "simulation"]
 # 关键帧、骨骼、变形动画的播放器（骨骼蒙皮和变形目标的显示在核心里）
 animation = []
 # 球体、胶囊体碰撞，贴墙滑动，漫游角色控制器，相机防穿墙
 collision = []
+# OBJ/MTL、STL、PLY 导入导出与统一模型读写入口
+formats = []
+# 可编辑半边网格与场景撤销/重做历史
+editing = []
 # 移动、旋转、缩放手柄
 gizmo = []
 # glTF 2.0 / GLB 加载（带动画）
 gltf = ["animation"]
 # 实例化的粒子系统
 particles = []
+# 试验性路径追踪
+raytracing = ["aureole/gpu-ray-tracing"]
 # 屏幕空间反射
 reflections = []
+# 共享固定步仿真、插值与独立播放场景
+simulation = []
 
 [dependencies]
 aureole = { workspace = true, features = ["gpu"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 aureole-kit.workspace = true

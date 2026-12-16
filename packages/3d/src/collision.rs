@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use crate::camera::{EyeCorrection, OrbitCamera};
-use crate::math::{Aabb, Mat4, Ray, Vec3};
+use crate::math::{Aabb, Ray, Vec3};
 use crate::picking::ray_triangle;
 use crate::scene::{NodeId, Scene3D, SceneQuery};
 
@@ -199,59 +199,45 @@ fn intersect_sphere_inner(view: &SceneQuery, center: Vec3, radius: f32) -> Optio
     let world_query = Aabb::new(center - Vec3::splat(radius), center + Vec3::splat(radius));
     let mut best: Option<CollisionHit> = None;
 
-    for node in view.nodes() {
-        if !node.is_collidable() {
-            continue;
+    view.visit_candidates(|b| b.intersects(world_query), |candidate| {
+        if !candidate.collidable {
+            return;
         }
-        let (id, world) = (node.id(), node.world());
-        let Some(mesh) = view.mesh(node.mesh()) else { continue };
-        let (data, bvh) = (mesh.data(), mesh.bvh());
-
+        let item = candidate.item;
+        let id = item.instances.map_or(item.node, |batch| NodeId(batch.0 | crate::scene::INSTANCE_BATCH_ID_BIT));
+        let inst_idx = item.instance;
+        let m = candidate.world;
+        let (data, bvh) = (candidate.mesh.data(), candidate.mesh.bvh());
         let verts = &data.vertices;
         let indices = &data.indices;
-
-        let mut test_instance = |m: Mat4, inst_idx: Option<usize>| {
-            if !data.bounds.transform(m).intersects(world_query) {
+        let Some(inv) = m.inverse() else { return };
+        let local_query = world_query.transform(inv);
+        bvh.query_aabb(local_query, |tri_i| {
+            let base = (tri_i as usize) * 3;
+            if base + 2 >= indices.len() {
                 return;
             }
-            let Some(inv) = m.inverse() else { return };
-            let local_query = world_query.transform(inv);
-            bvh.query_aabb(local_query, |tri_i| {
-                let base = (tri_i as usize) * 3;
-                if base + 2 >= indices.len() {
-                    return;
+            let a = m.transform_point3(Vec3::from(verts[indices[base] as usize].position));
+            let b = m.transform_point3(Vec3::from(verts[indices[base + 1] as usize].position));
+            let c = m.transform_point3(Vec3::from(verts[indices[base + 2] as usize].position));
+            let cp = closest_point_on_triangle(center, a, b, c);
+            let diff = center - cp;
+            let d2 = diff.length_squared();
+            if d2 < r2 {
+                let dist = d2.sqrt();
+                let pen = radius - dist;
+                if best.is_none_or(|b_hit| pen > b_hit.penetration) {
+                    let normal = if dist > 1e-6 {
+                        diff / dist
+                    } else {
+                        let fn_vec = (b - a).cross(c - a).normalize_or_zero();
+                        if fn_vec.length_squared() > 0.5 { fn_vec } else { Vec3::Y }
+                    };
+                    best = Some(CollisionHit { node: id, instance: inst_idx, point: cp, normal, penetration: pen });
                 }
-                let a = m.transform_point3(Vec3::from(verts[indices[base] as usize].position));
-                let b = m.transform_point3(Vec3::from(verts[indices[base + 1] as usize].position));
-                let c = m.transform_point3(Vec3::from(verts[indices[base + 2] as usize].position));
-                let cp = closest_point_on_triangle(center, a, b, c);
-                let diff = center - cp;
-                let d2 = diff.length_squared();
-                if d2 < r2 {
-                    let dist = d2.sqrt();
-                    let pen = radius - dist;
-                    if best.is_none_or(|b_hit| pen > b_hit.penetration) {
-                        let normal = if dist > 1e-6 {
-                            diff / dist
-                        } else {
-                            let fn_vec = (b - a).cross(c - a).normalize_or_zero();
-                            if fn_vec.length_squared() > 0.5 { fn_vec } else { Vec3::Y }
-                        };
-                        best = Some(CollisionHit { node: id, instance: inst_idx, point: cp, normal, penetration: pen });
-                    }
-                }
-            });
-        };
-
-        if node.instances().is_empty() {
-            test_instance(world, None);
-        } else {
-            for (i, inst) in node.instances().iter().enumerate() {
-                test_instance(world * inst.transform.to_mat4(), Some(i));
             }
-        }
-    }
-
+        });
+    });
     best
 }
 
@@ -264,70 +250,56 @@ fn intersect_capsule_inner(view: &SceneQuery, p0: Vec3, p1: Vec3, radius: f32) -
     let mid = (p0 + p1) * 0.5;
     let mut best: Option<CollisionHit> = None;
 
-    for node in view.nodes() {
-        if !node.is_collidable() {
-            continue;
+    view.visit_candidates(|b| b.intersects(world_query), |candidate| {
+        if !candidate.collidable {
+            return;
         }
-        let (id, world) = (node.id(), node.world());
-        let Some(mesh) = view.mesh(node.mesh()) else { continue };
-        let (data, bvh) = (mesh.data(), mesh.bvh());
-
+        let item = candidate.item;
+        let id = item.instances.map_or(item.node, |batch| NodeId(batch.0 | crate::scene::INSTANCE_BATCH_ID_BIT));
+        let inst_idx = item.instance;
+        let m = candidate.world;
+        let (data, bvh) = (candidate.mesh.data(), candidate.mesh.bvh());
         let verts = &data.vertices;
         let indices = &data.indices;
-
-        let mut test_instance = |m: Mat4, inst_idx: Option<usize>| {
-            if !data.bounds.transform(m).intersects(world_query) {
+        let Some(inv) = m.inverse() else { return };
+        let local_query = world_query.transform(inv);
+        bvh.query_aabb(local_query, |tri_i| {
+            let base = (tri_i as usize) * 3;
+            if base + 2 >= indices.len() {
                 return;
             }
-            let Some(inv) = m.inverse() else { return };
-            let local_query = world_query.transform(inv);
-            bvh.query_aabb(local_query, |tri_i| {
-                let base = (tri_i as usize) * 3;
-                if base + 2 >= indices.len() {
-                    return;
+            let a = m.transform_point3(Vec3::from(verts[indices[base] as usize].position));
+            let b = m.transform_point3(Vec3::from(verts[indices[base + 1] as usize].position));
+            let c = m.transform_point3(Vec3::from(verts[indices[base + 2] as usize].position));
+            let (seg_pt, tri_pt) = closest_points_segment_triangle(p0, p1, a, b, c);
+            let diff = seg_pt - tri_pt;
+            let d2 = diff.length_squared();
+            if d2 < r2 {
+                let dist = d2.sqrt();
+                let pen = radius - dist;
+                if best.is_none_or(|b_hit| pen > b_hit.penetration) {
+                    let normal = if dist > 1e-6 {
+                        diff / dist
+                    } else {
+                        let mut fn_vec = (b - a).cross(c - a).normalize_or_zero();
+                        if fn_vec.length_squared() <= 0.5 {
+                            fn_vec = Vec3::Y;
+                        } else if (mid - tri_pt).dot(fn_vec) < 0.0 {
+                            fn_vec = -fn_vec;
+                        }
+                        fn_vec
+                    };
+                    best = Some(CollisionHit {
+                        node: id,
+                        instance: inst_idx,
+                        point: tri_pt,
+                        normal,
+                        penetration: pen,
+                    });
                 }
-                let a = m.transform_point3(Vec3::from(verts[indices[base] as usize].position));
-                let b = m.transform_point3(Vec3::from(verts[indices[base + 1] as usize].position));
-                let c = m.transform_point3(Vec3::from(verts[indices[base + 2] as usize].position));
-                let (seg_pt, tri_pt) = closest_points_segment_triangle(p0, p1, a, b, c);
-                let diff = seg_pt - tri_pt;
-                let d2 = diff.length_squared();
-                if d2 < r2 {
-                    let dist = d2.sqrt();
-                    let pen = radius - dist;
-                    if best.is_none_or(|b_hit| pen > b_hit.penetration) {
-                        let normal = if dist > 1e-6 {
-                            diff / dist
-                        } else {
-                            let mut fn_vec = (b - a).cross(c - a).normalize_or_zero();
-                            if fn_vec.length_squared() <= 0.5 {
-                                fn_vec = Vec3::Y;
-                            } else if (mid - tri_pt).dot(fn_vec) < 0.0 {
-                                fn_vec = -fn_vec;
-                            }
-                            fn_vec
-                        };
-                        best = Some(CollisionHit {
-                            node: id,
-                            instance: inst_idx,
-                            point: tri_pt,
-                            normal,
-                            penetration: pen,
-                        });
-                    }
-                }
-            });
-        };
-
-        if node.instances().is_empty() {
-            test_instance(world, None);
-        } else {
-            for (i, inst) in node.instances().iter().enumerate() {
-                test_instance(world * inst.transform.to_mat4(), Some(i));
             }
-        }
-    }
-
+        });
+    });
     best
 }
 
