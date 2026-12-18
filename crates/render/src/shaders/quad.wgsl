@@ -103,10 +103,11 @@ const FRAME_FILTERS: u32 = 4194304u;
 @group(2) @binding(1) var image_texture: texture_2d<f32>;
 @group(2) @binding(2) var image_sampler: sampler;
 
-// 正在画的大图：peak > 0 表示半精度浮点的纹理（线性、扩展范围，广色域或 HDR），peak 是它最亮的分量
+// 正在画的大图：peak > 0 表示半精度浮点的纹理（线性、扩展范围，广色域或 HDR），peak 是它最亮的分量；
+// encoded > 0 表示外部纹理不带 sRGB 格式、存的是 sRGB 编码以后再预乘的颜色（CEF 交来的像素）
 struct ImageInfo {
     peak: f32,
-    _a: f32,
+    encoded: f32,
     _b: f32,
     _c: f32,
 }
@@ -718,6 +719,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         } else {
             let uv = clamp(in.uv, in.params.xy, in.params.zw);
             c = textureSampleLevel(image_texture, image_sampler, uv, lod);
+            // 编码以后预乘的：去掉预乘、解码，再按线性预乘（硬件按 sRGB 解码这种像素时半透明的地方偏暗）
+            if image_info.encoded > 0.5 && c.a > 0.0 {
+                c = vec4(decode_srgb(clamp(c.rgb / c.a, vec3(0.0), vec3(1.0))) * c.a, c.a);
+            }
         }
         // 浮点纹理（广色域、HDR 的图片）：放进这一帧的目标能显示的范围
         if EXTENDED_COLORS && in.kind == IMAGE_TEXTURE && image_info.peak > 0.0 {

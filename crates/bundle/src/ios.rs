@@ -75,6 +75,10 @@ pub fn info_plist(options: &BundleOptions) -> Dict {
     d.set("CADisableMinimumFrameDurationOnPhone", true);
     d.set("UILaunchScreen", Value::Dict(Dict::default()));
     d.set("UIRequiredDeviceCapabilities", vec!["arm64".to_owned()]);
+    // 分享扩展交来的东西放在和它共用的应用组里（运行时按这个名字找）
+    if !options.share_target.is_empty() {
+        d.set("AureoleAppGroup", crate::share_extension::app_group(&options.identifier));
+    }
     d.set(
         "UISupportedInterfaceOrientations",
         vec![
@@ -124,6 +128,44 @@ pub fn info_plist(options: &BundleOptions) -> Dict {
     // Cargo.toml 里的 info-plist 额外键最后写入，可覆盖默认值
     for (key, value) in &options.extra.0 {
         d.set(key, value.clone());
+    }
+    d
+}
+
+/// 分享扩展的描述文件（`--share-profile`）：真机签名、声明了 `share-target` 时必须有；别的情况不该给
+pub fn validate_share_profile(target: IosTarget, has_extension: bool, signing: bool, profile: Option<&Path>) -> Result<Option<&Path>, String> {
+    match (target, has_extension, profile) {
+        (IosTarget::Device, true, Some(profile)) if profile.is_file() => Ok(Some(profile)),
+        (IosTarget::Device, true, Some(profile)) => Err(format!("找不到分享扩展的描述文件：{}", profile.display())),
+        (IosTarget::Device, true, None) if signing => Err(
+            "声明了 share-target，真机包还要分享扩展（<包标识符>.share）的描述文件：--share-profile <文件>；它和应用的描述文件都要开应用组 group.<包标识符>".into(),
+        ),
+        (_, _, None) => Ok(None),
+        (_, _, Some(_)) => Err("--share-profile 只用于声明了 share-target 的 iOS 真机打包".into()),
+    }
+}
+
+/// 模拟器包的权限：应用自己给了权限文件（`entitlements`）时用它，不然是 [`simulator_entitlements_plist`]。
+/// 写到 `out_dir` 里，返回路径
+pub fn simulator_entitlements(options: &BundleOptions, out_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(path) = &options.entitlements {
+        return Ok(path.clone());
+    }
+    let group = (!options.share_target.is_empty()).then(|| crate::share_extension::app_group(&options.identifier));
+    let path = out_dir.join("simulator-entitlements.plist");
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("创建 {} 失败：{e}", out_dir.display()))?;
+    std::fs::write(&path, simulator_entitlements_plist(&options.identifier, group.as_deref()).to_xml()).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
+    Ok(path)
+}
+
+/// 模拟器包默认的权限：应用标识和同名的钥匙串分组（钥匙串要它们，不然读写都是"缺少权限"），
+/// 有分享扩展时加上和它共用的应用组
+pub fn simulator_entitlements_plist(identifier: &str, app_group: Option<&str>) -> Dict {
+    let mut d = Dict::default();
+    d.set("application-identifier", identifier);
+    d.set("keychain-access-groups", vec![identifier.to_owned()]);
+    if let Some(group) = app_group {
+        d.set("com.apple.security.application-groups", vec![group.to_owned()]);
     }
     d
 }
@@ -282,24 +324,39 @@ pub fn codesign_args(app: &Path, identity: &str, entitlements: Option<&Path>) ->
     args
 }
 
-/// 对 iOS `.app` 执行签名（模拟器 ad-hoc；真机自动从描述文件提取 entitlements 或使用显式配置）
-pub fn sign(app: &Path, identity: &str, profile: Option<&Path>, explicit_entitlements: Option<&Path>, out_dir: &Path) -> Result<(), String> {
+/// 对 iOS `.app` 执行签名（模拟器 ad-hoc；真机自动从描述文件提取 entitlements 或使用显式配置）。
+/// 有分享扩展时先签它（里面的先签），真机上它的权限从它自己的描述文件里取
+pub fn sign(
+    app: &Path,
+    identity: &str,
+    profile: Option<&Path>,
+    explicit_entitlements: Option<&Path>,
+    extension: Option<(&Path, Option<&Path>)>,
+    out_dir: &Path,
+) -> Result<(), String> {
+    if let Some((appex, extension_profile)) = extension {
+        let entitlements = extension_profile.map(|profile| profile_entitlements(profile, &out_dir.join("share-extension-entitlements.plist"))).transpose()?;
+        let args = codesign_args(appex, identity, entitlements.as_deref());
+        crate::run_tool(Command::new("codesign").args(&args), "codesign 签名分享扩展")?;
+    }
     let extracted = match (explicit_entitlements, profile) {
         (Some(path), _) => Some(path.to_path_buf()),
-        (None, Some(profile)) => {
-            let bytes = std::fs::read(profile).map_err(|e| format!("读取描述文件 {} 失败：{e}", profile.display()))?;
-            let xml = extract_entitlements_from_profile(&bytes)?;
-            let path = out_dir.join("entitlements.plist");
-            crate::write(&path, xml.as_bytes())?;
-            Some(path)
-        }
+        (None, Some(profile)) => Some(profile_entitlements(profile, &out_dir.join("entitlements.plist"))?),
         (None, None) => None,
     };
     let args = codesign_args(app, identity, extracted.as_deref());
     crate::run_tool(Command::new("codesign").args(&args), "codesign 签名")?;
-    crate::run_tool(Command::new("codesign").args(["--verify", "--strict"]).arg(app), "codesign 检查签名")?;
+    crate::run_tool(Command::new("codesign").args(["--verify", "--strict", "--deep"]).arg(app), "codesign 检查签名")?;
     println!("已签名（{}），codesign --verify 通过", if identity == "-" { "临时签名" } else { identity });
     Ok(())
+}
+
+/// 描述文件里的权限写到 `path`，返回它
+fn profile_entitlements(profile: &Path, path: &Path) -> Result<PathBuf, String> {
+    let bytes = std::fs::read(profile).map_err(|e| format!("读取描述文件 {} 失败：{e}", profile.display()))?;
+    let xml = extract_entitlements_from_profile(&bytes)?;
+    crate::write(path, xml.as_bytes())?;
+    Ok(path.to_path_buf())
 }
 
 /// 把 `.app` 安装到已启动的 iOS 模拟器并启动运行

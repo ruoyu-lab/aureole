@@ -237,6 +237,8 @@ pub mod status_bar {
     });
     /// 系统材质透底模式叠在 `ROOT` 之上：透出窗口材质与侧栏/顶栏统一
     pub static TRANSLUCENT: Part = Part::new("kit.status_bar.translucent", |_| Style::new().background(Color::TRANSPARENT));
+    /// 整条里面横着滑的那一行（左右两组和中间的空）：放得下时撑满整条，放不下时横着滑，不截掉
+    pub static CONTENT: Part = Part::new("kit.status_bar.content", |_| Style::new().gap(8).align(Align::Center));
     /// 左侧或右侧的组合行
     pub static GROUP: Part = Part::new("kit.status_bar.group", |_| Style::new().gap(2).align(Align::Center).shrink(0));
     /// 单项状态条目

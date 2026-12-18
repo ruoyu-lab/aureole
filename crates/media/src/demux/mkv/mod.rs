@@ -3,6 +3,9 @@
 //!
 //! 读的时候不把簇整个读进来：一个元素一个元素往后走（簇的长度未知也能读，直播的 WebM 就是这样），块按文件里的顺序交出去。
 //! 跳转用 Cues；没有 Cues 时第一次跳转扫一遍簇头建个索引，跳过去以后画面从下一个关键帧开始交。
+//!
+//! 换声音轨：声音和画面在同一串簇里，主读取位置不能退回去（画面会重来）。另开一个补读位置（[`CatchUp`]），
+//! 从此刻所在的簇起只读新那条的块，补到主读取位置为止，再接着主读取位置往下读。
 
 mod ebml;
 mod tracks;
@@ -69,6 +72,22 @@ pub(crate) struct MkvDemuxer {
     pending: VecDeque<DemuxedPacket>,
     /// 跳转以后画面要等关键帧
     need_key: bool,
+    /// 刚换了声音轨、还没定从哪补读
+    switched: bool,
+    /// 换声音轨以后的补读
+    catch_up: Option<CatchUp>,
+    /// 补读时不晚于那一刻开始的最后一包：等到下一包（或者补完）才知道它就是盖住那一刻的
+    held: Option<DemuxedPacket>,
+}
+
+/// 换声音轨以后的补读：从此刻所在的簇读到换轨时主读取位置所在的地方，只交新那条声音轨的包，从盖住 `from` 的那包起
+#[derive(Clone, Copy, Debug)]
+struct CatchUp {
+    cursor: u64,
+    cluster_time: i64,
+    /// 补到这里（换轨时主读取位置）为止
+    until: u64,
+    from: MediaTime,
 }
 
 impl MkvDemuxer {
@@ -189,6 +208,9 @@ impl MkvDemuxer {
             cluster_time: 0,
             pending: VecDeque::new(),
             need_key: false,
+            switched: false,
+            catch_up: None,
+            held: None,
         })
     }
 
@@ -233,11 +255,75 @@ impl MkvDemuxer {
         self.cluster_time = 0;
         self.pending.clear();
         self.need_key = self.video.is_some();
+        self.switched = false;
+        self.catch_up = None;
+        self.held = None;
         time
     }
 
+    /// 时间不晚于 `target` 的那个索引点的簇的位置（不挪读取位置）。没有索引（长度未知的簇，比如直播）时 `None`：
+    /// 不从头重读
+    fn cluster_before(&mut self, target: MediaTime) -> Option<u64> {
+        if !self.scanned {
+            self.scan_clusters();
+        }
+        if self.cues.is_empty() {
+            return None;
+        }
+        let i = self.cues.partition_point(|(t, _)| *t <= target);
+        Some(if i == 0 { self.first_cluster } else { self.cues[i - 1].1 })
+    }
+
+    /// 读读取位置上的一个元素，往后挪；块拆成的包排进 `pending`。读完了返回 `false`
+    fn element(&mut self, audio_from: Option<MediaTime>) -> Result<bool, MediaError> {
+        let Some(h): Option<Header> = header_at(&*self.source, self.cursor, self.segment_end)? else { return Ok(false) };
+        let body_at = self.cursor.checked_add(h.len).ok_or_else(|| MediaError::invalid("Matroska 元素偏移溢出"))?;
+        match h.id {
+            // 进到簇里：接着读它的子元素
+            CLUSTER => {
+                self.cluster_time = 0;
+                self.cursor = body_at;
+                return Ok(true);
+            }
+            _ if h.size == UNKNOWN => return Err(MediaError::invalid("Matroska 里有长度未知的元素")),
+            TIMESTAMP => self.cluster_time = uint(&self.source.read_vec(body_at, h.size.min(8) as usize)?) as i64,
+            SIMPLE_BLOCK => {
+                let size = usize::try_from(h.size).map_err(|_| MediaError::invalid("Matroska 块长度超限"))?;
+                let b = self.source.read_vec(body_at, size)?;
+                if self.block(&b, None, None, &[], audio_from).is_none() {
+                    tracing::warn!("Matroska 在 {} 处的块坏了，跳过", self.cursor);
+                }
+            }
+            BLOCK_GROUP => {
+                let size = usize::try_from(h.size).map_err(|_| MediaError::invalid("Matroska 块组长度超限"))?;
+                let g = self.source.read_vec(body_at, size)?;
+                let (mut block, mut duration, mut referenced) = (None, None, false);
+                let mut additions = &[][..];
+                for (id, v) in children(&g) {
+                    match id {
+                        0xA1 => block = Some(v),
+                        0x75A1 => additions = v,
+                        0x9B => duration = Some(uint(v)),
+                        0xFB => referenced = true,
+                        _ => {}
+                    }
+                }
+                if let Some(b) = block
+                    && self.block(b, Some(!referenced), duration, additions, audio_from).is_none()
+                {
+                    tracing::warn!("Matroska 在 {} 处的块坏了，跳过", self.cursor);
+                }
+            }
+            // 别的（Cues、Tags、附件、簇里的位置信息……）跳过
+            _ => {}
+        }
+        self.cursor = body_at.checked_add(h.size).ok_or_else(|| MediaError::invalid("Matroska 元素偏移溢出"))?;
+        Ok(true)
+    }
+
     /// 一个块（SimpleBlock 或者 BlockGroup 里的 Block）拆成包
-    fn block(&mut self, b: &[u8], keyframe_hint: Option<bool>, duration: Option<u64>, additions: &[u8]) -> Option<()> {
+    /// 补读时（`audio_from` 是 `Some`）只交声音轨，从盖住那一刻的那包起（块里不一定写了时长，按开始的时间判断）
+    fn block(&mut self, b: &[u8], keyframe_hint: Option<bool>, duration: Option<u64>, additions: &[u8], audio_from: Option<MediaTime>) -> Option<()> {
         let (track, n) = ebml::vint(b, false)?;
         let rel = i16::from_be_bytes([*b.get(n)?, *b.get(n + 1)?]);
         let flags = *b.get(n + 2)?;
@@ -249,6 +335,9 @@ impl MkvDemuxer {
                 None => return Some(()),
             },
         };
+        if audio_from.is_some() && kind != TrackKind::Audio {
+            return Some(());
+        }
         let keyframe = keyframe_hint.unwrap_or(flags & 0x80 != 0);
         if kind == TrackKind::Video {
             if self.need_key && !keyframe {
@@ -270,6 +359,13 @@ impl MkvDemuxer {
                 [settings, b"\n", data].concat().into()
             } else { data.into() };
             let packet = Packet { pts: t, dts: t, duration: per, keyframe: keyframe || kind == TrackKind::Audio, data };
+            if let Some(from) = audio_from {
+                if t <= from {
+                    self.held = Some(DemuxedPacket { track: kind, packet });
+                    continue;
+                }
+                self.pending.extend(self.held.take());
+            }
             self.pending.push_back(DemuxedPacket { track: kind, packet });
         }
         Some(())
@@ -432,48 +528,27 @@ impl Demuxer for MkvDemuxer {
             if let Some(p) = self.pending.pop_front() {
                 return Ok(Some(p));
             }
-            let Some(h): Option<Header> = header_at(&*self.source, self.cursor, self.segment_end)? else { return Ok(None) };
-            let body_at = self.cursor.checked_add(h.len).ok_or_else(|| MediaError::invalid("Matroska 元素偏移溢出"))?;
-            match h.id {
-                // 进到簇里：接着读它的子元素
-                CLUSTER => {
-                    self.cluster_time = 0;
-                    self.cursor = body_at;
-                    continue;
-                }
-                _ if h.size == UNKNOWN => return Err(MediaError::invalid("Matroska 里有长度未知的元素")),
-                TIMESTAMP => self.cluster_time = uint(&self.source.read_vec(body_at, h.size.min(8) as usize)?) as i64,
-                SIMPLE_BLOCK => {
-                    let size = usize::try_from(h.size).map_err(|_| MediaError::invalid("Matroska 块长度超限"))?;
-                    let b = self.source.read_vec(body_at, size)?;
-                    if self.block(&b, None, None, &[]).is_none() {
-                        tracing::warn!("Matroska 在 {} 处的块坏了，跳过", self.cursor);
+            if let Some(c) = self.catch_up {
+                // 补读：借用读取位置读一个元素，再换回来
+                let (cursor, cluster_time) = (self.cursor, self.cluster_time);
+                (self.cursor, self.cluster_time) = (c.cursor, c.cluster_time);
+                let more = self.element(Some(c.from));
+                let (read, time) = (self.cursor, self.cluster_time);
+                (self.cursor, self.cluster_time) = (cursor, cluster_time);
+                self.catch_up = match more {
+                    Ok(true) if read < c.until => Some(CatchUp { cursor: read, cluster_time: time, ..c }),
+                    // 补完了：扣着的那包是补读的最后一包
+                    _ => {
+                        self.pending.extend(self.held.take());
+                        None
                     }
-                }
-                BLOCK_GROUP => {
-                    let size = usize::try_from(h.size).map_err(|_| MediaError::invalid("Matroska 块组长度超限"))?;
-                    let g = self.source.read_vec(body_at, size)?;
-                    let (mut block, mut duration, mut referenced) = (None, None, false);
-                    let mut additions = &[][..];
-                    for (id, v) in children(&g) {
-                        match id {
-                            0xA1 => block = Some(v),
-                            0x75A1 => additions = v,
-                            0x9B => duration = Some(uint(v)),
-                            0xFB => referenced = true,
-                            _ => {}
-                        }
-                    }
-                    if let Some(b) = block
-                        && self.block(b, Some(!referenced), duration, additions).is_none()
-                    {
-                        tracing::warn!("Matroska 在 {} 处的块坏了，跳过", self.cursor);
-                    }
-                }
-                // 别的（Cues、Tags、附件、簇里的位置信息……）跳过
-                _ => {}
+                };
+                more?;
+                continue;
             }
-            self.cursor = body_at.checked_add(h.size).ok_or_else(|| MediaError::invalid("Matroska 元素偏移溢出"))?;
+            if !self.element(None)? {
+                return Ok(None);
+            }
         }
     }
 
@@ -492,16 +567,24 @@ impl Demuxer for MkvDemuxer {
     }
 
     fn seek_audio(&mut self, target: MediaTime) -> Result<(), MediaError> {
-        // 画面和声音在同一串簇里：有画面时已经跟着画面跳过了
         if self.video.is_none() {
             self.jump(target);
+        } else if std::mem::take(&mut self.switched) {
+            // 刚换了声音轨：从此刻所在的簇补读新那条，补到现在读到的地方
+            self.catch_up = self.cluster_before(target).filter(|at| *at < self.cursor).map(|cursor| CatchUp { cursor, cluster_time: 0, until: self.cursor, from: target });
         }
+        // 别的时候画面和声音在同一串簇里，已经跟着画面跳过了
         Ok(())
     }
 
     fn select_audio(&mut self, index: usize) -> Result<(), MediaError> {
         self.info.select_audio(index)?;
         self.audio = Some(index);
+        self.switched = true;
+        self.catch_up = None;
+        self.held = None;
+        // 一个块里合在一起、还没交出去的几包是原来那条的
+        self.pending.retain(|p| p.track != TrackKind::Audio);
         Ok(())
     }
 

@@ -291,11 +291,11 @@ pub struct ToastArguments<'a> {
     pub data: &'a str,
 }
 
-/// 读 [`toast_arguments`]。回答不认识时是 `None`；只有回答的（老版本发的）编号和数据是空的
+/// 读 [`toast_arguments`]。回答不认识、三段不全时是 `None`
 pub fn parse_toast_arguments(arguments: &str) -> Option<ToastArguments<'_>> {
     let mut parts = arguments.splitn(3, ';');
     let response = notification_response(parts.next()?)?;
-    Some(ToastArguments { response, key: parts.next().unwrap_or(""), data: parts.next().unwrap_or("") })
+    Some(ToastArguments { response, key: parts.next()?, data: parts.next()? })
 }
 
 /// Windows 通知（toast）的内容：标题一行、正文一行，可以带动作按钮。点通知本身和点按钮都激活前台，

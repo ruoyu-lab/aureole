@@ -17,7 +17,12 @@ use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use aureole_core::FrameStats;
+#[cfg(not(target_os = "android"))]
 use winit::event::WindowEvent;
+
+/// Android 上没有窗口库，宿主不发窗口系统事件：一个构造不出来的类型占位
+#[cfg(target_os = "android")]
+type WindowEvent = std::convert::Infallible;
 
 use crate::app::App;
 use crate::window::WindowHandle;
@@ -124,7 +129,7 @@ pub enum PlatformEventKind {
 }
 
 impl<'a> PlatformEvent<'a> {
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn new(window: WindowHandle, event: &'a WindowEvent) -> Self {
         Self { window, event, stopped: Cell::new(false) }
     }
@@ -136,6 +141,9 @@ impl<'a> PlatformEvent<'a> {
 
     /// 大类
     pub fn kind(&self) -> PlatformEventKind {
+        #[cfg(target_os = "android")]
+        match *self.event {}
+        #[cfg(not(target_os = "android"))]
         match self.event {
             WindowEvent::KeyboardInput { .. } | WindowEvent::ModifiersChanged(_) => PlatformEventKind::Keyboard,
             WindowEvent::CursorMoved { .. }
@@ -279,7 +287,7 @@ impl Hooks {
     }
 
     /// 窗口系统交来一个事件：按挂的顺序交给每个钩子，返回有没有被吃掉
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn platform_event(&self, window: WindowHandle, event: &WindowEvent) -> bool {
         if self.platform_event.is_empty() {
             return false;
@@ -303,7 +311,7 @@ impl Hooks {
     }
 
     /// 应用生命周期事件（进后台、回前台、内存紧张）
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
     pub(crate) fn lifecycle(&self, event: LifecycleEvent) {
         self.lifecycle.iter().for_each(|hook| hook(event));
     }

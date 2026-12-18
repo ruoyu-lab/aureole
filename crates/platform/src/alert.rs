@@ -91,7 +91,14 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
+#[cfg(target_os = "android")]
+mod imp {
+    pub fn alert(title: &str, message: &str) {
+        crate::android::alert(title, message);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")))]
 mod imp {
     pub fn alert(title: &str, message: &str) {
         tracing::error!(%title, %message, "当前平台不支持系统错误提示框");

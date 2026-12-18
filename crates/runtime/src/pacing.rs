@@ -130,7 +130,7 @@ impl FramePacer {
     }
 
     /// 换一个要的帧率（低电量模式开了、关了）：下一帧起按它出
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn set_rate_hint(&self, range: platform::FrameRateRange) {
         if let Some(clock) = &self.clock {
             clock.set_rate_hint(range);
@@ -140,7 +140,7 @@ impl FramePacer {
     /// 窗口看不见了（被完全挡住）/ 又露出来了，见[模块说明](self)。看不见时暂停时钟，在出帧的话隔 [`HIDDEN_INTERVAL`] 再出一帧，
     /// 停着时留着要的时刻（到点按看不见的节奏出）。露出来时恢复时钟；调用方接着马上出一帧（[`FramePacer::frame_now_handle`]），
     /// 不等下一次刷新
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn set_hidden(&self, hidden: bool) {
         let state = &self.state;
         if state.hidden.replace(hidden) == hidden {
@@ -156,7 +156,7 @@ impl FramePacer {
     }
 
     /// 应用进入后台彻底挂起 / 回到前台恢复（iOS）：挂起期间立即暂停帧时钟且绝不按定时补帧，恢复后重新启动
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
     pub(crate) fn set_suspended(&self, suspended: bool) {
         let state = &self.state;
         if state.suspended.replace(suspended) == suspended {
@@ -191,7 +191,7 @@ impl FramePacer {
     }
 
     /// 时钟暂停着（关掉以后也算）
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn is_paused(&self) -> bool {
         self.clock.as_ref().is_none_or(|clock| clock.is_paused())
     }

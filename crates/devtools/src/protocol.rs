@@ -16,7 +16,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
-/// 不兼容的协议变更加一。元素详情的可选字段允许版本 13 的旧端忽略或省略。
+/// 协议的版本：两端不一样时不连（改了消息就加一）
 pub const VERSION: u32 = 13;
 
 /// 单条工具发往应用的请求允许的最大字节长度（防止异常或恶意超大单行耗尽内存）
@@ -120,7 +120,6 @@ pub enum Request {
         /// 控制台：打印的和盯着的值
         console: bool,
         /// 性能：每 0.5 秒一次资源用量
-        #[serde(default)]
         performance: bool,
     },
     /// 选中一个元素：之后它变了就发 [`Message::Detail`]。不碰应用的窗口
@@ -200,7 +199,6 @@ pub enum Request {
         /// 属性名
         name: String,
         /// 状态（`hovered`、`checked+hovered`）；平时的是空的
-        #[serde(default)]
         state: String,
         /// 新的值，写成文字
         value: String,
@@ -212,7 +210,6 @@ pub enum Request {
         /// 属性名
         name: String,
         /// 状态；平时的是空的
-        #[serde(default)]
         state: String,
     },
     /// 强制元素的状态，只影响样式对象、按状态改的值读到的状态（元素没记的状态现补上）
@@ -412,10 +409,8 @@ pub struct Highlight {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<LayoutHint>,
     /// 重画的地方闪一下：只补了几块的绿色，整份重建时整个窗口一圈红、引起它的元素标红
-    #[serde(default)]
     pub repaints: bool,
     /// 画出合成层和为什么成层
-    #[serde(default)]
     pub layers: bool,
 }
 
@@ -607,7 +602,6 @@ pub struct PropInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited: Option<InheritedValue>,
     /// 元素在代码里设了它（链式方法、绑定；样式对象的不算）：开发工具改了是"改过"，没设过的是"加的"
-    #[serde(default)]
     pub in_code: bool,
     /// 开发工具删掉了它（[`Request::RemoveProperty`]）：删掉前元素上的值
     #[serde(default, skip_serializing_if = "Option::is_none")]

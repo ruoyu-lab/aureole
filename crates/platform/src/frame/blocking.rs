@@ -9,7 +9,7 @@
 //! - 释放时通知线程退出，不等它：线程最多再等一次刷新（源的等待有超时）就结束。
 //!
 //! 等刷新的源是一个 trait，测试里换成假的源，所以这部分在每个平台上都跑测试（只有 Windows 真的用它）。
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(not(any(windows, target_os = "android")), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};

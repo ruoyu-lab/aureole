@@ -2,7 +2,7 @@
 
 用 Aureole 写应用的人能指望什么：升级时什么不会变，变了会怎么告诉你。
 
-**现在是测试版。** 版本是 `0.0.1-beta.6`：第一个正式版之前，任何一个版本都可能有破坏性改动，改了写在[更新记录](../CHANGELOG.md)里。下面的约定从第一个正式版开始生效。
+**现在是测试版。** 版本是 `0.0.1-beta.7`：第一个正式版之前，任何一个版本都可能有破坏性改动，改了写在[更新记录](../CHANGELOG.md)里。下面的约定从第一个正式版开始生效。
 
 ## 版本号
 
@@ -16,7 +16,7 @@
 
 所以写 `aureole = "0.3"` 时，`cargo update` 只会升到 `0.3.x`，不会破坏你的代码。各个 crate 的版本一起走。
 
-测试版要写全版本号（`aureole = "0.0.1-beta.6"`），`cargo add` 也要写上（`cargo add aureole@0.0.1-beta.6`）：Cargo 默认不选测试版。
+测试版要写全版本号（`aureole = "0.0.1-beta.7"`），`cargo add` 也要写上（`cargo add aureole@0.0.1-beta.7`）：Cargo 默认不选测试版。
 
 ## 约定管什么
 
@@ -34,7 +34,7 @@
 - **试验性的 crate**：`aureole-webview`（CEF 视图）每个版本都可能改，正式版之前也不保证跟着下面的规矩走。
 - **试验性的特性**：门面的 `markup`和 `gpu`刚做出第一版，1.0 之前每个版本都可能改，改了写进更新记录。核心里给样式表用的 `class`、`part`、`stylesheet`、`StyleSheet` 和 `calc()` 跟着 `markup` 一起算试验性的。同样作为试验性接口并在 1.0 前可能调整的还有 GPU 能力定制与窗口呈现扩展：`GpuRequirements`、`App::gpu_requirements`、`aureole::gpu::{granted_features, granted_limits, offscreen_gpu_with_requirements}`、`PresentMode`、`Window::present_mode`、`Window::max_frame_latency`、`App::present_mode`、`App::max_frame_latency`、`GpuSurfaceView::uncapped`、`GpuSurfaceHandle::set_uncapped`，以及 `aureole-3d` 里的 `recommended_gpu_requirements`、`RenderStats3D::pass_timings`、`PassTimerHelper`、`CustomPassStage::{AfterDepthPrepass, AfterOpaque, AfterTransparent, BeforeTonemap}`、`CustomPassContext` 的渲染目标视图/计时帮手和自定义顶点着色器 `vertex(input, v)`。
 - **试验性的音视频播放**：门面的 `media`、`media-network` 特性和 `aureole-media` 刚做出第一版，1.0 之前每个版本都可能改，改了写进更新记录。
-- **试验性的移动平台与移动端接口**：iOS 平台支持与打包流程，以及新加的移动端接口——安全区（`safe_area`、`Insets`）、软键盘（`keyboard_inset`）、应用生命周期（`App::on_lifecycle`、`LifecycleEvent`）与触感反馈（`haptic`、`Haptic`），在 1.0 之前均为试验性，每个版本都可能调整，改了写进更新记录。
+- **试验性的移动平台与移动端接口**：iOS、Android 平台支持与打包流程，以及新加的移动端接口——安全区（`safe_area`、`Insets`）、软键盘（`keyboard_inset`）、应用生命周期（`App::on_lifecycle`、`LifecycleEvent`）与触感反馈（`haptic`、`Haptic`），在 1.0 之前均为试验性，每个版本都可能调整，改了写进更新记录。
 - **第一版的官方包**：`aureole-charts`、`aureole-highlight`、`aureole-3d` 1.0 之前每个版本都可能改（不只是换界面的那一层）。
 - **官方包换掉整个界面的那一层**：`aureole-kit`、`aureole-dock` 里组件的状态类型（`TabsState` 这类）、`.view(|state| ..)`、停靠库不带界面的交互层（`interaction`），1.0 之前每个小版本都可能调整（方法改名、增删，换成更合适的写法），改了写进更新记录。外观里的部位、组件上按部位改样子的 `*_style` 方法、内容插槽照下面的规矩走。
 - **直接依赖子 crate**：`aureole-core`、`aureole-runtime` 这些是实现的一部分，只通过 `aureole` 用才受约定保护。`aureole_core::internal` 和标了 `#[doc(hidden)]` 的随时会改。
@@ -104,4 +104,4 @@
 ## 第一个正式版之前还要做的
 
 - 公开接口的兼容性检查（`cargo-semver-checks`，和 crates.io 上最近的版本比）已经接进发布流程，测试版只报告、补进更新记录；正式版以后改成查出来就不发布。
-- 决定第一个正式版的版本号（`0.1.0`）和时机。
+- 决定第一个正式版的版本号（`0.1.0`）和时机：暂时不发，继续出测试版。

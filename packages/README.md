@@ -19,13 +19,13 @@
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.6"
-aureole-kit = "0.0.1-beta.6"
-aureole-dock = "0.0.1-beta.6" # 搭多面板可停靠工作台时加上
-aureole-charts = "0.0.1-beta.6"      # 搭数据可视化看板与统计图表时加上
-aureole-3d = "0.0.1-beta.6"          # 搭 3D 视口、建模/预览工具与实时互动场景时加上
-aureole-theme = "0.0.1-beta.6"
-aureole-icons = "0.0.1-beta.6"
+aureole = "0.0.1-beta.7"
+aureole-kit = "0.0.1-beta.7"
+aureole-dock = "0.0.1-beta.7" # 搭多面板可停靠工作台时加上
+aureole-charts = "0.0.1-beta.7"      # 搭数据可视化看板与统计图表时加上
+aureole-3d = "0.0.1-beta.7"          # 搭 3D 视口、建模/预览工具与实时互动场景时加上
+aureole-theme = "0.0.1-beta.7"
+aureole-icons = "0.0.1-beta.7"
 ```
 
 

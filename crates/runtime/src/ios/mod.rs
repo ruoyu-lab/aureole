@@ -35,7 +35,7 @@ use aureole_core::host::{self, WindowHost};
 use aureole_core::{Appearance, InputEvent, InputKind, Insets, Key, KeyInput, Modifiers, NamedKey, Prop};
 
 use crate::app::PreparedApp;
-use crate::ios_text::TextEditAction;
+use crate::text_snapshot::TextEditAction;
 use crate::ios_touch::TouchPhase;
 use crate::native_window::{NativeWindow, physical_viewport, sync_state};
 use crate::open;
@@ -547,6 +547,13 @@ pub(super) fn on_resign_active() {
 
 /// 场景重新活跃：通知获焦并刷新系统深浅外观
 pub(super) fn on_become_active(scene: &UIScene) {
+    // 分享扩展在别的应用里交来的东西：回到前面时取走，交给 `App::on_open`
+    for shared in platform::ios::shared::take() {
+        let request = open::shared_request(shared.text, shared.files);
+        if !request.is_empty() {
+            open::push(request);
+        }
+    }
     if let Ok(window_scene) = scene.retain().downcast::<UIWindowScene>() {
         sync_scene_appearance(&window_scene);
     }

@@ -16,7 +16,7 @@ use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowH
 
 use crate::backend::{
     AppearanceService, Capabilities, ClipboardService, Conventions, DialogService, EnvironmentService,
-    Haptic, SingleInstanceService, MenuItemId, MenuItemUpdate, MenuModel, MenuService, NotificationRequest, NotificationResponse, NotificationService, OnMenuItem,
+    Haptic, Orientation, SingleInstanceService, MenuItemId, MenuItemUpdate, MenuModel, MenuService, NotificationRequest, NotificationResponse, NotificationService, OnMenuItem,
     OnNotificationResponse, OnTrayClick,
     PlatformBackend, PlatformError, PlatformWindow, ShellService, TrayIconFormat, TrayImage, TrayModel, TrayService, WindowService,
 };
@@ -100,6 +100,28 @@ struct State {
     beeps: usize,
     /// 触发过的触感反馈
     haptics: Vec<Haptic>,
+    /// 屏幕常亮开着
+    keep_awake: bool,
+    /// 锁定的屏幕方向
+    orientation: Orientation,
+    /// 应用图标上的数字
+    badge: u32,
+    /// 安全存储（只在内存里）
+    secrets: std::collections::HashMap<String, Vec<u8>>,
+    /// 登记了的全局快捷键
+    hotkeys: Vec<(u32, crate::HotKey, crate::OnHotKey)>,
+    /// 开机自启开着
+    launch_at_login: bool,
+    /// 假装有的生物识别
+    biometric_kind: Option<crate::BiometricKind>,
+    /// 下一次确认的结果
+    biometric_answer: Result<(), crate::BiometricFailure>,
+    /// 弹过的确认
+    biometric_requests: Vec<crate::BiometricRequest>,
+    /// 开着的位置更新
+    locations: Vec<(u32, crate::LocationRequest, crate::OnFix)>,
+    /// 下一个位置更新的编号
+    next_location: u32,
     dialogs: Vec<PendingDialog>,
     alerts: Vec<(String, String)>,
     dark_mode: Option<bool>,
@@ -215,6 +237,17 @@ impl HeadlessBackend {
             supports_print: true,
             touch_primary: false,
             supports_haptic: false,
+            supports_share: false,
+            supports_photo_picker: false,
+            supports_camera: false,
+            supports_keep_awake: true,
+            supports_orientation: true,
+            supports_badge: true,
+            supports_secrets: true,
+            supports_global_shortcuts: true,
+            supports_launch_at_login: true,
+            supports_biometrics: true,
+            supports_location: true,
         };
         Self {
             capabilities: Mutex::new(capabilities),
@@ -228,6 +261,17 @@ impl HeadlessBackend {
                 app_name: None,
                 beeps: 0,
                 haptics: Vec::new(),
+                keep_awake: false,
+                orientation: Orientation::Any,
+                badge: 0,
+                secrets: std::collections::HashMap::new(),
+                hotkeys: Vec::new(),
+                launch_at_login: false,
+                biometric_kind: Some(crate::BiometricKind::Face),
+                biometric_answer: Ok(()),
+                biometric_requests: Vec::new(),
+                locations: Vec::new(),
+                next_location: 1,
                 dialogs: Vec::new(),
                 alerts: Vec::new(),
                 dark_mode: Some(false),
@@ -318,6 +362,67 @@ impl HeadlessBackend {
     /// 触发过的触感反馈
     pub fn haptics(&self) -> Vec<Haptic> {
         self.lock().haptics.clone()
+    }
+
+    /// 屏幕常亮此刻开着没有
+    pub fn keeps_awake(&self) -> bool {
+        self.lock().keep_awake
+    }
+
+    /// 此刻锁定的屏幕方向
+    pub fn orientation(&self) -> Orientation {
+        self.lock().orientation
+    }
+
+    /// 应用图标上此刻的数字（`0` 是没有）
+    pub fn badge(&self) -> u32 {
+        self.lock().badge
+    }
+
+    /// 此刻登记着的全局快捷键
+    pub fn hotkeys(&self) -> Vec<crate::HotKey> {
+        self.lock().hotkeys.iter().map(|(_, hotkey, _)| hotkey.clone()).collect()
+    }
+
+    /// 设这台假设备有哪种生物识别（`None` 是没有），默认是面容
+    pub fn set_biometric_kind(&self, kind: Option<crate::BiometricKind>) {
+        self.lock().biometric_kind = kind;
+    }
+
+    /// 设之后的确认怎么结束（用户认过了、取消、锁住……），默认是认过了
+    pub fn set_biometric_answer(&self, answer: Result<(), crate::BiometricFailure>) {
+        self.lock().biometric_answer = answer;
+    }
+
+    /// 弹过的确认
+    pub fn biometric_requests(&self) -> Vec<crate::BiometricRequest> {
+        self.lock().biometric_requests.clone()
+    }
+
+    /// 开着的位置更新要的是什么
+    pub fn location_requests(&self) -> Vec<crate::LocationRequest> {
+        self.lock().locations.iter().map(|(_, request, _)| *request).collect()
+    }
+
+    /// 模拟设备有了新位置（或者出错）：交给每个开着的位置更新，在调用方的线程上回调；返回交给了几个
+    pub fn push_location(&self, fix: Result<crate::Fix, crate::LocationFailure>) -> usize {
+        let handlers: Vec<crate::OnFix> = self.lock().locations.iter().map(|(_, _, f)| f.clone()).collect();
+        for handler in &handlers {
+            handler(fix.clone());
+        }
+        handlers.len()
+    }
+
+    /// 模拟用户按下全局快捷键（在调用方的线程上调用回调）；没登记时返回 `false`
+    pub fn press_hotkey(&self, hotkey: &crate::HotKey) -> bool {
+        let handler = self.lock().hotkeys.iter().find(|(_, h, _)| h == hotkey).map(|(_, _, f)| f.clone());
+        match handler {
+            Some(handler) => {
+                handler();
+                true
+            }
+            None => false,
+        }
     }
 
     /// 发过的通知，带着动作按钮
@@ -586,6 +691,90 @@ impl PlatformBackend for HeadlessBackend {
 
     fn haptic(&self, kind: Haptic) {
         self.lock().haptics.push(kind);
+    }
+
+    fn set_keep_awake(&self, on: bool) -> bool {
+        self.lock().keep_awake = on;
+        true
+    }
+
+    fn set_orientation(&self, orientation: Orientation) -> bool {
+        self.lock().orientation = orientation;
+        true
+    }
+
+    fn set_badge(&self, count: u32) -> bool {
+        self.lock().badge = count;
+        true
+    }
+
+    fn read_secret(&self, key: &str) -> Result<Option<Vec<u8>>, PlatformError> {
+        crate::device::check_key(key)?;
+        Ok(self.lock().secrets.get(key).cloned())
+    }
+
+    fn write_secret(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
+        crate::device::check_key(key)?;
+        self.lock().secrets.insert(key.to_owned(), value.to_vec());
+        Ok(())
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<(), PlatformError> {
+        crate::device::check_key(key)?;
+        self.lock().secrets.remove(key);
+        Ok(())
+    }
+
+    fn register_hotkey(&self, hotkey: &crate::HotKey, on_press: crate::OnHotKey) -> Result<u32, PlatformError> {
+        let mut state = self.lock();
+        if state.hotkeys.iter().any(|(_, h, _)| h == hotkey) {
+            return Err(PlatformError::Denied("这个组合键已经登记过了".into()));
+        }
+        let id = state.hotkeys.iter().map(|(id, _, _)| *id).max().unwrap_or(0) + 1;
+        state.hotkeys.push((id, hotkey.clone(), on_press));
+        Ok(id)
+    }
+
+    fn unregister_hotkey(&self, id: u32) {
+        self.lock().hotkeys.retain(|(i, _, _)| *i != id);
+    }
+
+    fn set_launch_at_login(&self, on: bool) -> Result<(), PlatformError> {
+        self.lock().launch_at_login = on;
+        Ok(())
+    }
+
+    fn launches_at_login(&self) -> bool {
+        self.lock().launch_at_login
+    }
+
+    fn biometric_kind(&self) -> Option<crate::BiometricKind> {
+        self.lock().biometric_kind
+    }
+
+    fn start_location(&self, request: crate::LocationRequest, on_fix: crate::OnFix) -> Result<u32, PlatformError> {
+        let mut state = self.lock();
+        let id = state.next_location;
+        state.next_location += 1;
+        state.locations.push((id, request, on_fix));
+        Ok(id)
+    }
+
+    fn stop_location(&self, id: u32) {
+        self.lock().locations.retain(|(i, _, _)| *i != id);
+    }
+
+    fn authenticate(&self, request: crate::BiometricRequest, done: crate::BiometricDone) {
+        let answer = {
+            let mut state = self.lock();
+            state.biometric_requests.push(request);
+            if state.biometric_kind.is_none() {
+                Err(crate::BiometricFailure::Unavailable("这台假设备没有生物识别".into()))
+            } else {
+                state.biometric_answer.clone()
+            }
+        };
+        done(answer);
     }
 
 }

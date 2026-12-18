@@ -22,19 +22,22 @@ fn main() {
 
 ## 平台
 
-同一份应用代码在三个平台上用法一样，API 没有只在某个平台才有的部分；
+同一份应用代码在三个桌面平台上用法一样，API 没有只在某个平台才有的部分；
 唯一的例外是 Windows 上开沙箱用的入口（`bootstrap_entry!`、`run_bootstrapped`），见下面"沙箱"。
+手机上（iOS、Android）用系统的网页组件盖在元素的位置上，接口同名、先有常用的一部分（加载、前进后退、执行脚本、
+页面和应用说话、自定义协议、透明的底色），见指南第 27 章的"手机上"。
 
 | 平台 | 状态 |
 |---|---|
 | macOS | 能用，能打包（`.app`），沙箱默认开着 |
 | Windows | 能用，能打包（安装程序），沙箱要应用编成动态库 |
 | Linux | 能用（Wayland、X11），能打包（`.deb`、AppImage），有能用的沙箱时开着 |
+| iOS、Android | 系统的网页组件（WebKit、系统 WebView）盖在元素的位置上，常用的一部分接口；不进框架的合成（圆角、透明度、变换对它无效） |
 
 Linux 上在 Ubuntu 24.04（arm64，GNOME 46 的 Wayland 和 Xwayland）上跑过全部检查；内核按会话接 Wayland 或 X11
-（`AUREOLE_WEBVIEW_OZONE=wayland|x11|headless` 可以指定）。Windows 上在 ARM64 的 Windows 11 虚拟机上跑过全部检查，
-那里没有硬件的 D3D12：框架用软件渲染，内核给 CPU 的像素；GPU 共享纹理那条路在 x64 的真机上跑过，0.0.1-beta.3
-之后的改动还没在真机上跑。
+（`AUREOLE_WEBVIEW_OZONE=wayland|x11|headless` 可以指定）。Windows 上在 x64 的真机（独立显卡，GPU 共享纹理那条路）
+和 ARM64 的 Windows 11 虚拟机（没有硬件的 D3D12：框架用软件渲染，内核给 CPU 的像素）上都跑过全部检查，
+打成安装程序装上、运行、卸载过。
 
 ## 编译要准备的
 
@@ -48,8 +51,8 @@ Linux 上在 Ubuntu 24.04（arm64，GNOME 46 的 Wayland 和 Xwayland）上跑�
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.6"
-aureole-webview = "0.0.1-beta.6"
+aureole = "0.0.1-beta.7"
+aureole-webview = "0.0.1-beta.7"
 ```
 
 ## 开发时运行

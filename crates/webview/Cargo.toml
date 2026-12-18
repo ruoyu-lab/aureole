@@ -1,6 +1,6 @@
 [package]
 name = "aureole-webview"
-version = "0.0.1-beta.6"
+version = "0.0.1-beta.7"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -22,18 +22,35 @@ targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-lin
 [dependencies]
 # 读屏：页面的无障碍节点交给框架（和 aureole-core 用的同一版）
 accesskit = "0.25"
-aureole = { path = "../aureole", version = "0.0.1-beta.6" }
-aureole-core = { path = "../core", version = "0.0.1-beta.6" }
-aureole-render = { path = "../render", version = "0.0.1-beta.6" }
-aureole-runtime = { path = "../runtime", version = "0.0.1-beta.6" }
+aureole = { path = "../aureole", version = "0.0.1-beta.7" }
+aureole-core = { path = "../core", version = "0.0.1-beta.7" }
+aureole-render = { path = "../render", version = "0.0.1-beta.7" }
+aureole-runtime = { path = "../runtime", version = "0.0.1-beta.7" }
 # DevTools 协议返回的截图是 base64
 base64 = "0.23"
-cef = { version = "158.0", default-features = false, features = ["accelerated_osr"] }
 # 页面和应用之间来往的数据、脚本的结果、DevTools 协议都是 JSON
 serde = "1"
 serde_json = "1"
 wgpu = "30"
 tracing = "0.1"
+
+# 桌面：内嵌 CEF 内核（手机上用系统的网页组件，见 `mobile`）
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+cef = { version = "158.0", default-features = false, features = ["accelerated_osr"] }
+
+# iOS：系统的网页组件（WebKit），盖在元素的位置上。绑定库的 WebKit 只有 macOS 的，直接发消息
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6.3"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSString", "NSURL", "NSURLRequest", "NSURLResponse", "NSData", "NSDictionary", "NSArray", "NSError", "NSObject", "NSValue", "NSGeometry"] }
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "UIView", "UIResponder", "UIColor", "UIApplication", "UIWindow", "UIWindowScene", "UIScene", "UIViewController", "UIScrollView", "objc2-core-foundation"] }
+objc2-core-foundation = "0.3"
+block2 = "0.6"
+aureole-platform = { path = "../platform", version = "0.0.1-beta.7" }
+
+# Android：系统的网页组件（WebView），由框架的 Java 活动建、放在元素的位置上
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+aureole-platform = { path = "../platform", version = "0.0.1-beta.7" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.3"

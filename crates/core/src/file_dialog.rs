@@ -1,11 +1,7 @@
 //! 文件对话框：选择文件、文件夹、保存位置。真正弹出由系统那一侧做（[`crate::host::SystemBackend::file_dialog`]）。
 
 use std::future::Future;
-use std::marker::PhantomData;
 use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll, Waker};
 
 /// 文件对话框的种类
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,8 +41,15 @@ pub struct FileDialogRequest {
     pub filters: Vec<FileFilter>,
 }
 
+impl FileDialogRequest {
+    /// 这一种对话框的默认请求：单选、没有标题、起始目录、默认文件名和文件类型限制
+    pub fn new(kind: FileDialogKind) -> Self {
+        Self { kind, multiple: false, title: None, directory: None, file_name: None, filters: Vec::new() }
+    }
+}
+
 /// 对话框完成时的回调：用户选好的路径，取消时是空列表。可能在别的线程调用
-pub type FileDialogDone = Box<dyn FnOnce(Vec<PathBuf>) + Send>;
+pub type FileDialogDone = crate::oneshot::Done<Vec<PathBuf>>;
 
 /// 系统的文件对话框，异步：对话框开着时界面照常运行和动画（不是阻塞的模态循环）。
 ///
@@ -140,54 +143,8 @@ impl FileDialog {
         async move { dialog.await.into_iter().next() }
     }
 
-    fn show(self, kind: FileDialogKind, multiple: bool) -> Dialog {
+    fn show(self, kind: FileDialogKind, multiple: bool) -> crate::oneshot::Waiting<Vec<PathBuf>> {
         let request = FileDialogRequest { kind, multiple, title: self.title, directory: self.directory, file_name: self.file_name, filters: self.filters };
-        let state = Arc::new(Mutex::new(State::default()));
-        let s = state.clone();
-        // Windows、Linux 上在对话框自己的线程里调用：只放下结果、唤醒等它的任务，回到主线程再继续
-        let done: FileDialogDone = Box::new(move |paths: Vec<PathBuf>| {
-            let waker = {
-                let mut s = lock(&s);
-                s.result = Some(paths);
-                s.waker.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        });
-        crate::system::show_file_dialog(request, done);
-        Dialog { state, _main_thread: PhantomData }
-    }
-}
-
-#[derive(Default)]
-struct State {
-    result: Option<Vec<PathBuf>>,
-    waker: Option<Waker>,
-}
-
-fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
-    state.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// 用户关掉对话框时完成
-struct Dialog {
-    state: Arc<Mutex<State>>,
-    /// 只在主线程等（不是 `Send`）：结果虽然从别的线程交回来，等它的任务要留在主线程
-    _main_thread: PhantomData<*const ()>,
-}
-
-impl Future for Dialog {
-    type Output = Vec<PathBuf>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<PathBuf>> {
-        let mut state = lock(&self.state);
-        match state.result.take() {
-            Some(paths) => Poll::Ready(paths),
-            None => {
-                state.waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
+        crate::oneshot::wait(move |done| crate::system::show_file_dialog(request, done))
     }
 }

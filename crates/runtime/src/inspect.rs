@@ -5,9 +5,13 @@
 //! 窗口打开时由运行时直接告诉代理（要交元素树的句柄，它不进公开接口），渲染线程每帧的分段由渲染线程自己交。
 //! 性能页的读数要问系统和渲染器：这里把读法装给代理（[`perf_reading`]）。
 
-use devtools::agent::{self, PointerInput};
+use devtools::agent;
+#[cfg(not(target_os = "android"))]
+use devtools::agent::PointerInput;
 use devtools::perf::{self, Reading, ThreadReading};
+#[cfg(not(target_os = "android"))]
 use winit::event::{ElementState, WindowEvent};
+#[cfg(not(target_os = "android"))]
 use winit::keyboard::{Key, NamedKey};
 
 use crate::app::App;
@@ -66,6 +70,11 @@ fn app_name() -> String {
     std::env::current_exe().ok().and_then(|path| Some(path.file_stem()?.to_string_lossy().into_owned())).unwrap_or_else(|| "应用".to_owned())
 }
 
+/// Android 上没有窗口库，宿主不发窗口系统事件
+#[cfg(target_os = "android")]
+fn platform_event(_event: &PlatformEvent) {}
+
+#[cfg(not(target_os = "android"))]
 fn platform_event(event: &PlatformEvent) {
     let Some(raw) = event.raw().downcast_ref::<WindowEvent>() else { return };
     let input = match raw {

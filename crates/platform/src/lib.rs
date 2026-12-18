@@ -18,6 +18,10 @@
 mod display;
 mod alert;
 mod backend;
+mod biometrics;
+mod device;
+mod hotkey;
+mod location;
 pub mod clipboard;
 #[cfg(target_os = "macos")]
 mod drag;
@@ -34,6 +38,8 @@ pub mod headless;
 pub mod single_instance;
 #[cfg(target_os = "ios")]
 pub mod ios;
+#[cfg(target_os = "android")]
+pub mod android;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -43,20 +49,25 @@ mod menu;
 mod modal;
 mod native;
 pub mod open;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub mod overlay;
 pub mod process;
 pub mod system;
 pub mod threads;
 pub mod title_bar;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use title_bar::{OnTitleBarChange, ResizeEdge, TitleBar, TitleBarAction, TitleBarMetrics, TitleBarOptions, WindowButton, WindowButtons, WindowMaterial};
 pub use backend::{
     AppearanceService, Capabilities, ClipboardService, CompositionTarget, Conventions, DialogService, EnvironmentService,
-    Haptic, SingleInstanceService, LineEdgeKeys, MenuEntry, MenuItemId, MenuItemModel, MenuItemUpdate, MenuModel, MenuService, ModifierKey,
-    NotificationActivation, NotificationRequest, NotificationResponse, NotificationService, OnLiveResize, OnMenuItem, OnNotificationActivation, OnNotificationResponse, OnTrayClick, PlatformBackend, PlatformError, PlatformWindow, RedoKeys, ShellService,
+    Haptic, Orientation, SingleInstanceService, LineEdgeKeys, MenuEntry, MenuItemId, MenuItemModel, MenuItemUpdate, MenuModel, MenuService, ModifierKey,
+    NotificationActivation, NotificationRequest, NotificationResponse, NotificationService, OnLiveResize, OnMenuItem, OnNotificationActivation, OnNotificationResponse, OnTrayClick, PlatformBackend, PlatformError, PlatformWindow, RedoKeys, ShareContent, ShellService,
     SubmenuModel, TrayIconFormat, TrayImage, TrayModel, TrayService, WindowService,
 };
+pub use biometrics::{BiometricDone, BiometricFailure, BiometricKind, BiometricRequest};
+pub use hotkey::{HotKey, OnHotKey};
+pub use location::{Fix, LocationFailure, LocationRequest, OnFix};
 pub use frame::{FrameClock, FrameClockKind, FrameClockOptions, FrameRateRange, FrameTime, PresentFeedback, monotonic_time};
 pub use clipboard::{ClipFormat, ClipboardContent, RgbaImage};
 pub use external_drag::accept_custom_format;
@@ -113,4 +124,52 @@ pub fn user_cache_dir() -> Option<PathBuf> {
     } else {
         std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| home().map(|h| h.join(".cache")))
     }
+}
+
+/// 打包时带上的资源（`[package.metadata.bundle]` 的 `resources`，每一项按自己的名字）放在哪个目录：
+/// macOS 的 .app 里是 `Contents/Resources`；Linux 的 .deb、AppImage 里是 `usr/lib/<程序名>`；
+/// Android 上是活动第一次启动（和每次更新以后）从安装包里解压出来的应用私有目录；iOS、Windows、
+/// 框架画的安装程序装的是程序所在的目录。没打包运行（`cargo run`）时资源还在包的目录里，
+/// `aureole::resource!` 两种情况都找得到。拿不到程序的路径时是 `None`
+pub fn resource_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    return android::resource_dir();
+    #[cfg(not(target_os = "android"))]
+    {
+        let os = if cfg!(target_os = "macos") {
+            Layout::MacApp
+        } else if cfg!(all(unix, not(target_os = "ios"))) {
+            Layout::LinuxLib
+        } else {
+            Layout::NextToProgram
+        };
+        resource_dir_of(&std::env::current_exe().ok()?, os)
+    }
+}
+
+/// 各系统的安装包把资源放在哪（见 [`resource_dir`]）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "android", allow(dead_code))]
+enum Layout {
+    /// .app 里的 `Contents/MacOS/程序` 旁边的 `Contents/Resources`；不在 .app 里时是程序所在的目录
+    MacApp,
+    /// `usr/bin/程序` 对应的 `usr/lib/<程序名>`（存在时）；否则是程序所在的目录
+    LinuxLib,
+    NextToProgram,
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn resource_dir_of(exe: &Path, layout: Layout) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    match layout {
+        Layout::MacApp if dir.ends_with("Contents/MacOS") => return Some(dir.parent()?.join("Resources")),
+        Layout::LinuxLib => {
+            let lib = dir.parent()?.join("lib").join(exe.file_name()?);
+            if lib.is_dir() {
+                return Some(lib);
+            }
+        }
+        _ => {}
+    }
+    Some(dir.to_path_buf())
 }

@@ -5,17 +5,17 @@
 //! 不按字回退，中文显示成方块。这时窗口不要窗口库的装饰，标题栏由框架画在内容区的最上面（[`drawn`]），
 //! 标题用框架的排版（按字回退到系统里有的字体）。它不算内容区：应用要的、读到的大小都不含它，和系统的标题栏一样
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use aureole_core::{Rect, TitleBarInfo};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use platform::{TitleBar, TitleBarMetrics};
 use platform::WindowMaterial;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::window::WindowAttributes;
 
 /// 建窗口时的属性：内容铺满整个窗口、标题栏透明（macOS），去掉标题栏但留着边框和阴影（Windows），去装饰（Linux）。
 /// 有材质的窗口的内容画在系统合成的对象上，不要窗口自己的位图（Windows）
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn window_attributes(attributes: WindowAttributes, title_bar: TitleBar, backdrop: WindowMaterial) -> WindowAttributes {
     let hidden = title_bar == TitleBar::Hidden;
     #[cfg(target_os = "macos")]
@@ -166,7 +166,7 @@ fn window_button(handle: crate::window::WindowHandle, button: platform::WindowBu
 
 /// 平台给的度量换成界面读的值：内容从窗口按钮的另一边开始，和窗口边之间留多宽，和按钮之间也留多宽。
 /// 按钮在窗口右半边时（从右到左的系统语言）让开的是右边
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn info(metrics: TitleBarMetrics, window_width: f32) -> TitleBarInfo {
     let (mut inset_left, mut inset_right) = (0.0, 0.0);
     if let Some([x, _, width, _]) = metrics.controls {

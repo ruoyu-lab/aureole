@@ -31,14 +31,26 @@ struct Entry {
     texture: wgpu::Texture,
     /// 建在哪个设备上（[`Gpu::id`]）
     device: u64,
-    /// 浮点 HDR 外部纹理的峰值亮度（8 位 sRGB 纹理为 `None`）
-    hdr_peak: Option<f32>,
+    /// 颜色怎么存
+    colors: Colors,
     /// 换过几次纹理
     replaced: u64,
     /// 内容变过几次（含换纹理）
     content: u64,
     /// 下一帧之前要复制进来的（按给的先后）
     copies: Vec<Copy>,
+}
+
+/// 外部纹理里的颜色怎么存，决定着色器采样以后怎么换成线性预乘的颜色
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Colors {
+    /// 8 位 sRGB 格式，存的是线性的颜色预乘以后再编码（和图片一样），硬件采样时解码就对了
+    Srgb8,
+    /// 8 位、不带 sRGB 的格式，存的是 sRGB 编码以后再预乘的颜色（CEF 交来的像素就是这样）：
+    /// 着色器先去掉预乘、解码，再按线性预乘。按 sRGB 格式让硬件解码时半透明的地方会偏暗
+    EncodedPremultiplied,
+    /// 半精度浮点（线性、扩展范围）的 HDR 内容，`peak` 是最亮的分量，供色调映射
+    Float16 { peak: f32 },
 }
 
 /// 要复制进外部纹理的一块（[`ExternalTexture::copy_from`]）
@@ -75,15 +87,15 @@ pub(crate) fn bump_revision() {
     REGISTRY.revision.fetch_add(1, Ordering::AcqRel);
 }
 
-/// 供同 crate 的 [`crate::gpu_surface`] 按编号登记或替换目标纹理（可附带 HDR 峰值亮度）
-pub(crate) fn set_for_id(id: u32, gpu: &Gpu, texture: wgpu::Texture, hdr_peak: Option<f32>) {
+/// 供同 crate 的 [`crate::gpu_surface`] 按编号登记或替换目标纹理（颜色怎么存见 [`Colors`]）
+pub(crate) fn set_for_id(id: u32, gpu: &Gpu, texture: wgpu::Texture, colors: Colors) {
     let mut entries = entries();
     let entry = entries
         .entry(id)
-        .or_insert_with(|| Entry { texture: texture.clone(), device: gpu.id(), hdr_peak, replaced: 0, content: 0, copies: Vec::new() });
+        .or_insert_with(|| Entry { texture: texture.clone(), device: gpu.id(), colors, replaced: 0, content: 0, copies: Vec::new() });
     entry.texture = texture;
     entry.device = gpu.id();
-    entry.hdr_peak = hdr_peak;
+    entry.colors = colors;
     entry.replaced += 1;
     entry.content += 1;
     let cleared = entry.copies.len();
@@ -122,7 +134,14 @@ impl ExternalTexture {
     /// 用 [`Self::copy_from`] 交新内容、纹理又能当渲染目标（`RENDER_ATTACHMENT`）时，共用内存的设备上复制改成画一遍：
     /// 这时 sRGB 格式的纹理要带上不编码的视图格式（`view_formats` 里有 `format.remove_srgb_suffix()`），按原样的字节写
     pub fn set(&self, gpu: &Gpu, texture: wgpu::Texture) {
-        set_for_id(self.id, gpu, texture, None);
+        set_for_id(self.id, gpu, texture, Colors::Srgb8);
+    }
+
+    /// 和 [`Self::set`] 一样，只是 `texture` 是 8 位、不带 sRGB 的格式（`Bgra8Unorm`、`Rgba8Unorm`），
+    /// 存的是 sRGB 编码以后再预乘的颜色：CEF、多数系统合成的表面交来的像素是这样。
+    /// 着色器采样以后先去掉预乘、解码、再按线性预乘，半透明的地方和别的元素画的一样亮
+    pub fn set_encoded_premultiplied(&self, gpu: &Gpu, texture: wgpu::Texture) {
+        set_for_id(self.id, gpu, texture, Colors::EncodedPremultiplied);
     }
 
     /// 下一帧用 `source` 的内容放在 `origin`（物理像素）：渲染线程画下一帧之前把它复制进登记的纹理（格式要一样），
@@ -271,7 +290,7 @@ pub(crate) fn sync(images: &mut Images, gpu: &Gpu, seen: &mut Seen) -> bool {
                 changed = true;
             }
             _ => {
-                images.set_external(&gpu.device, &gpu.queue, id, &entry.texture, entry.hdr_peak);
+                images.set_external(&gpu.device, &gpu.queue, id, &entry.texture, entry.colors);
                 seen.entries.insert(id, state);
                 changed = true;
             }

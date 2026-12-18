@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::sync::{Mutex, MutexGuard};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -34,7 +34,7 @@ use generic as imp;
 pub struct NativeBackend {
     /// 剪贴板实例，第一次用时建、之后一直留着：X11 上最后一个实例释放时剪贴板的内容会没了，
     /// 释放时还要等剪贴板管理器来取（会卡住调用方）；iOS 直接走 `UIPasteboard`
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     clipboard: Mutex<Option<arboard::Clipboard>>,
 }
 
@@ -42,7 +42,7 @@ pub struct NativeBackend {
 pub fn native() -> &'static NativeBackend {
     static NATIVE: OnceLock<NativeBackend> = OnceLock::new();
     NATIVE.get_or_init(|| NativeBackend {
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         clipboard: Mutex::new(None),
     })
 }
@@ -67,7 +67,7 @@ pub fn with_backend<R>(f: impl FnOnce(&dyn PlatformBackend) -> R) -> R {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -97,12 +97,14 @@ impl NativeBackend {
         let kind = crate::frame::windows_clock_kind();
         #[cfg(target_os = "linux")]
         let kind = if std::env::var_os("WAYLAND_DISPLAY").is_some() { FrameClockKind::SurfaceFrame } else { FrameClockKind::Timer };
-        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux")))]
+        #[cfg(target_os = "android")]
+        let kind = FrameClockKind::Choreographer;
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux", target_os = "android")))]
         let kind = FrameClockKind::Timer;
         kind
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn with_clipboard<T>(&self, f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>) -> Result<T, PlatformError> {
         let mut slot = lock(&self.clipboard);
         if slot.is_none() {
@@ -118,7 +120,7 @@ fn timer_requested() -> bool {
     std::env::var_os("AUREOLE_FRAME_CLOCK").is_some_and(|v| v == "timer")
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn clipboard_error(error: arboard::Error) -> PlatformError {
     match error {
         arboard::Error::ClipboardNotSupported => PlatformError::Unsupported("这个环境没有剪贴板".into()),
@@ -128,7 +130,7 @@ fn clipboard_error(error: arboard::Error) -> PlatformError {
 }
 
 /// 路径转成绝对路径，不存在时是错误（不调用系统）
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn existing(path: &Path) -> Result<PathBuf, PlatformError> {
     let absolute = std::path::absolute(path).map_err(PlatformError::from)?;
     if absolute.exists() { Ok(absolute) } else { Err(PlatformError::System(format!("不存在：{}", absolute.display()).into())) }
@@ -140,6 +142,8 @@ impl PlatformBackend for NativeBackend {
             "macos"
         } else if cfg!(target_os = "ios") {
             "ios"
+        } else if cfg!(target_os = "android") {
+            "android"
         } else if cfg!(target_os = "windows") {
             "windows"
         } else if cfg!(target_os = "linux") {
@@ -152,6 +156,7 @@ impl PlatformBackend for NativeBackend {
     fn capabilities(&self) -> Capabilities {
         let macos = cfg!(target_os = "macos");
         let ios = cfg!(target_os = "ios");
+        let android = cfg!(target_os = "android");
         // macOS、Windows 都有的：拖到应用外面、指针位置、显示器颜色能力、低电量（省电模式）、打印
         let macos_or_windows = cfg!(any(target_os = "macos", target_os = "windows"));
         let desktop = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
@@ -159,13 +164,13 @@ impl PlatformBackend for NativeBackend {
             frame_clock: self.best_frame_clock(),
             supports_menu_bar: self.menu().is_some(),
             supports_tray: self.tray().is_some(),
-            supports_clipboard: desktop || ios,
-            supports_clipboard_image: desktop || ios,
-            supports_clipboard_files: desktop,
+            supports_clipboard: desktop || ios || android,
+            supports_clipboard_image: desktop || ios || android,
+            supports_clipboard_files: desktop || android,
             supports_clipboard_rich_text: cfg!(any(target_os = "macos", target_os = "windows")),
             supports_clipboard_multiple_formats: cfg!(any(target_os = "macos", target_os = "windows", target_os = "ios")),
             supports_clipboard_custom: cfg!(any(target_os = "macos", target_os = "windows")),
-            supports_file_dialog: desktop || ios,
+            supports_file_dialog: desktop || ios || android,
             supports_notification: system::imp::notification_available(),
             supports_notification_actions: system::imp::notification_available(),
             supports_drag_out: macos_or_windows,
@@ -173,16 +178,27 @@ impl PlatformBackend for NativeBackend {
             supports_pointer_position: macos_or_windows,
             supports_display_color: macos_or_windows,
             supports_open_events: ios || crate::open::imp::delivers_events(),
-            supports_settings_watch: desktop || ios,
-            supports_low_power_detection: macos_or_windows || ios,
-            supports_single_instance: cfg!(all(any(unix, windows), not(target_os = "ios"))),
+            supports_settings_watch: desktop || ios || android,
+            supports_low_power_detection: macos_or_windows || ios || android,
+            supports_single_instance: cfg!(all(any(unix, windows), not(any(target_os = "ios", target_os = "android")))),
             supports_hidden_title_bar: desktop,
             supports_title_bar_controls: macos,
             supports_snap_layouts: snap_layouts_available(),
             supports_window_backdrop: macos || backdrop_available(),
             supports_print: macos_or_windows,
             touch_primary: cfg!(any(target_os = "ios", target_os = "android")),
-            supports_haptic: ios,
+            supports_haptic: ios || android,
+            supports_share: ios || android,
+            supports_photo_picker: ios || android,
+            supports_camera: ios || android,
+            supports_keep_awake: desktop || ios || android,
+            supports_orientation: ios || android,
+            supports_badge: macos_or_windows || ios || cfg!(target_os = "linux"),
+            supports_secrets: desktop || ios || android,
+            supports_global_shortcuts: crate::hotkey::available(),
+            supports_launch_at_login: desktop,
+            supports_biometrics: macos_or_windows || ios || android,
+            supports_location: desktop || ios || android,
         }
     }
 
@@ -210,6 +226,12 @@ impl PlatformBackend for NativeBackend {
         #[cfg(target_os = "linux")]
         if let Some(clock) = crate::frame::WaylandClock::new(window, options.rate) {
             return Box::new(clock);
+        }
+        #[cfg(target_os = "android")]
+        if let Some(waker) = options.waker.clone() {
+            let interval = options.rate.interval();
+            let stage = crate::frame::Stage::new(FrameClockKind::Choreographer, move || Ok(crate::frame::ChoreographerSource::new(interval)));
+            return Box::new(crate::frame::BlockingClock::spawn(options.rate, waker, vec![stage]));
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux")))]
         let _ = window;
@@ -261,8 +283,66 @@ impl PlatformBackend for NativeBackend {
     fn haptic(&self, kind: Haptic) {
         #[cfg(target_os = "ios")]
         crate::ios::haptic(kind);
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "android")]
+        crate::android::haptic(kind);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let _ = kind;
+    }
+
+    fn set_keep_awake(&self, on: bool) -> bool {
+        crate::device::set_keep_awake(on)
+    }
+
+    fn set_orientation(&self, orientation: crate::Orientation) -> bool {
+        crate::device::set_orientation(orientation)
+    }
+
+    fn set_badge(&self, count: u32) -> bool {
+        crate::device::set_badge(count)
+    }
+
+    fn read_secret(&self, key: &str) -> Result<Option<Vec<u8>>, PlatformError> {
+        crate::device::read_secret(key)
+    }
+
+    fn write_secret(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
+        crate::device::write_secret(key, value)
+    }
+
+    fn delete_secret(&self, key: &str) -> Result<(), PlatformError> {
+        crate::device::delete_secret(key)
+    }
+
+    fn register_hotkey(&self, hotkey: &crate::HotKey, on_press: crate::OnHotKey) -> Result<u32, PlatformError> {
+        crate::hotkey::register(hotkey, on_press)
+    }
+
+    fn unregister_hotkey(&self, id: u32) {
+        crate::hotkey::unregister(id);
+    }
+
+    fn set_launch_at_login(&self, on: bool) -> Result<(), PlatformError> {
+        crate::device::set_launch_at_login(on)
+    }
+
+    fn launches_at_login(&self) -> bool {
+        crate::device::launches_at_login()
+    }
+
+    fn biometric_kind(&self) -> Option<crate::BiometricKind> {
+        crate::biometrics::kind()
+    }
+
+    fn authenticate(&self, request: crate::BiometricRequest, done: crate::BiometricDone) {
+        crate::biometrics::authenticate(request, done);
+    }
+
+    fn start_location(&self, request: crate::LocationRequest, on_fix: crate::OnFix) -> Result<u32, PlatformError> {
+        crate::location::start(request, on_fix)
+    }
+
+    fn stop_location(&self, id: u32) {
+        crate::location::stop(id);
     }
 
 }
@@ -430,13 +510,13 @@ impl WindowService for NativeBackend {
             let _ = (options, on_change);
             crate::title_bar::windows::attach(window)
         }
-        // 窗口库管去装饰、拖动和改大小（窗口边缘的命中在运行时里），平台层没有要做的；iOS 没有窗口标题栏
-        #[cfg(target_os = "ios")]
+        // 窗口库管去装饰、拖动和改大小（窗口边缘的命中在运行时里），平台层没有要做的；手机上没有窗口标题栏
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             let _ = (window, options, on_change);
-            Err(PlatformError::Unsupported("iOS 没有窗口标题栏".into()))
+            Err(PlatformError::Unsupported("手机上没有窗口标题栏".into()))
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android")))]
         {
             let _ = (window, options, on_change);
             Ok(())
@@ -473,13 +553,13 @@ impl WindowService for NativeBackend {
         return crate::title_bar::macos::metrics(window);
         #[cfg(target_os = "windows")]
         return crate::title_bar::windows::metrics(window);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             let _ = window;
             None
         }
         // Linux 上系统不给标题栏的高度（标题栏是窗口管理器或者客户端自己画的），给一个常见的高度
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android")))]
         {
             let _ = window;
             Some(TitleBarMetrics { height: 36.0, controls: None })
@@ -644,21 +724,27 @@ impl EnvironmentService for NativeBackend {
     fn preferred_language(&self) -> Option<String> {
         #[cfg(target_os = "ios")]
         return crate::ios::preferred_language();
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "android")]
+        return crate::android::preferred_language();
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         imp::preferred_language()
     }
 
     fn is_low_power_mode(&self) -> bool {
         #[cfg(target_os = "ios")]
         return crate::ios::is_low_power_mode();
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "android")]
+        return crate::android::is_low_power_mode();
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         imp::is_low_power_mode()
     }
 
     fn bundle_name(&self) -> Option<String> {
         #[cfg(target_os = "ios")]
         return crate::ios::bundle_name();
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "android")]
+        return crate::android::bundle_name();
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         imp::bundle_name()
     }
 }
@@ -667,7 +753,9 @@ impl ClipboardService for NativeBackend {
     fn read_text(&self) -> Result<Option<String>, PlatformError> {
         #[cfg(target_os = "ios")]
         return crate::ios::clipboard::read_text();
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "android")]
+        return crate::android::clipboard::read_text();
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         self.with_clipboard(|clipboard| match clipboard.get_text() {
             Ok(text) => Ok(Some(text)),
             // 剪贴板里没有文字
@@ -680,7 +768,9 @@ impl ClipboardService for NativeBackend {
     fn write_text(&self, text: &str) -> Result<(), PlatformError> {
         #[cfg(target_os = "ios")]
         return crate::ios::clipboard::write_text(text);
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "android")]
+        return crate::android::clipboard::write_text(text);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             #[cfg(target_os = "windows")]
             let text = crate::clipboard::windows::to_crlf(text);
@@ -703,8 +793,13 @@ impl ClipboardService for NativeBackend {
         crate::ios::clipboard::formats()
     }
 
+    #[cfg(target_os = "android")]
+    fn formats(&self) -> Result<Vec<ClipFormat>, PlatformError> {
+        crate::android::clipboard::formats()
+    }
+
     /// arboard 问不了有哪些格式，只能每种读一次（要把数据传过来）。不常用，先这样
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android")))]
     fn formats(&self) -> Result<Vec<ClipFormat>, PlatformError> {
         let mut formats = Vec::new();
         if !self.read_files()?.is_empty() {
@@ -750,7 +845,12 @@ impl ClipboardService for NativeBackend {
         crate::ios::clipboard::read_image()
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    fn read_image(&self) -> Result<Option<RgbaImage>, PlatformError> {
+        crate::android::clipboard::read_image()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android")))]
     fn read_image(&self) -> Result<Option<RgbaImage>, PlatformError> {
         self.with_clipboard(|clipboard| match clipboard.get_image() {
             Ok(image) => Ok(Some(RgbaImage { width: image.width as u32, height: image.height as u32, rgba: Arc::from(image.bytes.into_owned()) })),
@@ -774,7 +874,12 @@ impl ClipboardService for NativeBackend {
         Ok(Vec::new())
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    fn read_files(&self) -> Result<Vec<PathBuf>, PlatformError> {
+        crate::android::clipboard::read_files()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android")))]
     fn read_files(&self) -> Result<Vec<PathBuf>, PlatformError> {
         self.with_clipboard(|clipboard| match clipboard.get().file_list() {
             Ok(files) => Ok(files),
@@ -808,8 +913,13 @@ impl ClipboardService for NativeBackend {
         crate::ios::clipboard::write(content)
     }
 
+    #[cfg(target_os = "android")]
+    fn write(&self, content: &ClipboardContent) -> Result<(), PlatformError> {
+        crate::android::clipboard::write(content)
+    }
+
     /// arboard 一次只放一种：文件、图片、文字里最优先的一种（带格式的文字只剩它的纯文字）；应用自己定的格式放不了
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android")))]
     fn write(&self, content: &ClipboardContent) -> Result<(), PlatformError> {
         if !content.custom.is_empty() {
             tracing::debug!("这个平台的剪贴板放不了应用自己定的格式，只放别的");
@@ -864,6 +974,26 @@ impl DialogService for NativeBackend {
         #[cfg(target_os = "windows")]
         crate::print::windows::print(setup, title, pages, done);
     }
+
+    #[cfg(target_os = "android")]
+    fn pick_photos(&self, limit: usize, include_videos: bool, done: DialogDone) {
+        crate::android::media::pick_photos(limit, include_videos, done);
+    }
+
+    #[cfg(target_os = "android")]
+    fn take_photo(&self, done: DialogDone) {
+        crate::android::media::take_photo(done);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn pick_photos(&self, limit: usize, include_videos: bool, done: DialogDone) {
+        crate::ios::media::pick_photos(limit, include_videos, done);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn take_photo(&self, done: DialogDone) {
+        crate::ios::media::take_photo(done);
+    }
 }
 
 impl ShellService for NativeBackend {
@@ -877,13 +1007,13 @@ impl ShellService for NativeBackend {
     }
 
     fn open_path(&self, path: &Path) -> Result<(), PlatformError> {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             let _ = path;
-            tracing::debug!("iOS 不支持直接打开本地路径");
-            Err(PlatformError::Unsupported("iOS 不支持用默认应用直接打开本地路径".into()))
+            tracing::debug!("手机上不支持直接打开本地路径");
+            Err(PlatformError::Unsupported("手机上不支持用默认应用直接打开本地路径".into()))
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             let path = existing(path)?;
             if system::imp::open_path(&path) { Ok(()) } else { Err(PlatformError::System(format!("系统没能打开 {}", path.display()).into())) }
@@ -891,13 +1021,13 @@ impl ShellService for NativeBackend {
     }
 
     fn reveal_path(&self, path: &Path) -> Result<(), PlatformError> {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             let _ = path;
-            tracing::debug!("iOS 不支持在文件管理器里定位路径");
-            Err(PlatformError::Unsupported("iOS 不支持在文件管理器里显示本地路径".into()))
+            tracing::debug!("手机上不支持在文件管理器里定位路径");
+            Err(PlatformError::Unsupported("手机上不支持在文件管理器里显示本地路径".into()))
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         {
             let path = existing(path)?;
             if system::imp::reveal_path(&path) {
@@ -906,6 +1036,16 @@ impl ShellService for NativeBackend {
                 Err(PlatformError::System(format!("没能在文件管理器里显示 {}", path.display()).into()))
             }
         }
+    }
+
+    #[cfg(target_os = "android")]
+    fn share(&self, content: &crate::ShareContent) -> Result<(), PlatformError> {
+        crate::android::media::share(content)
+    }
+
+    #[cfg(target_os = "ios")]
+    fn share(&self, content: &crate::ShareContent) -> Result<(), PlatformError> {
+        crate::ios::media::share(content)
     }
 }
 
@@ -918,7 +1058,7 @@ impl NotificationService for NativeBackend {
         system::imp::show_notification(request, on_response)
     }
 
-    #[cfg(any(target_os = "windows", target_os = "ios"))]
+    #[cfg(any(target_os = "windows", target_os = "ios", target_os = "android"))]
     fn listen_activations(&self, on_activation: crate::OnNotificationActivation) {
         system::imp::listen_notification_activations(on_activation);
     }
@@ -1035,13 +1175,13 @@ impl TrayService for NativeBackend {
 
 impl SingleInstanceService for NativeBackend {
     fn acquire(&self, id: &str, wait: bool) -> Result<InstanceRole, PlatformError> {
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         {
             let _ = (id, wait);
-            tracing::debug!("iOS 由系统保证单实例，不支持自定义单实例锁和本地通道");
-            Err(PlatformError::Unsupported("iOS 不支持单实例锁和本地通道".into()))
+            tracing::debug!("手机上由系统保证单实例，不支持自定义单实例锁和本地通道");
+            Err(PlatformError::Unsupported("手机上不支持单实例锁和本地通道".into()))
         }
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         crate::single_instance::acquire(id, wait).map_err(PlatformError::from)
     }
 
@@ -1064,7 +1204,7 @@ mod generic {
     use raw_window_handle::HasWindowHandle;
 
     /// Windows：省电模式（节电模式、节能模式）开着；其他平台总是 `false`
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn is_low_power_mode() -> bool {
         #[cfg(target_os = "windows")]
         return crate::system::windows::is_low_power_mode();
@@ -1079,7 +1219,7 @@ mod generic {
     }
 
     /// Windows：用户界面语言的第一项（如 `"zh-CN"`）；其他系统：语言环境变量
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn preferred_language() -> Option<String> {
         #[cfg(target_os = "windows")]
         if let Some(language) = windows_language() {
@@ -1107,7 +1247,7 @@ mod generic {
         }
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn bundle_name() -> Option<String> {
         None
     }

@@ -174,7 +174,7 @@ pub fn read_rich_text() -> Option<Vec<Span>> {
 }
 
 /// RTF 换成一段一段的（拖进来的带格式的文字也用它）
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn spans_from_rtf(bytes: &[u8]) -> Vec<SpanInfo> {
     rtf::parse(bytes).into_iter().map(from_run).collect()
 }
@@ -243,7 +243,7 @@ fn platform_content(text: Option<String>, rich_text: &[SpanInfo], image: Option<
 }
 
 /// 拖到应用外面的内容换成交给平台的（和剪贴板同一套表示）
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn drag_content(out: &aureole_core::DragOut) -> platform::ClipboardContent {
     platform_content(out.text_content().map(str::to_owned), out.rich_text_content(), out.image_content(), out.paths(), out.custom_content().to_vec())
 }

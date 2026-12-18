@@ -69,7 +69,7 @@ pub fn set_group_cache_budget(bytes: u64) {
 pub(crate) type PresentHandoff = SyncSender<DrawnFrame>;
 
 /// 改大小之后的这一帧怎么和窗口的新大小对上
-#[cfg_attr(target_os = "ios", allow(dead_code))]
+#[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 pub(crate) enum ResizeSync {
     /// 画好的纹理交回主线程呈现，进系统改窗口大小的事务（macOS）
     Handoff(PresentHandoff),
@@ -88,7 +88,7 @@ pub(crate) struct DrawnFrame {
 
 impl DrawnFrame {
     /// 呈现：进调用线程的系统动画事务（渲染线程取纹理前设好了，见 [`render::set_surface_present_in_transaction`]）
-    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn present(self) {
         self.queue.present(self.texture);
     }
@@ -114,7 +114,7 @@ pub(crate) enum RenderMsg {
     /// 带着 [`ResizeSync`] 时，这一帧按它和窗口的新大小对上
     ResizeFrameDone(Option<ResizeSync>),
     /// 窗口被完全挡住 / 重新露出来
-    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     Occluded(bool),
     /// 表面的颜色输出：扩展范围（广色域、HDR）还是 8 位 sRGB，显示器此刻的余量（8 位时是 1）
     Output { extended: bool, headroom: f32 },
@@ -123,11 +123,12 @@ pub(crate) enum RenderMsg {
     /// 设备丢失、渲染线程出错重建后：图集和图片的完整内容（之前的增量更新作废），和此刻完整的显示列表
     /// （渲染线程上传完就放手，不留着整份列表）
     Refill { atlas: Vec<AtlasUpdate>, list: Arc<DisplayList> },
-    /// 进入后台（iOS）：清理缓存、等待在途 GPU 工作完成后交还表面并挂起，完成后经通道确认
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    /// 进入后台（iOS、Android）：清理缓存、等待在途 GPU 工作完成后交还表面并挂起，完成后经通道确认
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
     Suspend(SyncSender<()>),
-    /// 回到前台（iOS）：装回已在主线程配置好的表面，恢复绘制（UIKit 要求 `CAMetalLayer` 属性修改在主线程执行）
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    /// 回到前台（iOS、Android）：装回已在主线程配置好的表面，恢复绘制（UIKit 要求 `CAMetalLayer` 属性修改在主线程执行；
+    /// Android 进后台时系统收回了表面，回来是一个新的）
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
     Resume {
         surface: wgpu::Surface<'static>,
         caps: wgpu::SurfaceCapabilities,
@@ -145,8 +146,11 @@ pub(crate) enum RenderMsg {
         viewport: Viewport,
     },
     /// 系统内存紧张：立即释放可重建的分组缓存与未使用离屏纹理
-    #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
     MemoryWarning,
+    /// 前面的消息都处理完了就确认（Android：旧活动的表面要没了，确认渲染线程已经换到新表面、不再碰它）
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Barrier(SyncSender<()>),
     Quit,
 }
 
@@ -273,6 +277,10 @@ pub(crate) struct RenderThread {
     external: u64,
     /// 表面这会儿给不出纹理（超时、窗口看不见）：要画的留着，等下一条消息来了再试，不空转
     surface_blocked: bool,
+    /// Android：上一帧在第几次刷新里、什么时候呈现的；一次刷新里呈现了两帧时（打开、回到前台、改大小时的那几帧）
+    /// 系统的缓冲队列里就多压了一帧，之后每次刷新一帧、一直排不掉，每帧晚一次刷新上屏。这时让帧时钟空过一次刷新，排掉它
+    #[cfg(target_os = "android")]
+    last_present: Option<(u64, Instant)>,
     /// 最近一帧主线程的时间，和收到它的时刻：主线程卡住时滚动、合成层的动画按这个对应关系往后推
     anchor: Option<(f64, Instant)>,
     /// 合成层的动画推进到的宿主时刻：跟着主线程时是它最近一帧的时刻，主线程卡住时往后推，不往回走
@@ -382,6 +390,8 @@ impl RenderThread {
             needs_composite: false,
             external: render::external_revision(),
             surface_blocked: false,
+            #[cfg(target_os = "android")]
+            last_present: None,
             anchor: None,
             host: f64::NEG_INFINITY,
             label,
@@ -617,6 +627,9 @@ impl RenderThread {
                         if !self.suspended {
                             self.renderer.release_caches();
                         }
+                    }
+                    RenderMsg::Barrier(ack) => {
+                        let _ = ack.send(());
                     }
                     RenderMsg::Quit => return,
                 }
@@ -995,6 +1008,15 @@ impl RenderThread {
         }
         if let Some(feedback) = &self.feedback {
             feedback.record_present(Instant::now());
+        }
+        #[cfg(target_os = "android")]
+        {
+            let (vsync, now) = (platform::frame::vsync_count(), Instant::now());
+            // 同一次刷新里、隔得不到一次刷新又呈现了一帧（帧时钟停过以后的第一帧不算：那时刷新的次数没走）
+            if self.last_present.is_some_and(|(last, at)| last == vsync && now - at < self.tick_interval.max(Duration::from_millis(4))) {
+                platform::frame::skip_next_vsync();
+            }
+            self.last_present = Some((vsync, now));
         }
         crate::performance::presented();
         aureole_core::host::record_render(work.elapsed().saturating_sub(waited));

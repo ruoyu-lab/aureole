@@ -77,59 +77,108 @@
 //! | `menu` | 右键菜单（点到了什么交给应用）、编辑命令 |
 //! | `status` | 网站图标、悬停的链接、加载进度和出错、提示文字、崩溃、历史记录、静音、控制台消息 |
 
+mod bridge_js;
+mod origin;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod mobile;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+pub use mobile::*;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod accessibility;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod appearance;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod bridge;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod capture;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod client;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod cookies;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod devtools;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod dialogs;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod engine;
 mod error;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod frames;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod input;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod ipc;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod kind;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod lifecycle;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod menu;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod network;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod popup;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod profile;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod render;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod renderer;
 mod reply;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod script;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod scripts;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod state;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod status;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod tools;
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use bridge::{Bridge, BridgePolicy, WebMessage};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use capture::{Capture, CaptureFormat, CaptureOptions};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use devtools::{Devtools, DevtoolsListener};
 pub use error::{ScriptError, WebError};
-pub use frames::{FrameId, WebFrame, origin_of};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub use frames::{FrameId, WebFrame};
+pub use origin::origin_of;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use network::{
     APP_SCHEME, Body, InterceptedRequest, InterceptedResponse, ResourceKind, SchemeResponder, WebRequest, WebResponse, mime_type_of, register_scheme,
     serve_directory,
 };
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use dialogs::{
     AuthRequest, CertificateError, Dialog, DialogKind, Download, DownloadRequest, DownloadState, FileChooser, FileChooserMode, Permission, PermissionRequest,
 };
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use menu::{ContextMenu, EditFlags, MediaKind};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use popup::{NewWindow, NewWindowKind};
 #[cfg(target_os = "windows")]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use engine::run_bootstrapped;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use engine::{EngineError, is_sandboxed, run_helper};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use cookies::Cookie;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use lifecycle::Lifecycle;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use profile::{Proxy, ScriptTime, UserScript, WebProfile};
 pub use reply::Reply;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use state::{Navigation, WebController};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use status::{ConsoleLevel, ConsoleMessage, Crash, CrashReason, History, HistoryEntry, LoadError};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use tools::{FindResult, HeaderFooter, PdfMargins, PdfOptions};
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use aureole::Element;
 
 /// Windows 上开沙箱时应用的入口：在应用编成的动态库（`[lib] crate-type = ["cdylib"]`）里写一行
@@ -176,6 +225,7 @@ macro_rules! bootstrap_entry {
 
 /// 显示 `controller` 管着的网页的元素。同一个控制器同时只挂在一个元素上；元素卸载时网页转到后台（不关），
 /// 再挂上时接着显示（多标签：每个标签一个控制器，只挂当前的那个）。控制器和元素都放掉时网页关掉
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn web_view(controller: &WebController) -> Element {
     kind::element(controller)
 }

@@ -53,7 +53,7 @@ ITSAppUsesNonExemptEncryption = false
 
 `cargo bundle` 会生成扁平的 `.app` 包结构，包含可执行文件、`Info.plist`（配置场景代理类 `AureoleSceneDelegate`、单场景、`UILaunchScreen`、支持方向、`CADisableMinimumFrameDurationOnPhone`、`LSRequiresIPhoneOS`、`MinimumOSVersion`、`UIRequiredDeviceCapabilities`）以及按 iPhone / iPad 尺寸自动缩放的不透明 PNG 图标（`CFBundleIcons`）。
 
-模拟器包默认使用临时签名（`codesign -s -`）。带 `--run` 时会调用 `xcrun simctl install booted` 和 `xcrun simctl launch booted <identifier>`；如果当前没有已启动的模拟器，命令会给出打开模拟器的提示并停止。
+模拟器包默认使用临时签名（`codesign -s -`），钥匙串要的权限（应用标识和同名的钥匙串分组）在链接时写进可执行文件，应用自己给了 `entitlements` 时用它的。带 `--run` 时会调用 `xcrun simctl install booted` 和 `xcrun simctl launch booted <identifier>`；如果当前没有已启动的模拟器，命令会给出打开模拟器的提示并停止。
 
 ## 真机签名
 
@@ -66,6 +66,8 @@ cargo bundle --target ios --release \
 ```
 
 打包工具会把描述文件拷入 `.app/embedded.mobileprovision`，从描述文件里提取权限字典生成临时 entitlements 文件，再执行 `codesign --entitlements` 签名并验证。如果缺少 `--sign` 或 `--profile`，命令会直接报错并提示所需参数。
+
+声明了 `share-target`（收别的应用分享过来的）时，应用里多一个分享扩展，它的包标识符是 `<包标识符>.share`，也要一个描述文件，用 `--share-profile` 给。两个描述文件都要开同一个应用组 `group.<包标识符>`（在苹果开发者后台给两个标识符都勾上应用组）。打包工具先用扩展的描述文件签扩展，再签应用。模拟器包不用描述文件：两边的应用组权限在链接时写进各自的可执行文件。
 
 ## 一个全屏窗口
 
@@ -154,7 +156,7 @@ pub fn mobile_form() -> Element {
 - `LifecycleEvent::Foreground`：回到前台。框架已重建 GPU 表面并准备恢复绘制；
 - `LifecycleEvent::MemoryWarning`：系统内存吃紧。框架已清理可重建的内部缓存，应用可顺手释放大图或派生缓存。
 
-如果应用通过自定义 URL Scheme 或系统通知被唤起，系统会把打开请求送到 `App::on_open`。
+如果应用通过自定义 URL Scheme、系统通知被唤起，或者别的应用分享过来了东西（切回应用时），系统会把打开请求送到 `App::on_open`。
 
 ```rust
 pub fn lifecycle_main() {
@@ -244,6 +246,13 @@ pub fn system_actions() -> Element {
   - **选文件（`pick_file` / `pick_files`）**：框架在获取系统安全作用域权限后，会把选中的文件**复制到应用的临时目录**再把新路径交给异步结果，并立即释放安全作用域；因此收到路径后即使跨多次异步任务也能稳定读取，应用用完后可自行删除临时副本。
   - **选目录（`pick_directory`）**：仅在回调执行期间持有系统安全作用域访问权限；如果需要长期留存内容，请在回调内读取或复制。
   - **存文件（`save_file`）**：返回应用临时目录下的可写路径，写入完成后系统导出面板会把文件导出到用户挑选的位置。
+- **收别的应用分享过来的**：打包设置写 `share-target`，打包工具放进一个分享扩展（`PlugIns/AureoleShare.appex`），分享的东西放进和应用共用的应用组 `group.<包标识符>`，切回应用时交给 `App::on_open`（`OpenSource::Share`），见[第 17 章](17-系统集成.md#收别的应用分享过来的)。真机签名还要扩展的描述文件（`--share-profile`，见上面的真机签名）。
+- **扫码和相机画面**：`aureole-camera`（`camera` 特性），相机画面用 AVFoundation，要写 `NSCameraUsageDescription`，见[第 36 章](36-扫码和相机.md)。
+- **定位**：`CoreLocation`，要在 `info-plist` 里写 `NSLocationWhenInUseUsageDescription`，见[第 17 章](17-系统集成.md#定位)。
+- **生物识别**：面容 ID、触控 ID（`LocalAuthentication`），用面容 ID 要在 `info-plist` 里写 `NSFaceIDUsageDescription`，见[第 17 章](17-系统集成.md#生物识别)。
+- **屏幕常亮、方向、图标上的数字、安全存储**：关掉空闲计时器、锁定方向（应用声明支持的方向里）、主屏幕的数字（第一次问通知的权限）、钥匙串，见[第 17 章](17-系统集成.md#屏幕常亮方向应用图标上的数字安全存储)。
+- **页面视图（`aureole-webview`）**：WebKit 的页面组件盖在元素的位置上，见[第 27 章的手机上](27-CEF视图.md#手机上)。
+- **分享、照片、拍照（`Share`、`PhotoPicker`、`take_photo`）**：系统的分享面板（iPad 上从窗口中间弹出）、系统的照片选择器（选好的经系统拷进临时目录，不用读相册的权限）、系统的相机（拍好的存成 JPEG 放进临时目录）。拍照要在 `info-plist` 里写 `NSCameraUsageDescription`，见[第 17 章](17-系统集成.md#分享照片和拍照)。
 - **系统通知（`Notification`）**：与 macOS 共用 `UNUserNotificationCenter`，支持首次请求通知权限、发送本地通知，以及点击通知后携带 `.data(..)` 回到 `App::on_open`。自定义通知按钮动作与后台远程推送尚未实现。
 - **系统字体**：自动使用 iOS 系统字体（中文、符号回退与彩色表情均可直接显示，彩色表情由系统 CoreText 光栅化）。
 
@@ -259,10 +268,9 @@ pub fn system_actions() -> Element {
 | 系统打印（`print`） | 返回不支持错误 |
 | 单实例锁（`single_instance`） | `capabilities().supports_single_instance` 为 `false`，申请返回不支持 |
 | 跨应用外部拖放（`external_drag`） | 不接收或发起跨应用拖放 |
-| CEF 视图（`aureole-webview`） | 不支持在 iOS 上打包或运行；跨平台项目需用 `#[cfg(not(target_os = "ios"))]` 条件引入，或改用 `aureole::open_url` 打开外部页面 |
 
 ## 已知限制
 
 - **试验性**：iOS 支持与安全区、键盘、生命周期、触感等移动端接口在 1.0 之前均可能按真实使用反馈调整。
 - **验证范围**：目前已在 iOS 模拟器完成编译、打包、渲染、中文与彩色表情显示、深浅色切换、安全区、软键盘、输入法与组件包适配验证；真机签名流程已由单元测试验证包结构、描述文件权限提取与签名命令构造，但尚未在实体 iPhone 上实际部署。
-- **未覆盖的原生能力**：iPad 多场景、系统共享菜单、相机/相册/定位等原生权限扩展、以及通知上的自定义快捷动作暂未内置。
+- **未覆盖的原生能力**：iPad 多场景、定位等需要权限的原生能力、以及通知上的自定义快捷动作暂未内置。

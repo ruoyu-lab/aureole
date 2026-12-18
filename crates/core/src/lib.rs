@@ -31,6 +31,10 @@ mod element;
 mod event;
 mod field;
 mod file_dialog;
+mod device;
+mod oneshot;
+mod photos;
+mod share;
 mod flow;
 pub mod font;
 mod geometry;
@@ -77,6 +81,12 @@ mod visual_effects;
 pub use accessibility::{Live, RangeValue, Role, Toggled};
 pub use date::{Date, ParseDateError, Time, Weekday};
 pub use file_dialog::{FileDialog, FileDialogDone, FileDialogKind, FileDialogRequest, FileFilter};
+pub use device::{
+    BiometricDone, BiometricError, BiometricKind, BiometricRequest, Biometrics, GlobalShortcut, GlobalShortcutError, KeepAwake, LaunchAtLoginError, OnGlobalShortcut, Orientation, SecretDone, SecretError, SecretRequest, Secrets, global_shortcut,
+    keep_awake, launches_at_login, set_badge, set_launch_at_login, set_orientation, Location, LocationError, LocationRequest, LocationWatch, OnLocation, Position,
+};
+pub use photos::{PhotoPicker, PhotoRequest, take_photo};
+pub use share::{Share, ShareRequest};
 
 pub use property::{Property, PropertyValue};
 pub use animation::{Curve, Easing, Spring, Tween};

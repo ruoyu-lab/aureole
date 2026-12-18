@@ -351,7 +351,9 @@ impl App {
         let prepared = self.prepare();
         #[cfg(target_os = "ios")]
         crate::ios::run(prepared);
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(target_os = "android")]
+        crate::android::run(prepared);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         crate::desktop::run(prepared);
     }
 
@@ -405,13 +407,13 @@ pub(crate) struct PreparedApp {
     pub gpu_preference: GpuPreference,
     pub gpu_requirements: GpuRequirements,
     pub gpu_warmup: Option<platform::GpuWarmup>,
-    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub quits_on_last_window_closed: bool,
     #[cfg(feature = "menus")]
-    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub menu: Option<Menu>,
     #[cfg(feature = "menus")]
-    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub tray: Option<Tray>,
     pub _instance: Option<platform::single_instance::Listening>,
 }

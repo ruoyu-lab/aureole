@@ -47,7 +47,7 @@ static BUS: OnceLock<Option<Connection>> = OnceLock::new();
 
 /// 会话总线，整个进程共用一个连接；连不上（没有桌面会话）时是 `None`，以后也不再试。
 /// 方法调用最多等 2 秒：服务卡住时不至于一直卡着调用方。连接要和总线握手，会阻塞：只在后台线程上调用
-fn bus() -> Option<&'static Connection> {
+pub(crate) fn bus() -> Option<&'static Connection> {
     BUS.get_or_init(|| zbus::blocking::connection::Builder::session().and_then(|b| b.method_timeout(Duration::from_secs(2)).build()).ok())
         .as_ref()
 }

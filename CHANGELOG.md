@@ -1,5 +1,67 @@
 # 更新记录
 
+## 0.0.1-beta.7
+
+第七个测试版：试验性的 Android 支持（自己的 Java 活动加 JNI 的宿主，`cargo bundle --target android` 打 `.apk`）；
+系统能力大幅补齐：分享面板、照片选择、拍照，收别的应用分享过来的，屏幕常亮、方向、应用图标上的数字、安全存储，
+全局快捷键、开机自启，生物识别，定位；新的 `aureole-camera` 从图片里认码、手机上的相机画面边看边认；
+CEF 视图在 iOS、Android 上换成系统的页面组件；资源文件有了统一的取法（`resource!`、`resource_dir()`）。
+
+### 新增
+
+- **Android（试验性，Android 8.0+、64 位 ARM）**：不经过窗口库，框架自己的 Java 活动加 JNI 接进窗口宿主，应用代码不用改
+  （打包工具把可执行文件按共享库链接，`main` 跑在框架的主线程上）。触摸、外接键盘、系统输入法（组字、联想、按用途换键盘）、
+  安全区和软键盘高度、深浅色、前后台、返回键（交给应用一个 `Escape`，没人处理时退到后台）、剪贴板、打开网址、触感、
+  自定义协议的链接、选文件和存文件（系统的文件选择）、系统通知、读屏（TalkBack）；帧时钟用系统的显示同步，交出到上屏约 14 毫秒。
+  `cargo bundle --target android` 打签好名的 `.apk`（调试密钥或自己的密钥库），`--run` 用 adb 装进设备或模拟器并启动。
+  在一台三星手机（Android 17）和模拟器上验证过。见教程第 35 章
+- **分享、照片、拍照**：`Share::new().text(..).url(..).file(..).show()` 弹出系统的分享面板；`PhotoPicker::new().limit(9).pick().await`
+  用系统的照片选择（不用读相册的权限，桌面上是按图片过滤的文件对话框）；`take_photo().await` 用系统的相机拍一张。iOS、Android 都有，
+  `capabilities()` 加了 `supports_share`、`supports_photo_picker`、`supports_camera`。见教程第 17 章
+- **收别的应用分享过来的**：打包设置写 `share-target = ["text", "url", "image", "file"]` 里的几样，应用出现在手机系统的分享面板里；
+  分享过来的交给 `App::on_open`，来源是新的 `OpenSource::Share`，`OpenRequest` 加了 `text`（整段是网址时也在 `urls`），
+  文件已经拷进应用的临时目录。Android 写进清单的意图过滤器；iOS 由打包工具放进一个分享扩展，经应用组交给应用（切回应用时收到），
+  真机签名多一个 `--share-profile`。见教程第 17 章
+- **扫码和相机画面**：新的 crate `aureole-camera`（门面的 `camera` 特性）。`scan_codes(&图片)` 从图片里认二维码、Data Matrix、Aztec、
+  PDF417 和常见的条码（所有平台）；手机上 `camera_view(&CameraController)` 放一个相机画面，边看边认码（`on_code`）、换前后相机、手电筒、
+  拍照，`status()` 报没允许、没有相机。iOS 写 `NSCameraUsageDescription`，Android 在 `android-permissions` 里写 `CAMERA`。见教程第 36 章
+- **定位**：`Location::new().approximate().current().await` 拿此刻的位置，`.watch(..)` 位置变了就告诉（句柄丢掉就停）；五个平台都有
+  （macOS、iOS 的定位服务，Windows 的定位，Linux 的 GeoClue，Android 系统自带的定位来源，不依赖谷歌服务）。iOS 要写
+  `NSLocationWhenInUseUsageDescription`，Android 在新的打包设置 `android-permissions` 里写定位权限。测试工具的 `push_location` 模拟位置。见教程第 17 章
+- **生物识别**：`Biometrics::new("解锁你的账户").allow_passcode(true).authenticate().await` 用面容、指纹确认是机主（macOS、iOS 的触控 ID
+  和面容 ID，Windows Hello，Android 9 起的系统确认），`Biometrics::available()` 读设备上能用的那种；取消、没录入、锁住、用不了分开报。
+  iOS 用面容 ID 要写 `NSFaceIDUsageDescription`。测试工具的 `set_biometrics`、`set_biometric_answer` 模拟设备和结果。见教程第 17 章
+- **全局快捷键、开机自启**：`global_shortcut("CmdOrCtrl+Shift+Space", ..)` 在应用在后台时也能收到按键（macOS、Windows、Linux X11；
+  Wayland 上走门户，系统弹窗确认；被别的程序占了时报错），句柄 `cancel()` 取消；`set_launch_at_login(true)`、`launches_at_login()`
+  开机自启（macOS 的登录项、Windows 的启动项、Linux 的自动启动），读的是系统此刻的状态。`capabilities()` 加了 `supports_global_shortcuts`、
+  `supports_launch_at_login`；测试工具的 `Harness::press_global_shortcut` 模拟在别处按下。见教程第 17 章
+- **屏幕常亮、屏幕方向、应用图标上的数字、安全存储**：`keep_awake()` 返回的守卫留着屏幕就一直亮着；`set_orientation(Orientation::Landscape)`
+  在手机上锁定方向；`set_badge(n)` 把数字放在程序坞、任务栏按钮、Linux 的程序坞和 iOS 主屏幕的应用图标上；`Secrets::set("token", ..).await`、
+  `Secrets::get(..).await` 用系统的安全存储（钥匙串、凭据管理器、密钥环、Android 的 Keystore）。`capabilities()` 加了 `supports_keep_awake`、
+  `supports_orientation`、`supports_badge`、`supports_secrets`；测试工具读回设了什么，安全存储放在内存里。见教程第 17 章
+- **Android 剪贴板放得下图片和文件**：读写图片、文件，文字和图片能一起放，经框架的内容提供者交给别的应用。
+- **手机上的 CEF 视图**：`aureole-webview` 在 iOS、Android 上用系统的页面组件盖在元素的位置上，放进界面的函数、`WebController`、`Bridge`、
+  `register_scheme` 同名同用法（加载、前进后退、执行脚本、页面和应用说话、自定义协议、透明底色），页面里的 `window.aureole` 和桌面一样。
+  它盖在画面上面：圆角、透明度、变换对它无效，框架的浮层压不到它上面。见教程第 27 章的"手机上"
+- **资源文件的统一取法**：`aureole::resource!("assets/logo.png")` 打包后在 `aureole::resource_dir()` 里找（.app 的 `Contents/Resources`、
+  .deb 和 AppImage 的 `usr/lib/<程序名>`、Android 解压出来的私有目录、别的系统是程序旁边），`cargo run` 时是包目录里的那个。
+- **元素知道自己在窗口里的位置**：元素种类声明 `KindHooks::PLACEMENT` 后，每帧画完、位置变了时经 `ElementKind::placed` 收到外接矩形和
+  按祖先裁剪以后看得见的部分，给盖在画面上的原生视图用。
+- **外部纹理**：`ExternalTexture::set_encoded_premultiplied`，给先编码再预乘的像素（CEF 内核给的就是这种）。
+- **官方组件包**：新部位 `banner::CONTROL`（提示横幅右边的按钮和叉）、`status_bar::CONTENT`（状态栏放不下时整条横着滑）。
+
+### 改变
+
+- 开发工具的协议不再迁就旧版工具省掉的字段：用开发工具窗口时，`aureole-devtools-app` 请和框架一起升到这个版本（beta.6 的还能连）。
+
+### 修正
+
+- CEF 视图透明底色时半透明的地方偏暗、圆角边缘一圈暗边。
+- 手机竖屏上提示横幅的按钮被挤成两行、底部状态栏右边被截掉。
+- Matroska 换声音轨时中间静音约半秒（Windows 的硬件解码器攒帧多时）：现在从换的那一刻接上。
+- 待办示例在深色系统下标题几乎看不见、卡片是白底。
+- 测试用的临时目录离开作用域时删掉，不再在系统临时目录里越积越多。
+
 ## 0.0.1-beta.6
 
 第六个测试版：试验性的 iOS 支持（自己的 UIKit 宿主，官方组件适配手机）和音视频播放（新的 crate `aureole-media`，门面 `media` 特性）；

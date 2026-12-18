@@ -49,8 +49,8 @@
 //!   快捷键（[`shortcut`]）、指针形状（[`Cursor`]）；元素之间的拖放（[`Element::draggable`]、[`Element::on_drop`]）、
 //!   拖到应用外面（[`Element::drag_out`]）、按键松开（[`Element::on_key_up`]）
 //! - **窗口和任务**：[`App`]、[`Window`] 多窗口，[`App::gpu`] 选 GPU（[`GpuPreference`]），`Menu`、`Tray` 菜单栏和托盘（`menus` 特性，默认开），
-//!   [`FileDialog`]；打开网址和文件（[`App::on_open`]、[`OpenRequest`]）、单实例（[`App::single_instance`]）；
-//!   [`spawn`]、[`spawn_blocking`]、[`spawn_local`] 异步任务，[`after`]、[`every`] 定时器，[`resource`] 数据加载；
+//!   [`FileDialog`]，手机上的照片选择（[`PhotoPicker`]）、拍照（[`take_photo`]）、分享面板（[`Share`]）；屏幕常亮（[`keep_awake`]）、屏幕方向（[`set_orientation`]）、应用图标上的数字（[`set_badge`]）、安全存储（[`Secrets`]）、全局快捷键（[`global_shortcut`]）、开机自启（[`set_launch_at_login`]）、生物识别（[`Biometrics`]）、定位（[`Location`]）；打开网址和文件（[`App::on_open`]、[`OpenRequest`]）、单实例（[`App::single_instance`]）；
+//!   [`spawn`]、[`spawn_blocking`]、[`spawn_local`] 异步任务，[`after`]、[`every`] 定时器，[`resource()`](fn@resource) 数据加载；
 //!   `tokio` 特性的 `spawn_tokio`、`resource_tokio` 在 tokio 运行时上跑（reqwest、sqlx 这些库要它）
 //! - **测试**（`testing` 特性）：`testing::Harness` 不开窗口、不用 GPU 地挂载视图，手动推进帧、模拟指针和键盘、读文字；
 //!   `testing::Harness::screenshot` 离屏截图，`testing::replay_frame` 向真窗口逐帧回放鼠标和触控板输入
@@ -75,12 +75,13 @@
 //! | `gpu-ray-tracing` | 关 | 在 `gpu` 基础上按需请求硬件光线查询与贴图绑定数组（供三维路径追踪使用） |
 //! | `media` | 关 | 音视频播放：`aureole::media`（`Player`、`video` 画面元素、自定义文件读取、解码器和媒体源） |
 //! | `media-network` | 关 | 启用 `media`、HTTP/HTTPS 渐进播放、HLS 和 DASH，支持直播回看、自适应码率和可替换的传输 |
+//! | `camera` | 关 | 扫码和相机：`aureole::camera`（从图片认二维码和条码，手机上的相机画面边看边认、拍照） |
 //!
 //! 特性关着时对应的 API 不存在。测试里用测试工具：
 //!
 //! ```toml
 //! [dev-dependencies]
-//! aureole = { version = "0.0.1-beta.6", features = ["testing"] }
+//! aureole = { version = "0.0.1-beta.7", features = ["testing"] }
 //! ```
 //!
 //! 这个 crate 是门面：只重新导出，加上特性开关。元素树、布局、文字、输入、动画在 `aureole-core`，应用、窗口、
@@ -101,7 +102,7 @@ pub use aureole_core::{
     // 无障碍、属性、动画曲线
     Live, RangeValue, Role, Toggled, Property, PropertyValue, Curve, Easing, Spring, Tween,
     // 日期和时间、文件对话框的类型
-    Date, ParseDateError, Time, Weekday, local_date_time, today, FileDialogKind, FileDialogRequest, FileFilter,
+    Date, ParseDateError, Time, Weekday, local_date_time, today, FileDialogKind, FileDialogRequest, FileFilter, PhotoRequest, ShareRequest,
     // 样式对象、样式表、外观、效果
     Combinator, CompoundSelector, Selector, State, States, Style, StyleRule, StyleSheet, SubmitKey, BlendMode, Filter, FilterChain, Mask, theme::Theme,
     // 元素
@@ -195,6 +196,21 @@ pub mod gpu {
     };
 }
 
+// 扫码和相机
+#[cfg(feature = "camera")]
+pub mod camera {
+    //! 扫码和相机：[`scan_codes`]、[`Scanner`] 从图片里认二维码和条码（所有平台），
+    //! [`camera_view`]、[`CameraController`] 手机上的相机画面，边看边认码、开手电筒、拍照。
+    //!
+    //! ```no_run
+    //! use aureole::camera::{CameraController, Scanner, camera_view};
+    //! let camera = CameraController::new().scan(Scanner::new()).on_code(|code| println!("{}", code.text));
+    //! let view = camera_view(&camera);
+    //! ```
+
+    pub use camera::*;
+}
+
 // 音视频播放
 #[cfg(feature = "media")]
 pub mod media {
@@ -223,9 +239,9 @@ pub use controls::{
 };
 
 pub use runtime::{
-    App, Capabilities, CloseRequest, ColorOutput, DisplayColor, FileDialog, FrameClockKind, GpuError, GpuPreference, GpuRequirements, GroupCacheStats, Haptic, Notification, OpenRequest, OpenSource, PresentMode, accept_drop_format,
+    App, Capabilities, CloseRequest, ColorOutput, DisplayColor, FileDialog, PhotoPicker, Share, take_photo, KeepAwake, Orientation, SecretError, Secrets, keep_awake, set_badge, set_orientation, GlobalShortcut, GlobalShortcutError, global_shortcut, LaunchAtLoginError, launches_at_login, set_launch_at_login, BiometricError, BiometricKind, Biometrics, Location, LocationError, LocationWatch, Position, FrameClockKind, GpuError, GpuPreference, GpuRequirements, GroupCacheStats, Haptic, Notification, OpenRequest, OpenSource, PresentMode, accept_drop_format,
     PageSetup, PlatformError, PrintJob, PrintOutcome, SingleInstance, TitleBar, Window, WindowHandle, WindowMaterial, beep, capabilities, clipboard, current_window, display_color, displays, group_cache_stats, haptic, notify,
-    open_path, open_url, quit, is_low_power_mode, is_motion_reduced, reveal_path, set_group_cache_budget, system_accent_color, system_appearance, appearance, windows,
+    open_path, open_url, quit, resource_dir, is_low_power_mode, is_motion_reduced, reveal_path, set_group_cache_budget, system_accent_color, system_appearance, appearance, windows,
 };
 // 菜单栏和托盘
 #[cfg(feature = "menus")]
@@ -291,6 +307,29 @@ pub mod testing {
 
     pub use runtime::testing::{WindowInput, replay_frame, simulate_open};
     pub use testing::*;
+}
+
+/// 打包时带上的资源文件。`path` 相对于包的目录（`"assets/logo.png"`，`[package.metadata.bundle]` 的
+/// `resources` 里列着 `"assets"`）：打包后在 [`resource_dir`] 里找，没打包运行（`cargo run`）时是包的目录里的那个。
+/// `resources` 里列包目录下第一层的文件、文件夹，打包前后的路径才一样（打包时每一项按自己的名字放）。
+///
+/// ```no_run
+/// let logo = std::fs::read(aureole::resource!("assets/logo.png"));
+/// ```
+#[macro_export]
+macro_rules! resource {
+    ($path:expr) => {
+        $crate::resource_path_in(env!("CARGO_MANIFEST_DIR"), $path)
+    };
+}
+
+/// [`resource!`] 用的：打包后的资源目录里有 `path` 时是它，否则是 `package`（包的目录）下的 `path`
+#[doc(hidden)]
+pub fn resource_path_in(package: &str, path: &str) -> std::path::PathBuf {
+    if let Some(packaged) = resource_dir().map(|dir| dir.join(path)).filter(|p| p.exists()) {
+        return packaged;
+    }
+    std::path::Path::new(package).join(path)
 }
 
 pub mod prelude {

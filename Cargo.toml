@@ -6,7 +6,7 @@ members = ["crates/*"]
 exclude = ["crates/webview", "packages"]
 
 [workspace.package]
-version = "0.0.1-beta.6"
+version = "0.0.1-beta.7"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -37,25 +37,26 @@ broken_intra_doc_links = "deny"
 
 [workspace.dependencies]
 # 发布到 crates.io 时路径依赖要换成版本号，所以两样都写
-scene = { path = "crates/scene", package = "aureole-scene", version = "0.0.1-beta.6" }
-render = { path = "crates/render", package = "aureole-render", version = "0.0.1-beta.6" }
+scene = { path = "crates/scene", package = "aureole-scene", version = "0.0.1-beta.7" }
+render = { path = "crates/render", package = "aureole-render", version = "0.0.1-beta.7" }
 # 不开默认特性：菜单栏和托盘的库由门面 aureole 的 `menus` 特性决定（测试工具、演示的公共库都不替应用打开）
-platform = { path = "crates/platform", package = "aureole-platform", version = "0.0.1-beta.6", default-features = false }
-animation = { path = "crates/animation", package = "aureole-animation", version = "0.0.1-beta.6" }
-reactive = { path = "crates/reactive", package = "aureole-reactive", version = "0.0.1-beta.6" }
+platform = { path = "crates/platform", package = "aureole-platform", version = "0.0.1-beta.7", default-features = false }
+animation = { path = "crates/animation", package = "aureole-animation", version = "0.0.1-beta.7" }
+reactive = { path = "crates/reactive", package = "aureole-reactive", version = "0.0.1-beta.7" }
 # 核心的包名是 aureole-core，不设短名（短名 core 会遮住 Rust 自带的 core），框架内部写全名 aureole_core。
 # 不开默认特性：分词词典、WOFF2 由门面 aureole 的特性决定（运行时、控件、测试工具都不替应用打开）
-aureole-core = { path = "crates/core", version = "0.0.1-beta.6", default-features = false }
-runtime = { path = "crates/runtime", package = "aureole-runtime", version = "0.0.1-beta.6", default-features = false }
-controls = { path = "crates/controls", package = "aureole-controls", version = "0.0.1-beta.6" }
-testing = { path = "crates/testing", package = "aureole-testing", version = "0.0.1-beta.6" }
-devtools = { path = "crates/devtools", package = "aureole-devtools", version = "0.0.1-beta.6" }
-markup-syntax = { path = "crates/markup-syntax", package = "aureole-markup-syntax", version = "0.0.1-beta.6" }
-markup = { path = "crates/markup", package = "aureole-markup", version = "0.0.1-beta.6", default-features = false }
-markup-macros = { path = "crates/markup-macros", package = "aureole-markup-macros", version = "0.0.1-beta.6" }
-aureole = { path = "crates/aureole", version = "0.0.1-beta.6" }
+aureole-core = { path = "crates/core", version = "0.0.1-beta.7", default-features = false }
+runtime = { path = "crates/runtime", package = "aureole-runtime", version = "0.0.1-beta.7", default-features = false }
+controls = { path = "crates/controls", package = "aureole-controls", version = "0.0.1-beta.7" }
+testing = { path = "crates/testing", package = "aureole-testing", version = "0.0.1-beta.7" }
+devtools = { path = "crates/devtools", package = "aureole-devtools", version = "0.0.1-beta.7" }
+markup-syntax = { path = "crates/markup-syntax", package = "aureole-markup-syntax", version = "0.0.1-beta.7" }
+markup = { path = "crates/markup", package = "aureole-markup", version = "0.0.1-beta.7", default-features = false }
+markup-macros = { path = "crates/markup-macros", package = "aureole-markup-macros", version = "0.0.1-beta.7" }
+aureole = { path = "crates/aureole", version = "0.0.1-beta.7" }
 # 音视频播放引擎
-media = { path = "crates/media", package = "aureole-media", version = "0.0.1-beta.6" }
+media = { path = "crates/media", package = "aureole-media", version = "0.0.1-beta.7" }
+camera = { path = "crates/camera", package = "aureole-camera", version = "0.0.1-beta.7" }
 # 演示的公共库（不发布）：演示里统一用短名 support
 wgpu = "30"
 # 着色器解析（render 的测试用）：和 wgpu 用的是同一版
@@ -63,6 +64,7 @@ naga = "30"
 winit = "0.30"
 accesskit = "0.25"
 accesskit_ios = "0.2"
+accesskit_android = { version = "0.10", features = ["embedded-dex"] }
 accesskit_winit = "0.34"
 accesskit_consumer = "0.39"
 # 修饰键、按着的指针键的位标志；按键的文字（短的放在栈上）、一个窗口事件换算出的几个输入事件：都和 winit 用同一版
@@ -99,6 +101,9 @@ skrifa = { version = "0.49", default-features = false, features = ["std"] }
 zeno = "0.3"
 muda = { version = "0.22", default-features = false }
 tray-icon = { version = "0.27", default-features = false }
+global-hotkey = { version = "0.11", default-features = false }
+# 认二维码和条码（ZXing 的 Rust 移植）：只要识别，不要图片解码、生成
+rxing = { version = "0.9", default-features = false, features = ["decoders", "full_barcode_format_support", "multi_barcode_readers", "encoding_rs"] }
 arboard = { version = "3", default-features = false }
 # Linux 的托盘：纯 Rust，用的是 accesskit 已经带进来的同一版 zbus
 ksni = { version = "0.3", default-features = false }
@@ -133,6 +138,8 @@ cbc = "0.1"
 # 和 tokio 的生态一起用（aureole 的 `tokio` 特性）
 tokio = { version = "1.47", default-features = false }
 libc = "0.2"
+# Android：宿主和平台层调 Java（活动、视图、输入法、剪贴板）
+jni = "0.21"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std"] }
@@ -162,6 +169,7 @@ windows-sys = "0.61"
 # Windows 的 COM 接口（文件对话框）和 WinRT（通知）：和 accesskit、wgpu、fontique 用同一版，不多一份
 windows = { version = "0.62", default-features = false, features = ["std"] }
 windows-core = { version = "0.62", default-features = false, features = ["std"] }
+windows-future = { version = "0.3", default-features = false, features = ["std"] }
 # Linux 的 D-Bus（XDG 门户、通知、文件管理器）：纯 Rust，accesskit 已经用了同一版
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # Wayland 表面的帧回调（帧时钟）：挂在窗口库的连接上，libwayland-client 运行时加载。winit 已经用了同一版

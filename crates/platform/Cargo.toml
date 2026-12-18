@@ -18,9 +18,14 @@ raw-window-handle.workspace = true
 tracing.workspace = true
 png.workspace = true
 
-# 剪贴板（纯文字；Linux 上还有图片和文件列表）：整个进程只建一个实例，运行时经后端用它；iOS 直接走 UIPasteboard
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+# 剪贴板（纯文字；Linux 上还有图片和文件列表）：整个进程只建一个实例，运行时经后端用它；iOS 直接走 UIPasteboard，
+# Android 调活动（系统的 ClipboardManager）
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 arboard.workspace = true
+
+# Android：剪贴板、打开网址、触感、语言调宿主的活动（JNI）
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
 
 # 本进程的资源用量（常驻内存、CPU 时间、唤醒次数）、单实例的锁和套接字
 [target.'cfg(unix)'.dependencies]
@@ -41,10 +46,10 @@ objc2-user-notifications = { workspace = true, features = ["block2", "UNUserNoti
 # iOS：CADisplayLink 帧时钟与系统集成（剪贴板、外观、文档选择器、打开网址、触感、通知）
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2.workspace = true
-objc2-foundation = { workspace = true, features = ["NSObject", "NSRunLoop", "NSString", "NSArray", "NSData", "NSURL", "NSBundle", "NSLocale", "NSProcessInfo", "NSError", "NSNotification", "NSDictionary", "NSSet", "NSOperation", "NSEnumerator", "block2"] }
+objc2-foundation = { workspace = true, features = ["NSObject", "NSRunLoop", "NSString", "NSArray", "NSData", "NSURL", "NSBundle", "NSLocale", "NSProcessInfo", "NSError", "NSNotification", "NSDictionary", "NSSet", "NSOperation", "NSEnumerator", "NSItemProvider", "NSProgress", "block2"] }
 objc2-quartz-core = { workspace = true, features = ["CADisplayLink", "CAFrameRateRange", "objc2-core-foundation"] }
 objc2-core-foundation.workspace = true
-objc2-ui-kit = { workspace = true, features = ["UIApplication", "UIPasteboard", "UIImage", "UIColor", "UITraitCollection", "UIInterface", "UIWindow", "UIWindowScene", "UIScene", "UIView", "UIViewController", "UIResponder", "UIAccessibility", "UIFeedbackGenerator", "UIImpactFeedbackGenerator", "UISelectionFeedbackGenerator", "UINotificationFeedbackGenerator", "UIDocumentPickerViewController", "UIAlertController", "objc2-core-foundation", "objc2-uniform-type-identifiers", "block2"] }
+objc2-ui-kit = { workspace = true, features = ["UIApplication", "UIPasteboard", "UIImage", "UIColor", "UITraitCollection", "UIInterface", "UIWindow", "UIWindowScene", "UIScene", "UIView", "UIViewController", "UIResponder", "UIAccessibility", "UIFeedbackGenerator", "UIImpactFeedbackGenerator", "UISelectionFeedbackGenerator", "UINotificationFeedbackGenerator", "UIDocumentPickerViewController", "UIAlertController", "UIActivity", "UIActivityViewController", "UIImagePickerController", "UINavigationController", "UIPresentationController", "UIPopoverPresentationController", "objc2-core-foundation", "objc2-uniform-type-identifiers", "block2"] }
 objc2-uniform-type-identifiers = { workspace = true, features = ["UTType", "UTCoreTypes"] }
 objc2-user-notifications = { workspace = true, features = ["block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationAction", "UNNotificationCategory", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationContent", "UNNotificationTrigger", "UNNotificationSound"] }
 block2.workspace = true
@@ -52,10 +57,12 @@ block2.workspace = true
 [target.'cfg(target_os = "windows")'.dependencies]
 # 帧时钟：性能计数器（统一时钟域）、运行时找 dcomp.dll 里的合成器时钟（Windows 10 没有，不能直接导入）；
 # 垂直消隐的退路用 DXGI 的输出（windows 的 Win32_Graphics_Dxgi、Win32_Graphics_Gdi，wgpu 已经用了同一版）
-windows-sys = { workspace = true, features = ["Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_Foundation", "Win32_Globalization", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_Storage_Packaging_Appx", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_IO", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Performance", "Win32_System_LibraryLoader", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Diagnostics_Debug", "Win32_Security_Authorization", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_Devices_Display", "Win32_UI_Controls_Dialogs", "Win32_Storage_Xps"] }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Storage_EnhancedStorage", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "UI_Notifications", "Win32_UI_Notifications", "Data_Xml_Dom", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_DirectComposition", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_HiDpi", "Foundation", "Win32_Graphics_Imaging"] }
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_Foundation", "Win32_Globalization", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_Storage_Packaging_Appx", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_IO", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Performance", "Win32_System_LibraryLoader", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Diagnostics_Debug", "Win32_Security_Authorization", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_Devices_Display", "Win32_UI_Controls_Dialogs", "Win32_Storage_Xps", "Win32_Security_Credentials"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Storage_EnhancedStorage", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "UI_Notifications", "Win32_UI_Notifications", "Data_Xml_Dom", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_DirectComposition", "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_HiDpi", "Foundation", "Win32_Graphics_Imaging", "Win32_UI_WindowsAndMessaging", "Security_Credentials_UI", "Win32_System_WinRT", "Devices_Geolocation"] }
 # 自己实现 COM 接口（拖放目标）：`implement` 宏生成的代码写的是这个名字。和 windows 同一版，已经在依赖树里
 windows-core.workspace = true
+# WinRT 的异步操作（Windows Hello、定位）：和 windows 同一版，已经在依赖树里
+windows-future.workspace = true
 
 # Linux：XDG 门户（文件对话框、外观设置）、通知、文件管理器都走 D-Bus；
 # Wayland 的帧时钟挂在窗口库的连接上（libwayland-client 运行时加载，和窗口库用同一版）
@@ -65,9 +72,13 @@ wayland-client = { workspace = true, features = ["system", "dlopen"] }
 # 托盘走 D-Bus 上的 StatusNotifierItem（ksni，纯 Rust）；`menus` 特性
 ksni = { workspace = true, features = ["async-io", "blocking"], optional = true }
 
-# macOS、Windows、iOS 直接调系统；其余桌面系统走 arboard，要它编进图片的部分
-[target.'cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))'.dependencies]
+# macOS、Windows、iOS、Android 直接调系统；其余桌面系统走 arboard，要它编进图片的部分
+[target.'cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android")))'.dependencies]
 arboard = { workspace = true, features = ["image-data"] }
+
+# 全局快捷键：macOS 的热键事件、Windows 的 RegisterHotKey、X11 的抓键（Wayland 走门户，自己写）
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+global-hotkey.workspace = true
 
 # 原生菜单栏和托盘（`menus` 特性）：macOS 和 Windows 用 muda、tray-icon（它们在 Linux 上要原生界面工具包的开发包和它的事件循环，Linux 不用）
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]

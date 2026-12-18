@@ -152,6 +152,8 @@ pub mod banner {
     pub static ICON_WARNING: Part = Part::new("kit.banner.icon.warning", |_| Style::new().color(tone(|p| Tone::Warning.soft(p).1)));
     /// 危险色调图标色
     pub static ICON_DANGER: Part = Part::new("kit.banner.icon.danger", |_| Style::new().color(tone(|p| Tone::Danger.soft(p).1)));
+    /// 右边的按钮和叉：窄的时候不被文字挤小（文字自己折行）
+    pub static CONTROL: Part = Part::new("kit.banner.control", |_| Style::new().shrink(0));
     /// 标题和补充：放得下时在一行里
     pub static TEXTS: Part = Part::new("kit.banner.texts", |_| Style::new().grow(1).min_width(0).gap(8).wrap(true).align(Align::Center));
     /// 标题

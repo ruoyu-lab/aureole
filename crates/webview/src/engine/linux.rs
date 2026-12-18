@@ -23,6 +23,7 @@ pub(super) fn runtime_dir() -> Option<PathBuf> {
 }
 
 /// 用得了的沙箱
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Sandbox {
     /// 用户命名空间
@@ -42,6 +43,7 @@ pub(super) fn sandbox(runtime: Option<&Path>) -> Sandbox {
 }
 
 /// 判断 CEF 在不改动运行期环境变量的前提下能否直接找到可用沙箱
+#[cfg(target_os = "linux")]
 fn resolve_sandbox(
     env_sandbox: Option<&Path>,
     exe_dir: Option<&Path>,
@@ -82,6 +84,7 @@ fn resolve_sandbox(
 }
 
 /// `chrome-sandbox` 属于 root、带 setuid 位、能执行
+#[cfg(target_os = "linux")]
 fn setuid_ready(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.uid() == 0 && meta.permissions().mode() & 0o4111 == 0o4111)
 }

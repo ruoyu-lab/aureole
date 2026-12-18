@@ -734,6 +734,95 @@ impl Harness {
         HeadlessSystem::with(|s| s.backend.beep_count())
     }
 
+    /// 屏幕常亮此刻开着没有（`aureole::keep_awake`）：测试里不碰系统的设置
+    pub fn keeps_awake(&self) -> bool {
+        HeadlessSystem::with(|s| s.backend.keeps_awake())
+    }
+
+    /// 此刻锁定的屏幕方向（`aureole::set_orientation`）
+    pub fn orientation(&self) -> aureole_core::Orientation {
+        HeadlessSystem::with(|s| match s.backend.orientation() {
+            platform::Orientation::Portrait => aureole_core::Orientation::Portrait,
+            platform::Orientation::Landscape => aureole_core::Orientation::Landscape,
+            _ => aureole_core::Orientation::Any,
+        })
+    }
+
+    /// 应用图标上此刻的数字（`aureole::set_badge`，`0` 是没有）
+    pub fn badge(&self) -> u32 {
+        HeadlessSystem::with(|s| s.backend.badge())
+    }
+
+    /// 模拟用户在别的应用里按下全局快捷键（`aureole::global_shortcut`，写法一样）：回调在下一次处理主线程任务时运行
+    /// （`frame()`）。没登记这个组合键时返回 `false`
+    pub fn press_global_shortcut(&self, chord: &str) -> bool {
+        let Some(parsed) = Chord::parse(chord) else { return false };
+        let Some(key) = parsed.physical_key() else { return false };
+        let modifiers = parsed.modifiers();
+        let hotkey = platform::HotKey::new(key.name()).with(
+            modifiers.contains(aureole_core::Modifiers::SHIFT),
+            modifiers.contains(aureole_core::Modifiers::CONTROL),
+            modifiers.contains(aureole_core::Modifiers::ALT),
+            modifiers.contains(aureole_core::Modifiers::SUPER),
+        );
+        HeadlessSystem::with(|s| s.backend.press_hotkey(&hotkey))
+    }
+
+    /// 设这台假设备有哪种生物识别（`None` 是没有，默认是面容）：`Biometrics::available()` 读它
+    pub fn set_biometrics(&self, kind: Option<aureole_core::BiometricKind>) {
+        let kind = kind.map(|kind| match kind {
+            aureole_core::BiometricKind::Face => platform::BiometricKind::Face,
+            aureole_core::BiometricKind::Fingerprint => platform::BiometricKind::Fingerprint,
+            aureole_core::BiometricKind::Iris => platform::BiometricKind::Iris,
+            _ => platform::BiometricKind::Other,
+        });
+        HeadlessSystem::with(|s| s.backend.set_biometric_kind(kind));
+    }
+
+    /// 设之后的生物识别确认怎么结束（默认用户认过了）：测试取消、锁住、没录入时应用怎么办
+    pub fn set_biometric_answer(&self, answer: Result<(), aureole_core::BiometricError>) {
+        let answer = answer.map_err(|error| match error {
+            aureole_core::BiometricError::Canceled => platform::BiometricFailure::Canceled,
+            aureole_core::BiometricError::NotEnrolled => platform::BiometricFailure::NotEnrolled,
+            aureole_core::BiometricError::Lockout => platform::BiometricFailure::Lockout,
+            aureole_core::BiometricError::Unavailable(reason) => platform::BiometricFailure::Unavailable(reason),
+            aureole_core::BiometricError::Failed(reason) => platform::BiometricFailure::Failed(reason),
+            other => platform::BiometricFailure::Failed(other.to_string()),
+        });
+        HeadlessSystem::with(|s| s.backend.set_biometric_answer(answer));
+    }
+
+    /// 模拟设备有了新位置（`aureole::Location`）：交给开着的位置更新，回调在下一次处理主线程任务时运行（`frame()`）。
+    /// 返回交给了几个
+    pub fn push_location(&self, latitude: f64, longitude: f64, accuracy: f64) -> usize {
+        HeadlessSystem::with(|s| s.backend.push_location(Ok(platform::Fix::new(latitude, longitude, accuracy))))
+    }
+
+    /// 模拟定位出错（用户没允许、关了定位）：交给开着的位置更新
+    pub fn fail_location(&self, error: aureole_core::LocationError) -> usize {
+        let failure = match error {
+            aureole_core::LocationError::Denied => platform::LocationFailure::Denied,
+            aureole_core::LocationError::Unavailable(reason) => platform::LocationFailure::Unavailable(reason),
+            other => platform::LocationFailure::Failed(other.to_string()),
+        };
+        HeadlessSystem::with(|s| s.backend.push_location(Err(failure)))
+    }
+
+    /// 开着几个位置更新（`Location::watch` 丢掉、`current` 拿到以后会停）
+    pub fn location_watches(&self) -> usize {
+        HeadlessSystem::with(|s| s.backend.location_requests().len())
+    }
+
+    /// 弹过的生物识别确认的理由
+    pub fn biometric_reasons(&self) -> Vec<String> {
+        HeadlessSystem::with(|s| s.backend.biometric_requests().into_iter().map(|request| request.reason).collect())
+    }
+
+    /// 开机自启此刻开着没有（`aureole::set_launch_at_login`）：测试里不碰系统的设置
+    pub fn launches_at_login(&self) -> bool {
+        HeadlessSystem::with(|s| s.backend.launches_at_login())
+    }
+
     /// 这个测试工具创建以来触发过的触感反馈（`aureole::haptic`）：测试里不触发硬件
     pub fn haptics(&self) -> Vec<aureole_core::Haptic> {
         HeadlessSystem::with(|s| {
@@ -1677,5 +1766,117 @@ impl aureole_core::host::SystemBackend for HeadlessSystem {
             _ => return,
         };
         self.backend.haptic(kind);
+    }
+
+    fn set_keep_awake(&self, on: bool) -> bool {
+        self.backend.set_keep_awake(on)
+    }
+
+    fn set_orientation(&self, orientation: aureole_core::Orientation) -> bool {
+        let orientation = match orientation {
+            aureole_core::Orientation::Portrait => platform::Orientation::Portrait,
+            aureole_core::Orientation::Landscape => platform::Orientation::Landscape,
+            _ => platform::Orientation::Any,
+        };
+        self.backend.set_orientation(orientation)
+    }
+
+    fn set_badge(&self, count: u32) -> bool {
+        self.backend.set_badge(count)
+    }
+
+    /// 安全存储在内存里，马上做完（测试不碰系统的钥匙串）
+    fn secret(&self, request: aureole_core::SecretRequest, done: aureole_core::SecretDone) {
+        let result = match &request {
+            aureole_core::SecretRequest::Read(key) => self.backend.read_secret(key),
+            aureole_core::SecretRequest::Write(key, value) => self.backend.write_secret(key, value).map(|()| None),
+            aureole_core::SecretRequest::Delete(key) => self.backend.delete_secret(key).map(|()| None),
+            _ => Ok(None),
+        };
+        done(result.map_err(|error| aureole_core::SecretError::Failed(error.reason().to_owned())));
+    }
+
+    fn register_global_shortcut(
+        &self,
+        modifiers: aureole_core::Modifiers,
+        key: &aureole_core::PhysicalKey,
+        on_press: aureole_core::OnGlobalShortcut,
+    ) -> Result<u32, aureole_core::GlobalShortcutError> {
+        let hotkey = platform::HotKey::new(key.name()).with(
+            modifiers.contains(aureole_core::Modifiers::SHIFT),
+            modifiers.contains(aureole_core::Modifiers::CONTROL),
+            modifiers.contains(aureole_core::Modifiers::ALT),
+            modifiers.contains(aureole_core::Modifiers::SUPER),
+        );
+        self.backend.register_hotkey(&hotkey, on_press).map_err(|error| aureole_core::GlobalShortcutError::Taken(error.reason().to_owned()))
+    }
+
+    fn unregister_global_shortcut(&self, id: u32) {
+        self.backend.unregister_hotkey(id);
+    }
+
+    fn set_launch_at_login(&self, on: bool) -> Result<(), aureole_core::LaunchAtLoginError> {
+        self.backend.set_launch_at_login(on).map_err(|error| aureole_core::LaunchAtLoginError::Failed(error.reason().to_owned()))
+    }
+
+    fn launches_at_login(&self) -> bool {
+        self.backend.launches_at_login()
+    }
+
+    fn biometric_kind(&self) -> Option<aureole_core::BiometricKind> {
+        self.backend.biometric_kind().map(|kind| match kind {
+            platform::BiometricKind::Face => aureole_core::BiometricKind::Face,
+            platform::BiometricKind::Fingerprint => aureole_core::BiometricKind::Fingerprint,
+            platform::BiometricKind::Iris => aureole_core::BiometricKind::Iris,
+            _ => aureole_core::BiometricKind::Other,
+        })
+    }
+
+    fn start_location(&self, request: aureole_core::LocationRequest, on_update: aureole_core::OnLocation) -> Result<u32, aureole_core::LocationError> {
+        let mut platform_request = platform::LocationRequest::default();
+        platform_request.precise = request.precise;
+        platform_request.distance_filter = request.distance_filter;
+        let on_fix: platform::OnFix = Arc::new(move |result: Result<platform::Fix, platform::LocationFailure>| {
+            on_update(
+                result
+                    .map(|fix| {
+                        let mut position = aureole_core::Position::new(fix.latitude, fix.longitude, fix.accuracy);
+                        position.altitude = fix.altitude;
+                        position.heading = fix.heading;
+                        position.speed = fix.speed;
+                        position
+                    })
+                    .map_err(|failure| match failure {
+                        platform::LocationFailure::Denied => aureole_core::LocationError::Denied,
+                        platform::LocationFailure::Unavailable(reason) => aureole_core::LocationError::Unavailable(reason),
+                        other => aureole_core::LocationError::Failed(format!("{other:?}")),
+                    }),
+            )
+        });
+        self.backend.start_location(platform_request, on_fix).map_err(|error| aureole_core::LocationError::Failed(error.reason().to_owned()))
+    }
+
+    fn stop_location(&self, id: u32) {
+        self.backend.stop_location(id);
+    }
+
+    fn authenticate(&self, request: aureole_core::BiometricRequest, done: aureole_core::BiometricDone) {
+        let mut platform_request = platform::BiometricRequest::new(request.reason).allow_passcode(request.allow_passcode);
+        if let Some(label) = request.cancel_label {
+            platform_request = platform_request.cancel_label(label);
+        }
+        self.backend.authenticate(
+            platform_request,
+            Box::new(move |result| {
+                done(result.map_err(|failure| match failure {
+                    platform::BiometricFailure::Canceled => aureole_core::BiometricError::Canceled,
+                    platform::BiometricFailure::NotEnrolled => aureole_core::BiometricError::NotEnrolled,
+                    platform::BiometricFailure::Lockout => aureole_core::BiometricError::Lockout,
+                    platform::BiometricFailure::Unavailable(reason) => aureole_core::BiometricError::Unavailable(reason),
+                    platform::BiometricFailure::Failed(reason) => aureole_core::BiometricError::Failed(reason),
+                    other => aureole_core::BiometricError::Failed(format!("{other:?}")),
+                }))
+            }),
+        );
     }
 }

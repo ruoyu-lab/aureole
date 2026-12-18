@@ -4,7 +4,7 @@
 
 重点是**性能和动画**：画面不变时不做工作；变换、透明度、滚动在渲染线程上推进，主线程忙的时候也不掉帧；所有视觉属性都能做可打断的过渡。
 
-**现在是测试版（`0.0.1-beta.6`）**，API 还会改，欢迎试用和反馈。
+**现在是测试版（`0.0.1-beta.7`）**，API 还会改，欢迎试用和反馈。
 
 ## 安装
 
@@ -12,7 +12,7 @@
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.6"
+aureole = "0.0.1-beta.7"
 ```
 
 ## 例子
@@ -64,6 +64,7 @@ fn main() {
 | Windows | 主要支持，Windows 10、11：在真机上（4K 150% 加 1080p 100% 两块显示器）验证过改窗口大小、拖动、自己画的标题栏、跟着显示器刷新的帧时钟、菜单栏、托盘、文件对话框、拖进拖出；通知、输入法、触控板还没逐项看过 |
 | Linux | **实验性**：功能都写了，还没在真实桌面上验证过，可能有问题（X11、Wayland） |
 | iOS | **试验性**：iOS 17 及以上，框架自己的 UIKit 宿主，`cargo bundle` 能打模拟器包和真机签名包。在模拟器上验证过渲染、中文输入、软键盘、安全区和官方库，还没在实体 iPhone 上部署过，见[第 33 章](https://github.com/ruoyu-lab/aureole/blob/master/docs/guide/33-iOS.md) |
+| Android | **试验性**：Android 8.0 及以上、64 位 ARM，框架自己的 Java 活动加 JNI，`cargo bundle --target android` 打 .apk。在模拟器和一台三星手机（Android 17）上验证过渲染、触摸、拼音输入法、软键盘、安全区、前后台和返回键，还没在实体手机上装过，见[第 35 章](https://github.com/ruoyu-lab/aureole/blob/master/docs/guide/35-Android.md) |
 
 ## 官方库：一行样式都不写也能搭应用
 
@@ -80,12 +81,12 @@ fn main() {
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.6"
-aureole-kit = "0.0.1-beta.6"
-aureole-dock = "0.0.1-beta.6"
-aureole-3d = "0.0.1-beta.6"   # 需要 3D 视口与实时三维渲染时加上（需开启 aureole 的 gpu 特性）
-aureole-theme = "0.0.1-beta.6"
-aureole-icons = "0.0.1-beta.6"
+aureole = "0.0.1-beta.7"
+aureole-kit = "0.0.1-beta.7"
+aureole-dock = "0.0.1-beta.7"
+aureole-3d = "0.0.1-beta.7"   # 需要 3D 视口与实时三维渲染时加上（需开启 aureole 的 gpu 特性）
+aureole-theme = "0.0.1-beta.7"
+aureole-icons = "0.0.1-beta.7"
 ```
 
 它们只用框架公开的接口写成。示例应用（七页，没写一行样式）和运行方法见[说明](https://github.com/ruoyu-lab/aureole/blob/master/packages/README.md)。
@@ -99,7 +100,17 @@ macOS、iOS、Windows 上能放视频，Linux 上暂时只能放框架自己解�
 
 ```toml
 [dependencies]
-aureole = { version = "0.0.1-beta.6", features = ["media"] }
+aureole = { version = "0.0.1-beta.7", features = ["media"] }
+```
+
+## 扫码和相机（`camera` 特性，试验性）
+
+`aureole-camera` 从图片里认二维码和常见的条码（所有平台都有），手机上放一个相机画面边看边认、开手电筒、拍照，
+见[第 36 章](https://github.com/ruoyu-lab/aureole/blob/master/docs/guide/36-扫码和相机.md)。
+
+```toml
+[dependencies]
+aureole = { version = "0.0.1-beta.7", features = ["camera"] }
 ```
 
 ## CEF 视图（试验性）
@@ -111,8 +122,8 @@ macOS、Windows、Linux（Wayland、X11）上能用、能用 `cargo bundle` 打�
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.6"
-aureole-webview = "0.0.1-beta.6"
+aureole = "0.0.1-beta.7"
+aureole-webview = "0.0.1-beta.7"
 ```
 
 ## 文档
@@ -126,7 +137,7 @@ aureole-webview = "0.0.1-beta.6"
 装上打包工具，就能把应用打包成 macOS 的 .app 和 .dmg、Windows 的安装程序、Linux 的 .deb 和 AppImage，设置写在应用的 `Cargo.toml` 里，见教程的[打包与发布](https://github.com/ruoyu-lab/aureole/blob/master/docs/guide/23-打包与发布.md)。
 
 ```bash
-cargo install aureole-bundle --version 0.0.1-beta.6
+cargo install aureole-bundle --version 0.0.1-beta.7
 cargo bundle --release
 ```
 
@@ -135,7 +146,7 @@ cargo bundle --release
 应用装上 `DevtoolsPlugin`（`devtools` 特性）后，运行独立工具窗口即可现场查看和修改元素、信号、动画、时间线、控制台与性能：
 
 ```bash
-cargo install aureole-devtools-app --version 0.0.1-beta.6
+cargo install aureole-devtools-app --version 0.0.1-beta.7
 cargo devtools
 ```
 

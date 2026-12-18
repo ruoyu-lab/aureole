@@ -7,8 +7,8 @@
 
 ```toml
 [dependencies]
-aureole = { version = "0.0.1-beta.6", features = ["gpu"] }
-aureole-3d = "0.0.1-beta.6" # 使用官方完整 3D 引擎包时加上
+aureole = { version = "0.0.1-beta.7", features = ["gpu"] }
+aureole-3d = "0.0.1-beta.7" # 使用官方完整 3D 引擎包时加上
 ```
 
 仓库里的综合例子是 **四季浮空小岛**（14.5 万个体素、4 级 Vertex AO、折射的池塘和瀑布、春夏秋冬与晴日/夕照/星夜切换、Gizmo 拖拽变换、框选拾取、世界锚定 2D 地标、双视口联动与万级 GPU 粒子压测），可以运行起来对照源码看：
@@ -48,7 +48,7 @@ cd packages && cargo run --release -p aureole-3d --example floating_island
 
 ```toml
 [dependencies]
-aureole-3d = { version = "0.0.1-beta.6", default-features = false, features = ["gltf"] } # gltf 会带上 animation
+aureole-3d = { version = "0.0.1-beta.7", default-features = false, features = ["gltf"] } # gltf 会带上 animation
 ```
 
 | 特性 | 内容 |

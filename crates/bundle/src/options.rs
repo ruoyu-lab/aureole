@@ -109,6 +109,10 @@ pub struct BundleOptions {
     pub localizations: Vec<String>,
     /// 能打开的协议（`url-schemes`），如 `myapp` 对应 `myapp://…`
     pub url_schemes: Vec<String>,
+    /// Android 清单里另外要声明的权限（`android-permissions`），写全名或去掉 `android.permission.` 的短名
+    pub android_permissions: Vec<String>,
+    /// 收别的应用分享过来的哪些（`share-target`）：出现在手机的系统分享面板里
+    pub share_target: Vec<ShareKind>,
     /// 能打开的文档类型（`document-types`）
     pub document_types: Vec<DocumentType>,
     /// `info-plist` 表：原样写进 Info.plist，覆盖同名的键
@@ -202,6 +206,8 @@ impl BundleOptions {
             None => vec!["en".into(), "zh-Hans".into()],
         };
         let url_schemes = associations::parse_schemes(&meta["url-schemes"])?;
+        let android_permissions = parse_android_permissions(&meta["android-permissions"])?;
+        let share_target = parse_share_target(&meta["share-target"])?;
         let document_types = associations::parse_document_types(&meta["document-types"], &identifier, dir)?;
         for doc in document_types.iter().filter(|d| d.exported && d.mime.is_none()) {
             notes.push(format!("文档类型 {} 没写 mime，Linux 上用 {}", doc.name, doc.linux_mime().unwrap_or_default()));
@@ -264,6 +270,8 @@ impl BundleOptions {
             development_region: text("development-region").unwrap_or_else(|| "en".into()),
             localizations,
             url_schemes,
+            android_permissions,
+            share_target,
             document_types,
             extra,
         };
@@ -356,4 +364,68 @@ fn sanitize_identifier(name: &str) -> String {
 fn numeric_version(version: &str) -> String {
     let core = version.split(['-', '+']).next().unwrap_or(version);
     if !core.is_empty() && core.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) { core.to_owned() } else { "0.1.0".into() }
+}
+
+/// 收别的应用分享过来的哪一种（`share-target`）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareKind {
+    /// 文字
+    Text,
+    /// 网址（Android 上网址是当文字分享的，和文字一样）
+    Url,
+    /// 图片
+    Image,
+    /// 任何文件
+    File,
+}
+
+impl ShareKind {
+    /// Android 的意图过滤器里的类型
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Text | Self::Url => "text/plain",
+            Self::Image => "image/*",
+            Self::File => "*/*",
+        }
+    }
+}
+
+/// `share-target`：`["text", "url", "image", "file"]` 里的几样
+fn parse_share_target(value: &Value) -> Result<Vec<ShareKind>, String> {
+    let Some(list) = value.as_array() else {
+        return if value.is_null() { Ok(Vec::new()) } else { Err("share-target 要是列表，写 text、url、image、file 里的几样".into()) };
+    };
+    let mut kinds = Vec::new();
+    for item in list {
+        let kind = match item.as_str() {
+            Some("text") => ShareKind::Text,
+            Some("url") => ShareKind::Url,
+            Some("image") => ShareKind::Image,
+            Some("file") => ShareKind::File,
+            _ => return Err(format!("share-target 里的 {item} 不认识：写 text、url、image、file 里的几样")),
+        };
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    Ok(kinds)
+}
+
+/// `android-permissions`：字符串的列表；短名（`ACCESS_FINE_LOCATION`）补上 `android.permission.`，自己的权限写全名
+fn parse_android_permissions(value: &Value) -> Result<Vec<String>, String> {
+    let Some(list) = value.as_array() else {
+        return if value.is_null() { Ok(Vec::new()) } else { Err("android-permissions 要是字符串的列表".into()) };
+    };
+    let mut permissions = Vec::new();
+    for item in list {
+        let name = item.as_str().map(str::trim).filter(|name| !name.is_empty()).ok_or("android-permissions 里要是不空的字符串")?;
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
+            return Err(format!("android-permissions 里的 {name} 不是权限的名字"));
+        }
+        let full = if name.contains('.') { name.to_owned() } else { format!("android.permission.{name}") };
+        if !permissions.contains(&full) {
+            permissions.push(full);
+        }
+    }
+    Ok(permissions)
 }

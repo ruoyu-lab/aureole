@@ -12,8 +12,10 @@
 //!   （最多 [`QUEUE`] 帧），框架出帧时换上最早的一帧（[`refresh`]）：屏幕的一次刷新换一帧。画好的帧一直没人取
 //!   （窗口被挡住、最小化了）时让内核降到很低的帧率，框架又出帧了再升回去。
 //!
-//! 纹理建在窗口共用的设备上（[`aureole_runtime::shared_gpu`]，主线程每帧交给 [`Page`]）。CEF 的像素是预乘的
-//! BGRA、sRGB 编码，复制进 sRGB 格式的纹理，框架的着色器采样时按 sRGB 解码，和图片一样。
+//! 纹理建在窗口共用的设备上（[`aureole_runtime::shared_gpu`]，主线程每帧交给 [`Page`]）。CEF 的像素是 sRGB 编码以后
+//! 再预乘的 BGRA，原样复制进不带 sRGB 的纹理，登记成"编码以后预乘"的外部纹理
+//! （[`ExternalTexture::set_encoded_premultiplied`]）：框架的着色器去掉预乘、解码再预乘，透明底色的页面里半透明的地方
+//! 和框架画的一样亮。按 sRGB 格式让硬件解码时这些地方会偏暗。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -167,17 +169,16 @@ impl RenderState {
     /// 要写 `size`（物理像素）、`format` 的一帧：大小、格式、设备都对得上时用原来的纹理，
     /// 否则在 `gpu` 上建一张新的、换进登记表
     fn target(&mut self, gpu: &Arc<Gpu>, size: [u32; 2], format: wgpu::TextureFormat) -> (&wgpu::Texture, bool) {
-        let format = format.add_srgb_suffix();
+        let format = format.remove_srgb_suffix();
         let fits = self.target.as_ref().is_some_and(|t| {
             t.gpu.id() == gpu.id() && t.texture.width() == size[0] && t.texture.height() == size[1] && t.texture.format() == format
         });
         if !fits {
-            // macOS：还能当渲染目标、带不编码的视图格式，共用内存的设备上渲染线程把交来的 IOSurface 按原样画进来，
-            // 不用拷贝命令
+            // macOS：还能当渲染目标，共用内存的设备上渲染线程把交来的 IOSurface 按原样画进来，不用拷贝命令
             #[cfg(target_os = "macos")]
-            let (usage, view_formats) = (wgpu::TextureUsages::RENDER_ATTACHMENT, [format.remove_srgb_suffix()]);
+            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
             #[cfg(not(target_os = "macos"))]
-            let (usage, view_formats) = (wgpu::TextureUsages::empty(), []);
+            let usage = wgpu::TextureUsages::empty();
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("CEF 视图的一帧"),
                 size: wgpu::Extent3d { width: size[0].max(1), height: size[1].max(1), depth_or_array_layers: 1 },
@@ -186,7 +187,7 @@ impl RenderState {
                 dimension: wgpu::TextureDimension::D2,
                 format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | usage,
-                view_formats: &view_formats,
+                view_formats: &[],
             });
             self.target = Some(Target { texture, gpu: gpu.clone() });
         }
@@ -199,7 +200,7 @@ impl RenderState {
         let target = self.target.as_ref()?;
         let external = self.external.get_or_insert_with(ExternalTexture::new);
         if fresh {
-            external.set(&target.gpu, target.texture.clone());
+            external.set_encoded_premultiplied(&target.gpu, target.texture.clone());
         } else {
             external.changed();
         }

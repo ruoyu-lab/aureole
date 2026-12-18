@@ -59,6 +59,7 @@ impl<T> Responder<T> {
     }
 
     /// 答复成功的结果
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) fn ok(self, value: T) {
         self.respond(Ok(value));
     }

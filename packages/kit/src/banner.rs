@@ -257,7 +257,7 @@ impl Banner {
             }
             for i in 0..state.action_count() {
                 if let Some(label) = state.action_label(i) {
-                    bar = bar.child(button(label.clone()).name(format!("banner:{label}")).style(&action_style).on_click(move || {
+                    bar = bar.child(button(label.clone()).name(format!("banner:{label}")).style(&part::CONTROL.style()).style(&action_style).on_click(move || {
                         state.trigger_action(i);
                     }));
                 }
@@ -268,6 +268,7 @@ impl Banner {
                         .name("banner:close")
                         .accessibility_name(|| crate::texts::with_kit_texts(|t| t.close.clone()))
                         .tooltip(|| crate::texts::with_kit_texts(|t| t.close.clone()))
+                        .style(&part::CONTROL.style())
                         .style(&close_style)
                         .on_click(move || state.dismiss()),
                 );

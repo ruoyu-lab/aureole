@@ -463,7 +463,7 @@ pub(crate) fn prepare(gpu: &Gpu, used_ids: &[u32]) -> Vec<PreparedSurface> {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            crate::external::set_for_id(handle.id, gpu, texture.clone(), hdr_peak);
+            crate::external::set_for_id(handle.id, gpu, texture.clone(), hdr_peak.map_or(crate::external::Colors::Srgb8, |peak| crate::external::Colors::Float16 { peak }));
             slot.active_device = Some(gpu_id);
             slot.active_size = size;
             slot.active_format = Some(format);
@@ -473,7 +473,7 @@ pub(crate) fn prepare(gpu: &Gpu, used_ids: &[u32]) -> Vec<PreparedSurface> {
         } else if peak_changed {
             // 峰值只影响合成绑定，不重新分配整张纹理，也不触发尺寸变化。
             if let Some((texture, _)) = &slot.target {
-                crate::external::set_for_id(handle.id, gpu, texture.clone(), hdr_peak);
+                crate::external::set_for_id(handle.id, gpu, texture.clone(), hdr_peak.map_or(crate::external::Colors::Srgb8, |peak| crate::external::Colors::Float16 { peak }));
             }
             slot.active_hdr_peak = hdr_peak;
         } else {

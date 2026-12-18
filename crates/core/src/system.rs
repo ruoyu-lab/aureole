@@ -285,6 +285,78 @@ pub trait SystemBackend: Send + Sync {
     fn haptic(&self, kind: Haptic) {
         let _ = kind;
     }
+    /// 弹出系统的照片选择，选好或取消时调用 `done`（可以在别的线程）。默认没有：马上以空列表完成
+    fn pick_photos(&self, request: crate::PhotoRequest, done: FileDialogDone) {
+        let _ = request;
+        done(Vec::new());
+    }
+    /// 弹出系统的相机拍一张，拍好（一个路径）或取消（空的）时调用 `done`。默认没有相机：马上以空列表完成
+    fn take_photo(&self, done: FileDialogDone) {
+        done(Vec::new());
+    }
+    /// 弹出系统的分享面板；没有时返回 `false`
+    fn share(&self, request: crate::ShareRequest) -> bool {
+        let _ = request;
+        false
+    }
+    /// 让屏幕保持亮着（`true`）或者恢复；返回做到了没有。计数由核心管（[`crate::keep_awake`]），这里只有开和关
+    fn set_keep_awake(&self, on: bool) -> bool {
+        let _ = on;
+        false
+    }
+    /// 锁定屏幕方向；返回做到了没有（桌面上没有）
+    fn set_orientation(&self, orientation: crate::Orientation) -> bool {
+        let _ = orientation;
+        false
+    }
+    /// 应用图标上的数字，`0` 去掉；返回做到了没有
+    fn set_badge(&self, count: u32) -> bool {
+        let _ = count;
+        false
+    }
+    /// 安全存储的一次读、写、删，做完时调用 `done`（可以在别的线程；会等系统，不要在调用线程上做完）。
+    /// 默认没有：马上以"不支持"完成
+    fn secret(&self, request: crate::SecretRequest, done: crate::SecretDone) {
+        let _ = request;
+        done(Err(crate::SecretError::Unsupported("这个平台没有安全存储".into())));
+    }
+    /// 登记全局快捷键（修饰键已经按平台惯例换好、键是键盘上的位置），返回编号。按下时调用 `on_press`（可能在别的线程上）。
+    /// 默认没有
+    fn register_global_shortcut(&self, modifiers: crate::Modifiers, key: &crate::PhysicalKey, on_press: crate::OnGlobalShortcut) -> Result<u32, crate::GlobalShortcutError> {
+        let _ = (modifiers, key, on_press);
+        Err(crate::GlobalShortcutError::Unsupported("这个平台没有全局快捷键".into()))
+    }
+    /// 取消全局快捷键
+    fn unregister_global_shortcut(&self, id: u32) {
+        let _ = id;
+    }
+    /// 开机（登录）时自动启动，或者不再自动启动。默认没有
+    fn set_launch_at_login(&self, on: bool) -> Result<(), crate::LaunchAtLoginError> {
+        let _ = on;
+        Err(crate::LaunchAtLoginError::Unsupported("这个平台不能设开机自启".into()))
+    }
+    /// 此刻会不会在开机（登录）时自动启动
+    fn launches_at_login(&self) -> bool {
+        false
+    }
+    /// 能用的生物识别（有硬件、录入了）
+    fn biometric_kind(&self) -> Option<crate::BiometricKind> {
+        None
+    }
+    /// 弹出系统的生物识别确认，做完时调用 `done`（可能在别的线程上）。默认没有
+    fn authenticate(&self, request: crate::BiometricRequest, done: crate::BiometricDone) {
+        let _ = request;
+        done(Err(crate::BiometricError::Unavailable("这个平台没有生物识别".into())));
+    }
+    /// 开始位置更新，返回编号；有新位置、出错时调用 `on_update`（可能在别的线程上）。默认没有
+    fn start_location(&self, request: crate::LocationRequest, on_update: crate::OnLocation) -> Result<u32, crate::LocationError> {
+        let _ = (request, on_update);
+        Err(crate::LocationError::Unavailable("这个平台没有定位".into()))
+    }
+    /// 停掉位置更新
+    fn stop_location(&self, id: u32) {
+        let _ = id;
+    }
 }
 
 static BACKEND: OnceLock<Box<dyn SystemBackend>> = OnceLock::new();
@@ -306,7 +378,7 @@ pub fn set_thread_system_backend(backend: Option<Rc<dyn SystemBackend>>) {
 }
 
 /// 用这个线程该用的实现；都没有时是 `None`
-fn with_backend<R>(f: impl FnOnce(&dyn SystemBackend) -> R) -> Option<R> {
+pub(crate) fn with_backend<R>(f: impl FnOnce(&dyn SystemBackend) -> R) -> Option<R> {
     let local = THREAD_BACKEND.with(|b| b.borrow().clone());
     match local {
         Some(backend) => Some(f(&*backend)),
@@ -474,6 +546,37 @@ pub fn conventions() -> Conventions {
 }
 
 /// 弹出文件对话框（[`crate::FileDialog`] 用）：没装系统那一侧的实现时马上以空列表完成
+/// 选照片：系统那一侧不在时马上交回空的
+pub(crate) fn pick_photos(request: crate::PhotoRequest, done: FileDialogDone) {
+    let mut done = Some(done);
+    with_backend(|b| {
+        if let Some(done) = done.take() {
+            b.pick_photos(request, done);
+        }
+    });
+    if let Some(done) = done {
+        done(Vec::new());
+    }
+}
+
+/// 拍照：系统那一侧不在时马上交回空的
+pub(crate) fn take_photo(done: FileDialogDone) {
+    let mut done = Some(done);
+    with_backend(|b| {
+        if let Some(done) = done.take() {
+            b.take_photo(done);
+        }
+    });
+    if let Some(done) = done {
+        done(Vec::new());
+    }
+}
+
+/// 分享：系统那一侧不在时是 `false`
+pub(crate) fn share(request: crate::ShareRequest) -> bool {
+    with_backend(|b| b.share(request)).unwrap_or(false)
+}
+
 pub(crate) fn show_file_dialog(request: FileDialogRequest, done: FileDialogDone) {
     let mut done = Some(done);
     with_backend(|b| {

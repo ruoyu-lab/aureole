@@ -6,8 +6,8 @@
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.6"
-aureole-webview = "0.0.1-beta.6"
+aureole = "0.0.1-beta.7"
+aureole-webview = "0.0.1-beta.7"
 ```
 
 第一次编译时自动下载内核（约 500 MB，设 `CEF_PATH` 换个固定的地方放），还要 cmake 和 Ninja。各平台怎么运行、怎么打包、
@@ -22,8 +22,10 @@ aureole-webview = "0.0.1-beta.6"
 ```rust
 // 页面是普通的元素：圆角、外边距、透明的底色透出后面的渐变
 let content = web_view(&page).grow(1).margin(16).radius(16);
+// 渐变总是浅的：字色定成和页面一样的深色，不跟着系统的深色模式变白
 row()
     .size(pct(100), pct(100))
+    .color(Color::hex(0x102a2a))
     .background(Gradient::linear(deg(135.0), [(0.0, Color::hex(0xd6f0ec)), (1.0, Color::hex(0x8fc7c4))]))
     .child(sidebar)
     .child(content)
@@ -129,6 +131,17 @@ let sidebar = column()
   界面由应用自己画。
 
 完整的清单见 crate 的[说明](../../crates/webview/README.md)。
+
+## 手机上
+
+iOS、Android 上同一个 `aureole-webview` 用系统的页面组件（iOS 的 WebKit、Android 的系统 WebView），不带 CEF。`web_view`、`WebController`、`Bridge`、`register_scheme` 名字和用法一样，先有常用的一部分：加载、前进后退、地址标题和加载中、执行脚本、页面和应用互相说话（`invoke`、`postMessage`、事件、来源的规矩）、应用自带的页面（自定义协议）、透明的底色；页面里的 `window.aureole` 和桌面完全一样。这一章前面的例子 `hybrid` 不用改就能在手机上跑。
+
+和桌面不一样的地方：
+
+- 系统的页面组件是一块**盖在画面上面**的原生视图，放在元素的位置上、跟着布局和滚动挪：圆角、透明度、变换、动画对它无效，框架的菜单、弹窗压不到它上面，滚出容器的部分被切掉。
+- 页面没写视口时按手机的宽度排（页面的一个像素就是一个逻辑像素，和桌面一样）。
+- 只在桌面上有的（DevTools、Cookie、下载、打印、截图、配置、弹出窗口……）在手机上编不过：这些代码按平台分开写（`#[cfg(not(any(target_os = "ios", target_os = "android")))]`）。
+- Android 上 `http(s)` 页面的 `window.aureole` 在开始加载时注入，页面最开头就同步用它的脚本可能还拿不到；应用自带的页面（自定义协议）一开始就有。
 
 ---
 

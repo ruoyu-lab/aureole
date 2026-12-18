@@ -26,11 +26,13 @@ pub(crate) mod windows;
 pub(crate) use macos as imp;
 #[cfg(target_os = "ios")]
 pub(crate) use crate::ios::system_imp as imp;
+#[cfg(target_os = "android")]
+pub(crate) use crate::android::system_imp as imp;
 #[cfg(target_os = "linux")]
 pub(crate) use linux as imp;
 #[cfg(target_os = "windows")]
 pub(crate) use windows as imp;
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")))]
 pub(crate) use fallback as imp;
 
 /// 声明进程的应用标识（Windows 的 AppUserModelID），用打包时的包标识符（安装程序建的开始菜单快捷方式上写的就是它）。
@@ -433,7 +435,7 @@ pub(crate) mod macos {
 }
 
 /// 其他系统：什么都没有
-#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", target_os = "ios", target_os = "android")))]
 pub(crate) mod fallback {
     use std::path::Path;
 

@@ -95,6 +95,7 @@ impl TouchTracker {
 
 /// 根据软键盘最终矩形在根视图坐标系中的位置 `(kb_y, kb_height)`，计算挡住视图底部的高度（逻辑像素）。
 /// 键盘完全在视图外、高度非正或存在非有限数时返回 `0.0`
+#[cfg(target_os = "ios")]
 pub(crate) fn keyboard_overlap_height(view_height: f32, kb_y: f32, kb_height: f32) -> f32 {
     if !view_height.is_finite() || !kb_y.is_finite() || !kb_height.is_finite() || view_height <= 0.0 || kb_height <= 0.0 {
         return 0.0;

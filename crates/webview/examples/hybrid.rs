@@ -91,8 +91,10 @@ fn main() {
 
         // 页面是普通的元素：圆角、外边距、透明的底色透出后面的渐变
         let content = web_view(&page).grow(1).margin(16).radius(16);
+        // 渐变总是浅的：字色定成和页面一样的深色，不跟着系统的深色模式变白
         row()
             .size(pct(100), pct(100))
+            .color(Color::hex(0x102a2a))
             .background(Gradient::linear(deg(135.0), [(0.0, Color::hex(0xd6f0ec)), (1.0, Color::hex(0x8fc7c4))]))
             .child(sidebar)
             .child(content)

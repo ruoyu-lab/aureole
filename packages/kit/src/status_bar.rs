@@ -114,13 +114,14 @@ impl StatusBar {
         };
         let left = mount(leading);
         let right = mount(trailing);
+        // 窄的窗口（手机竖着）放不下时横着滑；放得下时内容行撑满视口，右边一组照旧靠右
+        let handle = ScrollHandle::new();
+        let content = row().style(&part::CONTENT.style()).min_width(move || px(handle.viewport_size()[0])).child(left).child(rect().grow(1)).child(right);
         let mut bar = row()
             .style(&part::ROOT.style())
             .name("status_bar")
             .accessibility_role(Role::Status)
-            .child(left)
-            .child(rect().grow(1))
-            .child(right);
+            .child(scroll_x(content).scroll_handle(handle).grow(1).min_width(0));
         let line_part = if translucent {
             bar = bar.style(&part::TRANSLUCENT.style());
             &part::TRANSLUCENT_LINE

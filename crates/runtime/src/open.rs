@@ -26,14 +26,16 @@ pub struct OpenRequest {
     pub urls: Vec<String>,
     /// 文件和文件夹，绝对路径
     pub files: Vec<PathBuf>,
+    /// 别的应用分享过来的文字（[`OpenSource::Share`]）；分享的是一个网址时它也在 [`OpenRequest::urls`] 里
+    pub text: Option<String>,
     /// 从哪里来
     pub source: OpenSource,
 }
 
 impl OpenRequest {
-    /// 从 `source` 来、还没有网址和文件的请求，再用 [`urls`](Self::urls)、[`files`](Self::files) 放进去（测试里模拟时用）
+    /// 从 `source` 来、还是空的请求，再用 [`urls`](Self::urls)、[`files`](Self::files)、[`text`](Self::text) 放进去（测试里模拟时用）
     pub fn new(source: OpenSource) -> Self {
-        Self { urls: Vec::new(), files: Vec::new(), source }
+        Self { urls: Vec::new(), files: Vec::new(), text: None, source }
     }
 
     /// 网址
@@ -48,9 +50,15 @@ impl OpenRequest {
         self
     }
 
-    /// 没有网址也没有文件
+    /// 分享过来的文字
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+
+    /// 没有网址、文件和文字
     pub fn is_empty(&self) -> bool {
-        self.urls.is_empty() && self.files.is_empty()
+        self.urls.is_empty() && self.files.is_empty() && self.text.is_none()
     }
 }
 
@@ -70,7 +78,7 @@ pub enum OpenSource {
     /// 用户点了这个应用以前（上一次运行时）发的通知（[`crate::Notification`]），那次的处理器已经不在了。
     /// 网址和文件是空的；交给处理器之前，框架已经把最近用过的窗口带到了最前面。
     ///
-    /// 只有 Windows 有：应用没在运行时系统为此启动它（命令行带着 `-ToastActivated` 和 `-Embedding`，
+    /// Windows、iOS、Android 上有。Windows 上应用没在运行时系统为此启动它（命令行带着 `-ToastActivated` 和 `-Embedding`，
     /// 框架不当成网址或文件；自己解析参数的应用要放过这两个），这次点击在主窗口建好之后交来；
     /// 还在运行时（应用重启过）直接交来。要 Aureole 的安装程序（或者照 `cargo bundle --emit windows-reg` 自己登记）装过
     Notification {
@@ -79,13 +87,28 @@ pub enum OpenSource {
         /// 点了第几个动作按钮（从 0 数，和 [`crate::Notification::action`] 加的顺序一样）；点的是通知本身时是 `None`
         action: Option<usize>,
     },
+    /// 别的应用分享过来的（系统的分享面板里选了这个应用）：文字在 [`OpenRequest::text`]，分享的文件已经拷进应用自己的
+    /// 临时目录（[`OpenRequest::files`]），网址在 [`OpenRequest::urls`]。交给处理器之前，框架已经把最近用过的窗口带到了最前面。
+    ///
+    /// iOS、Android 上有，应用要在打包设置里声明收哪些（`share-target`）；桌面上别的应用经"打开方式"交来文件，是别的来源
+    Share,
 }
 
 impl OpenSource {
     /// 交给处理器之前先把最近用过的窗口带到前面：再次启动、点了以前的通知，用户想看到这个应用
     fn brings_window_forward(&self) -> bool {
-        matches!(self, OpenSource::SecondInstance(_) | OpenSource::Notification { .. })
+        matches!(self, OpenSource::SecondInstance(_) | OpenSource::Notification { .. } | OpenSource::Share)
     }
+}
+
+/// 别的应用分享过来的：文字是一个网址时也放进网址里
+#[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
+pub(crate) fn shared_request(text: Option<String>, files: Vec<PathBuf>) -> OpenRequest {
+    let text = text.filter(|text| !text.trim().is_empty());
+    let urls: Vec<String> = text.iter().map(|text| text.trim()).filter(|text| platform::open::is_url(text) && !text.contains(char::is_whitespace)).map(str::to_owned).collect();
+    let mut request = OpenRequest::new(OpenSource::Share).urls(urls).files(files);
+    request.text = text;
+    request
 }
 
 /// 以前的运行发的通知被点了：换成打开请求。不认识的回答（以后的平台加的）不要
@@ -95,7 +118,7 @@ pub(crate) fn notification_request(activation: NotificationActivation) -> Option
         NotificationResponse::Action(action) => Some(action),
         _ => return None,
     };
-    Some(OpenRequest { urls: Vec::new(), files: Vec::new(), source: OpenSource::Notification { data: activation.data, action } })
+    Some(OpenRequest::new(OpenSource::Notification { data: activation.data, action }))
 }
 
 /// 单实例的设置，见 [`crate::App::single_instance`]。`true` 是 [`SingleInstance::Auto`]，字符串是 [`SingleInstance::Id`]
@@ -203,16 +226,16 @@ pub(crate) fn startup(single: &SingleInstance, handlers: Vec<Handler>) -> Option
     if !wanted {
         return None;
     }
-    let listening = if cfg!(target_os = "ios") {
+    let listening = if cfg!(any(target_os = "ios", target_os = "android")) {
         if *single != SingleInstance::Off {
-            tracing::debug!("iOS 由系统保证单实例，忽略 App::single_instance 设置");
+            tracing::debug!("手机上由系统保证单实例，忽略 App::single_instance 设置");
         }
         None
     } else {
         instance_id(single).and_then(|id| single_instance(&id))
     };
     let launch = Opened::from_command_line();
-    push(OpenRequest { urls: launch.urls, files: launch.files, source: OpenSource::Launch });
+    push(OpenRequest::new(OpenSource::Launch).urls(launch.urls).files(launch.files));
     listening
 }
 
@@ -227,7 +250,7 @@ pub(crate) fn attach() {
     crate::system::backend().single_instance().listen_open_events(Box::new(|opened: Opened| {
         // 主窗口建好之前到的是启动时的事件（为了打开它们而启动了应用）
         let source = if queue(|q| q.is_ready()) { OpenSource::System } else { OpenSource::Launch };
-        push(OpenRequest { urls: opened.urls, files: opened.files, source });
+        push(OpenRequest::new(source).urls(opened.urls).files(opened.files));
     }));
 }
 
@@ -326,5 +349,5 @@ fn launch_message() -> Message {
 
 fn request_from(message: Message) -> OpenRequest {
     let args = message.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    OpenRequest { urls: message.urls, files: message.files, source: OpenSource::SecondInstance(args) }
+    OpenRequest::new(OpenSource::SecondInstance(args)).urls(message.urls).files(message.files)
 }

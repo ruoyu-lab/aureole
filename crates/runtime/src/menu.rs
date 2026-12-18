@@ -9,7 +9,7 @@
 //! 原生的实现在平台层（macOS、Windows：muda 和 tray-icon，Windows 的菜单栏挂在每个有边框的窗口上；
 //! Linux：托盘走 D-Bus 上的 StatusNotifierItem，没有菜单栏）。没有原生菜单栏的平台上菜单项的快捷键登记成全应用的快捷键，照样起作用。
 
-#![cfg_attr(target_os = "ios", allow(dead_code))]
+#![cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -252,11 +252,13 @@ fn with_installed(f: impl FnOnce(&Installed)) {
 }
 
 /// 新窗口创建好了：菜单栏长在窗口里的平台（Windows）挂上去
+#[cfg(not(target_os = "android"))]
 pub(crate) fn attach_window(window: &winit::window::Window) {
     with_installed(|installed| installed.attach(window));
 }
 
 /// 窗口要关了：从窗口上摘下菜单栏
+#[cfg(not(target_os = "android"))]
 pub(crate) fn detach_window(window: &winit::window::Window) {
     with_installed(|installed| installed.detach(window));
 }
@@ -268,6 +270,7 @@ pub(crate) fn refresh_appearance() {
 
 impl Installed {
     /// 新窗口创建好了：菜单栏长在窗口里的平台（Windows）挂上去
+    #[cfg(not(target_os = "android"))]
     fn attach(&self, window: &winit::window::Window) {
         if let (true, Some(menu)) = (self.menu_bar, backend().menu())
             && let Err(error) = menu.attach_window(window)
@@ -277,6 +280,7 @@ impl Installed {
     }
 
     /// 窗口要关了：从窗口上摘下菜单栏
+    #[cfg(not(target_os = "android"))]
     fn detach(&self, window: &winit::window::Window) {
         if let (true, Some(menu)) = (self.menu_bar, backend().menu()) {
             menu.detach_window(window);

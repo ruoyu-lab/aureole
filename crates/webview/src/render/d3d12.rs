@@ -1,5 +1,5 @@
 //! Windows 上的快路径：CEF 交来的 D3D11 共享纹理（NT 句柄）在框架的 D3D12 设备上直接打开（不复制），
-//! 在自己的一条 GPU 队列上一次复制进登记的纹理（两边的格式只差 sRGB）。
+//! 在自己的一条 GPU 队列上一次复制进登记的纹理（格式一样，都不带 sRGB）。
 //!
 //! - **打开过的留着**（[`Opened`]）：CEF 的几张纹理轮着用，每帧交来的句柄是新复制出来的，底下还是那几张。
 //!   每帧重新打开（`OpenSharedHandle`）的话 CPU 上要一毫秒多，系统每次还要把它重新映射进这个进程；
@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
 use windows::core::Interface;
@@ -319,7 +319,7 @@ impl Copier {
     pub(super) fn copy(&mut self, gpu: &Gpu, source: &Shared, limit: Duration) -> Result<Copied, String> {
         let begin = Instant::now();
         self.check_rotation(source);
-        let format = source.format.add_srgb_suffix();
+        let format = source.format;
         let fresh = !self.gpu().target.as_ref().is_some_and(|(_, t)| t.width() == source.size[0] && t.height() == source.size[1] && t.format() == format);
         if fresh {
             // 旧的目标纹理可能还在被复制：等它做完再放掉（复制排在后面，放掉以后才执行就出错了）
@@ -352,7 +352,7 @@ impl Copier {
         let begin = Instant::now();
         self.check_rotation(source);
         let Some((target, texture)) = self.gpu().target.clone() else { return Err("页面还没有一帧".into()) };
-        let format = source.format.add_srgb_suffix();
+        let format = source.format;
         let fits = self.gpu().popup.as_ref().is_some_and(|p| p.size == source.size && p.format == format);
         if !fits {
             let old = self.gpu_mut().popup.take();
@@ -480,11 +480,11 @@ impl Copier {
         Ok((resource, texture))
     }
 
-    /// 建一张 `size`、`format`（sRGB 的 8 位格式）的 2D 纹理资源，开始在 `state` 状态
+    /// 建一张 `size`、`format`（不带 sRGB 的 8 位格式，和内核的共享纹理一样）的 2D 纹理资源，开始在 `state` 状态
     fn create_resource(&self, size: [u32; 2], format: wgpu::TextureFormat, state: D3D12_RESOURCE_STATES) -> Result<ID3D12Resource, String> {
         let dxgi = match format {
-            wgpu::TextureFormat::Bgra8UnormSrgb => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-            wgpu::TextureFormat::Rgba8UnormSrgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            wgpu::TextureFormat::Bgra8Unorm => DXGI_FORMAT_B8G8R8A8_UNORM,
+            wgpu::TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
             other => return Err(format!("不支持的格式 {other:?}")),
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };

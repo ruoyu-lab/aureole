@@ -25,7 +25,7 @@ use aureole_core::{Builtin, DisplayInfo, Element, IntoHandler, IntoProp, Prop, T
 
 /// 叫醒事件循环的原因。要在主线程上做的事（后台任务做完、图片解码好、文件读好、菜单和托盘被点了、
 /// 系统设置变了、打开请求、渲染线程换不了 GPU）都投递进核心的收件箱（`MainThreadSender`），这里只剩叫醒：
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 #[derive(Debug)]
 pub(crate) enum UserEvent {
     /// 收件箱从空变成非空（核心的 `MainThreadWaker`）；窗口请求（打开、关闭、退出）也用它叫醒
@@ -38,7 +38,7 @@ pub(crate) enum UserEvent {
     Window(winit::window::WindowId, winit::event::WindowEvent),
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl From<accesskit_winit::Event> for UserEvent {
     fn from(event: accesskit_winit::Event) -> Self {
         Self::Accessibility(event)
@@ -722,10 +722,10 @@ pub(crate) enum Request {
     AskClose(WindowHandle),
     Quit,
     /// 换窗口的材质
-    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     Backdrop(WindowHandle, WindowMaterial),
     /// 隐藏了的标题栏的度量可能变了（平台通知过来）：重新读
-    #[cfg_attr(target_os = "ios", allow(dead_code))]
+    #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     TitleBarChanged(WindowHandle),
 }
 
@@ -819,7 +819,7 @@ pub(crate) fn native(handle: WindowHandle) -> Option<Rc<dyn NativeWindow>> {
 
 /// 应用的另一个窗口（开着、显示着、没最小化）盖着窗口 `handle` 的 `point`（窗口坐标，逻辑像素，在窗口外面）。
 /// 问不到窗口位置（Wayland）时是 `false`。macOS 的屏幕坐标是逻辑的（每个窗口按自己的缩放换算），Windows 的是物理像素
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn app_window_at(handle: WindowHandle, point: [f32; 2]) -> bool {
     /// 窗口内容区在屏幕上的范围：左上角、大小
     fn area(window: &dyn NativeWindow) -> Option<([f64; 2], [f64; 2])> {
@@ -870,7 +870,7 @@ pub(crate) fn set_focused(handle: WindowHandle, focused: bool) {
 }
 
 /// 将系统原始相对鼠标位移分发给当前获焦窗口的订阅者
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn dispatch_raw_mouse_delta(delta: [f64; 2]) {
     let listeners: Vec<(WindowHandle, Vec<RawMotionHandler>)> = with_registry(|r| {
         r.windows

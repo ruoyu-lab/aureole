@@ -1,0 +1,40 @@
+[package]
+name = "aureole-camera"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+description = "Aureole 的扫码和相机：从图片里认二维码和条码，手机上的相机实时画面边看边认、拍照（试验性）"
+
+[lints]
+workspace = true
+
+[dependencies]
+aureole-core.workspace = true
+reactive.workspace = true
+rxing.workspace = true
+tracing.workspace = true
+
+# iOS：AVFoundation 的相机，画面经框架的原生覆盖层盖在元素的位置上
+[target.'cfg(target_os = "ios")'.dependencies]
+platform.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSString", "NSArray", "NSData", "NSError", "NSObject", "NSValue", "NSGeometry", "NSDictionary", "NSBundle", "block2"] }
+objc2-ui-kit = { workspace = true, features = ["UIView", "UIColor", "UIResponder", "objc2-core-foundation"] }
+objc2-core-foundation.workspace = true
+block2.workspace = true
+
+# Android：Camera2，由框架的 Java 活动建、交帧；认码在这边
+[target.'cfg(target_os = "android")'.dependencies]
+platform.workspace = true
+jni.workspace = true
+
+[dev-dependencies]
+# 文档里的例子按写应用的样子用门面
+aureole = { path = "../aureole", features = ["testing"] }
+# 测试里生成二维码、条码
+rxing = { workspace = true, features = ["encoders"] }

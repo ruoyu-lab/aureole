@@ -134,6 +134,14 @@ pub fn png_at(source: &IconSource, size: u32) -> Result<Vec<u8>, String> {
     encode_png(&pixels, size)
 }
 
+/// 通知栏的小图标（[`render_glyph`]）的 PNG。只有矢量图标画得出来：图片做的图标是 `None`（系统用应用的图标）
+pub fn glyph_png(source: &IconSource, size: u32) -> Option<Result<Vec<u8>, String>> {
+    match source {
+        IconSource::Vector(icon) => Some(encode_png(&render_glyph(icon, size), size)),
+        _ => None,
+    }
+}
+
 /// 画成 `size` x `size` 的不透明 RGB PNG（iOS 图标不允许带透明通道，由系统自己裁圆角）。
 /// 矢量图标用满幅渐变底；图片源把透明像素合成到白色底上
 pub fn png_at_opaque(source: &IconSource, size: u32) -> Result<Vec<u8>, String> {
@@ -346,6 +354,18 @@ pub fn render(icon: &VectorIcon, size: u32) -> Vec<u8> {
             [un(r), un(g), un(b), a].map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
         })
         .collect()
+}
+
+/// 只画图形：透明底上的白色图形，画布等比缩放、四周留 1/12（Android 通知栏的小图标：系统只看不透明度）。
+/// `size` x `size` 的 RGBA
+pub fn render_glyph(icon: &VectorIcon, size: u32) -> Vec<u8> {
+    let s = size as f32;
+    let inner = s * (1.0 - 2.0 / 12.0);
+    let [vx, vy, vw, vh] = icon.view_box;
+    let fit = if vw > 0.0 && vh > 0.0 { inner / vw.max(vh) } else { 1.0 };
+    let offset = [s * 0.5 - (vx + vw * 0.5) * fit, s * 0.5 - (vy + vh * 0.5) * fit];
+    let glyph = coverage_svg(&icon.path, icon.stroke, Transform::scale(fit, fit).then_translate(offset[0], offset[1]), size);
+    glyph.iter().flat_map(|&a| [255, 255, 255, (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8]).collect()
 }
 
 /// 预乘颜色上叠一层不透明度为 `alpha` 的纯色

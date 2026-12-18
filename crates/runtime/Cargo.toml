@@ -23,7 +23,6 @@ render.workspace = true
 platform.workspace = true
 raw-window-handle.workspace = true
 wgpu.workspace = true
-winit.workspace = true
 accesskit.workspace = true
 # 一个窗口事件换算出的几个输入事件、按键的文字：和核心用同一版
 smallvec.workspace = true
@@ -32,9 +31,19 @@ tracing.workspace = true
 # `tokio` 特性：TokioPlugin 收应用自己的运行时
 tokio = { workspace = true, optional = true }
 
+# 窗口库：桌面的窗口和事件循环；iOS 上只用它的几个类型。Android 上不用（宿主是自己的活动，见 `android` 模块）
+[target.'cfg(not(target_os = "android"))'.dependencies]
+winit.workspace = true
+
 # 桌面平台无障碍适配器
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 accesskit_winit.workspace = true
+
+# Android：自己的活动（薄的 Java 类）经 JNI 交来表面、触摸、按键、输入法和生命周期
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+# 读屏（TalkBack）：核心的无障碍树装到画面所在的视图上（自带编好的 Java 辅助类）
+accesskit_android.workspace = true
 
 # iOS：独立 UIKit 宿主（应用与场景代理、Metal 视图、触摸、文字输入协议、外接键盘、无障碍读屏、安全区与键盘监听、主运行循环唤醒）
 [target.'cfg(target_os = "ios")'.dependencies]

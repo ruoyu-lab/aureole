@@ -8,6 +8,8 @@
 //!   显示器关着时合成器时钟不等就返回，这期间按垂直消隐走，亮了换回来。等到了把帧放进信箱、叫醒主线程，
 //!   主线程在 [`FrameClock::dispatch`] 里交给回调。暂停时线程睡在条件变量上，不轮询。
 //! - Linux 的 Wayland：表面的帧回调（`wl_surface.frame`），挂在窗口库的连接上、用自己的事件队列。
+//! - Android：系统的 `Choreographer`。帧回调只在活动的界面线程上收得到，活动把每次刷新的时刻交过来，
+//!   时钟线程等到了照 Windows 的做法放进信箱、叫醒主线程；暂停时活动不再要回调。
 //! - X11、拿不到上面这些时：按刷新率的计时器（见 [`FrameClockKind::Timer`]），可以用 [`PresentFeedback`]
 //!   按呈现返回的时刻对齐相位。
 //! - 无头后端：调用方手动推进（[`FrameClockKind::Manual`]）。
@@ -34,6 +36,8 @@ use std::task::Waker;
 use std::time::{Duration, Instant};
 
 mod blocking;
+#[cfg(target_os = "android")]
+mod choreographer;
 #[cfg(target_os = "windows")]
 mod compositor;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -43,15 +47,19 @@ mod timer;
 #[cfg(target_os = "linux")]
 mod wayland;
 
-#[cfg_attr(not(windows), allow(unused_imports))]
+#[cfg_attr(not(any(windows, target_os = "android")), allow(unused_imports))]
 pub(crate) use blocking::{BlockingClock, BlockingSource, SourceTick, Stage};
+#[cfg(target_os = "android")]
+pub use choreographer::{skip_next_vsync, vsync, vsync_count};
+#[cfg(target_os = "android")]
+pub(crate) use choreographer::ChoreographerSource;
 #[cfg(target_os = "windows")]
 pub(crate) use compositor::{windows_clock, windows_clock_kind};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub(crate) use display_link::DisplayLinkClock;
 #[cfg_attr(not(target_os = "linux"), allow(unused_imports))]
 pub(crate) use pacing::CallbackPacing;
-#[cfg_attr(not(windows), allow(unused_imports))]
+#[cfg_attr(not(any(windows, target_os = "android")), allow(unused_imports))]
 pub(crate) use pacing::IntervalEstimate;
 pub(crate) use pacing::{Tick, TimerPacing};
 pub use timer::TimerClock;
@@ -295,12 +303,14 @@ pub enum FrameClockKind {
     Timer,
     /// 无头后端：调用方手动推进
     Manual,
+    /// Android 的 `Choreographer`（活动的界面线程上的帧回调）。加在最后，前面几种的编号不变
+    Choreographer,
 }
 
 impl FrameClockKind {
-    /// 跟着显示器的实际刷新：显示链接、合成器时钟、垂直消隐、表面的帧回调
+    /// 跟着显示器的实际刷新：显示链接、合成器时钟、垂直消隐、表面的帧回调、Choreographer
     pub fn follows_display(self) -> bool {
-        matches!(self, Self::DisplayLink | Self::CompositorClock | Self::VerticalBlank | Self::SurfaceFrame)
+        matches!(self, Self::DisplayLink | Self::CompositorClock | Self::VerticalBlank | Self::SurfaceFrame | Self::Choreographer)
     }
 
     /// 给人看的名字
@@ -310,6 +320,7 @@ impl FrameClockKind {
             Self::CompositorClock => "合成器时钟",
             Self::VerticalBlank => "垂直消隐",
             Self::SurfaceFrame => "表面帧回调",
+            Self::Choreographer => "Choreographer",
             Self::Timer => "计时器",
             Self::Manual => "手动",
         }

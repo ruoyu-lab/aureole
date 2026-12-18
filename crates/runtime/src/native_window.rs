@@ -1,15 +1,15 @@
 //! 与窗口库无关的原生窗口抽象：窗口登记表（[`crate::window`]）和共用的窗口启动流程只依赖它，
 //! 桌面由窗口库的窗口实现，iOS 由 UIKit 视图和窗口实现。
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::sync::Arc;
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use raw_window_handle::{DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle as RawWindowHandle};
 use scene::Viewport;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use winit::window::{CursorGrabMode, Fullscreen, WindowLevel};
 
 use aureole_core::DisplayInfo;
@@ -47,7 +47,7 @@ pub(crate) trait NativeWindow: platform::PlatformWindow {
     fn set_title(&self, _title: &str) {}
 
     /// 窗口是否可见；系统不告诉时为 `None`
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn is_visible(&self) -> Option<bool> {
         None
     }
@@ -114,24 +114,24 @@ pub(crate) trait NativeWindow: platform::PlatformWindow {
 }
 
 /// 窗口库的窗口对 [`NativeWindow`] 的实现：持有 `Arc`，建表面时交给 wgpu 保活原窗口句柄
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) struct WinitNativeWindow(pub(crate) Arc<winit::window::Window>);
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl HasWindowHandle for WinitNativeWindow {
     fn window_handle(&self) -> Result<RawWindowHandle<'_>, HandleError> {
         self.0.window_handle()
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl HasDisplayHandle for WinitNativeWindow {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
         self.0.display_handle()
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 impl NativeWindow for WinitNativeWindow {
     fn create_surface(&self, instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError> {
         instance.create_surface(self.0.clone())
@@ -252,7 +252,7 @@ impl NativeWindow for WinitNativeWindow {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn display_info(monitor: &winit::monitor::MonitorHandle, primary: Option<&winit::monitor::MonitorHandle>) -> DisplayInfo {
     let scale = monitor.scale_factor();
     let position = monitor.position().to_logical::<f32>(scale);

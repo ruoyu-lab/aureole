@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::external::Colors;
 use crate::memory::{self, Kind, Ledger, Tracked};
 use crate::texture_writer::TextureWriter;
 use crate::{IMAGE_ATLAS_LEVELS, ImageEncoding, ImageLevel, ImageUpdate};
@@ -64,7 +65,8 @@ struct Single {
     group: wgpu::BindGroup,
 }
 
-/// 着色器里的 `ImageInfo`：峰值亮度，0 表示 8 位纹理（不做色调映射）
+/// 着色器里的 `ImageInfo`：峰值亮度，0 表示 8 位纹理（不做色调映射）；第二个数是外部纹理"编码以后预乘"的标记
+/// （[`Colors::EncodedPremultiplied`]），图片都是 0
 fn params_bytes(encoding: ImageEncoding) -> [u8; 16] {
     let peak = match encoding {
         ImageEncoding::Srgb8 => 0.0,
@@ -143,12 +145,14 @@ impl Images {
         }
     }
 
-    /// 外部纹理 `id` 换成 `texture`：建它的绑定组；浮点 HDR 纹理传 `Some(peak)` 绑定峰值参数供色调映射
-    pub fn set_external(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u32, texture: &wgpu::Texture, hdr_peak: Option<f32>) {
-        let params = hdr_peak.map(|peak| {
-            let bytes = params_bytes(ImageEncoding::Float16 { peak });
-            params_buffer(device, &self.ledger, Some(queue), bytes, self.direct)
-        });
+    /// 外部纹理 `id` 换成 `texture`：建它的绑定组。不是普通 8 位 sRGB 的（HDR 的峰值、编码后预乘的标记）绑定自己的参数
+    pub fn set_external(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u32, texture: &wgpu::Texture, colors: Colors) {
+        let bytes = match colors {
+            Colors::Srgb8 => None,
+            Colors::EncodedPremultiplied => Some(bytemuck::cast([0.0f32, 1.0, 0.0, 0.0])),
+            Colors::Float16 { peak } => Some(params_bytes(ImageEncoding::Float16 { peak })),
+        };
+        let params = bytes.map(|bytes| params_buffer(device, &self.ledger, Some(queue), bytes, self.direct));
         let group = bind_group(device, &self.layout, &self.sampler, &self.atlas, texture, params.as_deref().unwrap_or(&self.plain));
         self.externals.insert(id, ExternalSingle { texture: texture.clone(), params, group });
     }

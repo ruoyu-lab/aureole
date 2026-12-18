@@ -11,7 +11,7 @@ use std::sync::Arc;
 pub mod dib;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) mod png_codec;
 pub mod rtf;
 #[cfg(target_os = "windows")]

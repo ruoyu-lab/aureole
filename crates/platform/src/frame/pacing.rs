@@ -17,7 +17,7 @@ const LONGEST: Duration = Duration::from_millis(50);
 
 /// 刷新间隔的估计：最近几次相邻两帧间隔的中位数（偶尔漏一帧不影响）。还没量到时用给定的初值
 #[derive(Clone, Debug)]
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "android")), allow(dead_code))]
 pub(crate) struct IntervalEstimate {
     initial: Duration,
     recent: [Duration; Self::WINDOW],
@@ -26,7 +26,7 @@ pub(crate) struct IntervalEstimate {
     last: Option<Instant>,
 }
 
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "android")), allow(dead_code))]
 impl IntervalEstimate {
     const WINDOW: usize = 9;
 
@@ -363,7 +363,7 @@ impl CallbackPacing {
 
 /// 刷新几次交一帧：两帧之间至少隔 `min_gap`（帧率上限的倒数），而且只能隔整数个刷新——隔 1.4 个刷新的话
 /// 有的帧隔一个、有的隔两个，看着一顿一顿。上限不低于刷新率时每次刷新都交；只低一点（5% 以内）也算每次都交
-#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "android")), allow(dead_code))]
 pub(crate) fn refresh_divisor(period: Duration, min_gap: Duration) -> u32 {
     let ratio = min_gap.as_secs_f64() / period.as_secs_f64().max(1e-6);
     (ratio - 0.05).ceil().clamp(1.0, 1000.0) as u32
@@ -374,13 +374,13 @@ pub(crate) fn refresh_divisor(period: Duration, min_gap: Duration) -> u32 {
 /// 数的是刷新：两帧的目标时刻之差除以刷新周期、四舍五入，不按醒来的时刻和上限比——线程醒得早一点晚一点
 /// （半个周期以内）不会让一帧被错丢。合成器时钟给的目标时刻对齐在合成器的节拍上，根本不抖
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "android")), allow(dead_code))]
 pub(crate) struct Decimation {
     /// 上一次交的那一帧的目标时刻
     last: Option<Duration>,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "android")), allow(dead_code))]
 impl Decimation {
     /// 节拍断了（暂停过、换了源）：下一帧照交
     pub(crate) fn reset(&mut self) {

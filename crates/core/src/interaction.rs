@@ -796,6 +796,56 @@ impl Chord {
         }
     }
 
+    /// 这个键在键盘上的位置（按美式键盘认字符：`k` 是 `KeyK`，`1` 是 `Digit1`，`/` 是 `Slash`）。全局快捷键按位置登记；
+    /// 认不出位置的字符（`+`、中文）是 `None`
+    pub fn physical_key(&self) -> Option<crate::input::PhysicalKey> {
+        let name: String = match &self.key {
+            ChordKey::Named(named) => match named {
+                NamedKey::Enter => "Enter".into(),
+                NamedKey::Escape => "Escape".into(),
+                NamedKey::Tab => "Tab".into(),
+                NamedKey::Space => "Space".into(),
+                NamedKey::Backspace => "Backspace".into(),
+                NamedKey::Delete => "Delete".into(),
+                NamedKey::ArrowUp => "ArrowUp".into(),
+                NamedKey::ArrowDown => "ArrowDown".into(),
+                NamedKey::ArrowLeft => "ArrowLeft".into(),
+                NamedKey::ArrowRight => "ArrowRight".into(),
+                NamedKey::Home => "Home".into(),
+                NamedKey::End => "End".into(),
+                NamedKey::PageUp => "PageUp".into(),
+                NamedKey::PageDown => "PageDown".into(),
+                NamedKey::Insert => "Insert".into(),
+                other => {
+                    let text = format!("{other:?}");
+                    let number = text.strip_prefix('F').filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))?;
+                    format!("F{number}")
+                }
+            },
+            ChordKey::Char(c) => {
+                let mut chars = c.chars();
+                let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+                match c {
+                    'a'..='z' => format!("Key{}", c.to_ascii_uppercase()),
+                    '0'..='9' => format!("Digit{c}"),
+                    ',' => "Comma".into(),
+                    '.' => "Period".into(),
+                    '/' => "Slash".into(),
+                    ';' => "Semicolon".into(),
+                    '\'' => "Quote".into(),
+                    '[' => "BracketLeft".into(),
+                    ']' => "BracketRight".into(),
+                    '\\' => "Backslash".into(),
+                    '-' => "Minus".into(),
+                    '=' => "Equal".into(),
+                    '`' => "Backquote".into(),
+                    _ => return None,
+                }
+            }
+        };
+        Some(crate::input::PhysicalKey::new(name))
+    }
+
     /// 测试工具：按下这个组合键时窗口会给的按键和修饰键
     pub fn key(&self) -> (Key, Modifiers) {
         let key = match &self.key {

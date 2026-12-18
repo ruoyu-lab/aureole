@@ -15,10 +15,8 @@ use objc2_ui_kit::{
 
 use aureole_core::{ImePurpose, Rect};
 
-use crate::ios_text::{
-    IosAutocapitalization, IosAutocorrection, IosContentType, IosKeyTranslator, IosKeyboardTraits, IosKeyboardType, IosReturnKey,
-    TextInputSnapshot,
-};
+use crate::ios_text::{IosAutocapitalization, IosAutocorrection, IosContentType, IosKeyTranslator, IosKeyboardTraits, IosKeyboardType, IosReturnKey};
+use crate::text_snapshot::TextInputSnapshot;
 
 define_class!(
     // SAFETY: `UITextPosition` 允许子类化，仅在主线程使用且不实现自定义 Drop

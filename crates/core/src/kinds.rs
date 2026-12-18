@@ -96,6 +96,15 @@ pub trait ElementKind: Any {
         let _ = cx;
     }
 
+    /// 在窗口里的位置变了（声明了 [`KindHooks::PLACEMENT`]）：挂上以后第一次布局完、之后布局、滚动、变换让它挪了或者
+    /// 看得见的部分变了时，在这一帧画完以后调用。
+    ///
+    /// 这时框架还在更新元素树：不要在这里写信号（信号带动的效果要改元素树，会撞上），要告诉应用什么就推迟到主线程的
+    /// 下一个任务（[`crate::main_thread_sender`]）
+    fn placed(&mut self, placement: ElementPlacement) {
+        let _ = placement;
+    }
+
     /// 推进自己的时钟（声明了 [`KindHooks::TICK`]，或者元素有焦点时，每帧在布局之前调用）：插入点闪烁这类。
     /// 返回要重做什么
     fn tick(&mut self, cx: &TickContext) -> Dirty {
@@ -113,7 +122,7 @@ pub trait ElementKind: Any {
     /// 把内容写进显示列表。坐标、变换、透明度、裁剪由 [`PaintContext`] 管；用 [`Drawing::paint`] 把画好的东西放进去
     fn paint(&mut self, cx: &mut PaintContext);
 
-    /// 元素卸载了：还回占着的资源（[`Drawing::release`]）
+    /// 元素卸载了：还回占着的资源（[`Drawing::release`]）。和 [`ElementKind::placed`] 一样，这时框架还在更新元素树，不要写信号
     fn unmount(&mut self, cx: &mut UnmountContext) {
         let _ = cx;
     }
@@ -182,7 +191,18 @@ bitflags::bitflags! {
         const UPDATE = 1 << 1;
         /// 量出来的大小和窗口缩放有关（按物理像素取整）：缩放变了重新量
         const SCALE_FACTOR = 1 << 2;
+        /// 要知道自己在窗口里的位置（[`ElementKind::placed`]）：盖在画面上面的原生视图（手机上的页面视图）跟着它挪
+        const PLACEMENT = 1 << 3;
     }
+}
+
+/// 元素在窗口里的位置（[`ElementKind::placed`]），逻辑像素
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElementPlacement {
+    /// 元素（含内边距和边框）此刻在窗口里的外接矩形：按祖先的布局位置、滚动、变换和动画
+    pub frame: Rect,
+    /// 按祖先的裁剪（滚动容器、`clip`）和窗口切掉以后看得见的部分；全被切掉时是 `None`
+    pub visible: Option<Rect>,
 }
 
 /// 下一帧什么时候要（[`ElementKind::next_frame`]）

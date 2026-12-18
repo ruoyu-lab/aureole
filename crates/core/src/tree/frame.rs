@@ -351,5 +351,6 @@ impl Tree {
             self.sync_timeline_layers();
             self.place_overlays();
         }
+        self.report_placements();
     }
 }

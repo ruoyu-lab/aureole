@@ -18,6 +18,13 @@ impl Rect {
         x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
     }
 
+    /// 和 `other` 重叠的部分；不重叠（或者只挨着边）时是 `None`
+    pub fn intersect(&self, other: &Rect) -> Option<Rect> {
+        let (x0, y0) = (self.x.max(other.x), self.y.max(other.y));
+        let (x1, y1) = ((self.x + self.width).min(other.x + other.width), (self.y + self.height).min(other.y + other.height));
+        (x1 > x0 && y1 > y0).then_some(Rect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+    }
+
     /// 中心点
     #[inline]
     pub fn center(&self) -> [f32; 2] {

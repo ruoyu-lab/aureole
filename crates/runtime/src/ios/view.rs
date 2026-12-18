@@ -27,7 +27,8 @@ use smallvec::SmallVec;
 
 use aureole_core::{ImeRequest, InputEvent, Insets, TextInputState, host};
 
-use crate::ios_text::{KeyRoute, RawIosKey, TextEditAction, utf16_slice};
+use crate::ios_text::{KeyRoute, RawIosKey};
+use crate::text_snapshot::{TextEditAction, utf16_slice};
 use crate::ios_touch::TouchPhase;
 
 use super::text_input::{
@@ -57,7 +58,8 @@ define_class!(
 
         #[unsafe(method(supportedInterfaceOrientations))]
         fn supported_interface_orientations(&self) -> UIInterfaceOrientationMask {
-            UIInterfaceOrientationMask::All
+            // 应用锁定的方向（`set_orientation`），没锁时是全部
+            UIInterfaceOrientationMask(platform::ios::orientation_mask())
         }
 
         #[unsafe(method(viewDidAppear:))]

@@ -25,6 +25,7 @@
 //!
 //! 应用直接依赖 CEF 视图（`aureole-webview`）时，Windows 的安装包里多带它的子进程程序和 CEF 的运行文件（见 `webview.rs`）。
 
+mod android;
 mod associations;
 mod deb;
 mod exe_icon;
@@ -34,6 +35,7 @@ mod options;
 mod icon;
 mod plist;
 mod self_installer;
+mod share_extension;
 mod stub;
 mod webview;
 
@@ -51,7 +53,7 @@ const UNIVERSAL_TARGETS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darw
 const UNIVERSAL: &str = "universal-apple-darwin";
 
 const HELP: &str = "\
-把应用打包：macOS 的 .app 和 .dmg，iOS 的 .app（模拟器与真机），Windows 的安装程序，Linux 的 .deb 和 AppImage
+把应用打包：macOS 的 .app 和 .dmg，iOS 的 .app（模拟器与真机），Android 的 .apk，Windows 的安装程序，Linux 的 .deb 和 AppImage
 
 用法：cargo bundle -p <包> [选项]
 
@@ -60,10 +62,13 @@ const HELP: &str = "\
       --example <名字>     打包包里的一个示例程序（不能和 --bin 同时用）
   -r, --release            用 release 配置编译（发给别人用的应用都应该加）
       --target <三元组>    编译目标：桌面三元组，或者 iOS 短名 ios-sim（aarch64-apple-ios-sim）、
-                           ios（aarch64-apple-ios）
-      --run                iOS 模拟器：打包后直接装进已启动的模拟器并启动（xcrun simctl）
+                           ios（aarch64-apple-ios），Android 短名 android（aarch64-linux-android）
+      --run                iOS 模拟器：打包后直接装进已启动的模拟器并启动（xcrun simctl）；
+                           Android：装进连着的设备或开着的模拟器并启动（adb）
       --profile <文件>     iOS 真机：.mobileprovision 描述文件路径（打包成 embedded.mobileprovision，
                            并从中提取权限清单供 codesign 签名）
+      --share-profile <文件>  iOS 真机、声明了 share-target 时：分享扩展（<包标识符>.share）的描述文件，
+                           和应用的一样要开应用组 group.<包标识符>
       --universal          macOS：同时编 arm64 和 x86_64，合成一个通用二进制
       --format <种类>      要打的包，逗号分开：app、deb、appimage、nsis、installer。默认按系统：macOS 是 app，
                            Linux 是 deb 和 appimage，Windows 是 nsis。除 app 以外要在目标系统上打；
@@ -90,6 +95,9 @@ iOS 示例：
   cargo bundle -p my-app --target ios-sim --run
   cargo bundle -p my-app --target ios --release --sign \"Apple Development: ...\" --profile dev.mobileprovision
 
+Android 示例（要 Android SDK 和 NDK，rustup target add aarch64-linux-android）：
+  cargo bundle -p my-app --target android --release --run
+
 设置也可以写在包的 Cargo.toml 的 [package.metadata.bundle] 里，见 README。";
 
 #[derive(Default)]
@@ -104,6 +112,8 @@ struct Args {
     run_sim: bool,
     /// `--profile`（iOS 真机描述文件路径）
     profile: Option<PathBuf>,
+    /// `--share-profile`（iOS 真机分享扩展的描述文件路径）
+    share_profile: Option<PathBuf>,
     /// `--universal`
     universal: bool,
     /// `--format`；`None` 时按系统选
@@ -146,6 +156,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Args>, St
             "--target" => parsed.target = Some(value()?),
             "--run" => parsed.run_sim = true,
             "--profile" => parsed.profile = Some(value()?.into()),
+            "--share-profile" => parsed.share_profile = Some(value()?.into()),
             "--features" => parsed.features = Some(value()?),
             "--name" => parsed.overrides.name = Some(value()?),
             "--id" | "--identifier" => parsed.overrides.identifier = Some(value()?),
@@ -225,7 +236,8 @@ fn run(args: Args) -> Result<(), String> {
     let resolved_ios = args.target.as_deref().map(ios::IosTarget::resolve);
     let resolved_target = resolved_ios.map(|(triple, _)| triple);
     let ios_target = resolved_ios.and_then(|(_, kind)| kind);
-    let triple = if args.universal { Some(UNIVERSAL) } else { resolved_target };
+    let android_target = args.target.as_deref().and_then(android::resolve);
+    let triple = if args.universal { Some(UNIVERSAL) } else { android_target.or(resolved_target) };
     let out_dir = |metadata: &Value| -> Result<PathBuf, String> {
         if let Some(out) = &args.out {
             return Ok(out.clone());
@@ -255,16 +267,31 @@ fn run(args: Args) -> Result<(), String> {
             return Err("iOS 不允许内嵌 CEF 视图（aureole-webview），无法打包到 iOS".into());
         }
         let signing = ios::validate_signing(target_kind, args.sign.as_deref(), args.explicit_sign, args.profile.as_deref())?;
+        let share_profile = ios::validate_share_profile(target_kind, !options.share_target.is_empty(), signing.is_some(), args.share_profile.as_deref())?;
         let package_name = package["name"].as_str().unwrap_or_default();
         let out_dir = out_dir(&metadata)?;
         let strip = args.release && !args.keep_symbols;
-        let exe = build_target(package_name, &options.bin, options.is_example, args.release, Some(target_triple), args.features.as_deref())?;
+        let exe = if target_kind.is_device() {
+            build_target(package_name, &options.bin, options.is_example, args.release, Some(target_triple), args.features.as_deref())?
+        } else {
+            // 模拟器包是临时签名，权限（钥匙串要的应用标识）在链接时写进可执行文件里专门的段，模拟器从那里读
+            let entitlements = ios::simulator_entitlements(&options, &out_dir)?;
+            let link_args = [format!("-Wl,-sectcreate,__TEXT,__entitlements,{}", entitlements.display())];
+            let command = build_command_for(package_name, &options.bin, options.is_example, args.release, Some(target_triple), args.features.as_deref(), &link_args);
+            run_build(command, &options.bin)?
+        };
         let exe = packaged_exe(&exe, &options, "macos", strip, &out_dir)?;
         let embed_profile = signing.and_then(|(_, profile)| profile).or(args.profile.as_deref());
         let app = ios::assemble(&options, &exe, &out_dir, embed_profile)?;
+        let extension = if options.share_target.is_empty() {
+            None
+        } else {
+            Some(share_extension::build(&options, target_kind, target_triple, &app, &out_dir.join("share-extension"), share_profile, strip)?)
+        };
         if let Some((identity, profile)) = signing {
             if cfg!(target_os = "macos") {
-                ios::sign(&app, identity, profile, options.entitlements.as_deref(), &out_dir)?;
+                let extension = extension.as_deref().map(|appex| (appex, share_profile));
+                ios::sign(&app, identity, profile, options.entitlements.as_deref(), extension, &out_dir)?;
             } else {
                 eprintln!("提示：当前不是 macOS，已生成 iOS .app 结构但跳过 codesign 签名");
             }
@@ -278,11 +305,39 @@ fn run(args: Args) -> Result<(), String> {
         }
         return Ok(());
     }
-    if args.run_sim {
-        return Err("--run 只用于 iOS 模拟器（加 --target ios-sim）".into());
+    if let Some(android_triple) = android_target {
+        if args.dmg || args.formats.is_some() || args.universal {
+            return Err("Android 只打 .apk，不用 --dmg、--format、--universal".into());
+        }
+        if args.profile.is_some() || args.share_profile.is_some() {
+            return Err("--profile、--share-profile 只用于 iOS 真机打包".into());
+        }
+        if options.webview.is_some() {
+            return Err("Android 上还不能内嵌 CEF 视图（aureole-webview）".into());
+        }
+        let sdk = android::Sdk::find()?;
+        let package_name = package["name"].as_str().unwrap_or_default();
+        let lib = android::library_name(&options.bin);
+        let mut command = build_command_for(package_name, &options.bin, options.is_example, args.release, Some(android_triple), args.features.as_deref(), &android::link_args(&lib));
+        sdk.configure_build(&mut command);
+        let library = run_build(command, &options.bin)?;
+        let out_dir = out_dir(&metadata)?;
+        std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建 {} 失败：{e}", out_dir.display()))?;
+        let apk = android::assemble(&options, &library, &lib, &out_dir, !args.keep_symbols, &sdk)?;
+        println!("已打包 Android 应用：{}（{}）", apk.display(), human_size(dir_size(&apk)));
+        if args.run_sim {
+            android::install_and_run(&apk, &options.identifier, &sdk)?;
+        }
+        if !args.release {
+            eprintln!("提示：这是 debug 版，发布请加 --release");
+        }
+        return Ok(());
     }
-    if args.profile.is_some() {
-        return Err("--profile 只用于 iOS 真机打包（加 --target ios）".into());
+    if args.run_sim {
+        return Err("--run 只用于 iOS 模拟器（加 --target ios-sim）或 Android（加 --target android）".into());
+    }
+    if args.profile.is_some() || args.share_profile.is_some() {
+        return Err("--profile、--share-profile 只用于 iOS 真机打包（加 --target ios）".into());
     }
     let os = std::env::consts::OS;
     let formats = args.formats.clone().unwrap_or_else(|| if args.dmg { vec![Format::App] } else { Format::default_for(os) });

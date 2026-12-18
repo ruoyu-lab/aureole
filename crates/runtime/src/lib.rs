@@ -19,16 +19,20 @@
 mod app;
 pub mod clipboard;
 mod debug_log;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod desktop;
 mod display_color;
 mod external_drag;
 pub mod gpu_surface;
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+mod android_keys;
 #[cfg(target_os = "ios")]
 mod ios;
 #[cfg(target_os = "ios")]
 mod ios_text;
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 mod ios_touch;
 #[cfg(feature = "menus")]
 mod menu;
@@ -51,13 +55,18 @@ pub mod restart;
 mod system;
 mod title_bar;
 pub mod testing;
-#[cfg(not(target_os = "ios"))]
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod text_snapshot;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod translate;
 pub mod ui_texture;
 mod window;
 
 pub use app::App;
-pub use aureole_core::{FileDialog, Haptic};
+pub use aureole_core::{
+    BiometricError, BiometricKind, Biometrics, FileDialog, GlobalShortcut, GlobalShortcutError, Haptic, KeepAwake, LaunchAtLoginError, Orientation, PhotoPicker, SecretError, Secrets, Share, global_shortcut, keep_awake,
+    launches_at_login, set_badge, set_launch_at_login, set_orientation, take_photo, Location, LocationError, LocationWatch, Position,
+};
 pub use display_color::{ColorOutput, DisplayColor, display_color};
 pub use external_drag::accept_drop_format;
 #[cfg(feature = "menus")]
@@ -70,7 +79,7 @@ pub use plugin::{FrameInfo, LifecycleEvent, PlatformEvent, PlatformEventKind, Pl
 pub use print::{PageSetup, PrintJob, PrintOutcome, shared_gpu};
 pub use render_thread::{GroupCacheStats, group_cache_stats, set_group_cache_budget};
 pub use render::{GpuError, GpuPreference, GpuRequirements, PresentMode};
-pub use platform::{Capabilities, FrameClockKind, PlatformError, TitleBar, WindowMaterial};
+pub use platform::{Capabilities, FrameClockKind, PlatformError, TitleBar, WindowMaterial, resource_dir};
 pub use system::{appearance, beep, capabilities, displays, haptic, notify, open_path, open_url, is_low_power_mode, is_motion_reduced, reveal_path, system_accent_color, system_appearance};
 pub use latency::{InputLatency, InputLatencySample};
 pub use window::{CloseRequest, Window, WindowHandle, current_window, quit, windows};

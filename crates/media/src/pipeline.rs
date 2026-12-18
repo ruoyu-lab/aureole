@@ -258,7 +258,7 @@ impl MediaSource for FilePipeline {
         // 先找好解码器：放不了的话还放原来那条
         let decoder = audio_decoder(track)?;
         self.demuxer.select_audio(index)?;
-        // 新那条从此刻读（声音和画面交错在一起的容器挪不了，从读到的地方接着给）；排着的旧声音扔掉，画面不动
+        // 新那条从此刻读（声音和画面交错在一起的 Matroska 另开位置补读到读到的地方）；排着的旧声音扔掉，画面不动
         self.demuxer.seek_audio(at)?;
         self.pending.retain(|item| !matches!(item, SourceItem::Audio(_)));
         self.audio = Some(decoder);

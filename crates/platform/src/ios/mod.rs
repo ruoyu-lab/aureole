@@ -11,7 +11,11 @@
 
 pub(crate) mod appearance;
 pub(crate) mod clipboard;
+mod device;
+pub(crate) mod overlay;
+pub mod shared;
 pub(crate) mod document_picker;
+pub(crate) mod media;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -27,6 +31,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use crate::backend::Haptic;
 
 pub use appearance::sync_appearance_from_window;
+pub use device::orientation_mask;
+pub(crate) use device::{set_badge, set_keep_awake, set_orientation};
 
 /// 用户首选的语言（BCP 47），例如 `"zh-Hans-CN"`、`"en-US"`
 pub(crate) fn preferred_language() -> Option<String> {

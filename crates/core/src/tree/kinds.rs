@@ -28,7 +28,8 @@ pub(crate) use text_runs::clusters;
 use super::{NodeId, Tree, TreeRef};
 use crate::canvas::TextMeasurer;
 use crate::gradient::Fill;
-use crate::kinds::{ElementKind, KindHooks, NextFrame, PaintContext, TickContext, UpdateContext};
+use crate::geometry::Rect;
+use crate::kinds::{ElementKind, KindHooks, NextFrame, PaintContext, ElementPlacement, TickContext, UpdateContext};
 use crate::property::registry::Dirty;
 
 /// 只指定了一边时按 `[宽, 高]` 的比例算另一边，都没指定时就用它（路径的画布大小、图片的原始大小）
@@ -62,6 +63,8 @@ pub(super) struct Kinds {
     ticking: Vec<NodeId>,
     /// 声明了 `SCALE_FACTOR` 的
     scaled: Vec<NodeId>,
+    /// 声明了 `PLACEMENT` 的，和上次告诉它的位置（还没告诉过时是 `None`）
+    placed: Vec<(NodeId, Option<ElementPlacement>)>,
     /// 声明了 `UPDATE` 的
     tracked: Vec<Tracked>,
     /// 上次报告以来更新了几次
@@ -79,6 +82,9 @@ impl Kinds {
         if hooks.contains(KindHooks::SCALE_FACTOR) {
             self.scaled.push(id);
         }
+        if hooks.contains(KindHooks::PLACEMENT) {
+            self.placed.push((id, None));
+        }
         if hooks.contains(KindHooks::UPDATE) {
             let invalid = Rc::new(Cell::new(true));
             self.tracked.push(Tracked { id, invalid, effect: None, scope: Scope::current(), recorded: None });
@@ -89,6 +95,7 @@ impl Kinds {
     pub(super) fn retain(&mut self, keep: impl Fn(NodeId) -> bool) {
         self.ticking.retain(|&id| keep(id));
         self.scaled.retain(|&id| keep(id));
+        self.placed.retain(|&(id, _)| keep(id));
         self.tracked.retain_mut(|t| {
             let kept = keep(t.id);
             if !kept && let Some(effect) = t.effect.take() {
@@ -159,6 +166,35 @@ impl Tree {
             let id = self.kinds.ticking[i];
             if Some(id) != focused {
                 self.tick_kind(id, now, false);
+            }
+        }
+    }
+
+    /// 告诉声明了 `PLACEMENT` 的元素它们在窗口里的位置（变了的、第一次的）。每帧画完以后
+    pub(super) fn report_placements(&mut self) {
+        if self.kinds.placed.is_empty() {
+            return;
+        }
+        let window = Rect { x: 0.0, y: 0.0, width: self.layout.viewport()[0], height: self.layout.viewport()[1] };
+        for i in 0..self.kinds.placed.len() {
+            let (id, last) = self.kinds.placed[i];
+            let Some(frame) = self.screen_rect(id) else { continue };
+            // 看得见的部分：窗口和每个裁剪子元素的祖先切过以后
+            let mut visible = frame.intersect(&window);
+            let mut current = self.nodes.get(id).and_then(|n| n.parent);
+            while let (Some(parent), Some(area)) = (current, visible) {
+                if self.nodes[parent].paint.clip {
+                    visible = self.screen_rect(parent).and_then(|clip| area.intersect(&clip));
+                }
+                current = self.nodes[parent].parent;
+            }
+            let placement = ElementPlacement { frame, visible };
+            if last == Some(placement) {
+                continue;
+            }
+            self.kinds.placed[i].1 = Some(placement);
+            if let Some(kind) = self.nodes.element_kind_mut(id) {
+                kind.placed(placement);
             }
         }
     }

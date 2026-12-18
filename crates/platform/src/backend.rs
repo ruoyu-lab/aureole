@@ -133,6 +133,41 @@ pub struct Capabilities {
     pub touch_primary: bool,
     /// 支持系统触感反馈（[`PlatformBackend::haptic`]）
     pub supports_haptic: bool,
+    /// 有系统的分享面板（[`ShellService::share`]）
+    pub supports_share: bool,
+    /// 有系统的照片选择（[`DialogService::pick_photos`]）；没有时框架用文件对话框选图片
+    pub supports_photo_picker: bool,
+    /// 能用系统的相机拍照（[`DialogService::take_photo`]）
+    pub supports_camera: bool,
+    /// 能让屏幕不暗、系统不睡（[`PlatformBackend::set_keep_awake`]）
+    pub supports_keep_awake: bool,
+    /// 能锁定屏幕方向（[`PlatformBackend::set_orientation`]，手机和平板）
+    pub supports_orientation: bool,
+    /// 能在应用图标上显示数字（[`PlatformBackend::set_badge`]）
+    pub supports_badge: bool,
+    /// 有系统的安全存储（[`PlatformBackend::read_secret`]：钥匙串、凭据管理器、Secret Service、Keystore）
+    pub supports_secrets: bool,
+    /// 能登记全局快捷键（[`PlatformBackend::register_hotkey`]，应用在后台时也能收到）
+    pub supports_global_shortcuts: bool,
+    /// 能设开机（登录）时自动启动（[`PlatformBackend::set_launch_at_login`]）
+    pub supports_launch_at_login: bool,
+    /// 有系统的生物识别接口（[`PlatformBackend::authenticate`]）；这台设备上录入了没有看 [`PlatformBackend::biometric_kind`]
+    pub supports_biometrics: bool,
+    /// 有系统的定位（[`PlatformBackend::start_location`]）；用户允不允许、开没开定位，开始以后才知道
+    pub supports_location: bool,
+}
+
+/// 屏幕方向（[`PlatformBackend::set_orientation`]）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Orientation {
+    /// 跟着设备转（应用声明支持的方向里）
+    #[default]
+    Any,
+    /// 竖着（正着和倒着里系统允许的）
+    Portrait,
+    /// 横着（向左、向右都行）
+    Landscape,
 }
 
 /// 触感反馈的种类（iOS 对应系统的冲击、选择与通知反馈，桌面上什么都不做）
@@ -185,6 +220,17 @@ impl Capabilities {
         supports_print: false,
         touch_primary: false,
         supports_haptic: false,
+        supports_share: false,
+        supports_photo_picker: false,
+        supports_camera: false,
+        supports_keep_awake: false,
+        supports_orientation: false,
+        supports_badge: false,
+        supports_secrets: false,
+        supports_global_shortcuts: false,
+        supports_launch_at_login: false,
+        supports_biometrics: false,
+        supports_location: false,
     };
 }
 
@@ -388,6 +434,90 @@ pub trait PlatformBackend: Send + Sync + 'static {
     /// 触发一次系统触感反馈（仅在支持的移动平台上生效，桌面默认什么都不做）
     fn haptic(&self, kind: Haptic) {
         let _ = kind;
+    }
+
+    /// 让屏幕不暗、系统不因为没人操作而睡（`true`），或者恢复（`false`）。返回做到了没有。在主线程上调用；
+    /// 计数由调用方管，这里只有开和关
+    fn set_keep_awake(&self, on: bool) -> bool {
+        let _ = on;
+        false
+    }
+
+    /// 锁定屏幕方向（只在应用声明支持的方向里选）。返回做到了没有；桌面上没有，返回 `false`。在主线程上调用
+    fn set_orientation(&self, orientation: Orientation) -> bool {
+        let _ = orientation;
+        false
+    }
+
+    /// 应用图标上的数字，`0` 去掉。返回做到了没有。在主线程上调用
+    fn set_badge(&self, count: u32) -> bool {
+        let _ = count;
+        false
+    }
+
+    /// 读安全存储里应用的一条（`key`），没有时是 `Ok(None)`。会等系统（解锁钥匙串、密钥环可能弹出窗口），
+    /// 不要在主线程上调用；任何线程都行
+    fn read_secret(&self, key: &str) -> Result<Option<Vec<u8>>, PlatformError> {
+        let _ = key;
+        Err(PlatformError::Unsupported("这个平台没有安全存储".into()))
+    }
+
+    /// 写安全存储里应用的一条，有了就换掉。同 [`PlatformBackend::read_secret`]，不要在主线程上调用
+    fn write_secret(&self, key: &str, value: &[u8]) -> Result<(), PlatformError> {
+        let _ = (key, value);
+        Err(PlatformError::Unsupported("这个平台没有安全存储".into()))
+    }
+
+    /// 删掉安全存储里应用的一条，本来没有也算成功。同 [`PlatformBackend::read_secret`]，不要在主线程上调用
+    fn delete_secret(&self, key: &str) -> Result<(), PlatformError> {
+        let _ = key;
+        Err(PlatformError::Unsupported("这个平台没有安全存储".into()))
+    }
+
+    /// 登记全局快捷键，返回编号（[`PlatformBackend::unregister_hotkey`] 用）。按下时调用 `on_press`（可能在别的线程上）。
+    /// 在主线程上调用；被别的程序占了、已经登记过时是 `Denied`
+    fn register_hotkey(&self, hotkey: &crate::HotKey, on_press: crate::OnHotKey) -> Result<u32, PlatformError> {
+        let _ = (hotkey, on_press);
+        Err(PlatformError::Unsupported("这个平台没有全局快捷键".into()))
+    }
+
+    /// 取消全局快捷键；不认识的编号什么都不做。在主线程上调用
+    fn unregister_hotkey(&self, id: u32) {
+        let _ = id;
+    }
+
+    /// 开机（登录）时自动启动这个应用，或者不再自动启动
+    fn set_launch_at_login(&self, on: bool) -> Result<(), PlatformError> {
+        let _ = on;
+        Err(PlatformError::Unsupported("这个平台不能设开机自启".into()))
+    }
+
+    /// 此刻是不是会在开机（登录）时自动启动（用户在系统设置里关掉了的不算）
+    fn launches_at_login(&self) -> bool {
+        false
+    }
+
+    /// 能用的生物识别（有硬件、录入了）；没有时是 `None`。会问系统，可能要一会儿：不要每帧调用
+    fn biometric_kind(&self) -> Option<crate::BiometricKind> {
+        None
+    }
+
+    /// 弹出系统的生物识别确认，做完时调用 `done`（可能在别的线程上）
+    fn authenticate(&self, request: crate::BiometricRequest, done: crate::BiometricDone) {
+        let _ = request;
+        done(Err(crate::BiometricFailure::Unavailable("这个平台没有生物识别".into())));
+    }
+
+    /// 开始位置更新，返回编号（[`PlatformBackend::stop_location`] 用）。有新位置、出错时调用 `on_fix`（可能在别的线程上）；
+    /// 还没问过用户时系统先问。在主线程上调用
+    fn start_location(&self, request: crate::LocationRequest, on_fix: crate::OnFix) -> Result<u32, PlatformError> {
+        let _ = (request, on_fix);
+        Err(PlatformError::Unsupported("这个平台没有定位".into()))
+    }
+
+    /// 停掉位置更新；不认识的编号什么都不做。在主线程上调用
+    fn stop_location(&self, id: u32) {
+        let _ = id;
     }
 
 }
@@ -722,6 +852,19 @@ pub trait DialogService: Send + Sync {
         let _ = (setup, title, pages);
         done(Err(PlatformError::Unsupported("这个平台还不能打印".into())));
     }
+
+    /// 弹出系统的照片选择（最多 `limit` 张，`include_videos` 时视频也能选），选好的拷进应用的缓存目录，
+    /// 选好或取消时调用 `done`（取消时是空列表，可能在别的线程）。默认没有（[`Capabilities::supports_photo_picker`]）：马上交回空的
+    fn pick_photos(&self, limit: usize, include_videos: bool, done: DialogDone) {
+        let _ = (limit, include_videos);
+        done(Vec::new());
+    }
+
+    /// 弹出系统的相机拍一张，拍好的放在应用的缓存目录里：拍好时 `done` 收到它的路径，取消时是空列表（可能在别的线程）。
+    /// 默认没有相机（[`Capabilities::supports_camera`]）：马上交回空的
+    fn take_photo(&self, done: DialogDone) {
+        done(Vec::new());
+    }
 }
 
 /// 外壳的服务：用默认应用打开、在文件管理器里显示
@@ -734,6 +877,34 @@ pub trait ShellService: Send + Sync {
 
     /// 在文件管理器里显示并选中。不存在时是错误，不调用系统
     fn reveal_path(&self, path: &Path) -> Result<(), PlatformError>;
+
+    /// 弹出系统的分享面板：文字、网址、文件（绝对路径）；`title` 是面板的标题（有的系统不显示）。
+    /// 默认没有（[`Capabilities::supports_share`]）
+    fn share(&self, content: &ShareContent) -> Result<(), PlatformError> {
+        let _ = content;
+        Err(PlatformError::Unsupported("这个平台没有分享面板".into()))
+    }
+}
+
+/// 要分享的内容（[`ShellService::share`]）
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShareContent {
+    /// 文字
+    pub text: Option<String>,
+    /// 网址
+    pub url: Option<String>,
+    /// 文件（绝对路径）
+    pub files: Vec<PathBuf>,
+    /// 面板的标题
+    pub title: Option<String>,
+}
+
+impl ShareContent {
+    /// 文字、网址、文件、标题
+    pub fn new(text: Option<String>, url: Option<String>, files: Vec<PathBuf>, title: Option<String>) -> Self {
+        Self { text, url, files, title }
+    }
 }
 
 /// 一条要发的通知

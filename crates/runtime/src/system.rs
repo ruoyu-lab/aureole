@@ -67,6 +67,40 @@ impl SystemBackend for PlatformSystem {
         backend().dialog().file_dialog(dialog_options(request), parent.as_deref().map(|w| w as &dyn HasWindowHandle), done);
     }
 
+    /// 系统有照片选择时用它（手机）；没有时是文件对话框，按图片（和视频）的扩展名过滤
+    fn pick_photos(&self, request: aureole_core::PhotoRequest, done: FileDialogDone) {
+        if backend().capabilities().supports_photo_picker {
+            backend().dialog().pick_photos(request.limit, request.include_videos, done);
+            return;
+        }
+        let mut extensions = vec!["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tiff"];
+        if request.include_videos {
+            extensions.extend(["mp4", "mov", "m4v", "webm", "mkv"]);
+        }
+        let mut dialog = FileDialogRequest::new(FileDialogKind::OpenFile);
+        dialog.multiple = request.limit > 1;
+        dialog.filters.push(aureole_core::FileFilter { name: if request.include_videos { "照片和视频".into() } else { "图片".into() }, extensions: extensions.into_iter().map(String::from).collect() });
+        self.file_dialog(dialog, Box::new(move |mut paths: Vec<std::path::PathBuf>| {
+            paths.truncate(request.limit.max(1));
+            done(paths);
+        }));
+    }
+
+    fn take_photo(&self, done: FileDialogDone) {
+        backend().dialog().take_photo(done);
+    }
+
+    fn share(&self, request: aureole_core::ShareRequest) -> bool {
+        let content = platform::ShareContent::new(request.text, request.url, request.files, request.title);
+        match backend().shell().share(&content) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::debug!("分享面板：{error}");
+                false
+            }
+        }
+    }
+
     /// 用任意一个打开着的窗口问系统：每个显示器的物理坐标按它自己的缩放比例换成逻辑像素，
     /// 和窗口的 `position()`（按窗口所在显示器的比例换算）在同一个显示器上对得上
     fn displays(&self) -> Vec<DisplayInfo> {
@@ -93,6 +127,166 @@ impl SystemBackend for PlatformSystem {
             _ => return,
         };
         platform::with_backend(|backend| backend.haptic(kind));
+    }
+
+    fn set_keep_awake(&self, on: bool) -> bool {
+        platform::with_backend(|backend| backend.set_keep_awake(on))
+    }
+
+    fn set_orientation(&self, orientation: aureole_core::Orientation) -> bool {
+        let orientation = platform_orientation(orientation);
+        platform::with_backend(|backend| backend.set_orientation(orientation))
+    }
+
+    fn set_badge(&self, count: u32) -> bool {
+        platform::with_backend(|backend| backend.set_badge(count))
+    }
+
+    fn secret(&self, request: aureole_core::SecretRequest, done: aureole_core::SecretDone) {
+        // 钥匙串、密钥环可能等用户在系统的窗口里解锁：在后台线程上做，做完回调
+        let work = move || {
+            let result = platform::with_backend(|backend| match &request {
+                aureole_core::SecretRequest::Read(key) => backend.read_secret(key),
+                aureole_core::SecretRequest::Write(key, value) => backend.write_secret(key, value).map(|()| None),
+                aureole_core::SecretRequest::Delete(key) => backend.delete_secret(key).map(|()| None),
+                _ => Err(platform::PlatformError::Unsupported("不认识的安全存储请求".into())),
+            });
+            done(result.map_err(secret_error));
+        };
+        if let Err(error) = std::thread::Builder::new().name("aureole-secrets".into()).spawn(work) {
+            tracing::warn!("安全存储的线程开不出来：{error}");
+        }
+    }
+
+    fn register_global_shortcut(
+        &self,
+        modifiers: aureole_core::Modifiers,
+        key: &aureole_core::PhysicalKey,
+        on_press: aureole_core::OnGlobalShortcut,
+    ) -> Result<u32, aureole_core::GlobalShortcutError> {
+        let hotkey = platform_hotkey(modifiers, key);
+        platform::with_backend(|backend| backend.register_hotkey(&hotkey, on_press)).map_err(|error| match error {
+            platform::PlatformError::Denied(reason) => aureole_core::GlobalShortcutError::Taken(reason.into_owned()),
+            platform::PlatformError::System(reason) => aureole_core::GlobalShortcutError::Invalid(reason.into_owned()),
+            error => aureole_core::GlobalShortcutError::Unsupported(error.reason().to_owned()),
+        })
+    }
+
+    fn unregister_global_shortcut(&self, id: u32) {
+        platform::with_backend(|backend| backend.unregister_hotkey(id));
+    }
+
+    fn set_launch_at_login(&self, on: bool) -> Result<(), aureole_core::LaunchAtLoginError> {
+        platform::with_backend(|backend| backend.set_launch_at_login(on)).map_err(|error| match error {
+            platform::PlatformError::Unsupported(reason) | platform::PlatformError::NotPackaged(reason) => aureole_core::LaunchAtLoginError::Unsupported(reason.into_owned()),
+            platform::PlatformError::Denied(reason) => aureole_core::LaunchAtLoginError::Denied(reason.into_owned()),
+            error => aureole_core::LaunchAtLoginError::Failed(error.reason().to_owned()),
+        })
+    }
+
+    fn launches_at_login(&self) -> bool {
+        platform::with_backend(|backend| backend.launches_at_login())
+    }
+
+    fn biometric_kind(&self) -> Option<aureole_core::BiometricKind> {
+        platform::with_backend(|backend| backend.biometric_kind()).map(biometric_kind)
+    }
+
+    fn authenticate(&self, request: aureole_core::BiometricRequest, done: aureole_core::BiometricDone) {
+        let mut platform_request = platform::BiometricRequest::new(request.reason).allow_passcode(request.allow_passcode);
+        if let Some(label) = request.cancel_label {
+            platform_request = platform_request.cancel_label(label);
+        }
+        platform::with_backend(|backend| backend.authenticate(platform_request, Box::new(move |result| done(result.map_err(biometric_error)))));
+    }
+
+    fn start_location(&self, request: aureole_core::LocationRequest, on_update: aureole_core::OnLocation) -> Result<u32, aureole_core::LocationError> {
+        let mut platform_request = platform::LocationRequest::default();
+        platform_request.precise = request.precise;
+        platform_request.distance_filter = request.distance_filter;
+        let on_fix: platform::OnFix = std::sync::Arc::new(move |result| on_update(result.map(position).map_err(location_error)));
+        platform::with_backend(|backend| backend.start_location(platform_request, on_fix)).map_err(|error| match error {
+            platform::PlatformError::Denied(_) => aureole_core::LocationError::Denied,
+            platform::PlatformError::Unsupported(reason) | platform::PlatformError::NotPackaged(reason) => aureole_core::LocationError::Unavailable(reason.into_owned()),
+            error => aureole_core::LocationError::Failed(error.reason().to_owned()),
+        })
+    }
+
+    fn stop_location(&self, id: u32) {
+        platform::with_backend(|backend| backend.stop_location(id));
+    }
+}
+
+/// 平台层的位置换成核心的
+pub(crate) fn position(fix: platform::Fix) -> aureole_core::Position {
+    let mut position = aureole_core::Position::new(fix.latitude, fix.longitude, fix.accuracy);
+    position.altitude = fix.altitude;
+    position.altitude_accuracy = fix.altitude_accuracy;
+    position.heading = fix.heading;
+    position.speed = fix.speed;
+    if fix.timestamp.is_finite() && fix.timestamp >= 0.0 {
+        position.timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(fix.timestamp / 1000.0);
+    }
+    position
+}
+
+/// 平台层的定位失败换成核心的
+pub(crate) fn location_error(failure: platform::LocationFailure) -> aureole_core::LocationError {
+    match failure {
+        platform::LocationFailure::Denied => aureole_core::LocationError::Denied,
+        platform::LocationFailure::Unavailable(reason) => aureole_core::LocationError::Unavailable(reason),
+        platform::LocationFailure::Failed(reason) => aureole_core::LocationError::Failed(reason),
+        other => aureole_core::LocationError::Failed(format!("{other:?}")),
+    }
+}
+
+/// 平台层的生物识别种类换成核心的
+pub(crate) fn biometric_kind(kind: platform::BiometricKind) -> aureole_core::BiometricKind {
+    match kind {
+        platform::BiometricKind::Face => aureole_core::BiometricKind::Face,
+        platform::BiometricKind::Fingerprint => aureole_core::BiometricKind::Fingerprint,
+        platform::BiometricKind::Iris => aureole_core::BiometricKind::Iris,
+        _ => aureole_core::BiometricKind::Other,
+    }
+}
+
+/// 平台层的确认失败换成核心的
+pub(crate) fn biometric_error(failure: platform::BiometricFailure) -> aureole_core::BiometricError {
+    match failure {
+        platform::BiometricFailure::Canceled => aureole_core::BiometricError::Canceled,
+        platform::BiometricFailure::NotEnrolled => aureole_core::BiometricError::NotEnrolled,
+        platform::BiometricFailure::Lockout => aureole_core::BiometricError::Lockout,
+        platform::BiometricFailure::Unavailable(reason) => aureole_core::BiometricError::Unavailable(reason),
+        platform::BiometricFailure::Failed(reason) => aureole_core::BiometricError::Failed(reason),
+        other => aureole_core::BiometricError::Failed(format!("{other:?}")),
+    }
+}
+
+/// 核心的全局快捷键换成平台层的
+pub(crate) fn platform_hotkey(modifiers: aureole_core::Modifiers, key: &aureole_core::PhysicalKey) -> platform::HotKey {
+    platform::HotKey::new(key.name()).with(
+        modifiers.contains(aureole_core::Modifiers::SHIFT),
+        modifiers.contains(aureole_core::Modifiers::CONTROL),
+        modifiers.contains(aureole_core::Modifiers::ALT),
+        modifiers.contains(aureole_core::Modifiers::SUPER),
+    )
+}
+
+/// 核心的屏幕方向换成平台层的
+pub(crate) fn platform_orientation(orientation: aureole_core::Orientation) -> platform::Orientation {
+    match orientation {
+        aureole_core::Orientation::Portrait => platform::Orientation::Portrait,
+        aureole_core::Orientation::Landscape => platform::Orientation::Landscape,
+        _ => platform::Orientation::Any,
+    }
+}
+
+/// 平台层的错误换成安全存储的
+pub(crate) fn secret_error(error: platform::PlatformError) -> aureole_core::SecretError {
+    match error {
+        platform::PlatformError::Unsupported(reason) | platform::PlatformError::NotPackaged(reason) => aureole_core::SecretError::Unsupported(reason.into_owned()),
+        platform::PlatformError::Denied(reason) => aureole_core::SecretError::Denied(reason.into_owned()),
+        error => aureole_core::SecretError::Failed(error.reason().to_owned()),
     }
 }
 
@@ -177,7 +371,7 @@ fn detect_accent() -> Option<Color> {
 
 /// 窗口库报告了外观（启动时、变化时）：以平台读到的系统设置为准。应用固定了深浅时窗口库报的是窗口自己的外观，
 /// 不是系统的；平台读不到时（没有桌面门户）才用报告的
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn reported_appearance(theme: winit::window::Theme) -> Appearance {
     match backend().appearance().is_dark_mode() {
         Some(true) => Appearance::Dark,
