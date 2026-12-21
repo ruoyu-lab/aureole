@@ -62,7 +62,8 @@ pub(crate) fn key_down(tree: &TreeRef, input: &KeyInput) -> bool {
     let path = target.map(|id| tree.borrow().route_path(id)).unwrap_or_default();
     // Esc 关浮层：由浮层宿主在捕获阶段处理。能关的浮层不在路径上（焦点在浮层外面）时，它盖在整个窗口上：
     // 捕获的处理器走完（它们能取消）就处理，目标上其余的处理器和输入目标收不到这个键
-    let host = if escape { tree.borrow().dismissable_host() } else { None };
+    // 组字期间 Esc 由输入法处理，不能同时关闭承载输入框的浮层。
+    let host = if escape && !event.composing { tree.borrow().dismissable_host() } else { None };
     let mut options = Options::default();
     if let Some(host) = host
         && !path.contains(&host)

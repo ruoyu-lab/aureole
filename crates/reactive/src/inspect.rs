@@ -20,7 +20,7 @@ use std::str::FromStr;
 use std::sync::{OnceLock, RwLock};
 use std::time::Instant;
 
-use slotmap::{Key as _, KeyData, SecondaryMap};
+use arena::Table;
 
 use crate::runtime::{NodeId, Runtime, Value, with_runtime};
 
@@ -181,7 +181,7 @@ impl Meta {
 /// 运行时上开发工具的记录
 #[derive(Default)]
 pub(crate) struct Records {
-    meta: RefCell<SecondaryMap<NodeId, Meta>>,
+    meta: RefCell<Table<NodeId, Meta>>,
     /// 写、创建、释放、重新计算过几次：变了开发工具才重读
     revision: Cell<u64>,
     /// 所有信号最近的写
@@ -321,11 +321,11 @@ impl Runtime {
 }
 
 fn raw(id: NodeId) -> u64 {
-    id.data().as_ffi()
+    id.raw()
 }
 
 fn node_id(id: u64) -> NodeId {
-    KeyData::from_ffi(id).into()
+    NodeId::from_raw(id)
 }
 
 fn short(text: &str) -> String {

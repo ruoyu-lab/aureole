@@ -24,13 +24,13 @@ pub struct RenderSample {
 }
 
 /// 工具在看这个窗口的帧：渲染线程才量
-pub fn watched(window: u64) -> bool {
+pub fn is_watched(window: u64) -> bool {
     WATCHED.load(Ordering::Relaxed) == window.wrapping_add(1)
 }
 
 /// 渲染线程画完一帧（在渲染线程上调用）
 pub fn record(window: u64, time: f64, phases: RenderPhases) {
-    if !watched(window) {
+    if !is_watched(window) {
         return;
     }
     let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());

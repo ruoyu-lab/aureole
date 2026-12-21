@@ -88,9 +88,9 @@ fn notes_page(notes: Signal<Vec<Note>>, selected: Signal<u32>, editing: Signal<b
             let toggle = segmented(editing, [(false, "阅读"), (true, "编辑")]);
             let preview = move || markdown(body).on_link_click(|url| toast(format!("打开链接：{url}"))).on_copy(|_| toast("已复制代码"));
             if is_edit {
-                let editor = page(note.title).note("编辑 Markdown 源码，下方实时预览").action(toggle).child(field("源码").control(text_area(body))).build();
+                let editor = page(note.title).note("编辑 Markdown 源码，下方实时预览").action(toggle).child(field("源码", body).control(text_area)).build();
                 let live = page("实时预览").child(preview()).build();
-                split(editor, live).vertical().initial(220.0).min(140.0).min_second(160.0).build()
+                split(editor, live).direction(Direction::Column).initial(220.0).min(140.0).min_second(160.0).build()
             } else {
                 page(note.title).action(toggle).child(preview()).build()
             }
@@ -108,8 +108,8 @@ fn open_new_note_drawer(notes: Signal<Vec<Note>>, selected: Signal<u32>, showing
             let title = signal(String::new());
             let summary = signal(String::new());
             sheet()
-                .child(f.field("标题").required(title).control(text_field(title).placeholder("给笔记起个名字")))
-                .child(f.field("首段内容").note("可选，支持 Markdown 语法").control(text_area(summary).placeholder("记录你的想法…")))
+                .child(f.field("标题", title).required().control(|v| text_field(v).placeholder("给笔记起个名字")))
+                .child(f.field("首段内容", summary).note("可选，支持 Markdown 语法").control(|v| text_area(v).placeholder("记录你的想法…")))
                 .actions(
                     actions()
                         .confirm("创建", move || {

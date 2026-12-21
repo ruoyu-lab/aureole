@@ -19,13 +19,13 @@
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.7"
-aureole-kit = "0.0.1-beta.7"
-aureole-dock = "0.0.1-beta.7" # 搭多面板可停靠工作台时加上
-aureole-charts = "0.0.1-beta.7"      # 搭数据可视化看板与统计图表时加上
-aureole-3d = "0.0.1-beta.7"          # 搭 3D 视口、建模/预览工具与实时互动场景时加上
-aureole-theme = "0.0.1-beta.7"
-aureole-icons = "0.0.1-beta.7"
+aureole = "0.0.1-beta.8"
+aureole-kit = "0.0.1-beta.8"
+aureole-dock = "0.0.1-beta.8" # 搭多面板可停靠工作台时加上
+aureole-charts = "0.0.1-beta.8"      # 搭数据可视化看板与统计图表时加上
+aureole-3d = "0.0.1-beta.8"          # 搭 3D 视口、建模/预览工具与实时互动场景时加上
+aureole-theme = "0.0.1-beta.8"
+aureole-icons = "0.0.1-beta.8"
 ```
 
 
@@ -33,7 +33,13 @@ aureole-icons = "0.0.1-beta.7"
 
 官方组件与三层定制速查见《官方组件与外观速查》，停靠工作台速查见《工作台停靠布局》，数据图表速查见《数据图表》，三维场景与零拷贝 GPU 视口见《三维场景与 GPU 视口》。
 
-仓库里自带可直接运行的示例程序：
+仓库里自带可直接运行的示例程序。
+
+- **资料编辑器**用具名插槽组合一张表单，演示校验、还原和异步提交。保存只模拟本地延迟。在 `packages` 目录运行以下命令，另开终端启动 `cargo devtools` 可以检查字段状态和布局。
+
+  ```bash
+  cargo run -p aureole-kit --example profile --features devtools
+  ```
 
 - **四季体素浮空小岛（3D 官方参考示例）**（14.5 万个体素、顶点环境光遮蔽、折射的池塘和瀑布、四季和晴天/傍晚/星夜切换、变换手柄、框选拾取、贴在三维位置上的地标、两个视口共用一个场景、上万个粒子）：
 

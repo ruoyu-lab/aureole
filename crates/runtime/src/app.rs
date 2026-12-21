@@ -348,6 +348,15 @@ impl App {
     /// 创建主窗口并运行事件循环，直到应用退出。必须在主线程调用。
     /// 开了 [`App::single_instance`] 而已经有实例在运行时，把参数转给它后退出进程，不返回
     pub fn run(self) {
+        #[cfg(feature = "agent")]
+        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--aureole-agent")) {
+            let mut app = self.build_plugins();
+            if let Some(install) = app.spawner.take() {
+                install();
+            }
+            ::testing::agent::run(app.main.size, app.main.background, app.main.build);
+            return;
+        }
         let prepared = self.prepare();
         #[cfg(target_os = "ios")]
         crate::ios::run(prepared);

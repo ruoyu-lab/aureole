@@ -438,19 +438,20 @@ dependencies = [
 
 [[package]]
 name = "aureole"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole-controls",
  "aureole-core",
  "aureole-devtools",
  "aureole-markup",
+ "aureole-markup-macros",
  "aureole-media",
  "aureole-runtime",
 ]
 
 [[package]]
 name = "aureole-3d"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole",
  "aureole-dock",
@@ -461,11 +462,15 @@ dependencies = [
 
 [[package]]
 name = "aureole-animation"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
+
+[[package]]
+name = "aureole-arena"
+version = "0.0.1-beta.8"
 
 [[package]]
 name = "aureole-charts"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole",
  "aureole-3d",
@@ -475,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-controls"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole-core",
  "aureole-reactive",
@@ -483,16 +488,21 @@ dependencies = [
 
 [[package]]
 name = "aureole-core"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "accesskit",
  "aureole-animation",
+ "aureole-arena",
+ "aureole-inline",
+ "aureole-raster",
  "aureole-reactive",
  "aureole-scene",
  "bitflags 2.13.2",
  "bytemuck",
  "fontique",
  "half",
+ "harfrust",
+ "icu_properties",
  "icu_provider",
  "icu_segmenter",
  "image",
@@ -501,23 +511,20 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-core-text",
- "parley",
  "pastey",
  "png",
+ "read-fonts",
  "serde_json",
  "skrifa",
- "slotmap",
- "smallvec",
- "smol_str",
- "taffy",
  "tracing",
+ "unicode-bidi",
  "unicode-width",
- "zeno",
+ "web-time",
 ]
 
 [[package]]
 name = "aureole-devtools"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole-animation",
  "aureole-core",
@@ -533,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-dock"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole",
  "aureole-icons",
@@ -543,21 +550,25 @@ dependencies = [
 
 [[package]]
 name = "aureole-highlight"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole",
 ]
 
 [[package]]
 name = "aureole-icons"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole",
 ]
 
 [[package]]
+name = "aureole-inline"
+version = "0.0.1-beta.8"
+
+[[package]]
 name = "aureole-kit"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole",
  "aureole-highlight",
@@ -567,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-markup"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole-animation",
  "aureole-controls",
@@ -580,12 +591,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aureole-markup-macros"
+version = "0.0.1-beta.8"
+dependencies = [
+ "aureole-markup-syntax",
+]
+
+[[package]]
 name = "aureole-markup-syntax"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 
 [[package]]
 name = "aureole-media"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole-controls",
  "aureole-core",
@@ -621,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-notes"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole",
  "aureole-dock",
@@ -631,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-platform"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -661,16 +679,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aureole-raster"
+version = "0.0.1-beta.8"
+
+[[package]]
 name = "aureole-reactive"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
- "slotmap",
+ "aureole-arena",
  "tracing",
 ]
 
 [[package]]
 name = "aureole-render"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole-scene",
  "bytemuck",
@@ -682,14 +704,13 @@ dependencies = [
  "objc2-io-surface",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
- "pollster",
  "tracing",
  "wgpu",
 ]
 
 [[package]]
 name = "aureole-runtime"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "accesskit",
  "accesskit_android",
@@ -697,6 +718,7 @@ dependencies = [
  "accesskit_winit",
  "aureole-core",
  "aureole-devtools",
+ "aureole-inline",
  "aureole-platform",
  "aureole-reactive",
  "aureole-render",
@@ -709,8 +731,6 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "objc2-ui-kit 0.3.2",
  "raw-window-handle",
- "smallvec",
- "smol_str",
  "tracing",
  "wgpu",
  "winit",
@@ -718,14 +738,14 @@ dependencies = [
 
 [[package]]
 name = "aureole-scene"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "bytemuck",
 ]
 
 [[package]]
 name = "aureole-theme"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 dependencies = [
  "aureole",
  "aureole-charts",
@@ -1548,26 +1568,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "decf2a22ec8fa68f1a0c1129a3f8583f8f8bc24e8b9ccbe98ead99f62a4dc3a8"
 
 [[package]]
-name = "icu_normalizer"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12f9cf5f235641ed274641dd81c3f28d870e276763d0797aeeab72317b1c646f"
-dependencies = [
- "icu_collections",
- "icu_normalizer_data",
- "icu_properties",
- "icu_provider",
- "smallvec",
- "zerovec",
-]
-
-[[package]]
-name = "icu_normalizer_data"
-version = "2.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1563da1ed3e0b3bf3d74c9b85917ac9c56464d2f57242270c09c9e752f8021a0"
-
-[[package]]
 name = "icu_properties"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2063,7 +2063,7 @@ dependencies = [
  "naga-types",
  "num-traits",
  "once_cell",
- "rustc-hash 1.1.0",
+ "rustc-hash",
  "spirv",
  "thiserror 2.0.21",
  "unicode-ident",
@@ -2077,7 +2077,7 @@ checksum = "590afbf58a6f4f62873cd5cff4468061844bafa1cdf399cc954537c22d768d49"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
- "rustc-hash 1.1.0",
+ "rustc-hash",
  "thiserror 2.0.21",
 ]
 
@@ -2708,57 +2708,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "73072a9470554c8e794778acece2312661218aaabb635600957d952cf01c716e"
 
 [[package]]
-name = "parley"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f00d9e3b12cd601fbd38535b7a8dbc1f761bcc842c4be4803f7ac2d89bb78e01"
-dependencies = [
- "fontique",
- "hashbrown 0.17.1",
- "linebender_resource_handle",
- "parlance",
- "parley_engine",
- "smallvec",
-]
-
-[[package]]
-name = "parley_data"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcd6506d5b966f3324e191691325077cbac6e08ea1b828ba9cd86f660e10d9e5"
-dependencies = [
- "icu_collections",
- "icu_properties",
-]
-
-[[package]]
-name = "parley_emoji"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66dbd709d00551ad2305b8a9479ca04d722a3d21276eba3d74596359b8a64eaa"
-
-[[package]]
-name = "parley_engine"
-version = "0.13.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd9c37658a7f75addef6fb3183cde6ed16fdf7757436dc64f073144f2b99879f"
-dependencies = [
- "fontique",
- "harfrust",
- "hashbrown 0.17.1",
- "icu_locale_core",
- "icu_normalizer",
- "icu_properties",
- "icu_provider",
- "icu_segmenter",
- "linebender_resource_handle",
- "parlance",
- "parley_data",
- "parley_emoji",
- "skrifa",
-]
-
-[[package]]
 name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2888,12 +2837,6 @@ dependencies = [
  "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "pollster"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc6355899e1c9462875b6757c79f3caa011a1fdae12bbb1a2e72dd1f234f8336"
 
 [[package]]
 name = "portable-atomic"
@@ -3084,12 +3027,6 @@ name = "rustc-hash"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
-
-[[package]]
-name = "rustc-hash"
-version = "2.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustc_version"
@@ -3399,18 +3336,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "taffy"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cae92eb1b204bfd239b5c463e1bd2c3ce4913d2d3abfb5c64f5cfee9d65e5c68"
-dependencies = [
- "rustc-hash 2.1.3",
- "serde",
- "slotmap",
- "smallvec",
-]
-
-[[package]]
 name = "task-local"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3635,6 +3560,12 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "unicode-bidi"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
 
 [[package]]
 name = "unicode-ident"
@@ -3954,7 +3885,7 @@ dependencies = [
  "portable-atomic",
  "profiling",
  "raw-window-handle",
- "rustc-hash 1.1.0",
+ "rustc-hash",
  "smallvec",
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
@@ -4632,12 +4563,6 @@ checksum = "939f186d9ecebe044315a5cb6d6f78568bbc21152adc954d5a0c2f58bdbc9920"
 dependencies = [
  "serde",
 ]
-
-[[package]]
-name = "zeno"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
 
 [[package]]
 name = "zerocopy"

@@ -23,6 +23,13 @@ impl PopoverHandle {
     }
 }
 
+/// 同一触发器快速重开时，前一轮退场中的句柄只拥有那一轮的关闭权。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Closed(u64),
+    Open(u64),
+}
+
 struct PopoverShared {
     content: Rc<dyn Fn(PopoverHandle) -> Element>,
     placement: Placement,
@@ -35,25 +42,27 @@ struct PopoverShared {
 /// 默认气泡面板外框也只调用这里的公开方法。通过 [`Popover::view`] 完全替换弹出卡片外观时可直接驱动交互
 #[derive(Clone, Copy)]
 pub struct PopoverState {
-    open: Signal<bool>,
+    phase: Signal<Phase>,
     shared: crate::Stored<PopoverShared>,
 }
 
 impl PopoverState {
     /// 气泡面板此刻是否处于打开状态，响应式
     pub fn is_open(self) -> bool {
-        self.open.get()
+        matches!(self.phase.get(), Phase::Open(_))
     }
 
     /// 打开气泡面板
     pub fn open(self) {
-        self.open.set(true);
+        if let Phase::Closed(id) = self.phase.get_untracked() {
+            self.phase.set(Phase::Open(id.wrapping_add(1)));
+        }
     }
 
     /// 关闭气泡面板；实际从打开转为关闭时在作用域外触发 `on_close`
     pub fn close(self) {
-        if self.open.get_untracked() {
-            self.open.set(false);
+        if let Phase::Open(id) = self.phase.get_untracked() {
+            self.phase.set(Phase::Closed(id));
             if let Some(shared) = self.shared.try_get()
                 && let Some(cb) = &shared.on_close
             {
@@ -65,7 +74,7 @@ impl PopoverState {
 
     /// 切换气泡面板的开/关状态
     pub fn toggle(self) {
-        if self.open.get_untracked() {
+        if matches!(self.phase.get_untracked(), Phase::Open(_)) {
             self.close();
         } else {
             self.open();
@@ -74,7 +83,14 @@ impl PopoverState {
 
     /// 生成对应的 [`PopoverHandle`] 关闭句柄
     pub fn handle(self) -> PopoverHandle {
-        PopoverHandle { close: stored_value(Rc::new(move || self.close())) }
+        let round = self.phase.get_untracked();
+        PopoverHandle {
+            close: stored_value(Rc::new(move || {
+                if self.shared.try_get().is_some() && self.phase.get_untracked() == round {
+                    self.close();
+                }
+            })),
+        }
     }
 
     /// 配置的弹出位置
@@ -188,7 +204,7 @@ impl PopoverExt for Element {
     fn popover_with(self, pop: Popover) -> Self {
         let Popover { content, placement, offset, width, on_close, panel_style, view } = pop;
         let state = PopoverState {
-            open: signal(false),
+            phase: signal(Phase::Closed(0)),
             shared: crate::Stored::new(PopoverShared { content, placement, offset, width, on_close }),
         };
         let overlay = Overlay::new(move || {
@@ -205,11 +221,11 @@ impl PopoverExt for Element {
             if let Some(w) = state.width() {
                 card = card.width(w);
             }
-            let entered = crate::motion::enter(card, -4.0, 1.0, 120);
-            column()
+            // 浮层只等待根元素的退场轨道。键盘避让留在内层，两个平移各自推进。
+            let content = card
                 .translation_y(move || -aureole::keyboard_inset())
-                .transition(Property::TranslationY, crate::mobile::keyboard_curve())
-                .child(entered)
+                .transition(Property::TranslationY, crate::mobile::keyboard_curve());
+            crate::motion::enter(column().child(content), -4.0, 1.0, 120)
         })
         .placement(state.placement())
         .offset(state.offset())

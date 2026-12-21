@@ -1,0 +1,26 @@
+import Editor from "./editor.aur"
+
+column.page {
+    Editor(name: "profile_panel") {
+        fill("heading") { text.title("个人资料") }
+        fill("status") { text.status(status, name: "status", class.error: invalid) }
+        column(gap: 14) {
+            slot(display_name)
+            slot(contact)
+        }
+        fill("actions") {
+            row(gap: 8) {
+                button("还原", name: "reset", on_click: reset)
+                button.save(save_title, name: "save", disabled: busy, on_click: save)
+            }
+        }
+    }
+}
+
+style scoped {
+    .page { full_size: true; align: center; justify: center; padding: 16px; background: $background; }
+    .title { font_size: 19px; font_weight: 650; color: $text; }
+    .status { font_size: 12px; color: $muted; }
+    .status.error { color: $danger; }
+    .save { background: $accent; color: #fff; }
+}

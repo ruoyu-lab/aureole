@@ -5,7 +5,8 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::Instant;
 
 /// 记录下来的每帧耗时
 #[derive(Clone, Debug, Default, PartialEq)]

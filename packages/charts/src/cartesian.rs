@@ -347,12 +347,6 @@ impl Chart {
         self
     }
 
-    /// 设置离散类目 X 轴（快捷等价于 `.x_axis(AxisOptions::category(labels))`）。
-    pub fn categories<S: Into<String>>(mut self, labels: impl IntoIterator<Item = S>) -> Self {
-        self.x_axis = AxisOptions::category(labels);
-        self
-    }
-
     /// 配置 X 轴（数值 / 时间 / 对数 / 类目、网格、范围与格式化器）。
     pub fn x_axis(mut self, axis: AxisOptions) -> Self {
         self.x_axis = axis;

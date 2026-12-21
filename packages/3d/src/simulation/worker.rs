@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::{FixedStep, Simulation3D, SimulationConfig, SimulationFrame, SimulationPoses};
+use super::{FixedStep, Simulation3D, SimulationOptions, SimulationFrame, SimulationPoses};
 use crate::{OrbitCamera, Scene3D, Viewport3D, viewport_3d};
 
 /// 最新输入快照。用短临界区更新按住的键和待消费的边沿，求解器取样后立即释放锁。
@@ -51,7 +51,7 @@ impl SimulationThread {
     /// 以指定频率请求姿态发布。固定步频率来自 `config`。发布慢于求解时一次可执行多步。
     pub fn spawn(
         source: &Scene3D,
-        config: SimulationConfig,
+        config: SimulationOptions,
         publish_hz: u32,
         solve: impl FnMut(FixedStep, &mut SimulationPoses) + Send + 'static,
     ) -> std::io::Result<Self> {

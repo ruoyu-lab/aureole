@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use markup_syntax::{
-    ComponentImport, NodeIr, SheetIr, Span, StyleUse, ViewIr, parse_aur, parse_aurs_with_vars,
+    ComponentImport, NodeIr, SheetIr, Span, StyleUse, ViewIr, parse_aur, parse_aurs_in,
     scan_aurs_imports,
 };
 
@@ -32,8 +32,8 @@ impl DocKind {
     pub fn detect(uri: &str, language_id: Option<&str>) -> Self {
         if let Some(id) = language_id {
             match id {
-                "aur" | "aureole" | "aureole-view" => return Self::Aur,
-                "aurs" | "aureole-style" | "aureole-sheet" => return Self::Aurs,
+                "aur" => return Self::Aur,
+                "aurs" => return Self::Aurs,
                 _ => {}
             }
         }
@@ -77,8 +77,8 @@ pub struct SymbolDef {
 /// 递归解析 `@import` 链的结果。
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedImports {
-    /// 从所有前置 `@import` 继承下来的 `$var` 键值表（供 `parse_aurs_with_vars` 使用）
-    pub inherited_vars: HashMap<String, String>,
+    /// 从所有前置 `@import` 继承下来的 `$var` 键值表（供 `parse_aurs_in` 使用）
+    pub inherited_vars: markup_syntax::StyleScope,
     /// 全部 `$var` 定义位置（包含被引入文件，按名称索引，后声明覆盖先声明）
     pub var_defs: HashMap<String, SymbolDef>,
     /// 全部 `.class` 定义位置（供跳转与补全）
@@ -235,7 +235,7 @@ impl Workspace {
                 self.load_imported_sheet(&target_uri, &child, visiting, out, false);
             }
         }
-        if let Ok(sheet) = parse_aurs_with_vars(&text, &out.inherited_vars) {
+        if let Ok(sheet) = parse_aurs_in(&text, &out.inherited_vars) {
             collect_sheet_symbols(&target_uri, &text, &sheet, &mut out.inherited_vars, &mut out.var_defs, &mut out.class_defs);
         }
         visiting.pop();
@@ -258,7 +258,7 @@ impl Workspace {
                     self.load_imported_sheet(aur_uri, &imp, &mut visiting, &mut out, true);
                 }
             }
-            if let Ok(sheet) = parse_aurs_with_vars(body, &out.inherited_vars) {
+            if let Ok(sheet) = parse_aurs_in(body, &out.inherited_vars) {
                 collect_sheet_symbols_shifted(
                     aur_uri,
                     aur_src,
@@ -282,7 +282,7 @@ impl Workspace {
         }
         for imp in &ir.imports {
             if imp.is_aur {
-                self.check_aur_import_recursive(aur_uri, imp, &mut visiting, &mut errors, true);
+                self.check_aur_import_recursive(aur_uri, imp, &mut visiting, &mut errors, Some(ir));
             }
         }
         errors
@@ -294,29 +294,33 @@ impl Workspace {
         imp: &ComponentImport,
         visiting: &mut Vec<PathBuf>,
         errors: &mut Vec<(Span, String)>,
-        is_direct: bool,
+        direct: Option<&ViewIr>,
     ) {
         let Some((target_path, target_uri, text_opt)) = self.resolve_target(parent_uri, &imp.source) else {
             return;
         };
         let key = canonical_or_raw(&target_path);
         if visiting.contains(&key) {
-            if is_direct {
+            if direct.is_some() {
                 errors.push((imp.source_span, format!("检测到循环组件引入：`{}`", imp.source)));
             }
             return;
         }
         let Some(text) = text_opt else {
-            if is_direct {
+            if direct.is_some() {
                 errors.push((imp.source_span, format!("找不到引入的组件文件 `{}`", imp.source)));
             }
             return;
         };
         visiting.push(key);
         if let Ok(child_ir) = parse_aur(&text) {
+            if let Some(view) = direct {
+                errors.extend(markup_syntax::slots::validate_import(view, &imp.alias, &child_ir)
+                    .into_iter().map(|d| (d.span, d.message)));
+            }
             for child_imp in &child_ir.imports {
                 if child_imp.is_aur {
-                    self.check_aur_import_recursive(&target_uri, child_imp, visiting, errors, false);
+                    self.check_aur_import_recursive(&target_uri, child_imp, visiting, errors, None);
                 }
             }
         }
@@ -458,7 +462,7 @@ pub fn collect_sheet_symbols(
     uri: &str,
     src: &str,
     sheet: &SheetIr,
-    inherited_vars: &mut HashMap<String, String>,
+    inherited_vars: &mut markup_syntax::StyleScope,
     var_defs: &mut HashMap<String, SymbolDef>,
     class_defs: &mut HashMap<String, Vec<SymbolDef>>,
 ) {
@@ -471,13 +475,13 @@ pub fn collect_sheet_symbols_shifted(
     src: &str,
     sheet: &SheetIr,
     delta: usize,
-    inherited_vars: &mut HashMap<String, String>,
+    inherited_vars: &mut markup_syntax::StyleScope,
     var_defs: &mut HashMap<String, SymbolDef>,
     class_defs: &mut HashMap<String, Vec<SymbolDef>>,
 ) {
     let idx = TextIndex::new(src);
+    inherited_vars.extend(sheet.scope.clone());
     for v in &sheet.vars {
-        inherited_vars.insert(v.name.clone(), v.value.clone());
         var_defs.insert(
             v.name.clone(),
             SymbolDef {
@@ -521,6 +525,7 @@ pub fn format_selector(sel: &markup_syntax::SelectorIr) -> String {
             markup_syntax::CombinatorIr::Descendant => out.push(' '),
             markup_syntax::CombinatorIr::Child => out.push_str(" > "),
             markup_syntax::CombinatorIr::NextSibling => out.push_str(" + "),
+            markup_syntax::CombinatorIr::FollowingSibling => out.push_str(" ~ "),
         }
         write_compound(next, &mut out);
     }
@@ -539,19 +544,15 @@ fn write_compound(c: &markup_syntax::CompoundSelectorIr, out: &mut String) {
         out.push('.');
         out.push_str(cls);
     }
+    for pos in &c.positions {
+        out.push(':');
+        out.push_str(&pos.to_string());
+    }
     for st in &c.states {
         out.push(':');
-        out.push_str(match st {
-            markup_syntax::StateIr::Hovered => "hover",
-            markup_syntax::StateIr::Focused => "focus",
-            markup_syntax::StateIr::Pressed => "pressed",
-            markup_syntax::StateIr::Selected => "selected",
-            markup_syntax::StateIr::Checked => "checked",
-            markup_syntax::StateIr::Open => "open",
-            markup_syntax::StateIr::Disabled => "disabled",
-        });
+        out.push_str(st.name());
     }
-    if c.tag.is_none() && c.part.is_none() && c.classes.is_empty() && c.states.is_empty() {
+    if c.tag.is_none() && c.part.is_none() && c.classes.is_empty() && c.states.is_empty() && c.positions.is_empty() {
         out.push('*');
     }
 }
@@ -886,11 +887,10 @@ fn walk_view_classes_parts(view: &ViewIr, classes: &mut HashSet<String>, parts: 
 fn walk_node_classes_parts(node: &NodeIr, classes: &mut HashSet<String>, parts: &mut HashSet<String>) {
     match node {
         NodeIr::Element(el) => {
-            for c in &el.classes {
-                classes.insert(c.clone());
-            }
-            for (c, _, _) in &el.dynamic_classes {
-                classes.insert(c.clone());
+            for class in &el.classes {
+                if let markup_syntax::ClassIr::Static(c) | markup_syntax::ClassIr::When(c, _) = class {
+                    classes.insert(c.clone());
+                }
             }
             for a in &el.attrs {
                 if a.name == "part"

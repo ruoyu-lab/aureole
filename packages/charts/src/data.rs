@@ -473,12 +473,6 @@ impl Series {
         self
     }
 
-    /// 开启平滑单调三次样条曲线（等价于 `.curve(CurveStyle::Smooth)`）。
-    pub fn smooth(mut self) -> Self {
-        self.curve = CurveStyle::Smooth;
-        self
-    }
-
     /// 设置折线宽度（逻辑像素）。
     pub fn line_width(mut self, width: f32) -> Self {
         self.line_width = width.clamp(0.5, 12.0);

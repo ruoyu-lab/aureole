@@ -21,7 +21,7 @@ use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
 use aureole_core::console::{self, Site};
-use aureole_core::internal::{host_now, in_framework};
+use aureole_core::internal::{host_now, is_framework_source};
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::Interest;
@@ -217,7 +217,7 @@ fn entry(level: ConsoleLevel, source: ConsoleSource, text: String) -> ConsoleEnt
 }
 
 fn source_location(file: &str, line: u32, column: u32) -> SourceLocation {
-    SourceLocation { file: file.to_owned(), line, column, framework: in_framework(file) }
+    SourceLocation { file: file.to_owned(), line, column, framework: is_framework_source(file) }
 }
 
 /// 在主线程上、派生值或副作用重新计算时：引起它的信号一路下来

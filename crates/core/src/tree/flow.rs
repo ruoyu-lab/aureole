@@ -4,7 +4,7 @@
 //! 元素的大小和段落的位置互相依赖（元素的顶跟着下一段，段落的高度跟着让开了多少），所以和量行高的虚拟列表一样：
 //! 布局之后检查一遍，位置或让开的区域变了就再布局一次，通常第二遍就稳定了。
 
-use taffy::{LengthPercentageAuto, Position};
+use crate::layout_types::{LengthPercentageAuto, Position};
 
 use super::{NodeId, Tree, TreeRef};
 use crate::flow::FlowProps;
@@ -78,9 +78,9 @@ impl Tree {
 
     fn place_flow(&mut self, flow: &Flow) -> bool {
         let Some(container) = self.layout.try_get(self.nodes[flow.node].layout) else { return false };
-        let (pad, border, size) = (container.padding, container.border, container.size);
-        // 内容区的左右边（相对容器的边框盒）；绝对定位的偏移从边框里面（内边距盒）算起
-        let (left_edge, right_edge) = (pad.left + border.left, size.width - pad.right - border.right);
+        let (pad, size) = (container.padding, container.size);
+        // 描边不占空间，内容区从外沿扣除内边距。
+        let (left_edge, right_edge) = (pad.left, size.width - pad.right);
         let children = self.nodes[flow.node].children.clone();
         let is_wrap = |id: NodeId| flow.wraps.iter().find(|(w, _)| *w == id).map(|(_, side)| *side);
         let layout_of = |t: &Tree, id: NodeId| t.nodes.get(id).and_then(|n| t.layout.try_get(n.layout)).copied();
@@ -91,7 +91,7 @@ impl Tree {
         // 再让最后一段跟着它会越推越低）
         let mut lowest = f32::MIN;
         let mut changed = false;
-        let mut flow_bottom = pad.top + border.top;
+        let mut flow_bottom = pad.top;
         for (i, &child) in children.iter().enumerate() {
             let Some(layout) = layout_of(self, child) else { continue };
             let Some(side) = is_wrap(child) else {
@@ -111,7 +111,7 @@ impl Tree {
             }
             // 偏移相对内边距盒
             let inset = |v: f32| LengthPercentageAuto::length(v);
-            let (top_inset, edge) = (top - border.top, if side == Side::Right { pad.right } else { pad.left });
+            let (top_inset, edge) = (top, if side == Side::Right { pad.right } else { pad.left });
             let before = self.layout.try_style(self.nodes[child].layout).map(|s| s.inset);
             self.update_style(child, |s| {
                 s.inset.top = inset(top_inset);
@@ -135,8 +135,8 @@ impl Tree {
             }
             let Some(layout) = layout_of(self, child) else { continue };
             let origin = [
-                layout.location.x + layout.padding.left + layout.border.left,
-                layout.location.y + layout.padding.top + layout.border.top,
+                layout.location.x + layout.padding.left,
+                layout.location.y + layout.padding.top,
             ];
             let content_right = origin[0] + layout.content_box_width();
             let around: Vec<Around> = boxes

@@ -316,7 +316,7 @@ pub(crate) fn scrollable(mut root: Element) -> Element {
         }
     }
     // 内边距、间距的动画跟着属性挪进去
-    let (moved, kept) = mem::take(&mut root.animations).into_iter().partition(|(property, _)| matches!(*property, PropId::PADDING | PropId::GAP));
+    let (moved, kept) = mem::take(&mut root.animations).into_iter().partition(|(property, _)| property.is_spacing());
     (inner.animations, root.animations) = (moved, kept);
     // 元素自己要求裁剪时一直裁剪；否则只在内容放不下（滚动）时裁剪
     let clips = root.props.take(PropId::CLIP).and_then(|e| e.slot.get::<bool>()).unwrap_or(false);
@@ -329,18 +329,20 @@ pub(crate) fn scrollable(mut root: Element) -> Element {
 }
 
 /// 浮层的表面挪进里面那一层的属性：怎么排列子元素（间距、对齐、内边距、网格、换行）
-const ARRANGEMENT: [PropId; 15] = [
-    PropId::GAP,
+const ARRANGEMENT: [PropId; 17] = [
     PropId::ALIGN,
     PropId::JUSTIFY,
-    PropId::PADDING,
-    PropId::PADDING_X,
-    PropId::PADDING_Y,
+    PropId::PADDING_LEFT,
+    PropId::PADDING_RIGHT,
+    PropId::PADDING_TOP,
+    PropId::PADDING_BOTTOM,
     PropId::WRAP,
     PropId::COLUMNS,
     PropId::ROWS,
     PropId::AUTO_ROWS,
     PropId::AUTO_COLUMNS,
+    PropId::GRID_FLOW,
+    PropId::GRID_AREAS,
     PropId::JUSTIFY_ITEMS,
     PropId::ALIGN_CONTENT,
     PropId::GAP_X,

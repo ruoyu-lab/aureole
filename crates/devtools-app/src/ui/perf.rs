@@ -223,7 +223,7 @@ fn lanes(model: Model) -> Element {
     };
     let content = column()
         .name("perf-lanes")
-        .child(lane("fps", "帧率", 80.0, None))
+        .child(lane("fps", "帧率", 80.0, Some(2)))
         .child(lane("cpu", "CPU", 104.0, Some(0)))
         .child(lane("memory", "内存", 80.0, None))
         .child(lane("gpu", "GPU", 88.0, None))
@@ -428,7 +428,30 @@ fn breakdown(id: &'static str, focus: Memo<Option<PerfSample>>) -> Element {
     }
     let has_sample = memo(move || focus.with(Option::is_some));
     column().name(format!("perf-breakdown-{id}")).padding_left(28).padding_right(16).padding_bottom(10).gap(4).font_size(12).child_when(move || has_sample.get(), move || {
-        if id == "cpu" {
+        if id == "fps" {
+            let mut rows = column().gap(4).child(fine(move || focus.with(|f| {
+                f.as_ref().map_or_else(String::new, |s| format!(
+                    "帧预算 {:.2} ms · 估计漏掉 {} 帧 · 各阶段实测，不含模拟等待",
+                    1000.0 / s.max_fps.max(1.0), s.dropped
+                ))
+            })));
+            for (i, label) in ["主线程", "渲染线程", "GPU"].into_iter().enumerate() {
+                rows = rows.child(row_of(
+                    format!("perf-stage-{i}"), Some(i), format!("{label}   P95"),
+                    format!("perf-stage-{i}-p95"),
+                    move || focus.with(|f| {
+                        let stage = f.as_ref()?.stages[i];
+                        (stage.count > 0).then(|| format!("{:.2} ms", stage.p95_ms))
+                    }).unwrap_or_else(|| "—".to_owned()),
+                    Some(Box::new(move || focus.with(|f| {
+                        let stage = f.as_ref()?.stages[i];
+                        (stage.count > 0).then(|| format!("峰值 {:.2} ms   超预算 {}/{}",
+                            stage.peak_ms, stage.over_budget, stage.count))
+                    }).unwrap_or_default())),
+                ));
+            }
+            rows
+        } else if id == "cpu" {
             let sim_text = |idx: usize| -> Box<dyn Fn() -> String> {
                 Box::new(move || {
                     focus.with(|f| {

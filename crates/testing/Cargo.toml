@@ -14,11 +14,14 @@ description = "Aureole 的测试工具：没有窗口的宿主，手动推进虚
 workspace = true
 
 [dependencies]
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 aureole-core.workspace = true
 # 系统那一侧的替身：平台层的无头后端（剪贴板、打开网址……都是进程内的，记下发生了什么）
 platform.workspace = true
 reactive.workspace = true
 scene.workspace = true
+cpu.workspace = true
 # 离屏截图
 render.workspace = true
 # 无障碍树的增量（测试按辅助技术的方式读）
@@ -32,3 +35,8 @@ moxcms.workspace = true
 # 文档里的例子按应用的写法用门面（`use aureole::prelude::*`）
 # 只写路径不写版本：发布时 cargo 会去掉这条开发依赖，门面依赖这个 crate，写了版本就成了发布不了的循环
 aureole = { path = "../aureole", features = ["testing"] }
+
+[features]
+agent = ["dep:serde", "dep:serde_json"]
+glyph-probe = ["aureole-core/glyph-probe"]
+

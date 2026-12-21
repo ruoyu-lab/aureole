@@ -14,7 +14,7 @@
 //! - 拿到手势的元素被移走（列表里去掉了这一项、按 key 换了内容、浮层关了）时，趁它的处理器还在先收到 `Cancel`，手势就此结束。
 
 use reactive::batch;
-use smallvec::SmallVec;
+use aureole_inline::InlineVec;
 
 use super::super::interaction::Gesture;
 use super::super::{NodeId, Tree, TreeRef};
@@ -33,7 +33,7 @@ pub(super) struct Arbitration {
     /// 处理器明说要它的（`claim_gesture`），不是默认轮到的
     pub claimed: bool,
     /// 收到过 `Start`、没拿到手势的元素和当时的那一段（要收到 `Cancel`）
-    pub seen: SmallVec<[(NodeId, PropagationPhase); 4]>,
+    pub seen: InlineVec<(NodeId, PropagationPhase), 4>,
 }
 
 /// 手势开始：`Start` 沿 `path`（从目标往外）走捕获 → 目标 → 冒泡，决定谁拿到手势。
@@ -41,7 +41,7 @@ pub(super) struct Arbitration {
 pub(super) fn arbitrate<E: Routed>(tree: &TreeRef, path: &[NodeId], kind: EventType, event: &mut E, candidate: impl Fn(&Tree, NodeId) -> bool) -> Arbitration {
     let mut owner = None;
     let mut claimed = false;
-    let mut seen = SmallVec::new();
+    let mut seen = InlineVec::new();
     dispatch(tree, path, kind, event, SKIP_DISABLED, |tree, id, phase, event| {
         let claim = event.flow().take_claim();
         if owner.is_some() {

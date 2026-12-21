@@ -1,5 +1,29 @@
 # 更新记录
 
+## 0.0.1-beta.8
+
+### 新增与修正
+
+- 用 `cargo aureole new` 建项目，用 `dev` 热重载，用 `preview --watch` 并排检查不同尺寸和外观。修改样式或未关联的节点时，保留正在输入的内容、焦点和滚动位置。修正 Windows 上嵌套依赖的相对文件标识。
+- 网格支持命名线、区域、双轴子网格和自动排布。支持容器查询、吸附、状态关键帧、具名插槽与表单联动校验。
+- 开发工具增加逐帧耗时、布局测距、源码差异预览、冲突检查和撤销。无头工具能检查控件几何并按帧验证动画。
+- 框架自行处理布局、文字排版和矢量光栅化。字体解析、整形、字体发现与矢量图片解析使用上游库。软件渲染支持局部重绘、滚动复用和多核分块。WebAssembly 宿主支持 WebGPU、Worker 和 OffscreenCanvas，仍属试验性。
+
+### 从 beta.7 升级
+
+将框架、官方库和开发工具一起升级，重新编译应用。调试协议升至第 17 版。测试版直接移除旧接口。
+
+| 涉及的代码 | 迁移方式 |
+|---|---|
+| 网格和布局 | `grid_dense(true)` 改为 `grid_flow(GridFlow::RowDense)`，关闭时用 `GridFlow::Row`。独立的 `auto_fit`、`auto_fill` 移至 `Tracks`。`Place` 不再实现 `Copy`。同一优先级的简写和单边设置按声明顺序生效，先写整体再写特例。 |
+| 控件 | `Slider`、`Split` 和 `Stepper` 用 `.direction(Direction::Column)` 设置纵向。列表虚拟化单独写 `.virtualized(true)`。`ColorPanel` 的 `alpha`、`value_field` 改为 `alpha_enabled`、`show_value_field`。显示开关用 `show_today_button`、`show_now_button`、`show_seconds`、`show_copy_button`。无参查询用 `is_clearable`。 |
+| 字段和表单 | 改用 `field(label, value).required().validate(validator).control(text_field)`。表单内用 `f.field(label, value)`。组件包特性 `example-devtools` 改名为 `devtools`。 |
+| 视图和样式 | 块语法用 `class.busy: saving`，标签用 `class:busy={saving}`。`@import` 放在变量和规则前。用 `aureole::style_sheet!` 替换 `live_style_sheet!`。事件处理器接收事件引用，忽略参数时显式写 `handler()`。 |
+| 预览和语法工具 | 会话按文件标识调用 `reload(path, source)`，重新读取依赖用 `refresh()`。类名统一读取 `ElementIr::classes`。样式解析用 `parse_aurs_in` 和 `StyleScope`。文件监听回调接收本批通知耗时。 |
+| 输入、宿主和性能 | 录制只读第 3 版，旧样本重新录制，旋转量用弧度。按键文本用 `aureole::KeyText`。宿主用 `uses_system_caret()`，窗口服务用 `is_handling_wheel_event()`、`is_in_modal_loop()`。`MeasureContext` 留在当前线程使用。读取输入延迟和热更新统计时，结构体模式带上 `..`。 |
+| 停靠布局 | 先在旧版本导出第 2 版布局。移除 `LayoutState::version` 和读取时的迁移回调。`layout_from_value` 借用 `&ParamValue`。`DockOptions::islands()` 改为 `DockOptions::new()`。 |
+| 试验性官方库 | 图表使用 `HierarchyNode`、`.curve(CurveStyle::Smooth)` 与 `.x_axis(AxisOptions::category(labels))`。高亮样式的 `bold`、`italic` 传布尔值。三维使用 `SimulationOptions`，动画和粒子统一用 `driver` 或 `with_driver`。 |
+
 ## 0.0.1-beta.7
 
 第七个测试版：试验性的 Android 支持（自己的 Java 活动加 JNI 的宿主，`cargo bundle --target android` 打 `.apk`）；

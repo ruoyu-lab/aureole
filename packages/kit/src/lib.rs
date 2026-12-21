@@ -8,14 +8,14 @@
 //! | 窗口顶上的标题栏与可复用窗口三键（单独一条或 `.integrated(true)` 一体，`.icon(..)` 放图标；均可独立构建） | `shell(..).top_bar(`[`top_bar`]`("标题").integrated(true).leading(..).trailing(..))`、[`window_controls`]`()` |
 //! | 窗口底部的状态栏（放分支、同步状态、编码等） | `shell(..).status_bar(`[`status_bar`]`().leading(`[`status_item`]`("已同步").dot(`[`Tone::Success`]`)))` |
 //! | 面包屑路径导航（超长自动折叠为 `…` 菜单） | [`breadcrumb`]`().items(["工作区", "项目", "src"], \|i\| ..)` |
-//! | 可拖动分栏（左右或 `.vertical()` 上下，支持嵌套多栏） | [`split`]`(左栏, 右栏).initial(280).min(180)` |
+//! | 可拖动分栏（左右或 `.direction(Direction::Column)` 上下，支持嵌套多栏） | [`split`]`(左栏, 右栏).initial(280).min(180)` |
 //! | 页面：标题、说明、右上角的动作、滚动的内容、底部的动作条 | [`page`]`("外观").note(..).action(..).child(..).actions(..)` |
 //! | 设置分组、设置的一行 | [`group`]`("常规").row(`[`setting`]`("语言").note(..).control(..))` |
 //! | 底部的动作：确认、取消按平台的顺序摆 | [`actions`]`().extra(..).confirm("保存", ..).cancel("取消", ..)` |
 //! | 按钮的变体 | `button("保存").primary()`、`.danger()`、`.danger_primary()`（[`ButtonVariant`]） |
-//! | 列表、列表的一行、空状态（`.full_height(true)` 开虚拟滚动） | [`list`]`(条目, 键, \|条目\| `[`list_row`]`(..))`、`.empty(\|\| `[`empty`]`(..))` |
+//! | 列表、列表的一行、空状态（`.virtualized(true)` 开虚拟滚动） | [`list`]`(条目, 键, \|条目\| `[`list_row`]`(..))`、`.empty(\|\| `[`empty`]`(..))` |
 //! | 标签页（支持 `.tab_view(..)` 自定义标签） | [`tabs`]`(选中).tab(值, "名字")` |
-//! | 步骤条（横向或 `.vertical()` 纵向，支持出错态与回退） | [`stepper`]`(当前步).step("连接").step(`[`step`]`("配置").note(..))` |
+//! | 步骤条（横向或 `.direction(Direction::Column)` 纵向，支持出错态与回退） | [`stepper`]`(当前步).step("连接").step(`[`step`]`("配置").note(..))` |
 //! | 对话框、自定义模态框、富轻提示 | [`confirm`]`(..).show()`、[`prompt`]`(..).show()`、[`dialog`]`("导出").content(\|d\| `[`sheet`]`()..).show()`、[`toast`]`("已保存")`、[`Toast`]`::success(..).action(..).show()` |
 //! | 可搜索组合框、多选下拉与标签输入 | [`combobox`]`(选中, 选项)`、[`multi_select`]`(已选, 选项)`、[`tag_input`]`(标签信号)` |
 //! | 贴底虚拟消息流与自适应多行输入栏 | [`message_feed`]`(消息, 键, \|m\| ..)`、[`composer`]`(草稿).streaming(信号).on_submit(..)` |
@@ -29,7 +29,7 @@
 //! | 分页 | [`pagination`]`(当前页, \|\| 总页数)` |
 //! | 加载中 | [`spinner`]、[`loading`]`("正在加载")`、[`skeleton`]、[`skeleton_text`]`(3)` |
 //! | 提示横幅 | [`page`]`(..).banner(`[`banner`]`("有新版本").action("更新", ..).open(信号))` |
-//! | 表单：必填、规则、提交时标出所有的错 | `let f = `[`form`]`(); f.field("邮箱").required(值).error(\|\| ..).control(..)`、`f.submit(\|\| ..)` |
+//! | 表单：必填、规则、提交时标出所有的错 | `let f = `[`form`]`(); f.field("邮箱", 值).required().validate(\|v\| ..).control(text_field)`、`f.submit(\|\| ..)` |
 //! | 侧边抽屉 | [`drawer`]`("编辑资料").content(\|d\| `[`sheet`]`().child(..).actions(..)).show()` |
 //! | 多选列表、批量动作 | [`check_list`]`(条目, 键, 选中, \|条目\| `[`list_row`]`(..))`、`page(..).selection(`[`selection_bar`]`(选中).danger("删除", ..))` |
 //! | 拖动排序的列表 | [`sortable`]`(信号, 键, \|条目\| `[`list_row`]`(..)).on_reorder(..)` |
@@ -137,7 +137,7 @@ pub use combobox::{Combobox, ComboboxState, MultiSelect, MultiSelectState, Selec
 pub use composer::{Composer, ComposerState, composer};
 pub use dialog::{Confirm, Dialog, DialogHandle, Prompt, confirm, dialog, prompt};
 pub use drawer::{Drawer, DrawerHandle, Sheet, drawer, sheet};
-pub use field::{Field, FieldControl, FieldState, Fillable, Form, field, form};
+pub use field::{Field, FieldControl, FieldState, Fillable, Form, FormIssue, ValidationTrigger, field, form};
 pub use group::{Group, Setting, group, setting};
 pub use host::host;
 pub use list::{Empty, List, ListRow, empty, list, list_row};
@@ -170,7 +170,7 @@ pub use window::{WindowControls, needs_window_controls, shell_window, window_con
 pub mod prelude {
     pub use super::{
         Actions, Avatar, Badge, Banner, BannerState, Breadcrumb, BreadcrumbItem, BreadcrumbState, ButtonVariant, CheckList, CheckListState, Children, CodeBlock, Collapsible, CollapsibleState,
-        Combobox, ComboboxState, Command, CommandMatch, CommandPaletteState, Composer, ComposerState, Confirm, Dialog, DialogHandle, Drawer, DrawerHandle, Empty, Field, FieldState, Form, Group,
+        Combobox, ComboboxState, Command, CommandMatch, CommandPaletteState, Composer, ComposerState, Confirm, Dialog, DialogHandle, Drawer, DrawerHandle, Empty, Field, FieldState, Form, FormIssue, ValidationTrigger, Group,
         IconButton, KitTexts, List, ListRow, Markdown, Menu, MenuEntryKind, MenuExt, MenuItem, MenuState, MessageFeed, MessageFeedState, MultiSelect, MultiSelectState, Page, Pagination,
         PaginationState, Popover, PopoverExt, PopoverHandle, PopoverState, Prompt, SearchField, SearchState, SelectOption, SelectionBar, Setting, Sheet, Shell, ShellEntry, ShellState, ShortcutField,
         ShortcutState, Sortable, Split, SplitBackButton, SplitPane, SplitPrimary, SplitState, StatusBar, StatusItem, Step, StepInfo, StepStatus, Stepper, StepperState, TabItem, Tabs, TabsState, Tag, TagInput, TagInputState,

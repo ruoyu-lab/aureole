@@ -373,7 +373,7 @@ pub struct Split {
     after: crate::ElementCalls,
 }
 
-/// 左右两栏可拖动改变大小；设 `.vertical()`（或 `.direction(Direction::Column)`）改成上下两栏。
+/// 左右两栏可拖动改变大小；设 `.direction(Direction::Column)`改成上下两栏。
 /// 嵌套使用即可搭出三栏或更复杂的工作区布局。
 ///
 /// ```no_run
@@ -407,12 +407,6 @@ impl Split {
     /// 分栏方向：`Direction::Row` 左右分（默认），`Direction::Column` 上下分
     pub fn direction(mut self, direction: Direction) -> Self {
         self.direction = direction;
-        self
-    }
-
-    /// 改成上下分栏（等价于 `.direction(Direction::Column)`）
-    pub fn vertical(mut self) -> Self {
-        self.direction = Direction::Column;
         self
     }
 
@@ -627,15 +621,20 @@ fn build_second_pane(state: SplitState, horizontal: bool, pane_style: &Style) ->
             .inset_bottom(0)
             .height(move || if is_collapsed() { pct(100) } else { px(state.size()) }),
     };
+    // 断点和容器尺寸由布局决定，不能把旧的滑出距离叠加到新布局上。
+    // 只有单栏内切换面板才走过渡，跨断点时也要中止正在进行的滑动。
+    let narrow_width = signal(None);
+    Effect::new(move || {
+        let width = is_collapsed().then(pane_width);
+        if width != narrow_width.get_untracked() {
+            without_animation(|| narrow_width.set(width));
+        }
+    });
     positioned
-        .translation_x(move || {
-            if !is_collapsed() {
-                0.0
-            } else if showing_second() {
-                drag_x.get()
-            } else {
-                pane_width()
-            }
+        .translation_x(move || match narrow_width.get() {
+            None => 0.0,
+            Some(_) if showing_second() => drag_x.get(),
+            Some(width) => width,
         })
         .transition(Property::TranslationX, crate::motion::slide())
         .disabled(move || is_collapsed() && !showing_second())

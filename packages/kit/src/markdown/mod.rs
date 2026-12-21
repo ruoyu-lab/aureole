@@ -116,7 +116,7 @@ impl Markdown {
     }
 
     /// 是否在围栏代码块顶部显示一键复制按钮（默认 `true`）
-    pub fn copy_button(mut self, show: bool) -> Self {
+    pub fn show_copy_button(mut self, show: bool) -> Self {
         self.copy_button = show;
         self
     }
@@ -292,7 +292,7 @@ pub fn code_block<L: Into<String> + 'static, S: Into<String> + 'static>(lang: im
 
 impl CodeBlock {
     /// 是否显示右上角「复制」按钮（默认 `true`）
-    pub fn copy_button(mut self, show: bool) -> Self {
+    pub fn show_copy_button(mut self, show: bool) -> Self {
         self.copy_button = show;
         self
     }

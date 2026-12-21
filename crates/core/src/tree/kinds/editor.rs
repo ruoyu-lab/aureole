@@ -104,7 +104,7 @@ impl ElementKind for EditorBlock {
             values: LayerValues { translate: [0.0; 2], scale: 1.0, rotation: 0.0, opacity: 1.0, offset: [0.0; 2], blur: 0.0 },
             group: false,
                 filter: crate::visual_effects::Filter::NONE,
-            depth: None,
+            sticky: None, depth: None,
         });
         let layer = cx.layers.len() as u32;
         let start = cx.list.quads.len();

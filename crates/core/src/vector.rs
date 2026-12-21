@@ -1,11 +1,13 @@
 //! 矢量路径：图标、自定义形状、折线图。
 //!
-//! 路径在主线程生成显示列表时用 zeno 栅格化成覆盖率，放进路径图集（和字形分开的一页），
+//! 路径在主线程生成显示列表时按路径选择填充算法，描边按轮廓和采样密度生成覆盖率，放进路径图集（和字形分开的一页），
 //! 画的时候和其他图元一样是一个四边形，仍在同一次 draw call 里。栅格化按物理像素大小做，
 //! 并对齐到物理像素，所以图标清晰；结果按路径、大小、样式缓存，静止的路径只栅格化一次。
 //! 两条路径之间变形（`morph.rs`）时每帧重新栅格化，写进图集里预留的同一块（[`Slot`]），不每帧占新地方。
 
-mod path_data;
+pub(crate) mod fill;
+mod waveform;
+pub(crate) mod stroke;
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -14,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use scene::{AtlasKind, GlyphAtlas, Quad, max_atlas_size};
-use zeno::{Command, Fill, Mask, Point, Transform};
+use raster::{Command, Point, Transform};
 
 use crate::geometry::Affine;
 use crate::morph::{Morph, MorphPair, Shape};
@@ -71,8 +73,7 @@ impl VectorPath {
 
     fn from_commands(commands: impl Into<Arc<[Command]>>, view_box: Option<[f32; 4]>, even_odd: bool) -> Self {
         let commands: Arc<[Command]> = commands.into();
-        let b = zeno::bounds(&commands[..], Fill::NonZero, None);
-        let bounds = if commands.is_empty() { [0.0; 4] } else { [b.min.x, b.min.y, b.max.x, b.max.y] };
+        let bounds = raster::bounds(&commands).unwrap_or_default();
         Self(Arc::new(PathInner { id: next_id(), commands, view_box, even_odd, bounds, shape: OnceLock::new() }))
     }
 
@@ -101,7 +102,7 @@ impl VectorPath {
     /// 解析 SVG 的路径数据（`<path d="...">`），支持全部命令和紧凑的写法（省略重复的命令、数字之间不留空）。
     /// 写错了时保留出错之前的部分，记一条警告（`tracing`）
     pub fn svg(data: &str) -> Self {
-        let (commands, error) = path_data::parse(data);
+        let (commands, error) = raster::parse_path(data);
         if let Some(at) = error {
             tracing::warn!(at, rest = data.get(at..).unwrap_or_default(), "路径数据写错了，只画前面的部分");
         }
@@ -117,7 +118,7 @@ impl VectorPath {
     pub fn polyline(points: impl IntoIterator<Item = [f32; 2]>) -> Self {
         let mut commands = Vec::new();
         for [x, y] in points {
-            let point = Point::new(x, y);
+            let point = [x, y];
             commands.push(if commands.is_empty() { Command::MoveTo(point) } else { Command::LineTo(point) });
         }
         Self::from_commands(commands, None, false)
@@ -178,19 +179,8 @@ impl VectorPath {
         let [vx, vy, vw, vh] = self.canvas();
         let fit = if vw > 0.0 && vh > 0.0 { size as f32 / vw.max(vh) } else { 1.0 };
         let offset = [(size as f32 - vw * fit) * 0.5 - vx * fit, (size as f32 - vh * fit) * 0.5 - vy * fit];
-        let mut mask = Mask::new(&self.0.commands[..]);
-        mask.size(size, size)
-            .transform(Some(Transform::scale(fit, fit).then_translate(offset[0], offset[1])));
-        let mut dashes = [0.0; 2];
-        match stroke {
-            Some(s) => {
-                mask.style(s.zeno(&mut dashes));
-            }
-            None => {
-                mask.style(if self.0.even_odd { Fill::EvenOdd } else { Fill::NonZero });
-            }
-        }
-        let (coverage, _) = mask.render();
+        let transform = Transform::scale(fit, fit).then_translate(offset[0], offset[1]);
+        let (coverage, _) = render_mask(&self.0.commands, stroke, self.0.even_odd, transform, Some(size));
         coverage.iter().flat_map(|&a| [rgb[0], rgb[1], rgb[2], a]).collect()
     }
 }
@@ -203,25 +193,25 @@ pub struct VectorPathBuilder {
 impl VectorPathBuilder {
     /// 开始一段新的子路径，起点 (x, y)
     pub fn move_to(mut self, x: f32, y: f32) -> Self {
-        self.commands.push(Command::MoveTo(Point::new(x, y)));
+        self.commands.push(Command::MoveTo([x, y]));
         self
     }
 
     /// 直线连到 (x, y)
     pub fn line_to(mut self, x: f32, y: f32) -> Self {
-        self.commands.push(Command::LineTo(Point::new(x, y)));
+        self.commands.push(Command::LineTo([x, y]));
         self
     }
 
     /// 二次贝塞尔：控制点 (cx, cy)，终点 (x, y)
     pub fn quadratic_to(mut self, cx: f32, cy: f32, x: f32, y: f32) -> Self {
-        self.commands.push(Command::QuadTo(Point::new(cx, cy), Point::new(x, y)));
+        self.commands.push(Command::QuadTo([cx, cy], [x, y]));
         self
     }
 
     /// 三次贝塞尔：两个控制点，终点 (x, y)
     pub fn curve_to(mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) -> Self {
-        self.commands.push(Command::CurveTo(Point::new(c1x, c1y), Point::new(c2x, c2y), Point::new(x, y)));
+        self.commands.push(Command::CurveTo([c1x, c1y], [c2x, c2y], [x, y]));
         self
     }
 
@@ -302,26 +292,6 @@ impl Stroke {
         (self.width.to_bits(), self.cap, self.join, dash)
     }
 
-    /// 交给 zeno 的描边样式；`dashes` 是虚线图案的存放处（zeno 借用它）
-    fn zeno<'a>(&self, dashes: &'a mut [f32; 2]) -> zeno::Stroke<'a> {
-        let mut zs = zeno::Stroke::new(self.width);
-        zs.cap(match self.cap {
-            LineCap::Butt => zeno::Cap::Butt,
-            LineCap::Round => zeno::Cap::Round,
-            LineCap::Square => zeno::Cap::Square,
-        });
-        zs.join(match self.join {
-            LineJoin::Miter => zeno::Join::Miter,
-            LineJoin::Round => zeno::Join::Round,
-            LineJoin::Bevel => zeno::Join::Bevel,
-        });
-        if self.is_dashed() {
-            *dashes = self.dash;
-            zs.dash(&dashes[..], self.dash_offset);
-        }
-        zs
-    }
-
     /// 圆头、圆角（线性图标常用）
     pub const fn round(self) -> Self {
         Self { cap: LineCap::Round, join: LineJoin::Round, ..self }
@@ -364,7 +334,7 @@ impl PathBlock {
             }
             None => (1.0, [content.x, content.y]),
         };
-        let p = Point::new((point[0] - origin[0]) / fit, (point[1] - origin[1]) / fit);
+        let p = [(point[0] - origin[0]) / fit, (point[1] - origin[1]) / fit];
         // 展平的精度：屏幕上约四分之一个逻辑像素
         let lines = flatten(&path.0.commands, 0.25 / fit);
         match self.stroke {
@@ -468,16 +438,15 @@ impl PathCache {
 }
 
 /// 画布上的一条路径：展平前的命令、内容的哈希（缓存键）、描边或填充规则
-pub(crate) struct CanvasPath {
-    pub commands: Arc<[Command]>,
-    pub hash: u64,
-    pub stroke: Option<Stroke>,
-    pub even_odd: bool,
+pub(crate) enum CanvasPath {
+    Vector { commands: Arc<[Command]>, hash: u64, stroke: Option<Stroke>, even_odd: bool },
+    Waveform(crate::WaveformFrame, Rect),
 }
 
 /// 画布为一条路径预留的一块路径图集，和上次写进去的内容
 #[derive(Default)]
 pub(crate) struct CanvasRaster {
+    wave_id: Option<u64>,
     key: u64,
     pub slot: Option<Slot>,
     entry: Option<PathEntry>,
@@ -632,7 +601,7 @@ impl Raster<'_> {
 
     /// 把栅格化的结果写进预留的一块：作废了（路径页清空过）或者放不下时换一块，留些余量，
     /// 反复重画（变形、画布）时不用每次换。太大或者路径页满了返回 `None`
-    fn write_slot(&mut self, slot: &mut Option<Slot>, pixels: &[u8], p: zeno::Placement) -> Option<PathEntry> {
+    fn write_slot(&mut self, slot: &mut Option<Slot>, pixels: &[u8], p: raster::Placement) -> Option<PathEntry> {
         let (width, height) = (p.width, p.height);
         let epoch = self.cache.epoch;
         let fits = move |s: &Slot| s.epoch == epoch && s.width >= width && s.height >= height;
@@ -642,10 +611,9 @@ impl Raster<'_> {
             *slot = match reuse {
                 Some(i) => Some(self.cache.free.swap_remove(i)),
                 None => {
-                    let (w, h) = (width + width / 4 + 4, height + height / 4 + 4);
-                    if w >= max_atlas_size() || h >= max_atlas_size() {
-                        return None;
-                    }
+                    let limit = max_atlas_size().saturating_sub(1);
+                    if width > limit || height > limit { return None; }
+                    let (w, h) = ((width + width / 4 + 4).min(limit), (height + height / 4 + 4).min(limit));
                     let Some([x, y]) = self.atlas.reserve(AtlasKind::Path, w, h) else {
                         *self.full = Some(AtlasKind::Path);
                         return None;
@@ -682,6 +650,13 @@ impl Raster<'_> {
         ink: Ink,
         quads: &mut Vec<Quad>,
     ) {
+        let (commands, hash, stroke, even_odd) = match path {
+            CanvasPath::Waveform(frame, bounds) => {
+                self.push_waveform(cached, frame, *bounds, scale, world, ink, quads);
+                return;
+            }
+            CanvasPath::Vector { commands, hash, stroke, even_odd } => (commands, *hash, *stroke, *even_odd),
+        };
         let physical = scale * self.scale;
         // 只有平移：原点对齐到物理像素，小数部分（按 1/8 像素取整）交给栅格化
         let (snap, fraction) = if world.is_translation() {
@@ -693,28 +668,17 @@ impl Raster<'_> {
             (None, [0.0; 2])
         };
         let mut hasher = DefaultHasher::new();
-        (path.hash, physical.to_bits(), path.stroke.map(|s| s.key()), path.even_odd, fraction.map(f32::to_bits)).hash(&mut hasher);
+        (hash, physical.to_bits(), stroke.map(|s| s.key()), even_odd, fraction.map(f32::to_bits)).hash(&mut hasher);
         let key = hasher.finish();
         let epoch = self.cache.epoch;
-        let valid = cached.key == key && cached.slot.is_some_and(|s| s.epoch == epoch);
+        let valid = cached.wave_id.is_none() && cached.key == key && cached.slot.is_some_and(|s| s.epoch == epoch);
         if !valid {
             if self.full.is_some() {
                 return;
             }
             let transform = Transform::scale(physical, physical).then_translate(fraction[0], fraction[1]);
-            let (pixels, p) = match path.stroke.and_then(|s| rasterize_chunked(&path.commands, s, transform)) {
-                Some(result) => result,
-                None => {
-                    let mut mask = Mask::new(&path.commands[..]);
-                    mask.transform(Some(transform));
-                    let mut dashes = [0.0; 2];
-                    match path.stroke {
-                        Some(s) => mask.style(s.zeno(&mut dashes)),
-                        None => mask.style(if path.even_odd { Fill::EvenOdd } else { Fill::NonZero }),
-                    };
-                    mask.render()
-                }
-            };
+            cached.wave_id = None;
+            let (pixels, p) = render_mask(commands, stroke, even_odd, transform, None);
             cached.entry = if p.width == 0 || p.height == 0 { None } else { self.write_slot(&mut cached.slot, &pixels, p) };
             if cached.entry.is_none() && self.full.is_some() {
                 return;
@@ -741,7 +705,7 @@ impl Raster<'_> {
     /// SVG 文件里的一条路径：和元素的路径同一个图集，按路径和缩放缓存（同一个文件的很多个元素只栅格化一次）。
     /// `render` 只在第一次用到这个缩放时调用。画出来是空的、太大放不下、图集满了时是 `None`（图集满了的这一遍重画时再放）
     #[cfg(feature = "svg")]
-    pub fn svg_path(&mut self, id: u64, scale: [f32; 2], render: impl FnOnce() -> (Vec<u8>, zeno::Placement)) -> Option<PathEntry> {
+    pub fn svg_path(&mut self, id: u64, scale: [f32; 2], render: impl FnOnce() -> (Vec<u8>, raster::Placement)) -> Option<PathEntry> {
         let key = (id, scale.map(f32::to_bits));
         if let Some(entry) = self.cache.svg.get(&key) {
             return *entry;
@@ -794,105 +758,27 @@ impl Raster<'_> {
 }
 
 /// 栅格化成覆盖率：按 `scale` 缩放，描边或按填充规则填充
-fn rasterize(commands: &[Command], stroke: Option<Stroke>, even_odd: bool, scale: f32) -> (Vec<u8>, zeno::Placement) {
-    let mut mask = Mask::new(commands);
-    mask.transform(Some(Transform::scale(scale, scale)));
-    let mut dashes = [0.0; 2];
-    match stroke {
-        Some(s) => {
-            mask.style(s.zeno(&mut dashes));
-        }
-        None => {
-            mask.style(if even_odd { Fill::EvenOdd } else { Fill::NonZero });
-        }
-    }
-    mask.render()
+fn rasterize(commands: &[Command], stroke: Option<Stroke>, even_odd: bool, scale: f32) -> (Vec<u8>, raster::Placement) {
+    render_mask(commands, stroke, even_odd, Transform::scale(scale, scale), None)
 }
 
-/// 长折线的描边一次栅格化的点数
-const CHUNK: usize = 64;
+fn target(size: Option<u32>) -> raster::Target {
+    size.map_or_else(|| raster::Target::Bounds(max_atlas_size().saturating_sub(1)), |n| raster::Target::Canvas(n, n))
+}
 
-/// 很长的折线描边（只有直线段、不闭合）：zeno 栅格化起伏很大、自己叠来叠去的描边很慢（六千个点要将近一秒），
-/// 分成每段 `CHUNK` 个点分别栅格化（快几十倍），再按覆盖率取大合成一张。相邻两段多画一条共用的线段，
-/// 段与段之间的转角照样是转角样式；中间断开处用平头，整条线的两端用原来的端点样式。共用的那一段两边的覆盖率一样，
-/// 取大之后和整条一起栅格化的结果一样，半透明的线也不会叠深。虚线按走过的长度接上图案。不合适时返回 `None`
-fn rasterize_chunked(commands: &[Command], stroke: Stroke, transform: Transform) -> Option<(Vec<u8>, zeno::Placement)> {
-    if commands.len() <= CHUNK * 2 || commands.iter().any(|c| !matches!(c, Command::MoveTo(_) | Command::LineTo(_))) {
-        return None;
+fn output(result: Result<(), raster::Error>, mask: raster::Mask) -> (Vec<u8>, raster::Placement) {
+    if let Err(reason) = result {
+        tracing::warn!(?reason, "矢量遮罩超过限制或指令无效，跳过这一条路径");
+        return Default::default();
     }
-    // 拆成子路径
-    let mut subpaths: Vec<Vec<Point>> = Vec::new();
-    for command in commands {
-        match *command {
-            Command::MoveTo(p) => subpaths.push(vec![p]),
-            Command::LineTo(p) => match subpaths.last_mut() {
-                Some(points) => points.push(p),
-                None => subpaths.push(vec![p]),
-            },
-            _ => unreachable!(),
-        }
+    mask.into_parts()
+}
+
+fn render_mask(commands: &[Command], stroke: Option<Stroke>, even_odd: bool, transform: Transform, size: Option<u32>) -> (Vec<u8>, raster::Placement) {
+    match stroke {
+        Some(s) => stroke::render(commands,s,transform,size),
+        None => fill::render(commands,even_odd,transform,size),
     }
-    let cap = |c: LineCap| match c {
-        LineCap::Butt => zeno::Cap::Butt,
-        LineCap::Round => zeno::Cap::Round,
-        LineCap::Square => zeno::Cap::Square,
-    };
-    let mut pieces: Vec<(Vec<u8>, zeno::Placement)> = Vec::new();
-    for points in &subpaths {
-        if points.len() < 2 {
-            continue;
-        }
-        // 走到每个点的长度：虚线从这里接上图案
-        let mut lengths = Vec::with_capacity(points.len());
-        let mut walked = 0.0;
-        for (i, &p) in points.iter().enumerate() {
-            if i > 0 {
-                walked += distance(points[i - 1], p);
-            }
-            lengths.push(walked);
-        }
-        let last_point = points.len() - 1;
-        let mut start = 0;
-        while start < last_point {
-            // 自己的线段是 start..to；第一段之外往回多带一条线段，转角才完整
-            let from = start.saturating_sub(1);
-            let to = (start + CHUNK).min(last_point);
-            let chunk: Vec<Command> =
-                points[from..=to].iter().enumerate().map(|(i, &p)| if i == 0 { Command::MoveTo(p) } else { Command::LineTo(p) }).collect();
-            let mut style = stroke;
-            style.dash_offset = stroke.dash_offset + lengths[from];
-            let mut dashes = [0.0; 2];
-            let mut zs = style.zeno(&mut dashes);
-            zs.caps(if from == 0 { cap(stroke.cap) } else { zeno::Cap::Butt }, if to == last_point { cap(stroke.cap) } else { zeno::Cap::Butt });
-            let mut mask = Mask::new(&chunk[..]);
-            mask.transform(Some(transform)).style(zs);
-            let (pixels, p) = mask.render();
-            if p.width > 0 && p.height > 0 {
-                pieces.push((pixels, p));
-            }
-            start = to;
-        }
-    }
-    if pieces.is_empty() {
-        return Some((Vec::new(), zeno::Placement { left: 0, top: 0, width: 0, height: 0 }));
-    }
-    let left = pieces.iter().map(|(_, p)| p.left).min().unwrap_or(0);
-    let top = pieces.iter().map(|(_, p)| p.top).min().unwrap_or(0);
-    let right = pieces.iter().map(|(_, p)| p.left + p.width as i32).max().unwrap_or(0);
-    let bottom = pieces.iter().map(|(_, p)| p.top + p.height as i32).max().unwrap_or(0);
-    let (width, height) = ((right - left) as u32, (bottom - top) as u32);
-    let mut out = vec![0u8; (width * height) as usize];
-    for (pixels, p) in &pieces {
-        let (dx, dy) = ((p.left - left) as usize, (p.top - top) as usize);
-        for row in 0..p.height as usize {
-            let src = &pixels[row * p.width as usize..(row + 1) * p.width as usize];
-            let dst = &mut out[(dy + row) * width as usize + dx..][..p.width as usize];
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d = (*d).max(s);
-            }
-        }
-    }
-    Some((out, zeno::Placement { left, top, width, height }))
 }
 
 /// 变形用的填充规则：跟目标路径
@@ -938,7 +824,7 @@ fn trim_commands(commands: &[Command], trim: [f32; 2], tolerance: f32) -> Vec<Co
 /// 展平成折线，每条子路径一组点；闭合的子路径最后回到起点
 fn flatten(commands: &[Command], tolerance: f32) -> Vec<Vec<Point>> {
     let mut paths: Vec<Vec<Point>> = Vec::new();
-    let mut current = Point::new(0.0, 0.0);
+    let mut current = [0.0, 0.0];
     let mut start = current;
     for &command in commands {
         match command {
@@ -982,16 +868,16 @@ fn flatten(commands: &[Command], tolerance: f32) -> Vec<Vec<Point>> {
 
 /// 点在展平的路径（子路径自动闭合）里吗：非零环绕数；`even_odd` 时按奇偶（环绕数的奇偶就是穿过的次数的奇偶）
 fn winding(lines: &[Vec<Point>], p: Point, even_odd: bool) -> bool {
-    let side = |a: Point, b: Point| (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y);
+    let side = |a: Point, b: Point| (b[0] - a[0]) * (p[1] - a[1]) - (p[0] - a[0]) * (b[1] - a[1]);
     let mut winding = 0i32;
     for line in lines.iter().filter(|line| line.len() >= 2) {
         let closing = (line[line.len() - 1], line[0]);
         for (a, b) in line.windows(2).map(|w| (w[0], w[1])).chain(std::iter::once(closing)) {
-            if a.y <= p.y {
-                if b.y > p.y && side(a, b) > 0.0 {
+            if a[1] <= p[1] {
+                if b[1] > p[1] && side(a, b) > 0.0 {
                     winding += 1;
                 }
-            } else if b.y <= p.y && side(a, b) < 0.0 {
+            } else if b[1] <= p[1] && side(a, b) < 0.0 {
                 winding -= 1;
             }
         }
@@ -1001,10 +887,10 @@ fn winding(lines: &[Vec<Point>], p: Point, even_odd: bool) -> bool {
 
 /// 点到线段的距离
 fn segment_distance(p: Point, a: Point, b: Point) -> f32 {
-    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let length = dx * dx + dy * dy;
-    let t = if length > 0.0 { (((p.x - a.x) * dx + (p.y - a.y) * dy) / length).clamp(0.0, 1.0) } else { 0.0 };
-    let (x, y) = (a.x + t * dx - p.x, a.y + t * dy - p.y);
+    let t = if length > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length).clamp(0.0, 1.0) } else { 0.0 };
+    let (x, y) = (a[0] + t * dx - p[0], a[1] + t * dy - p[1]);
     (x * x + y * y).sqrt()
 }
 
@@ -1021,9 +907,9 @@ fn segments(length: f32, tolerance: f32) -> usize {
 }
 
 fn distance(a: Point, b: Point) -> f32 {
-    ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt()
+    ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt()
 }
 
 fn lerp(a: Point, b: Point, t: f32) -> Point {
-    Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }

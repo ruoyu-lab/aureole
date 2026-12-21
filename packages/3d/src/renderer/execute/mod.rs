@@ -173,7 +173,7 @@ impl GpuSurfaceRenderer for Renderer3D {
             )
         });
         #[cfg(feature = "raytracing")]
-        if !want_pt && hw_ray_query_ok && frame.environment.ray_traced.any_enabled() {
+        if !want_pt && hw_ray_query_ok && frame.environment.ray_traced.has_enabled_effects() {
             frame.ensure_cpu_meshes(scene);
         }
         let uploads = {
@@ -405,7 +405,7 @@ impl GpuSurfaceRenderer for Renderer3D {
 
         // 后处理与混合光追开关（建模用的着色方式及路径追踪模式不做光栅后处理与混合光追）
         let lit = !pt_active && matches!(shading, ShadingMode::Pbr | ShadingMode::WireframeOverlay);
-        let rt_requested = lit && env.ray_traced.any_enabled();
+        let rt_requested = lit && env.ray_traced.has_enabled_effects();
         #[cfg(feature = "raytracing")]
         let rt_hw_active = rt_requested && hw_ray_query_ok && tier == QualityTier::High;
         #[cfg(not(feature = "raytracing"))]

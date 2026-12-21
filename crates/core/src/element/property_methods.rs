@@ -1,4 +1,4 @@
-//! 元素上不由属性表生成的链式方法：一次设几个属性的简写（`size`、`full_width`、`border`、`stroke_range`、
+//! 元素上不由属性表生成的链式方法：一次设几个属性的简写（`size`、`border`、`stroke_range`、
 //! `translation`、`transform_origin`、`shader`），过渡、退场和时间线的句柄，输入框内部用的设置。
 //!
 //! 属性本身（`width`、`background`、`font_size`……）的链式方法由属性表（`tree/property_table.rs`）生成，
@@ -25,21 +25,6 @@ impl Element {
     /// 同时设宽和高，同 `.width(w).height(h)`
     pub fn size<W: Into<Length> + 'static, H: Into<Length> + 'static>(self, width: impl IntoProp<W>, height: impl IntoProp<H>) -> Self {
         self.width(width).height(height)
-    }
-
-    /// 宽度撑满父元素：`true` 同 `.width(pct(100))`，`false` 同 `.width(auto())`。替换前面设的宽度（包括绑定）
-    pub fn full_width(self, full: bool) -> Self {
-        self.width(if full { Length::Pct(100.0) } else { Length::Auto })
-    }
-
-    /// 高度撑满父元素：`true` 同 `.height(pct(100))`，`false` 同 `.height(auto())`。替换前面设的高度（包括绑定）
-    pub fn full_height(self, full: bool) -> Self {
-        self.height(if full { Length::Pct(100.0) } else { Length::Auto })
-    }
-
-    /// 宽高都撑满父元素，同 `.full_width(full).full_height(full)`
-    pub fn full_size(self, full: bool) -> Self {
-        self.full_width(full).full_height(full)
     }
 
     // ---- 绘制的简写 ----
@@ -86,10 +71,12 @@ impl Element {
     ///     .transition(Property::Background, Tween::new(ms(150)).ease_out());
     /// ```
     pub fn transition(mut self, property: Property, curve: impl Into<Curve>) -> Self {
-        let (property, curve) = (property.id(), curve.into());
-        match self.animations.iter_mut().find(|(p, _)| *p == property) {
-            Some(existing) => existing.1 = curve,
-            None => self.animations.push((property, curve)),
+        let curve = curve.into();
+        for &id in property.id().targets() {
+            match self.animations.iter_mut().find(|(p, _)| *p == id) {
+                Some(existing) => existing.1 = curve,
+                None => self.animations.push((id, curve)),
+            }
         }
         self
     }
@@ -143,12 +130,20 @@ impl Element {
 
     fn push_exit(mut self, property: Property, value: PropertyValue, curve: Option<Curve>) -> Self {
         assert!(property.accepts(&value), "{property:?} 的退场值类型不对：{value:?}");
-        let property = property.id();
-        match self.exit.iter_mut().find(|(p, ..)| *p == property) {
-            Some(existing) => *existing = (property, value, curve),
-            None => self.exit.push((property, value, curve)),
+        let targets = property.id();
+        let (last, rest) = targets.targets().split_last().expect("每个属性都有写入目标");
+        for &id in rest {
+            self.put_exit(id, value.clone(), curve);
         }
+        self.put_exit(*last, value, curve);
         self
+    }
+
+    fn put_exit(&mut self, id: crate::property::PropId, value: PropertyValue, curve: Option<Curve>) {
+        match self.exit.iter_mut().find(|(p, ..)| *p == id) {
+            Some(existing) => *existing = (id, value, curve),
+            None => self.exit.push((id, value, curve)),
+        }
     }
 
     // ---- 输入框 ----

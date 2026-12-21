@@ -6,7 +6,7 @@
 //! 怎么放进显示列表见 `svg_paint.rs`。
 //!
 //! 能用现成的东西表示的都用现成的：
-//! - 路径栅格化进路径图集（zeno），渐变是显示列表的渐变（在 sRGB 编码上插值，和 SVG 的默认一样）；
+//! - 路径栅格化进路径图集（和普通矢量路径共用填充和等比描边算法），渐变是显示列表的渐变（在 sRGB 编码上插值，和 SVG 的默认一样）；
 //! - 一个矩形的裁剪路径是显示列表的裁剪区域，不离屏；别的裁剪路径和遮罩是分组的遮罩；
 //! - 分组透明度是分组，只有一个图元时直接乘到图元上；
 //! - 文字由 usvg 转成路径（字体来自系统和 [`crate::font::load`] 加载过的），位图解码成和图片一样的数据。
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use scene::{Color, ColorSpace, GradientShape, ImageData};
 use usvg::fontdb;
 use usvg::tiny_skia_path::{self, PathSegment};
-use zeno::{Command, Point};
+use raster::Command;
 
 use super::pixels::{self, Decoded};
 use crate::geometry::{Affine, Rect};
@@ -82,8 +82,8 @@ pub(crate) enum PathStyle {
 pub(crate) struct SvgStroke {
     pub width: f32,
     pub miter_limit: f32,
-    pub cap: zeno::Cap,
-    pub join: zeno::Join,
+    pub cap: raster::Cap,
+    pub join: raster::Join,
     /// 虚线的图案（画多长、空多长交替），可以不止一对
     pub dash: Option<Box<[f32]>>,
     pub dash_offset: f32,
@@ -147,25 +147,16 @@ pub(crate) struct SvgClip {
 
 impl SvgPath {
     /// 栅格化成覆盖率：路径坐标经过 `transform`，再按 `scale` 缩放到物理像素
-    pub fn rasterize(&self, scale: [f32; 2]) -> (Vec<u8>, zeno::Placement) {
+    pub fn rasterize(&self, scale: [f32; 2]) -> (Vec<u8>, raster::Placement) {
         let t = Affine { linear: [scale[0], 0.0, 0.0, scale[1]], offset: [0.0, 0.0] }.compose(&self.transform);
-        let [xx, xy, yx, yy] = t.linear;
-        let mut mask = zeno::Mask::new(&self.commands[..]);
-        mask.transform(Some(zeno::Transform::new(xx, xy, yx, yy, t.offset[0], t.offset[1])));
+        let transform = raster::Transform { linear: t.linear, offset: t.offset };
         match &self.style {
-            PathStyle::Fill { even_odd } => {
-                mask.style(if *even_odd { zeno::Fill::EvenOdd } else { zeno::Fill::NonZero });
-            }
-            PathStyle::Stroke(s) => {
-                let mut stroke = zeno::Stroke::new(s.width);
-                stroke.cap(s.cap).join(s.join).miter_limit(s.miter_limit);
-                if let Some(dash) = &s.dash {
-                    stroke.dash(dash, s.dash_offset);
-                }
-                mask.style(stroke);
-            }
+            PathStyle::Fill { even_odd } => crate::vector::fill::render(&self.commands, *even_odd, transform, None),
+            PathStyle::Stroke(s) => crate::vector::stroke::project(&self.commands, raster::Stroke {
+                width: s.width, cap: s.cap, join: s.join, miter_limit: s.miter_limit,
+                dashes: s.dash.as_deref().unwrap_or_default(), offset: s.dash_offset,
+            }, transform, None),
         }
-        mask.render()
     }
 }
 
@@ -264,7 +255,7 @@ fn affine(t: usvg::Transform) -> Affine {
 }
 
 fn commands(path: &tiny_skia_path::Path) -> Arc<[Command]> {
-    let point = |p: tiny_skia_path::Point| Point::new(p.x, p.y);
+    let point = |p: tiny_skia_path::Point| [p.x, p.y];
     path.segments()
         .map(|segment| match segment {
             PathSegment::MoveTo(p) => Command::MoveTo(point(p)),
@@ -335,14 +326,14 @@ fn stroke_style(stroke: &usvg::Stroke) -> SvgStroke {
         width: stroke.width().get(),
         miter_limit: stroke.miterlimit().get(),
         cap: match stroke.linecap() {
-            usvg::LineCap::Butt => zeno::Cap::Butt,
-            usvg::LineCap::Round => zeno::Cap::Round,
-            usvg::LineCap::Square => zeno::Cap::Square,
+            usvg::LineCap::Butt => raster::Cap::Butt,
+            usvg::LineCap::Round => raster::Cap::Round,
+            usvg::LineCap::Square => raster::Cap::Square,
         },
         join: match stroke.linejoin() {
-            usvg::LineJoin::Miter | usvg::LineJoin::MiterClip => zeno::Join::Miter,
-            usvg::LineJoin::Round => zeno::Join::Round,
-            usvg::LineJoin::Bevel => zeno::Join::Bevel,
+            usvg::LineJoin::Miter | usvg::LineJoin::MiterClip => raster::Join::Miter,
+            usvg::LineJoin::Round => raster::Join::Round,
+            usvg::LineJoin::Bevel => raster::Join::Bevel,
         },
         dash: stroke.dasharray().map(Box::from),
         dash_offset: stroke.dashoffset(),

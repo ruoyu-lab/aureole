@@ -17,7 +17,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 /// 协议的版本：两端不一样时不连（改了消息就加一）
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 17;
 
 /// 单条工具发往应用的请求允许的最大字节长度（防止异常或恶意超大单行耗尽内存）
 pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
@@ -122,10 +122,17 @@ pub enum Request {
         /// 性能：每 0.5 秒一次资源用量
         performance: bool,
     },
+    /// 在当前窗口跟踪布局，切换到帧检查器时仍保留目标。
+    WatchLayout {
+        /// 目标节点，空值停止跟踪。
+        node: Option<u64>,
+    },
     /// 选中一个元素：之后它变了就发 [`Message::Detail`]。不碰应用的窗口
     Select {
         /// 元素的编号；`None` 不选中
         node: Option<u64>,
+        /// 打开布局图时请求从指定下标开始的一页直接子项。其他页不采集。
+        layout_start: Option<usize>,
     },
     /// 应用的窗口里画什么（[`Highlight`]）：工具指着、看着的元素。点选时代理自己再加上指针下的那个
     Highlight {
@@ -729,11 +736,58 @@ pub struct InspectionInfo {
     pub fields: Vec<(String, String)>,
 }
 
+/// 当前选区的局部布局图，数据来源为布局引擎已计算的逻辑像素。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayoutMap {
+    /// 此节点最近一次实际放置是否使用了简化路径。
+    pub simplified: bool,
+    /// 选区未变换的外框宽高。
+    pub size: [f32; 2],
+    /// 窗口逻辑宽高。
+    pub viewport: [f32; 2],
+    /// 物理与逻辑像素之比。
+    pub scale: f32,
+    /// 布局方式。
+    pub mode: String,
+    /// 本节点声明的查询容器。
+    pub container: Option<String>,
+    /// 最近的祖先容器编号、名称与宽高。
+    pub ancestor: Option<(u64, String, [f32; 2])>,
+    /// 直接子项总数。
+    pub total: usize,
+    /// 本页起点。
+    pub start: usize,
+    /// 每个直接子项的编号及相对位置和尺寸，顺序为 x、y、宽、高。
+    pub children: Vec<(u64, [f32; 4])>,
+}
+
+/// 预览源码位置。不在协议里发送文件正文。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclarationSite {
+    /// 文件位置。
+    pub location: SourceLocation,
+    /// 属性名。空字符串表示元素本身。
+    pub property: String,
+    /// 值在文件中的 UTF-8 字节区间。
+    pub range: [usize; 2],
+    /// 预览对应文件的版本。
+    pub stamp: u64,
+    /// 只有直接声明的字面量可替换。
+    pub writable: bool,
+    /// 直接写在元素上的属性，组合值需要用引号包围。
+    pub attribute: bool,
+}
+
 /// 选中的元素的详细信息
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ElementDetail {
-    /// 应用可选的自定义检查结果，旧应用不发送此字段
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 选中元素的视图和样式声明位置。
+    pub sources: Vec<DeclarationSite>,
+    /// 仅在布局页按需返回。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutMap>,
+    /// 应用提供的自定义检查结果，无结果时省略此字段
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub inspection: Option<InspectionInfo>,
     /// 编号
     pub id: u64,
@@ -1073,6 +1127,19 @@ impl Simulation {
     }
 }
 
+/// 本次采样中一个阶段的实测分布。不含模拟等待，样本数为零表示没有读数。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FrameDistribution {
+    /// 实际纳入统计的样本数
+    pub count: usize,
+    /// 第 95 百分位（毫秒）
+    pub p95_ms: f32,
+    /// 峰值（毫秒）
+    pub peak_ms: f32,
+    /// 单独这一阶段就超过帧预算的次数
+    pub over_budget: usize,
+}
+
 /// 性能的一次读数：上一次以来（约 0.5 秒）的平均。CPU 的百分数以一个核占满为 100
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PerfSample {
@@ -1084,6 +1151,8 @@ pub struct PerfSample {
     pub frames: u32,
     /// 连着出帧时没赶上的帧
     pub dropped: u32,
+    /// 主线程、渲染线程、GPU 的分布，分开采样，不能逐帧相加。
+    pub stages: [FrameDistribution; 3],
     /// 每秒最多出几帧（显示器的刷新率，模拟着时是模拟的上限）
     pub max_fps: f32,
     /// 主线程平均每帧多少毫秒（不含模拟多等的）
@@ -1196,9 +1265,44 @@ pub struct CauseInfo {
     pub why: String,
 }
 
+/// 一帧中的局部布局。首项为跟踪目标，随后是父节点和至多 16 个同级节点。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayoutSnapshot {
+    /// 父节点编号。
+    pub parent: Option<u64>,
+    /// 未采集的同级节点数。
+    pub omitted: usize,
+    /// 仅包含几何和源码位置。
+    pub boxes: Vec<LayoutBox>,
+}
+
+/// 取整后的布局与求解时的约束。不含内容、名称、信号或合成层变换。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayoutBox {
+    /// 带代际的节点编号。
+    pub id: u64,
+    /// 相对父节点的 x、y、宽、高。
+    pub rect: [f32; 4],
+    /// 样式宽、高。
+    pub size: [String; 2],
+    /// 主轴起始尺寸。
+    pub basis: String,
+    /// 增长、收缩系数。
+    pub factors: [f32; 2],
+    /// 主轴是否水平。
+    pub row: bool,
+    /// Flex 分配前后的主轴尺寸，未取整。没有求解数据时不推测。
+    pub allocation: Option<[f32; 2]>,
+    /// 创建位置。
+    pub source: Option<SourceLocation>,
+}
+
 /// 一帧
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FrameSample {
+    /// 仅在明确开启跟踪后随主线程帧发送。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<LayoutSnapshot>,
     /// 宿主时刻（秒）
     pub time: f64,
     /// 主线程的各段；只有渲染线程画了的帧（合成层的动画）是 `None`
@@ -1235,7 +1339,7 @@ pub struct PaintInfo {
 
 impl PaintInfo {
     /// 只是开发工具画框、闪一下引起的整份重建（顺带画了的能补的改动不算）
-    pub fn only_inspector(&self) -> bool {
+    pub fn is_inspector_only(&self) -> bool {
         self.rebuilt && self.causes.iter().any(|c| c.inspector) && self.causes.iter().all(|c| c.inspector || c.patch)
     }
 }
@@ -1262,7 +1366,7 @@ pub struct PaintCauseInfo {
 
 impl FrameSample {
     /// 这一帧会交给渲染线程：显示列表变了，或者还有动画在动
-    pub fn repainted_or_moving(&self) -> bool {
+    pub(crate) fn has_render_work(&self) -> bool {
         self.repainted || self.animations > 0 || self.laid_out
     }
 }

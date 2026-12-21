@@ -43,8 +43,8 @@ pub enum CustomPassStage {
     AfterOpaque,
     /// 透射与半透明几何通道之后、时间抗锯齿（TAA）解析与后处理之前（线性 HDR，反向深度）
     AfterTransparent,
-    /// 全部几何（含时间抗锯齿解析）画完之后、后处理（SSAO / SSR / Bloom）之前（线性 HDR，反向深度；
-    /// 未开启时间抗锯齿时与 [`Self::AfterTransparent`] 处于同一位置，保留以兼容既有扩展）
+    /// 全部几何和时间抗锯齿解析之后、后处理（SSAO / SSR / Bloom）之前（线性 HDR，反向深度）。
+    /// 未开启时间抗锯齿时，紧接 [`Self::AfterTransparent`] 执行。
     AfterGeometry,
     /// 后处理（SSAO / SSR / Bloom）完成之后、色调映射之前（线性 HDR）
     BeforeTonemap,

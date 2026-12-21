@@ -50,6 +50,7 @@ pub use inspection::Inspection;
 mod interaction;
 pub mod kinds;
 mod layout;
+mod layout_types;
 mod measure;
 mod morph;
 mod overlay;
@@ -71,7 +72,13 @@ mod system;
 mod task;
 pub mod testing;
 mod text;
+mod typeset;
 mod timeline;
+// WASM 的单调时钟通过 performance.now() 取值。其他平台保留标准库时钟。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use std::time::Instant;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web_time::Instant;
 mod timer;
 mod tree;
 mod vector;
@@ -91,7 +98,9 @@ pub use share::{Share, ShareRequest};
 pub use property::{Property, PropertyValue};
 pub use animation::{Curve, Easing, Spring, Tween};
 pub use style::{State, States, Style};
-pub use stylesheet::{Combinator, CompoundSelector, Selector, StyleRule, StyleSheet};
+#[cfg(feature = "inspect")]
+pub use style::StyleOrigin;
+pub use stylesheet::{ChildPosition, Combinator, CompoundSelector, Selector, StyleRule, StyleSheet};
 pub use editor::SubmitKey;
 pub use visual_effects::{BlendMode, Filter, FilterChain, Mask};
 pub use element::{Element, ElementMethods, Shader, View, column, path, rect, row, text, text_area, text_field};
@@ -101,13 +110,13 @@ pub use rich_text::{IntoInline, Span, SpanInfo, rich_text, span};
 pub use flow::flow;
 #[cfg(feature = "char-grid")]
 pub use char_grid::{CaretShape, CharCell, CharCellContent, CharCellStyle, CharGrid, CharGridCaret, CharGridPosition, CharGridStats, char_grid};
-pub use layout::{CalcId, Length, Number, Place, Track, Tracks, auto, auto_fill, auto_fit, calc, em, fr, grid, max_content, min_content, pct, px, rem, vh, vw};
+pub use layout::{CalcId, Length, Number, GridAreas, GridFlow, Place, Track, Tracks, auto, calc, em, fr, grid, max_content, min_content, pct, px, rem, vh, vw};
 pub use image::{ImageCacheStats, ImageFit, PlaybackHandle, ImageSource, ImageState, RgbaImage, image, image_cache_stats, set_image_cache_budget};
 pub use gradient::{Fill, Gradient, StopColor};
 pub use scene::ColorSpace;
 pub use vector::{LineCap, LineJoin, VectorPath, VectorPathBuilder, Stroke};
 pub use resource::{Resource, debounced, resource};
-pub use responsive::{Insets, SizeClass, TitleBarInfo, is_window_at_least, keyboard_inset, responsive, safe_area, set_size_class_widths, title_bar_info, window_size, window_size_class};
+pub use responsive::{HeightClass, Insets, SizeClass, WindowShape, window_height_class, window_shape, window_scale_factor, TitleBarInfo, is_window_at_least, keyboard_inset, responsive, safe_area, set_size_class_widths, set_size_class_heights, title_bar_info, window_size, window_size_class};
 pub use system::{
     Appearance, AppearanceMode, Conventions, DisplayInfo, Haptic, appearance, appearance_mode, clipboard, conventions, displays, haptic, local_date_time, open_url, set_appearance_mode,
     today, is_motion_reduced, system_accent_color, system_appearance,
@@ -122,7 +131,7 @@ pub use task::{TokioSpawner, set_tokio_runtime, spawn_tokio, tokio_handle};
 pub use resource::resource_tokio;
 pub use timer::{Timer, after, every};
 pub use cancel::{Cancel, CancelGuard};
-pub use timeline::{Finished, Keyframes, Motion, MotionHandle, Timeline, parallel, sequence};
+pub use timeline::{Animation, Finished, Keyframes, Motion, MotionHandle, Timeline, parallel, sequence};
 pub use interaction::{Cursor, FocusHandle, FocusRing, HitTest, IntoStackOrder, Shortcut, shortcut};
 pub use event::{
     ClickSource, Builtin, ChangeEvent, ChangeSource, ClickEvent, DragEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropData, ExternalDropEffect, ExternalDropEvent,
@@ -136,7 +145,7 @@ pub use reorder::{Reorderable, reorderable};
 pub use interaction::{KeyUpListener, is_key_down, key_up_listener};
 // 按键、修饰键，窗口交给元素树的输入事件（测试工具、录制回放也用它们）
 pub use input::{
-    Buttons, GestureInput, GesturePhase, Ime, ImePurpose, ImeRequest, InputEvent, InputKind, Key, KeyInput, Modifiers, MouseButton, NamedKey,
+    Buttons, GestureInput, GesturePhase, Ime, ImePurpose, ImeRequest, InputEvent, InputKind, Key, KeyInput, KeyText, Modifiers, MouseButton, NamedKey,
     PhysicalKey, PointerId, PointerInput, PointerKind, TextInputState, WheelDelta, WheelInput,
 };
 pub use property::{IntoProp, Prop};
@@ -147,6 +156,7 @@ pub use virtual_list::{IntoListSource, ListReader, ListSource, Measured, IntoRow
 pub use geometry::Rect;
 pub use layout::{Align, Direction, Justify};
 pub use shadow::{Shadow, Shadows};
+pub use raster::{Waveform, WaveformFrame, WaveformStats, Error as WaveformError};
 pub use canvas::{Canvas, CanvasHits, CanvasImageStyle, CanvasTextMetrics, CanvasTextStyle, Drawing, canvas};
 pub use clock::{AnimationClock, animation_clock};
 pub use tree::{ElementProps, FrameStats, without_animation};
@@ -184,7 +194,7 @@ pub mod internal {
     pub use crate::tree::{
         AnimationCurve, EventCategory, FramePhases, GroupInfo, HighlightBox, HighlightStyle, HighlightTag, Highlights, LayoutPart, Sides, InspectedAnimation, InspectedElement, InspectedHandler,
         InspectedNode, InspectedDeclaration, InspectedProp, InspectedState, InspectedStateEdit, InspectedStyle, InspectedStyleTransition, InspectedTransition, LayoutCause, LayoutReason, NodeFlags, PaintCause, PaintReason, SourceLine, TraceStop, CauseStep, CauseWrite, ChangeCause, InspectedChange, TracedEvent, TracedHandler, TracedNode, TracedStep, TreeInspector,
-        in_framework, register_value_formats,
+        is_framework_source, register_value_formats,
     };
 
     /// 开发工具（`aureole-devtools`）读此刻的宿主时间：统一时钟的秒数，事件、帧、动画开始的时刻都按它记
@@ -213,30 +223,30 @@ pub mod prelude {
         Align, Color, ColorSpace, Direction, Easing, Effect, Element, Fill, Gradient, ImageFit, PlaybackHandle, ImageSource, ImageState, RgbaImage,
         IntoProp, Justify, LineCap, LineJoin, Memo, VectorPath, Property, Rect, Shadow, Shader, Signal, Spring, StoredValue, Stroke, WideColor,
         Tween, View, batch, column, flow, image, memo, path, rect, rich_text, row, signal, span, stored_value, text, text_area, text_field,
-        Canvas, CanvasHits, CanvasImageStyle, CanvasTextMetrics, CanvasTextStyle, canvas, Shadows,
+        Canvas, CanvasHits, CanvasImageStyle, CanvasTextMetrics, CanvasTextStyle, canvas, Shadows, Waveform, WaveformFrame, WaveformStats, WaveformError,
         untracked, ImePurpose, InlineAlign, Span, SubmitKey, TextAlign, ElementHandle, ScrollHandle, measured, scroll, scroll_x, scroll_y, scroll_y_fit, virtual_list,
     };
     // 滤镜、混合模式、遮罩
     pub use crate::{BlendMode, Filter, FilterChain, Mask};
     // 关键帧时间线
-    pub use crate::{Keyframes, Motion, MotionHandle, Timeline, parallel, sequence};
+    pub use crate::{Animation, Keyframes, Motion, MotionHandle, Timeline, parallel, sequence};
     // 样式对象与样式表
     pub use crate::{State, States, Style, StyleSheet};
     // 输入：指针形状、手势、焦点、按键、浮层
     pub use crate::{
-        Builtin, ChangeEvent, ChangeSource, ClickEvent, Cursor, Dismiss, DragEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropEvent, FieldChangeEvent, FileDropEvent, FocusHandle, FocusRing, GesturePhase, HitTest, Key, KeyEvent, Modifiers,
+        Builtin, ChangeEvent, ChangeSource, ClickEvent, Cursor, Dismiss, DragEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropEvent, FieldChangeEvent, FileDropEvent, FocusHandle, FocusRing, GesturePhase, HitTest, Key, KeyEvent, KeyText, Modifiers,
         MouseButton, NamedKey, Overlay, PinchEvent, Placement, PointerEvent, PointerEventKind, PointerKind, RotateEvent, ScrollEvent, Side, WheelDelta, WheelEvent,
     };
     // 拖放
     pub use crate::{DragOut, DragPreview, DropEvent, Reorderable, reorderable};
     // 布局：长度、网格
-    pub use crate::{CalcId, Length, Place, Track, Tracks, auto, auto_fill, auto_fit, calc, em, fr, grid, pct, px, rem, vh, vw};
+    pub use crate::{CalcId, Length, GridAreas, GridFlow, Place, Track, Tracks, auto, calc, em, fr, grid, pct, px, rem, vh, vw};
     // 角度
     pub use crate::{Angle, deg, rad, turns};
     // 时长
     pub use crate::{ms, secs};
     // 按窗口大小切换：尺寸档、断点、安全区与软键盘高度
-    pub use crate::{Insets, SizeClass, is_window_at_least, keyboard_inset, responsive, safe_area, window_size_class};
+    pub use crate::{HeightClass, Insets, SizeClass, WindowShape, window_height_class, window_shape, window_scale_factor, is_window_at_least, keyboard_inset, responsive, safe_area, window_size_class};
     pub use crate::{Appearance, AppearanceMode, Resource, appearance, is_motion_reduced, resource, spawn, spawn_blocking, spawn_local, system_appearance};
     // 定时器，登记收成守卫（`every(..).guard()`）
     pub use crate::{Cancel, after, every};

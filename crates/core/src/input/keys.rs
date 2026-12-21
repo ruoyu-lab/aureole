@@ -1,6 +1,6 @@
 //! 按键、物理键、修饰键：窗口给的按键换算成这里的类型（见 `translate.rs`），元素树和应用只认它们
 
-use smol_str::SmolStr;
+use super::KeyText;
 
 /// 逻辑按键：按当前键盘布局和修饰键得到的键
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -9,7 +9,7 @@ pub enum Key {
     Named(NamedKey),
     /// 输入字符的键：按当前布局和修饰键对应的字符，如 `"a"`、`"A"`、`"?"`、`"中"`。
     /// 写字面量用 `Key::Character("a".into())`
-    Character(SmolStr),
+    Character(KeyText),
     /// 死键（先按它、再按字母打出带重音的字母），带着它会加上的符号（知道时）
     Dead(Option<char>),
     /// 认不出的键
@@ -19,11 +19,11 @@ pub enum Key {
 /// 按键在键盘上的位置，和布局无关：按下和松开按它配对，终端、快捷键编辑器也可以按它认键。
 /// 名字是键位的名字，如 `KeyA`、`Digit1`、`ShiftLeft`、`ArrowUp`、`Space`；平台认不出的键是 `Unidentified:…`
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PhysicalKey(SmolStr);
+pub struct PhysicalKey(KeyText);
 
 impl PhysicalKey {
     /// 按名字建，如 `PhysicalKey::new("KeyA")`
-    pub fn new(name: impl Into<SmolStr>) -> Self {
+    pub fn new(name: impl Into<KeyText>) -> Self {
         Self(name.into())
     }
 

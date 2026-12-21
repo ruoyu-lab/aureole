@@ -137,6 +137,8 @@ struct Runner {
 /// 一个打开的窗口。主线程：元素树、布局、输入；渲染线程：上传、绘制、呈现
 struct OpenWindow {
     handle: WindowHandle,
+    // 跨屏才重读目标刷新率，不在拖动的每一步查询当前显示模式。
+    rate_monitor: Option<winit::monitor::MonitorHandle>,
     /// 帧时钟和空闲暂停。时钟必须在窗口之前释放（[`OpenWindow::shutdown`] 先放掉它）
     pacer: FramePacer,
     /// 元素树和它唯一的输入入口、帧管线（和测试工具共用）；窗口这一半见 [`WinitWindow`]
@@ -293,7 +295,7 @@ impl HostWindow for WinitWindow {
 
     /// macOS 上插入点交给系统闪烁：静置时不为每次亮灭画一帧，Metal 驱动给画东西的进程分的那块内存空闲一会儿就放掉。
     /// 环境变量 `AUREOLE_SYSTEM_CARET=0` 关掉（对照、排查用）
-    fn system_caret(&self) -> bool {
+    fn uses_system_caret(&self) -> bool {
         // 每帧都问：环境变量只读一次
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         cfg!(target_os = "macos") && *ENABLED.get_or_init(|| std::env::var("AUREOLE_SYSTEM_CARET").map_or(true, |v| v != "0"))
@@ -484,7 +486,7 @@ impl ApplicationHandler<UserEvent> for Runner {
         self.process(event_loop);
         // 系统的模态循环里（Windows：拖动窗口、改窗口大小、菜单打开着）窗口库不调用 `about_to_wait`：
         // 帧时钟送来的帧、到期的定时器、做完的任务都在这里交出去，不然拖着窗口时画面和定时器全停
-        if crate::system::backend().window().in_modal_loop() {
+        if crate::system::backend().window().is_in_modal_loop() {
             self.turn(event_loop, true);
         }
     }
@@ -508,6 +510,15 @@ impl ApplicationHandler<UserEvent> for Runner {
             self.ask_to_close(event_loop, id);
         } else if let Some(w) = self.windows.get_mut(&id) {
             let handle = w.handle;
+            let recheck = matches!(event, WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::Focused(true) | WindowEvent::Occluded(false));
+            if recheck || matches!(event, WindowEvent::Moved(_)) {
+                let monitor = w.window().current_monitor();
+                if monitor.is_some() && (recheck || monitor != w.rate_monitor) {
+                    w.pacer.set_rate_hint(frame_rate(monitor.as_ref(), self.low_power, self.rate_cap));
+                    w.rate_monitor = monitor;
+                }
+            }
             window::with_current(handle, || w.handle_event(event, stopped));
         }
         self.process(event_loop);
@@ -634,7 +645,7 @@ impl Runner {
                 self.low_power = low_power;
                 tracing::info!("低电量模式{}，窗口的帧率跟着换", if low_power { "开了" } else { "关了" });
                 for w in self.windows.values() {
-                    w.pacer.set_rate_hint(frame_rate(&w.host.window().window, low_power, self.rate_cap));
+                    w.pacer.set_rate_hint(frame_rate(w.rate_monitor.as_ref(), low_power, self.rate_cap));
                 }
             }
         }
@@ -645,7 +656,7 @@ impl Runner {
             if cap != self.rate_cap {
                 self.rate_cap = cap;
                 for w in self.windows.values() {
-                    w.pacer.set_rate_hint(frame_rate(&w.host.window().window, self.low_power, cap));
+                    w.pacer.set_rate_hint(frame_rate(w.rate_monitor.as_ref(), self.low_power, cap));
                 }
             }
         }
@@ -691,7 +702,7 @@ impl Runner {
     /// 有键盘焦点的窗口收得到真的移动，不缺这个；没有的窗口收不到，滚轮带来的位置是它知道指针在哪的唯一来源，要留着：
     /// 不然滚后台窗口时滚的是指针上次离开时的位置下面的东西。
     fn is_wheel_echo(&self, id: WindowId) -> bool {
-        crate::system::backend().window().handling_wheel_event()
+        crate::system::backend().window().is_handling_wheel_event()
             && self.windows.get(&id).is_some_and(|w| w.window().has_focus())
     }
 
@@ -831,16 +842,40 @@ impl Runner {
             .with_theme(winit_theme(reactive::untracked(aureole_core::appearance_mode)))
             // 无障碍适配器要在窗口第一次显示之前建好
             .with_visible(false);
-        // 打包时嵌进可执行文件的图标（`cargo bundle`，资源编号 1）：标题栏、任务栏显示它。没有这个资源时用系统默认的
+        // 打包时嵌进可执行文件的图标（`cargo bundle`，资源编号 1）：标题栏、任务栏显示它。
+        // 未打包直接运行（`cargo run`）没有该资源时，退回到框架自带的默认图标（标题栏 32px 精简版、任务栏 256px 完整版）
         #[cfg(target_os = "windows")]
-        if let Ok(icon) = <winit::window::Icon as winit::platform::windows::IconExtWindows>::from_resource(1, None) {
-            attributes = attributes.with_window_icon(Some(icon.clone()));
-            attributes = winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(attributes, Some(icon));
+        {
+            if let Ok(icon) = <winit::window::Icon as winit::platform::windows::IconExtWindows>::from_resource(1, None) {
+                attributes = attributes.with_window_icon(Some(icon.clone()));
+                attributes = winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(attributes, Some(icon));
+            } else {
+                let small = platform::default_icon::default_small_icon_rgba()
+                    .and_then(|(rgba, w, h)| winit::window::Icon::from_rgba(rgba.to_vec(), w, h).ok());
+                let large = platform::default_icon::default_app_icon_rgba()
+                    .and_then(|(rgba, w, h)| winit::window::Icon::from_rgba(rgba.to_vec(), w, h).ok());
+                if let Some(icon) = small.or_else(|| large.clone()) {
+                    attributes = attributes.with_window_icon(Some(icon));
+                }
+                if let Some(icon) = large {
+                    attributes = winit::platform::windows::WindowAttributesExtWindows::with_taskbar_icon(attributes, Some(icon));
+                }
+            }
         }
-        // 桌面靠这个名字把窗口和 `<名字>.desktop` 对上（任务栏的图标、分组）：安装包里的 .desktop 用可执行文件名
+        // 桌面靠这个名字把窗口和 `<名字>.desktop` 对上（任务栏的图标、分组）：安装包里的 .desktop 用可执行文件名。
+        // 未打包直接运行（`cargo run`）时在 X11 上补设默认窗口图标；已打包安装后交由系统 `.desktop` 图标，不覆盖应用自定义图标
         #[cfg(target_os = "linux")]
-        if let Some(name) = std::env::current_exe().ok().and_then(|exe| exe.file_stem().map(|stem| stem.to_string_lossy().into_owned())) {
-            attributes = winit::platform::x11::WindowAttributesExtX11::with_name(attributes, name.clone(), name);
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(name) = exe.file_stem().map(|stem| stem.to_string_lossy().into_owned()) {
+                attributes = winit::platform::x11::WindowAttributesExtX11::with_name(attributes, name.clone(), name);
+            }
+            let has_appimage_env = std::env::var_os("APPIMAGE").is_some() || std::env::var_os("APPDIR").is_some();
+            if !is_packaged_linux_exe(&exe, has_appimage_env)
+                && let Some(icon) = platform::default_icon::default_app_icon_rgba()
+                    .and_then(|(rgba, w, h)| winit::window::Icon::from_rgba(rgba.to_vec(), w, h).ok())
+            {
+                attributes = attributes.with_window_icon(Some(icon));
+            }
         }
         if let Some([x, y]) = position {
             attributes = attributes.with_position(LogicalPosition::new(x, y));
@@ -992,7 +1027,8 @@ impl Runner {
         // 低电量模式：只有 macOS 开着时会把窗口画面限制在 60fps，建窗口时问一次（之后事件循环里隔一会儿问一次）
         self.low_power = cfg!(target_os = "macos") && crate::system::is_low_power_mode();
         self.low_power_checked = Some(Instant::now());
-        let clock_options = FrameClockOptions { rate: frame_rate(&window, self.low_power, self.rate_cap), waker: Some(frame_waker(self.proxy.clone())) };
+        let rate_monitor = window.current_monitor();
+        let clock_options = FrameClockOptions { rate: frame_rate(rate_monitor.as_ref(), self.low_power, self.rate_cap), waker: Some(frame_waker(self.proxy.clone())) };
         let StartedRender { sender, output, refill, clock, render_thread } = match session::start_render_session(RenderSessionConfig {
             handle,
             native: &*native,
@@ -1096,6 +1132,7 @@ impl Runner {
         }
         let open = OpenWindow {
             handle,
+            rate_monitor,
             pacer,
             host,
             scope,
@@ -1448,19 +1485,22 @@ const RESIZE_FRAME_WAIT: Duration = Duration::from_millis(100);
 /// 多久问一次系统低电量模式开没开
 const LOW_POWER_CHECK: Duration = Duration::from_secs(1);
 
-/// 窗口要的帧率。macOS 的显示链接最高声明 120Hz（ProMotion 屏的上限）；开着低电量模式时系统只把窗口画面显示到
-/// 每秒 60 帧（显示链接照样按 120Hz 回调），所以只要 60，不白画另一半。
-/// Windows 的显示器常见 144、165、240Hz：跟着刷新走，不设上限（上限 120 的话 159Hz 的屏上每隔一次刷新出一帧，
-/// 只有约 80 帧）；最想要的是窗口所在显示器的刷新率，等刷新的时钟用不了、退到计时器时按它出帧。
-/// `cap`：开发工具在模拟慢的机器时每秒最多几帧
-fn frame_rate(window: &winit::window::Window, low_power: bool, cap: Option<f32>) -> FrameRateRange {
-    let range = if cfg!(target_os = "windows") {
-        let refresh = window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60.0, |mhz| mhz as f32 / 1000.0);
-        FrameRateRange::new(refresh.min(60.0), 1000.0, refresh)
+/// 优先采用窗口所在屏幕的刷新率。保留低电量和开发工具的显式限制。
+fn frame_rate(monitor: Option<&winit::monitor::MonitorHandle>, low_power: bool, cap: Option<f32>) -> FrameRateRange {
+    let mhz = monitor.and_then(|m| m.refresh_rate_millihertz());
+    let fallback = if cfg!(target_os = "windows") { 60.0 } else { 120.0 };
+    capped(display_rate(mhz, fallback, cfg!(target_os = "macos"), low_power), cap)
+}
+
+fn display_rate(mhz: Option<u32>, fallback: f32, apple: bool, low_power: bool) -> FrameRateRange {
+    let refresh = mhz.filter(|&r| r > 0).map_or(fallback, |r| r as f32 / 1000.0);
+    if apple {
+        // ProMotion 的当前读数可能只有 60，仍要允许系统升到 120；外接高刷屏按实际值申请。
+        FrameRateRange::up_to(if low_power { 60.0 } else { refresh.max(120.0) }).sanitized()
     } else {
-        unsynced_frame_rate(cfg!(target_os = "macos") && low_power)
-    };
-    capped(range, cap)
+        // 回调已由合成器或垂直消隐同步，不能因初始读数偏低再隔帧。计时器用 preferred。
+        FrameRateRange::new(refresh.min(60.0), 1000.0, refresh).sanitized()
+    }
 }
 
 /// 帧率范围压到每秒最多 `cap` 帧
@@ -1469,11 +1509,6 @@ fn capped(range: FrameRateRange, cap: Option<f32>) -> FrameRateRange {
         Some(cap) => FrameRateRange::new(range.min.min(cap), range.max.min(cap), range.preferred.min(cap)),
         None => range,
     }
-}
-
-/// macOS、Linux 上要的帧率：最高 120，`capped`（macOS 的低电量模式）时最高 60
-fn unsynced_frame_rate(capped: bool) -> FrameRateRange {
-    FrameRateRange::up_to(if capped { 60.0 } else { 120.0 })
 }
 
 /// 仅在系统实际受低电量限帧的平台（macOS）提示 60fps 低电量告警，避免其他平台误报 macOS 设置路径
@@ -1569,6 +1604,19 @@ fn cursor_icon(cursor: Cursor) -> CursorIcon {
         // 新加的形状窗口库还没有对应的：先用默认的（核心不能依赖窗口库，这里查不出漏了哪个）
         _ => CursorIcon::Default,
     }
+}
+
+/// 判断 Linux 可执行文件是否来自已打包/安装形态（AppImage、系统包目录或自研安装器），
+/// 避免在 X11 上用框架默认图标覆盖应用通过 `.desktop` 声明的自定义图标
+#[cfg(target_os = "linux")]
+fn is_packaged_linux_exe(exe: &std::path::Path, has_appimage_env: bool) -> bool {
+    if has_appimage_env {
+        return true;
+    }
+    if ["/usr", "/opt", "/snap", "/app"].into_iter().any(|prefix| exe.starts_with(prefix)) {
+        return true;
+    }
+    exe.parent().is_some_and(|dir| dir.join("icon.png").is_file())
 }
 
 /// 打开窗口失败后摘除窗口句柄并记录错误；返回是否需要退出事件循环（仍有其他窗口打开时绝不退出）

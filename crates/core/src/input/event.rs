@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use smol_str::SmolStr;
+use super::KeyText;
 
 use super::keys::{Key, Modifiers, PhysicalKey};
 use crate::event::{ExternalDataKinds, ExternalDropData};
@@ -279,7 +279,7 @@ pub struct KeyInput {
     /// 物理键；平台不提供时为 `None`
     pub physical: Option<PhysicalKey>,
     /// 这个键输入的文字
-    pub text: Option<SmolStr>,
+    pub text: Option<KeyText>,
     /// 此刻按着的修饰键
     pub modifiers: Modifiers,
     /// 按住不放时系统发的重复
@@ -305,7 +305,7 @@ impl KeyInput {
     }
 
     /// 这个键输入的文字
-    pub fn text(mut self, text: impl Into<SmolStr>) -> Self {
+    pub fn text(mut self, text: impl Into<KeyText>) -> Self {
         self.text = Some(text.into());
         self
     }

@@ -3,8 +3,8 @@
 //! 每条诊断均携带精准 UTF-16 [`Range`] 以及可选的结构化修复建议，供编辑器红线标示与一键快速修复（Code Action）。
 
 use markup_syntax::{
-    Diagnostic as SyntaxDiagnostic, RuleIr, SheetIr, Span, parse_aur, parse_aurs_with_vars,
-    validate_sheet, validate_view_with_vars,
+    DeclIr, Diagnostic as SyntaxDiagnostic, Span, parse_aur, parse_aurs_in,
+    validate_sheet, validate_view_structure,
 };
 use serde::{Deserialize, Serialize};
 
@@ -69,7 +69,7 @@ fn diagnose_aur(ws: &Workspace, uri: &str, text: &str) -> Vec<LspDiagnostic> {
         }
         Ok(view) => {
             // 1. 校验顶部引入的 `.aurs` 样式表文件是否存在，并收集外部样式导出的 `$var`
-            let mut ext_vars = std::collections::HashMap::new();
+            let mut ext_vars = markup_syntax::StyleScope::default();
             for style_use in &view.styles {
                 match ws.resolve_target(uri, &style_use.path) {
                     Some((_, _, None)) => {
@@ -84,10 +84,8 @@ fn diagnose_aur(ws: &Workspace, uri: &str, text: &str) -> Vec<LspDiagnostic> {
                     Some((_, target_uri, Some(sheet_src))) => {
                         let sub = ws.resolve_aurs_imports(&target_uri, &sheet_src);
                         ext_vars.extend(sub.inherited_vars);
-                        if let Ok(sheet) = parse_aurs_with_vars(&sheet_src, &ext_vars) {
-                            for v in sheet.vars {
-                                ext_vars.insert(v.name, v.value);
-                            }
+                        if let Ok(sheet) = parse_aurs_in(&sheet_src, &ext_vars) {
+                            ext_vars = sheet.scope;
                         }
                     }
                     None => {}
@@ -95,12 +93,16 @@ fn diagnose_aur(ws: &Workspace, uri: &str, text: &str) -> Vec<LspDiagnostic> {
             }
 
             // 2. 静态架构校验（元素、属性、事件、令牌、子节点限制、重复组件别名与内联样式语法/属性）
-            let view_errs = validate_view_with_vars(&view, &ext_vars);
+            let view_errs = validate_view_structure(&view);
             let mut flagged_spans = std::collections::HashSet::new();
             for err in view_errs {
                 flagged_spans.insert(err.span);
                 out.push(from_syntax_diag(&idx, text, err, Severity::Error));
             }
+
+            view.root.visit_elements(&mut |el| {
+                check_declarations(&idx, text, &el.style, 0, &flagged_spans, &mut out);
+            });
 
             // 3. 校验顶部 `<import>` / `import` 引入的 `.aur` 组件文件是否存在与是否存在循环引入
             for (span, msg) in ws.validate_aur_component_imports(uri, &view) {
@@ -117,40 +119,27 @@ fn diagnose_aur(ws: &Workspace, uri: &str, text: &str) -> Vec<LspDiagnostic> {
             let mut acc_vars = ext_vars;
             for inline in &view.inline_styles {
                 let delta = inline.content_span.start;
-                let Ok(sheet) = parse_aurs_with_vars(&inline.source, &acc_vars) else {
-                    continue;
-                };
-                for v in &sheet.vars {
-                    acc_vars.insert(v.name.clone(), v.value.clone());
+                let imports = ws.resolve_aurs_imports(uri, &inline.source);
+                for (span, message) in imports.errors {
+                    let diag = SyntaxDiagnostic::new(message, span.offset(delta));
+                    out.push(from_syntax_diag(&idx, text, diag, Severity::Error));
                 }
-                for rule in &sheet.rules {
-                    for decl in &rule.decls {
-                        let abs_span = decl.span.offset(delta);
-                        if flagged_spans.contains(&abs_span) {
-                            continue;
-                        }
-                        let probe_sheet = SheetIr {
-                            imports: Vec::new(),
-                            vars: Vec::new(),
-                            rules: vec![RuleIr {
-                                selectors: rule.selectors.clone(),
-                                media: Vec::new(),
-                                decls: vec![decl.clone()],
-                                span: rule.span,
-                            }],
-                        };
-                        if let Err(err_msg) = markup::compile_sheet_ir(&probe_sheet, uri, &inline.source) {
-                            let first_line = err_msg.lines().next().unwrap_or(&err_msg);
-                            let clean_msg = strip_location_prefix(first_line, uri).trim().to_owned();
-                            out.push(LspDiagnostic {
-                                range: idx.span_to_range(text, abs_span),
-                                severity: Severity::Error as u8,
-                                source: "aureole-lsp",
-                                message: clean_msg,
-                                data: None,
-                            });
-                        }
+                acc_vars.extend(imports.inherited_vars);
+                let sheet = match parse_aurs_in(&inline.source, &acc_vars) {
+                    Ok(sheet) => sheet,
+                    Err(error) => {
+                        out.push(from_syntax_diag(&idx, text, error.shift(delta), Severity::Error));
+                        continue;
                     }
+                };
+                for err in validate_sheet(&sheet) {
+                    let err = err.shift(delta);
+                    flagged_spans.insert(err.span);
+                    out.push(from_syntax_diag(&idx, text, err, Severity::Error));
+                }
+                acc_vars = sheet.scope.clone();
+                for rule in &sheet.rules {
+                    check_declarations(&idx, text, &rule.decls, delta, &flagged_spans, &mut out);
                 }
             }
         }
@@ -176,7 +165,7 @@ fn diagnose_aurs(ws: &Workspace, uri: &str, text: &str) -> Vec<LspDiagnostic> {
     }
 
     // 2. 解析当前样式表
-    let sheet = match parse_aurs_with_vars(text, &resolved.inherited_vars) {
+    let sheet = match parse_aurs_in(text, &resolved.inherited_vars) {
         Err(err) => {
             out.push(from_syntax_diag(&idx, text, err, Severity::Error));
             return out;
@@ -193,50 +182,26 @@ fn diagnose_aurs(ws: &Workspace, uri: &str, text: &str) -> Vec<LspDiagnostic> {
 
     // 4. 逐条用真实 `.aurs` 编译器验证属性值（颜色、calc、transition、枚举等，与运行时 100% 同步）
     for rule in &sheet.rules {
-        for decl in &rule.decls {
-            if flagged_decl_spans.contains(&decl.span) {
-                continue;
-            }
-            let probe_sheet = SheetIr {
-                imports: Vec::new(),
-                vars: Vec::new(),
-                rules: vec![RuleIr {
-                    selectors: rule.selectors.clone(),
-                    media: Vec::new(),
-                    decls: vec![decl.clone()],
-                    span: rule.span,
-                }],
-            };
-            if let Err(err_msg) = markup::compile_sheet_ir(&probe_sheet, uri, text) {
-                // 提取首行核心说明（剥离重复的 `uri:line:col: ` 与 ASCII 源码图示）
-                let first_line = err_msg.lines().next().unwrap_or(&err_msg);
-                let clean_msg = strip_location_prefix(first_line, uri).trim().to_owned();
-                out.push(LspDiagnostic {
-                    range: idx.span_to_range(text, decl.span),
-                    severity: Severity::Error as u8,
-                    source: "aureole-lsp",
-                    message: clean_msg,
-                    data: None,
-                });
-            }
-        }
+        check_declarations(&idx, text, &rule.decls, 0, &flagged_decl_spans, &mut out);
     }
-
     out
 }
 
-fn strip_location_prefix<'a>(line: &'a str, file: &str) -> &'a str {
-    let rest = line.strip_prefix(file).unwrap_or(line);
-    if let Some(after_colon) = rest.strip_prefix(':') {
-        // 跳过 `line:col: `
-        let mut parts = after_colon.splitn(3, ':');
-        let _line = parts.next();
-        let _col = parts.next();
-        if let Some(msg) = parts.next() {
-            return msg;
+fn check_declarations(
+    idx: &TextIndex,
+    text: &str,
+    declarations: &[DeclIr],
+    delta: usize,
+    flagged: &std::collections::HashSet<Span>,
+    out: &mut Vec<LspDiagnostic>,
+) {
+    for decl in declarations {
+        if !flagged.contains(&decl.span.offset(delta))
+            && let Err(err) = markup::compile_style_ir(std::slice::from_ref(decl))
+        {
+            out.push(from_syntax_diag(idx, text, err.shift(delta), Severity::Error));
         }
     }
-    line
 }
 
 fn from_syntax_diag(idx: &TextIndex, text: &str, diag: SyntaxDiagnostic, severity: Severity) -> LspDiagnostic {

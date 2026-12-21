@@ -63,7 +63,24 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::Instant;
+use crate::Instant;
+
+/// 开始计时并可在当前窗口下一次完成帧管线时读取耗时。终点不包含 GPU 执行与显示器扫描。
+#[derive(Clone, Copy)]
+pub struct FrameTimer(Instant);
+
+impl FrameTimer {
+    /// 取宿主单调时钟起点，不受动画时钟暂停与变速影响。
+    pub fn start() -> Self { Self(Instant::now()) }
+
+    /// 到目前为止的时间。
+    pub fn elapsed(self) -> std::time::Duration { self.0.elapsed() }
+
+    /// 在窗口作用域内登记一次性回调，不主动请求帧。未挂载窗口时返回 false。
+    pub fn on_frame(self, f: impl FnOnce(std::time::Duration) + 'static) -> bool {
+        crate::responsive::after_frame(move || f(self.elapsed()))
+    }
+}
 
 use scene::{AtlasUpdate, DisplayList, Quad, ShaderFeatures};
 
@@ -140,7 +157,7 @@ pub trait HostWindow {
     fn submit(&self, now: f64, frame: Option<RenderFrame>);
     /// 能把有焦点的输入框的插入点交给系统闪烁：静置时不用每次亮灭都画一帧。
     /// 默认不能；能的窗口在它的渲染线程上处理交接，做不了时经 [`Handback::return_caret`] 退回
-    fn system_caret(&self) -> bool {
+    fn uses_system_caret(&self) -> bool {
         false
     }
     /// 文字输入：焦点上的元素要文字输入时是插入点的位置（候选框跟着它）和用途，没有时为 `None`。
@@ -213,7 +230,7 @@ pub struct RenderFrame {
     pub layers: Box<LayerUpdates>,
     /// 这一帧新放进图集的内容，绘制前上传
     pub atlas: Vec<AtlasUpdate>,
-    /// 插入点交给系统闪烁、收回来（只在 [`HostWindow::system_caret`] 是真的窗口上有）
+    /// 插入点交给系统闪烁、收回来（只在 [`HostWindow::uses_system_caret`] 是真的窗口上有）
     pub caret: Option<CaretHandoff>,
 }
 
@@ -719,7 +736,7 @@ impl<W: HostWindow> WindowHost<W> {
         // 画面静止（没有新的图元、图集、合成层变化，也没有在动的东西）：不打扰渲染线程，让它一直睡着
         let send = stats.repainted || !atlas.is_empty() || !t.render_idle();
         // 插入点交给系统闪烁、收回来：要在取走显示列表之前（交出时按它算着色器特性）
-        let caret = t.caret_handoff(now, send, self.window.system_caret());
+        let caret = t.caret_handoff(now, send, self.window.uses_system_caret());
         let frame = send.then(|| RenderFrame {
             scene: t.take_scene(),
             layers: Box::new(t.take_layer_updates()),

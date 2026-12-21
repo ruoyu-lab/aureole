@@ -4,6 +4,8 @@
 //! 写回信号（滚动偏移、测量结果……和它们触发的副作用）、交给渲染线程和系统（无障碍、输入法、指针形状）。
 //! 布局的原因在布局状态里记（改了样式、内容的大小变了、子元素变了、窗口大小变了），只记前几个。
 
+mod geometry;
+
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -51,6 +53,8 @@ pub struct FramePhases {
     pub layout_reason: Option<LayoutReason>,
     /// 为什么重画、是整份重建还是只补了几块（显示列表变了才有）
     pub paint_reason: Option<PaintReason>,
+    /// 主线程帧结束时的布局，只有主动跟踪时才记录。
+    pub geometry: Option<geometry::Snapshot>,
 }
 
 /// 为什么布局
@@ -101,14 +105,14 @@ impl Why {
 #[derive(Default)]
 pub(in crate::tree) struct Causes {
     pub(in crate::tree) on: bool,
-    pub(in crate::tree) list: Vec<(Option<taffy::NodeId>, Why)>,
+    pub(in crate::tree) list: Vec<(Option<crate::layout_types::NodeId>, Why)>,
     pub(in crate::tree) total: u32,
     pub(in crate::tree) measured: u32,
 }
 
 impl Causes {
     #[inline]
-    pub(in crate::tree) fn note(&mut self, node: Option<taffy::NodeId>, why: Why) {
+    pub(in crate::tree) fn note(&mut self, node: Option<crate::layout_types::NodeId>, why: Why) {
         if !self.on {
             return;
         }
@@ -118,13 +122,14 @@ impl Causes {
         }
     }
 
-    fn take(&mut self) -> (Vec<(Option<taffy::NodeId>, Why)>, u32, u32) {
+    fn take(&mut self) -> (Vec<(Option<crate::layout_types::NodeId>, Why)>, u32, u32) {
         (std::mem::take(&mut self.list), std::mem::take(&mut self.total), std::mem::take(&mut self.measured))
     }
 }
 
 #[derive(Default)]
 pub(in crate::tree) struct Log {
+    watched: Option<NodeId>,
     on: bool,
     /// 上一帧之后处理输入用的
     input: Duration,
@@ -180,6 +185,11 @@ pub(crate) struct FrameTimes {
 }
 
 impl Tree {
+    // 帧会进入历史记录。未命名元素用编号，不把正文摘要写入布局和重画原因。
+    pub(super) fn frame_label(&self, id: NodeId) -> String {
+        self.nodes.name(id).map_or_else(|| format!("#{}", raw(id)), |name| format!("#{name}"))
+    }
+
     /// 处理了一次输入，用了 `took`
     pub(crate) fn note_input(&mut self, took: Duration) {
         if self.inspector.frames.on {
@@ -201,7 +211,7 @@ impl Tree {
         }
         let (list, total, measured) = self.layout.causes.take();
         // 布局节点换成元素：扫一遍节点（只在记帧、这一帧布局了时）
-        let mut owners: Vec<(taffy::NodeId, NodeId)> = Vec::new();
+        let mut owners: Vec<(crate::layout_types::NodeId, NodeId)> = Vec::new();
         if list.iter().any(|(node, _)| node.is_some()) {
             for id in self.nodes.keys() {
                 let layout = self.nodes[id].layout;
@@ -214,7 +224,7 @@ impl Tree {
             .into_iter()
             .map(|(node, why)| {
                 let owner = node.and_then(|n| owners.iter().find(|(l, _)| *l == n).map(|(_, id)| *id));
-                LayoutCause { node: owner.map(raw), label: owner.map_or_else(|| "窗口".to_owned(), |id| self.inspect_label(id)), why: why.text() }
+                LayoutCause { node: owner.map(raw), label: owner.map_or_else(|| "窗口".to_owned(), |id| self.frame_label(id)), why: why.text() }
             })
             .collect();
         self.inspector.layout_nodes = owners.iter().map(|(_, id)| *id).collect();
@@ -230,6 +240,9 @@ impl Tree {
 
     /// 一帧结束：记下这一帧
     pub(crate) fn note_frame(&mut self, stats: &FrameStats, times: FrameTimes) {
+        let geometry = self.inspector.frames.watched
+            .filter(|_| self.inspector.frames.on)
+            .and_then(|id| self.layout_snapshot(id));
         let log = &mut self.inspector.frames;
         if !log.on {
             return;
@@ -245,6 +258,7 @@ impl Tree {
         }
         let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         log.frames.push_back(FramePhases {
+            geometry,
             time: times.time,
             total: times.total,
             input,

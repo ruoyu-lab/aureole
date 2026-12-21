@@ -7,10 +7,10 @@
 
 use std::ops::Range;
 
-use parley::{BoundingBox, InlineBox, InlineBoxKind, PositionedLayoutItem, RangedBuilder, VerticalAlign};
+use crate::typeset::{BoundingBox, InlineBox, PositionedLayoutItem, RangedBuilder};
 use scene::Color;
 
-use super::{Rich, SpanId, TextBlock, TextSystem, span_selection};
+use super::{Rich, TextBlock, TextSystem, span_selection};
 use crate::geometry::Rect;
 use crate::tree::NodeId;
 
@@ -34,19 +34,6 @@ pub enum InlineAlign {
     Top,
     /// 元素的底和这一行的底对齐
     Bottom,
-}
-
-impl InlineAlign {
-    fn parley(self) -> VerticalAlign {
-        match self {
-            Self::Baseline => VerticalAlign::BASELINE,
-            Self::Center => VerticalAlign::MIDDLE,
-            Self::TextTop => VerticalAlign::TEXT_TOP,
-            Self::TextBottom => VerticalAlign::TEXT_BOTTOM,
-            Self::Top => VerticalAlign::TOP,
-            Self::Bottom => VerticalAlign::BOTTOM,
-        }
-    }
 }
 
 /// 占位盒子要多大、怎么放：来自元素自己的布局结果
@@ -142,7 +129,7 @@ impl Rich {
     }
 
     /// 把占位盒子交给排版：只放占位字符在前 `limit` 个字节里的（截断时）
-    pub(super) fn push_inline_boxes(&self, builder: &mut RangedBuilder<'_, SpanId>, limit: usize) {
+    pub(super) fn push_inline_boxes(&self, builder: &mut RangedBuilder<'_>, limit: usize) {
         for (k, slot) in self.inlines.slots.iter().enumerate() {
             let range = &self.ranges[slot.span];
             if range.end > limit {
@@ -160,7 +147,7 @@ impl Rich {
 
 fn inline_box(k: usize, index: usize, metrics: &InlineMetrics) -> InlineBox {
     let [width, height] = metrics.size;
-    InlineBox { id: k as u64, kind: InlineBoxKind::InFlow, index, width, height, baseline: metrics.baseline, vertical_align: metrics.align.parley() }
+    InlineBox { id: k as u64, index, width, height, baseline: metrics.baseline, vertical_align: metrics.align }
 }
 
 impl TextBlock {
@@ -180,7 +167,7 @@ impl TextBlock {
     pub fn attach_inlines(&mut self, slots: Vec<InlineSlot>) {
         let Some(rich) = self.rich.as_deref_mut() else { return };
         rich.inlines.slots = slots;
-        self.content = rich.restart();
+        self.content = rich.restart().into();
         self.invalidate();
     }
 

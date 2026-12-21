@@ -16,7 +16,7 @@ use std::rc::Rc;
 use animation::Curve;
 use reactive::{Effect, Scope, Signal, on_cleanup, signal, untracked};
 
-use taffy::LengthPercentageAuto;
+use crate::layout_types::LengthPercentageAuto;
 
 use super::{FocusCallbacks, Leave, NodeId, Tree, TreeRef, bind, layer_key, mount_in, run_focus_callbacks};
 use crate::property::Property;
@@ -171,7 +171,7 @@ fn open_overlay(tree: &TreeRef, owner: NodeId, overlay: &Overlay) -> NodeId {
     {
         let mut t = tree.borrow_mut();
         let layout = t.nodes[id].layout;
-        t.layout.add_root(layout).expect("挂载浮层失败");
+        t.layout.add_root(layout);
         let children = t.nodes[id].children.clone();
         let wrapper = *children.last().expect("浮层至少有包装");
         let backdrop = (children.len() > 1).then(|| children[0]);
@@ -340,6 +340,7 @@ impl Tree {
     pub(super) fn close_overlay(&mut self, id: NodeId) -> FocusCallbacks {
         let Some(index) = self.overlays.list.iter().position(|h| h.id == id) else { return Vec::new() };
         self.overlays.list[index].closing = true;
+        super::stylesheet::freeze_subtree(self, id);
         // 悬停、按下、拖选、拖动、拖放里指向浮层的清掉（它的处理器已经随作用域释放）
         self.forget_nodes(Leave::Close(id));
         let took = self.overlays.list[index].took_focus && self.router.focused().is_none();

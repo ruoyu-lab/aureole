@@ -5,14 +5,14 @@
 //! 点击落到下面的元素上。这一点上有子元素时（元素没有裁剪子元素），仍然算它和那个子元素；裁剪子元素的圆角元素，
 //! 角外面它的子元素也点不到，和画出来的一样。
 
-use smallvec::SmallVec;
+use aureole_inline::InlineVec;
 
 use super::super::{NodeId, Tree};
 use crate::interaction::HitTest;
 use crate::vector::PathBlock;
 
 /// 命中测试的结果：从外到内，一般不深，放在栈上（指针移动不分配）
-pub(in crate::tree) type HitPath = SmallVec<[NodeId; 16]>;
+pub(in crate::tree) type HitPath = InlineVec<NodeId, 16>;
 
 impl Tree {
     /// 指针下从外到内的元素。先看浮层（模态浮层挡住下面的一切），再看根元素

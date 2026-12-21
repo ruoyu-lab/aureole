@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use crate::controller::{Dock, floating_border_inset};
 use crate::drag::surface::Surface;
 use crate::geometry::{contains, edge_of, index_among, rim_of, share_of, split_box};
-use crate::model::{DockPlacement, DockRect, DockSide, GroupLocation, LayoutState};
+use crate::model::{DockPlacement, DockRect, Side, GroupLocation, LayoutState};
 use crate::ops;
 use crate::options::DockOptions;
 use crate::solver::{self, GridSolution, SolvedGroup};
@@ -43,7 +43,7 @@ pub enum DropTarget {
         /// 目标组 ID。
         group: String,
         /// 拆分方位。
-        side: DockSide,
+        side: Side,
         /// 新组占目标组空间的份额。
         share: f32,
         /// 落点所在窗口。
@@ -54,7 +54,7 @@ pub enum DropTarget {
     /// 沿主工作台外缘整边停靠。
     Root {
         /// 停靠方位。
-        side: DockSide,
+        side: Side,
         /// 新组占工作台空间的份额。
         share: f32,
         /// 半透明预览高亮框矩形（主窗口坐标）。
@@ -65,7 +65,7 @@ pub enum DropTarget {
         /// 目标独立窗口 ID。
         window: String,
         /// 停靠方位。
-        side: DockSide,
+        side: Side,
         /// 新组占整个独立窗口空间的份额。
         share: f32,
         /// 半透明预览高亮框矩形（该独立窗口坐标）。
@@ -309,7 +309,7 @@ pub(crate) fn hit_in_surface(
     if *surface == Surface::Main {
         let rim = rim_of(root, x, y, opts.drag.rim);
         if rim.is_some() || (reach == Reach::Full && layout.root.is_none()) {
-            let side = rim.unwrap_or(DockSide::Right);
+            let side = rim.unwrap_or(Side::Right);
             let share = if layout.root.is_some() { share_of(root, side, opts.dock_size) } else { 1.0 };
             return DropTarget::Root { side, share, rect: to_win(split_box(root, side, share)) };
         }
@@ -445,17 +445,17 @@ fn grid_group_at<'a>(sol: &'a GridSolution, x: f32, y: f32, probe: &Probe<'_>, l
 }
 
 /// 矩形四边固定宽度上限的停靠细带。
-fn edge_strip_of(rect: DockRect, x: f32, y: f32, max_px: f32) -> Option<DockSide> {
+fn edge_strip_of(rect: DockRect, x: f32, y: f32, max_px: f32) -> Option<Side> {
     if !contains(rect, x, y) || rect.width <= 0.0 || rect.height <= 0.0 {
         return None;
     }
     let hx = (rect.width * 0.16).min(max_px);
     let hy = (rect.height * 0.16).min(max_px);
     [
-        (DockSide::Left, (x - rect.x) / hx.max(1.0), x - rect.x <= hx),
-        (DockSide::Right, (rect.right() - x) / hx.max(1.0), rect.right() - x <= hx),
-        (DockSide::Top, (y - rect.y) / hy.max(1.0), y - rect.y <= hy),
-        (DockSide::Bottom, (rect.bottom() - y) / hy.max(1.0), rect.bottom() - y <= hy),
+        (Side::Left, (x - rect.x) / hx.max(1.0), x - rect.x <= hx),
+        (Side::Right, (rect.right() - x) / hx.max(1.0), rect.right() - x <= hx),
+        (Side::Top, (y - rect.y) / hy.max(1.0), y - rect.y <= hy),
+        (Side::Bottom, (rect.bottom() - y) / hy.max(1.0), rect.bottom() - y <= hy),
     ]
     .into_iter()
     .filter(|(_, _, hit)| *hit)

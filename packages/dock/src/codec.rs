@@ -1,10 +1,10 @@
-//! 零依赖 JSON 编解码器：实现 [`LayoutState`]、[`ParamValue`] 与 [`Workspaces`] 的严格持久化与旧版本迁移。
+//! 零依赖 JSON 编解码器：实现 [`LayoutState`]、[`ParamValue`] 与 [`Workspaces`] 的持久化与版本校验。
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::model::{
-    DockRect, FloatingGroup, GroupNode, LAYOUT_VERSION, LayoutNode, LayoutState, PanelState, ParamValue, PopoutWindow, RenderMode, SplitDirection,
+    DockRect, FloatingGroup, GroupNode, LAYOUT_VERSION, LayoutNode, LayoutState, PanelState, ParamValue, PopoutWindow, RenderMode, Direction,
     SplitNode, new_id,
 };
 use crate::ops;
@@ -77,17 +77,16 @@ pub fn layout_to_json_pretty(layout: &LayoutState) -> String {
 
 /// 从 JSON 解析并清洗 [`LayoutState`]（默认将保存的弹出窗口恢复为浮动窗口）。
 pub fn layout_from_json(input: &str) -> Result<LayoutState, CodecError> {
-    layout_from_json_with(input, true, None)
+    layout_from_json_with(input, true)
 }
 
-/// 从 JSON 解析并清洗 [`LayoutState`]，支持自定义弹出窗口降级策略与旧版本迁移回调。
+/// 从 JSON 解析并清洗 [`LayoutState`]，指定是否将弹出窗口恢复为浮动窗口。
 pub fn layout_from_json_with(
     input: &str,
     popouts_as_floating: bool,
-    migrate: Option<&dyn Fn(ParamValue, u32) -> ParamValue>,
 ) -> Result<LayoutState, CodecError> {
     let raw = param_from_json(input)?;
-    layout_from_value(raw, popouts_as_floating, migrate)
+    layout_from_value(&raw, popouts_as_floating)
 }
 
 /// 将 [`Workspaces<ParamValue>`] 编码为带缩进的 JSON。
@@ -127,7 +126,7 @@ pub fn workspaces_from_json(input: &str) -> Result<Workspaces<ParamValue>, Codec
         let name = map.get("name").and_then(ParamValue::as_str).unwrap_or("工作区").to_owned();
         let layout = match map.get("layout") {
             Some(ParamValue::Null) | None => None,
-            Some(val) => layout_from_value(val.clone(), true, None).ok(),
+            Some(val) => Some(layout_from_value(val, true)?),
         };
         let extra = map.get("extra").cloned().unwrap_or(ParamValue::Null);
         items.push(Workspace { id, name, layout, extra });
@@ -149,7 +148,7 @@ pub fn workspaces_from_json(input: &str) -> Result<Workspaces<ParamValue>, Codec
 /// 将 [`LayoutState`] 转为结构化 [`ParamValue`]。
 pub fn layout_to_value(layout: &LayoutState) -> ParamValue {
     let mut obj = BTreeMap::new();
-    obj.insert("version".to_owned(), ParamValue::from(layout.version));
+    obj.insert("version".to_owned(), ParamValue::from(LAYOUT_VERSION));
     obj.insert("root".to_owned(), layout.root.as_ref().map_or(ParamValue::Null, node_to_value));
     obj.insert("floating".to_owned(), ParamValue::Array(layout.floating.iter().map(floating_to_value).collect()));
     obj.insert("popouts".to_owned(), ParamValue::Array(layout.popouts.iter().map(popout_to_value).collect()));
@@ -161,30 +160,14 @@ pub fn layout_to_value(layout: &LayoutState) -> ParamValue {
 }
 
 /// 从结构化 [`ParamValue`] 恢复并清洗 [`LayoutState`]。
-pub fn layout_from_value(
-    mut raw: ParamValue,
-    popouts_as_floating: bool,
-    migrate: Option<&dyn Fn(ParamValue, u32) -> ParamValue>,
-) -> Result<LayoutState, CodecError> {
-    let version = raw
-        .as_object()
-        .and_then(|o| o.get("version"))
+pub fn layout_from_value(raw: &ParamValue, popouts_as_floating: bool) -> Result<LayoutState, CodecError> {
+    let obj = raw.as_object().ok_or_else(|| CodecError::schema("布局根节点必须是 JSON 对象"))?;
+    let version = obj.get("version")
         .and_then(ParamValue::as_i64)
         .and_then(|v| u32::try_from(v).ok())
         .ok_or_else(|| CodecError::schema("缺少有效的整数 version 字段"))?;
-
     if version != LAYOUT_VERSION {
-        if let Some(m) = migrate {
-            raw = m(raw, version);
-        } else {
-            return Err(CodecError::schema(format!("不支持的布局版本 {version}（当前版本 {LAYOUT_VERSION}）")));
-        }
-    }
-
-    let obj = raw.as_object().ok_or_else(|| CodecError::schema("布局根节点必须是 JSON 对象"))?;
-    let final_version = obj.get("version").and_then(ParamValue::as_i64).and_then(|v| u32::try_from(v).ok());
-    if final_version != Some(LAYOUT_VERSION) {
-        return Err(CodecError::schema("迁移后的布局版本不匹配"));
+        return Err(CodecError::schema(format!("不支持的布局版本 {version}（当前版本 {LAYOUT_VERSION}）")));
     }
 
     let mut panels = BTreeMap::new();
@@ -210,7 +193,7 @@ pub fn layout_from_value(
     let active_group = obj.get("activeGroup").and_then(ParamValue::as_str).map(str::to_owned);
     let maximized = obj.get("maximized").and_then(ParamValue::as_str).map(str::to_owned);
 
-    let layout = LayoutState { version: LAYOUT_VERSION, root, floating, popouts, panels, active_group, maximized };
+    let layout = LayoutState { root, floating, popouts, panels, active_group, maximized };
     Ok(ops::sanitize(layout, popouts_as_floating))
 }
 
@@ -312,8 +295,8 @@ fn node_to_value(node: &LayoutNode) -> ParamValue {
             obj.insert(
                 "direction".to_owned(),
                 ParamValue::from(match s.direction {
-                    SplitDirection::Row => "row",
-                    SplitDirection::Column => "column",
+                    Direction::Row => "row",
+                    Direction::Column => "column",
                 }),
             );
             obj.insert("children".to_owned(), ParamValue::Array(s.children.iter().map(node_to_value).collect()));
@@ -330,8 +313,8 @@ fn node_from_value(value: &ParamValue) -> Option<LayoutNode> {
         "split" => {
             let id = obj.get("id").and_then(ParamValue::as_str).filter(|s| !s.is_empty()).map(str::to_owned).unwrap_or_else(|| new_id("s"));
             let direction = match obj.get("direction").and_then(ParamValue::as_str)? {
-                "row" => SplitDirection::Row,
-                "column" => SplitDirection::Column,
+                "row" => Direction::Row,
+                "column" => Direction::Column,
                 _ => return None,
             };
             let children: Vec<LayoutNode> = obj

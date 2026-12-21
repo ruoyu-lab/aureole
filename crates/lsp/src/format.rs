@@ -670,7 +670,7 @@ fn scan_aur_semantic_tokens(text: &str, idx: &TextIndex) -> Vec<RawSemToken> {
                 && (schema::prop_spec(word).is_some()
                     || schema::is_shorthand_prop(word)
                     || schema::is_element_special_attr(word)
-                    || matches!(word, "value" | "label" | "min" | "max" | "step" | "options" | "open" | "placement" | "offset" | "of" | "target" | "src" | "d" | "code" | "link" | "checked" | "vertical" | "horizontal"))
+                    || matches!(word, "value" | "label" | "min" | "max" | "step" | "options" | "open" | "placement" | "offset" | "of" | "target" | "src" | "d" | "code" | "link" | "vertical" | "horizontal"))
             {
                 Some(3)
             } else if schema::element_spec(word).is_some() {

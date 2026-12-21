@@ -6,19 +6,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{PopoutWindow, 
-    DockPlacement, DockRect, DockSide, FloatingGroup, GroupLocation, GroupNode, LAYOUT_VERSION, LayoutNode, LayoutState, PanelPatch,
-    PanelRelation, PanelState, SplitDirection, SplitNode, new_id,
+    DockPlacement, DockRect, Side, FloatingGroup, GroupLocation, GroupNode, LayoutNode, LayoutState, PanelPatch,
+    PanelRelation, PanelState, Direction, SplitNode, new_id,
 };
 
-fn direction_of(side: DockSide) -> SplitDirection {
+fn direction_of(side: Side) -> Direction {
     match side {
-        DockSide::Left | DockSide::Right => SplitDirection::Row,
-        DockSide::Top | DockSide::Bottom => SplitDirection::Column,
+        Side::Left | Side::Right => Direction::Row,
+        Side::Top | Side::Bottom => Direction::Column,
     }
 }
 
-fn is_before(side: DockSide) -> bool {
-    matches!(side, DockSide::Left | DockSide::Top)
+fn is_before(side: Side) -> bool {
+    matches!(side, Side::Left | Side::Top)
 }
 
 fn clamp_share(share: Option<f32>) -> f32 {
@@ -335,7 +335,7 @@ fn detach_panel(layout: LayoutState, panel_id: &str) -> LayoutState {
     })
 }
 
-fn split_with(existing: LayoutNode, added: LayoutNode, side: DockSide, share: f32) -> LayoutNode {
+fn split_with(existing: LayoutNode, added: LayoutNode, side: Side, share: f32) -> LayoutNode {
     let first = is_before(side);
     let children = if first { vec![added, existing] } else { vec![existing, added] };
     let sizes = if first { vec![share, 1.0 - share] } else { vec![1.0 - share, share] };
@@ -368,13 +368,13 @@ fn raise_floating(mut layout: LayoutState, group_id: &str) -> LayoutState {
 }
 
 fn insert_group(mut layout: LayoutState, mut group: GroupNode, placement: &DockPlacement) -> LayoutState {
-    let resolved = resolve_placement(&layout, placement).unwrap_or(DockPlacement::Root { side: DockSide::Right, share: None });
+    let resolved = resolve_placement(&layout, placement).unwrap_or(DockPlacement::Root { side: Side::Right, share: None });
     group.hidden = false;
 
     match resolved {
         DockPlacement::Tabs { group: target_id, index } => {
             if find_group(&layout, &target_id).is_none() {
-                return insert_group(layout, group, &DockPlacement::Root { side: DockSide::Right, share: None });
+                return insert_group(layout, group, &DockPlacement::Root { side: Side::Right, share: None });
             }
             let incoming_panels = group.panels;
             let incoming_active = group.active;
@@ -461,7 +461,7 @@ pub fn add_panel(layout: &LayoutState, panel: PanelState, placement: Option<Dock
         {
             DockPlacement::Tabs { group: active.id.clone(), index: None }
         } else {
-            DockPlacement::Root { side: DockSide::Right, share: None }
+            DockPlacement::Root { side: Side::Right, share: None }
         }
     });
     let group = new_group(vec![panel_id.clone()], Some(panel_id));
@@ -585,7 +585,7 @@ pub fn popout_group(layout: &LayoutState, group_id: &str, rect: DockRect) -> Lay
 }
 
 /// 将浮动或弹出窗口中的组停靠回主网格边缘。
-pub fn dock_group(layout: &LayoutState, group_id: &str, side: DockSide, share: Option<f32>) -> LayoutState {
+pub fn dock_group(layout: &LayoutState, group_id: &str, side: Side, share: Option<f32>) -> LayoutState {
     match location_of(layout, group_id) {
         Some(GroupLocation::Floating | GroupLocation::Popout) => move_group(layout, group_id, &DockPlacement::Root { side, share }),
         _ => layout.clone(),
@@ -593,7 +593,7 @@ pub fn dock_group(layout: &LayoutState, group_id: &str, side: DockSide, share: O
 }
 
 /// 将整个独立窗口的分割树完整停靠回主网格边缘（保留该独立窗口内的分屏结构）。
-pub fn dock_window(layout: &LayoutState, window_id: &str, side: DockSide, share: Option<f32>) -> LayoutState {
+pub fn dock_window(layout: &LayoutState, window_id: &str, side: Side, share: Option<f32>) -> LayoutState {
     let Some(index) = layout.popouts.iter().position(|w| w.id == window_id) else {
         return layout.clone();
     };
@@ -756,7 +756,6 @@ pub fn update_panel(layout: &LayoutState, panel_id: &str, patch: &PanelPatch) ->
 /// - 规范化分割树并修复 `active_group` / `maximized`；
 /// - 若 `popouts_as_floating` 为 `true`，将持久化中的弹出窗口降级为浮动窗口以免重启时突然弹出多个系统窗。
 pub fn sanitize(mut layout: LayoutState, popouts_as_floating: bool) -> LayoutState {
-    layout.version = LAYOUT_VERSION;
     let valid_ids: BTreeSet<String> = layout.panels.keys().cloned().collect();
     let mut seen = BTreeSet::new();
 

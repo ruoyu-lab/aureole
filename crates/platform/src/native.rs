@@ -439,8 +439,8 @@ impl WindowService for NativeBackend {
         imp::activate_if_unpackaged()
     }
 
-    fn handling_wheel_event(&self) -> bool {
-        imp::handling_wheel_event()
+    fn is_handling_wheel_event(&self) -> bool {
+        imp::is_handling_wheel_event()
     }
 
     fn bring_to_front(&self, window: &dyn HasWindowHandle) -> Result<(), PlatformError> {
@@ -650,8 +650,8 @@ impl WindowService for NativeBackend {
     }
 
     #[cfg(target_os = "windows")]
-    fn in_modal_loop(&self) -> bool {
-        crate::modal::in_modal_loop()
+    fn is_in_modal_loop(&self) -> bool {
+        crate::modal::is_in_modal_loop()
     }
 
     #[cfg(target_os = "windows")]
@@ -1269,7 +1269,7 @@ mod generic {
     }
 
     /// 只有 macOS 的窗口库在滚轮事件里补发指针移动
-    pub fn handling_wheel_event() -> bool {
+    pub fn is_handling_wheel_event() -> bool {
         false
     }
 

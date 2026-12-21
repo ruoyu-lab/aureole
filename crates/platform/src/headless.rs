@@ -796,7 +796,7 @@ impl WindowService for HeadlessBackend {
         false
     }
 
-    fn handling_wheel_event(&self) -> bool {
+    fn is_handling_wheel_event(&self) -> bool {
         false
     }
 

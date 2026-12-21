@@ -80,9 +80,9 @@ fn edit_member(m: &Member) {
                 d.close();
             };
             sheet()
-                .child(f.field("名字").required(name).control(text_field(name)))
-                .child(f.field("邮箱").note("用来登录").required(email).error(move || (!email.with(|e| e.contains('@'))).then_some("邮箱里要有 @")).control(text_field(email)))
-                .child(f.field("角色").control(select(role, [("管理员", "管理员"), ("成员", "成员"), ("待验证", "待验证")])))
+                .child(f.field("名字", name).required().control(text_field))
+                .child(f.field("邮箱", email).note("用来登录").required().validate(|v| (!v.contains('@')).then_some("邮箱里要有 @")).control(text_field))
+                .child(f.field("角色", role).control(|v| select(v, [("管理员", "管理员"), ("成员", "成员"), ("待验证", "待验证")])))
                 .actions(actions().confirm("保存", move || f.submit(save)).cancel("取消", move || d.close()))
         })
         .show();
@@ -369,7 +369,7 @@ fn folders_page() -> Element {
         .child(code_block("json", meta_json).on_copy(|_| toast("已复制目录属性 JSON")))
         .build();
 
-    split(left, split(preview, detail).vertical().primary(SplitPrimary::Second).initial(200.0).min(130.0).min_second(180.0))
+    split(left, split(preview, detail).direction(Direction::Column).primary(SplitPrimary::Second).initial(200.0).min(130.0).min_second(180.0))
         .initial(300.0)
         .min(200.0)
         .min_second(260.0)
@@ -782,10 +782,10 @@ fn notes(notes: Signal<Vec<Note>>, selected: Signal<u32>) -> Element {
                         .note("编辑 Markdown 源码，下方实时预览")
                         .action(export_btn)
                         .action(switch)
-                        .child(field("源码").control(text_area(body)))
+                        .child(field("源码", body).control(text_area))
                         .build();
                     let live = page("实时预览").child(preview()).build();
-                    split(editor, live).vertical().initial(240.0).min(150.0).min_second(180.0).build()
+                    split(editor, live).direction(Direction::Column).initial(240.0).min(150.0).min_second(180.0).build()
                 }
             }
         },
@@ -825,10 +825,10 @@ fn open_sync_wizard(synced: Signal<f32>) {
                     .row(setting("服务类型").note("可随时在设置中切换").control(radio_group(mode, [("cloud", "青石云"), ("webdav", "WebDAV"), ("lan", "局域网")])))
                     .row(setting("端到端加密").note("本地加密后再上传").control(switch(encrypt)))
                     .build(),
-                1 => field("仓库地址")
+                1 => field("仓库地址", endpoint)
                     .note("留空点「下一步」可看到步骤条出错态")
-                    .error(move || addr_err.get().then_some("请填写同步地址"))
-                    .control(text_field(endpoint).placeholder("https://...").on_change(move |_| addr_err.set(false)))
+                    .validate(move |_| addr_err.get().then_some("请填写同步地址"))
+                    .control(|v| text_field(v).placeholder("https://...").on_change(move |_| addr_err.set(false)))
                     .build(),
                 _ => group("确认配置")
                     .row(setting("方式").control(muted(move || match mode.get() {
@@ -1001,10 +1001,10 @@ fn assistant_page(s: Settings) -> Element {
         .child(
             group("检索与筛选")
                 .row(
-                    field("问答模型")
+                    field("问答模型", s.assistant_model)
                         .note("支持中英文关键字即时过滤")
                         .control(
-                            combobox(s.assistant_model, models)
+                            |v| combobox(v, models)
                                 .placeholder("选择问答模型")
                                 .search_placeholder("搜索模型或拼音关键词…")
                                 .clearable(true)
@@ -1016,10 +1016,10 @@ fn assistant_page(s: Settings) -> Element {
                         ),
                 )
                 .row(
-                    field("引用笔记本")
+                    field("引用笔记本", s.assistant_scopes)
                         .note("最多选 4 项，空输入退格可删尾项")
                         .control(
-                            multi_select(s.assistant_scopes, scopes)
+                            |v| multi_select(v, scopes)
                                 .placeholder("勾选要引用的分类")
                                 .search_placeholder("搜索分类…")
                                 .max_selected(4)
@@ -1027,19 +1027,19 @@ fn assistant_page(s: Settings) -> Element {
                         ),
                 )
                 .row(
-                    field("提问标签")
+                    field("提问标签", s.assistant_tags)
                         .note("回车或逗号切分，自动去重，上限 6 个")
-                        .control(tag_input(s.assistant_tags).placeholder("输入标签后回车…").max_tags(6)),
+                        .control(|v| tag_input(v).placeholder("输入标签后回车…").max_tags(6)),
                 ),
         )
         .child(
             group("富轻提示与菜单")
                 .row(
-                    field("提示位置")
+                    field("提示位置", toast_pos)
                         .note("全局默认方位，也支持单条 Toast::position(..) 覆盖")
                         .control(
-                            select(
-                                toast_pos,
+                            |v| select(
+                                v,
                                 [
                                     (ToastPosition::BottomCenter, "底部居中"),
                                     (ToastPosition::TopLeft, "左上角"),

@@ -137,7 +137,7 @@ mod exports {
     pub use crate::shader::ShaderError;
     #[cfg(feature = "simulation")]
     pub use crate::simulation::{
-        FixedStep, ParallelSolver, PoseBatch, Simulation3D, SimulationConfig, SimulationFrame, SimulationInput, SimulationPoses,
+        FixedStep, ParallelSolver, PoseBatch, Simulation3D, SimulationOptions, SimulationFrame, SimulationInput, SimulationPoses,
         SimulationSystem, SimulationThread,
     };
     pub use crate::streaming::{DEFAULT_UPLOAD_BUDGET_BYTES, MemoryStats3D};

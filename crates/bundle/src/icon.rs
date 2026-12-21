@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use zeno::{Command, Fill, Mask, PathBuilder, Transform};
+use raster::{Cap, Command, Fill, Join, Mask, Stroke, Stroker, Target, Transform};
 
 /// .icns 里放的尺寸：（类型码，边长）。同一边长的 1x 和 2x 各放一份，系统按需挑
 const ENTRIES: [(&[u8; 4], u32); 10] = [
@@ -41,28 +41,64 @@ impl Rgb {
     }
 }
 
+/// Aureole 默认标志（02-H 玫瑰花饰，1000x1000 画布）
+const DEFAULT_LOGO_PATH: &str = include_str!("default_icon_02h.path");
+/// 32px 及以下与通知栏小图标改用的精简版（严格 120° 对称 02-A 三月旋环，1000x1000 画布）
+const DEFAULT_SMALL_LOGO_PATH: &str = "M361.6 73.9A330.6 330.6 0 1 1 623.1 657.6A345.5 345.5 0 0 0 361.6 73.9ZM938.2 593.1A330.6 330.6 0 1 1 301.9 527.8A345.5 345.5 0 0 0 938.2 593.1ZM200.2 832.9A330.6 330.6 0 1 1 574.9 314.6A345.5 345.5 0 0 0 200.2 832.9Z";
+/// 切到精简路径的像素阈值（包含 16、32）
+const SMALL_GLYPH_MAX_SIZE: u32 = 32;
+
 /// 用矢量路径画的图标：圆角方块（macOS 图标的轮廓）上放一个图形
 #[derive(Clone, Debug)]
 pub struct VectorIcon {
     /// 图形，SVG 路径语法
     pub path: String,
+    /// 尺寸不超过 32 像素或通知栏小图标时改用的精简路径（避免细装饰发糊）
+    pub small_path: Option<String>,
     /// 图形的画布 `[x, y, 宽, 高]`，等比缩放后放在方块中央
     pub view_box: [f32; 4],
     /// 描边宽度（画布坐标）；`None` 表示填充
     pub stroke: Option<f32>,
+    /// 图形相对主体方块的缩放比例（默认 0.5）
+    pub glyph_scale: f32,
+    /// 图形下方是否叠加柔和投影（深底白标开启，浅底纯黑扁平标关闭）
+    pub glyph_shadow: bool,
     /// 底色：从上到下的渐变
     pub background: [Rgb; 2],
     /// 图形的颜色
     pub foreground: Rgb,
 }
 
+impl VectorIcon {
+    /// 未配置图标时的 Aureole 默认应用图标：浅白微渐变底 + 纯黑玫瑰旋环，32px 及以下自动切纯净旋环
+    pub fn aureole() -> Self {
+        Self {
+            path: DEFAULT_LOGO_PATH.trim().into(),
+            small_path: Some(DEFAULT_SMALL_LOGO_PATH.into()),
+            view_box: [0.0, 0.0, 1000.0, 1000.0],
+            stroke: None,
+            glyph_scale: 0.78,
+            glyph_shadow: false,
+            background: [Rgb([0.988, 0.988, 0.992]), Rgb([0.933, 0.937, 0.953])],
+            foreground: Rgb([0.067, 0.071, 0.082]),
+        }
+    }
+
+    fn path_for(&self, size: u32) -> &str {
+        if size <= SMALL_GLYPH_MAX_SIZE { self.small_path.as_deref().unwrap_or(&self.path) } else { &self.path }
+    }
+}
+
 impl Default for VectorIcon {
-    /// 没配置图标时用的：蓝紫渐变上一个白色的窗口
+    /// 用户自定义矢量图标未填完字段时的默认样式（24x24 画布、蓝紫底、白图形）
     fn default() -> Self {
         Self {
             path: "M3 6.5 A2.5 2.5 0 0 1 5.5 4 H18.5 A2.5 2.5 0 0 1 21 6.5 V17.5 A2.5 2.5 0 0 1 18.5 20 H5.5 A2.5 2.5 0 0 1 3 17.5 Z M3 9 H21 M6 6.5 H6.01 M8.5 6.5 H8.51".into(),
+            small_path: None,
             view_box: [0.0, 0.0, 24.0, 24.0],
             stroke: Some(1.6),
+            glyph_scale: GLYPH,
+            glyph_shadow: true,
             background: [Rgb([0.42, 0.45, 0.98]), Rgb([0.24, 0.20, 0.72])],
             foreground: Rgb([1.0, 1.0, 1.0]),
         }
@@ -287,15 +323,22 @@ fn render_square_opaque(icon: &VectorIcon, size: u32) -> Vec<u8> {
         }
     }
     let [vx, vy, vw, vh] = icon.view_box;
-    let fit = if vw > 0.0 && vh > 0.0 { CANVAS * 0.54 * k / vw.max(vh) } else { 1.0 };
+    let ratio = (icon.glyph_scale * 1.08).min(0.82);
+    let fit = if vw > 0.0 && vh > 0.0 { CANVAS * ratio * k / vw.max(vh) } else { 1.0 };
     let offset = [center - (vx + vw * 0.5) * fit, center - (vy + vh * 0.5) * fit];
     let transform = Transform::scale(fit, fit).then_translate(offset[0], offset[1]);
-    let glyph = coverage_svg(&icon.path, icon.stroke, transform, size);
-    let glyph_shadow = blur(&shift(&glyph, size, (8.0 * k).round() as i32), size, 12.0 * k);
+    let glyph = coverage_svg(icon.path_for(size), icon.stroke, transform, size);
     let fg = icon.foreground.linear();
-    for ((px, &g), &s) in out.iter_mut().zip(&glyph).zip(&glyph_shadow) {
-        over(px, [0.0; 3], 0.22 * s);
-        over(px, fg, g);
+    if icon.glyph_shadow {
+        let glyph_shadow = blur(&shift(&glyph, size, (8.0 * k).round() as i32), size, 12.0 * k);
+        for ((px, &g), &s) in out.iter_mut().zip(&glyph).zip(&glyph_shadow) {
+            over(px, [0.0; 3], 0.22 * s);
+            over(px, fg, g);
+        }
+    } else {
+        for (px, &g) in out.iter_mut().zip(&glyph) {
+            over(px, fg, g);
+        }
     }
     out.iter()
         .flat_map(|&[r, g, b, _]| [to_srgb(r), to_srgb(g), to_srgb(b)].map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))
@@ -313,7 +356,8 @@ pub fn render(icon: &VectorIcon, size: u32) -> Vec<u8> {
     let n = (size * size) as usize;
     let center = size as f32 * 0.5;
     let half = BODY * 0.5 * k;
-    let body = coverage(&squircle(center, center, half), None, size);
+    let frame = squircle(center, center, half);
+    let body = coverage(&frame, None, Transform::IDENTITY, size);
 
     // 线性空间、预乘的 RGBA
     let mut out = vec![[0.0f32; 4]; n];
@@ -333,19 +377,32 @@ pub fn render(icon: &VectorIcon, size: u32) -> Vec<u8> {
             over(&mut out[i], color, body[i]);
         }
     }
+    // 浅色扁平底板内沿叠一条极细弱描边，避免落在纯白背景上边界发虚
+    if !icon.glyph_shadow {
+        let rim = coverage(&frame, Some(Stroke::new((4.0 * k).max(1.0))), Transform::IDENTITY, size);
+        for ((px, &r), &b) in out.iter_mut().zip(&rim).zip(&body) {
+            over(px, [0.0; 3], 0.08 * r * b);
+        }
+    }
 
     // 图形：画布等比缩放进方块中央
     let [vx, vy, vw, vh] = icon.view_box;
-    let fit = if vw > 0.0 && vh > 0.0 { BODY * GLYPH * k / vw.max(vh) } else { 1.0 };
+    let fit = if vw > 0.0 && vh > 0.0 { BODY * icon.glyph_scale * k / vw.max(vh) } else { 1.0 };
     let offset = [center - (vx + vw * 0.5) * fit, center - (vy + vh * 0.5) * fit];
     let transform = Transform::scale(fit, fit).then_translate(offset[0], offset[1]);
-    let glyph = coverage_svg(&icon.path, icon.stroke, transform, size);
-    // 图形的投影只落在方块里面
-    let glyph_shadow = blur(&shift(&glyph, size, (8.0 * k).round() as i32), size, 12.0 * k);
+    let glyph = coverage_svg(icon.path_for(size), icon.stroke, transform, size);
     let fg = icon.foreground.linear();
-    for ((px, &g), (&s, &b)) in out.iter_mut().zip(&glyph).zip(glyph_shadow.iter().zip(&body)) {
-        over(px, [0.0; 3], 0.22 * s * b);
-        over(px, fg, g);
+    if icon.glyph_shadow {
+        // 图形的投影只落在方块里面
+        let glyph_shadow = blur(&shift(&glyph, size, (8.0 * k).round() as i32), size, 12.0 * k);
+        for ((px, &g), (&s, &b)) in out.iter_mut().zip(&glyph).zip(glyph_shadow.iter().zip(&body)) {
+            over(px, [0.0; 3], 0.22 * s * b);
+            over(px, fg, g);
+        }
+    } else {
+        for (px, &g) in out.iter_mut().zip(&glyph) {
+            over(px, fg, g);
+        }
     }
 
     out.iter()
@@ -364,7 +421,8 @@ pub fn render_glyph(icon: &VectorIcon, size: u32) -> Vec<u8> {
     let [vx, vy, vw, vh] = icon.view_box;
     let fit = if vw > 0.0 && vh > 0.0 { inner / vw.max(vh) } else { 1.0 };
     let offset = [s * 0.5 - (vx + vw * 0.5) * fit, s * 0.5 - (vy + vh * 0.5) * fit];
-    let glyph = coverage_svg(&icon.path, icon.stroke, Transform::scale(fit, fit).then_translate(offset[0], offset[1]), size);
+    let path = icon.small_path.as_deref().unwrap_or(&icon.path);
+    let glyph = coverage_svg(path, icon.stroke, Transform::scale(fit, fit).then_translate(offset[0], offset[1]), size);
     glyph.iter().flat_map(|&a| [255, 255, 255, (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8]).collect()
 }
 
@@ -386,31 +444,33 @@ fn squircle(cx: f32, cy: f32, half: f32) -> Vec<Command> {
         let angle = i as f32 / N as f32 * std::f32::consts::TAU;
         let (s, c) = angle.sin_cos();
         let p = [cx + half * c.signum() * c.abs().powf(EXP), cy + half * s.signum() * s.abs().powf(EXP)];
-        if i == 0 {
-            path.move_to(p);
-        } else {
-            path.line_to(p);
-        }
+        path.push(if i == 0 { Command::MoveTo(p) } else { Command::LineTo(p) });
     }
-    path.close();
+    path.push(Command::Close);
     path
 }
 
-fn coverage(path: &[Command], transform: Option<Transform>, size: u32) -> Vec<f32> {
-    let mut mask = Mask::new(path);
-    mask.size(size, size).transform(transform).style(Fill::NonZero);
-    mask.render().0.iter().map(|&a| a as f32 / 255.0).collect()
+fn coverage(path: &[Command], stroke: Option<Stroke<'_>>, transform: Transform, size: u32) -> Vec<f32> {
+    let target = Target::Canvas(size, size);
+    let mut mask = Mask::default();
+    let result = match stroke {
+        Some(style) => Stroker::default().stroke_transformed_into(path, style, transform, target, &mut mask),
+        None => raster::Rasterizer::default().fill_into(path.iter().map(|c| c.transform(transform)), Fill::NonZero, target, &mut mask),
+    };
+    if let Err(error) = result {
+        eprintln!("图标路径栅格化失败，跳过这一层（{error:?}）");
+        return vec![0.; size as usize * size as usize];
+    }
+    mask.pixels.into_iter().map(|a| f32::from(a) / 255.).collect()
 }
 
 fn coverage_svg(path: &str, stroke: Option<f32>, transform: Transform, size: u32) -> Vec<f32> {
-    let mut mask = Mask::new(path);
-    mask.size(size, size).transform(Some(transform));
-    if let Some(width) = stroke {
-        let mut style = zeno::Stroke::new(width);
-        style.cap(zeno::Cap::Round).join(zeno::Join::Round);
-        mask.style(style);
+    let (commands, error) = raster::parse_path(path);
+    if let Some(at) = error {
+        eprintln!("图标路径在字节 {at} 处无效，仅绘制可解析的部分");
     }
-    mask.render().0.iter().map(|&a| a as f32 / 255.0).collect()
+    let style = stroke.map(|width| Stroke { cap: Cap::Round, join: Join::Round, ..Stroke::new(width) });
+    coverage(&commands, style, transform, size)
 }
 
 /// 往下挪 `dy` 个像素

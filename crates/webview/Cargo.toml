@@ -1,6 +1,6 @@
 [package]
 name = "aureole-webview"
-version = "0.0.1-beta.7"
+version = "0.0.1-beta.8"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -22,10 +22,10 @@ targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-lin
 [dependencies]
 # 读屏：页面的无障碍节点交给框架（和 aureole-core 用的同一版）
 accesskit = "0.25"
-aureole = { path = "../aureole", version = "0.0.1-beta.7" }
-aureole-core = { path = "../core", version = "0.0.1-beta.7" }
-aureole-render = { path = "../render", version = "0.0.1-beta.7" }
-aureole-runtime = { path = "../runtime", version = "0.0.1-beta.7" }
+aureole = { path = "../aureole", version = "0.0.1-beta.8" }
+aureole-core = { path = "../core", version = "0.0.1-beta.8" }
+aureole-render = { path = "../render", version = "0.0.1-beta.8" }
+aureole-runtime = { path = "../runtime", version = "0.0.1-beta.8" }
 # DevTools 协议返回的截图是 base64
 base64 = "0.23"
 # 页面和应用之间来往的数据、脚本的结果、DevTools 协议都是 JSON
@@ -45,12 +45,12 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "UIView", "UIResponder", "UIColor", "UIApplication", "UIWindow", "UIWindowScene", "UIScene", "UIViewController", "UIScrollView", "objc2-core-foundation"] }
 objc2-core-foundation = "0.3"
 block2 = "0.6"
-aureole-platform = { path = "../platform", version = "0.0.1-beta.7" }
+aureole-platform = { path = "../platform", version = "0.0.1-beta.8" }
 
 # Android：系统的网页组件（WebView），由框架的 Java 活动建、放在元素的位置上
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-aureole-platform = { path = "../platform", version = "0.0.1-beta.7" }
+aureole-platform = { path = "../platform", version = "0.0.1-beta.8" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.3"
@@ -70,6 +70,9 @@ objc2-metal = { version = "0.3", default-features = false, features = ["std", "M
 windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Globalization", "Win32_Graphics_Dxgi_Common", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
+# 标签生命周期示例用真正的伪终端，应用本身不依赖它。
+portable-pty = "0.9"
+async-channel = "2"
 # 接口检查解开截图看像素
 png = "0.18"
 # 测试里把页面发来的值转成结构

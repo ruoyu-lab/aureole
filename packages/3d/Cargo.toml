@@ -42,6 +42,7 @@ aureole = { workspace = true, features = ["gpu"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+aureole = { workspace = true, features = ["gpu"] }
 aureole-kit.workspace = true
 aureole-dock.workspace = true
 aureole-theme = { path = "../theme", default-features = false }

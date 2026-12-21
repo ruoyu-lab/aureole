@@ -1,0 +1,21 @@
+[package]
+name = "aureole-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+description = "Aureole 项目创建、开发运行、双后端检查和离屏预览"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "cargo-aureole"
+path = "src/main.rs"
+
+[dependencies]
+notify.workspace = true

@@ -1,7 +1,7 @@
 //! 节点和树的结构：每个元素一个节点，冷热分开存。
 //!
 //! 绘制遍历、命中测试、布局每帧按节点读的字段（布局节点、绘制属性、子元素、位置、变换……）留在 [`Node`] 里，
-//! 和节点一起存在 `SlotMap`；只在挂载、卸载、事件分发、按名字找元素时才读的（名字、处理器、退场值、子元素的位置）
+//! 和节点一起存在 `Arena`；只在挂载、卸载、事件分发、按名字找元素时才读的（名字、处理器、退场值、子元素的位置）
 //! 放在按同一个键存的冷存储 [`Cold`] 里。节点每大一点，一万个元素的重画就慢一点。
 //! 带内容的元素（文字、输入框……）的种类对象（[`crate::kinds::ElementKind`]）也按同一个键另存，节点上只有一个标记：
 //! 绘制遍历看到容器时不用去查它。
@@ -11,7 +11,7 @@
 use std::ops::{Index, IndexMut};
 
 use animation::Curve;
-use slotmap::{Key as _, KeyData, SecondaryMap, SlotMap, new_key_type};
+use arena::{Arena, Table};
 
 use super::depth::NodeExtra;
 use super::interaction::NodeInput;
@@ -23,24 +23,27 @@ use crate::geometry::Affine;
 use crate::scroll::Scroller;
 use crate::geometry::Rect;
 
-new_key_type! {
-    pub struct NodeId;
-}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum NodeTag {}
+pub type NodeId = arena::Id<NodeTag>;
 
 /// 显示列表里层的标识（元素节点的键）
 pub(super) fn layer_key(id: NodeId) -> u64 {
-    id.data().as_ffi()
+    id.raw()
 }
 
 /// 节点在存储里的下标（同一时刻活着的节点各不相同，删掉后会被新节点重用）：按节点存的密集的表用它
 #[inline(always)]
 pub(super) fn slot_index(id: NodeId) -> usize {
-    id.data().as_ffi() as u32 as usize
+    id.slot()
 }
 
 pub(super) fn layer_node(key: u64) -> NodeId {
-    KeyData::from_ffi(key).into()
+    NodeId::from_raw(key)
 }
+
+/// 一个或两个子节点就地保存，较多时按创建数量分配。
+pub(super) type Children = aureole_inline::InlineVec<NodeId, 2>;
 
 /// 子元素的一个位置：静态子元素，或者一组由 `each` / `child_when` 管理的动态子元素。
 /// 节点的 `children` 是所有位置按顺序展开的结果
@@ -51,10 +54,10 @@ pub(super) enum ChildSlot {
 
 /// 节点上每帧要读的部分（绘制遍历、命中测试、布局、动画推进）
 pub(super) struct Node {
-    pub(super) layout: taffy::NodeId,
+    pub(super) layout: crate::layout_types::NodeId,
     pub(super) paint: Paint,
     pub(super) animations: Vec<AnimSlot>,
-    pub(super) children: Vec<NodeId>,
+    pub(super) children: Children,
     pub(super) text: TextOverrides,
     /// 最近一次布局后的位置，逻辑像素，不含变换
     pub(super) bounds: Rect,
@@ -96,6 +99,7 @@ pub(super) struct Cold {
     /// 样式类名与样式表层叠状态（仅用到类名或样式表的节点才分配）
     pub(super) sheet: Option<Box<super::stylesheet::NodeSheetState>>,
     /// 子元素的位置（静态的和动态的），展开后是节点的 `children`
+    // 只有动态位置、富文本行内元素需要保存展开前的顺序。
     pub(super) slots: Vec<ChildSlot>,
     /// 被移除时要过渡到的属性值
     pub(super) exit: Vec<(PropId, PropertyValue, Option<Curve>)>,
@@ -134,7 +138,7 @@ impl Node {
     /// 交给渲染线程的额外平移：滚动视口的内容层不含滚动偏移（渲染线程按自己推进的滚动加上）
     #[inline]
     pub(super) fn layer_offset(&self) -> [f32; 2] {
-        match (self.scrolled, self.slide()) {
+        match (self.scrolled || self.motion & super::scrolling::sticky::STICKY != 0, self.slide()) {
             (true, Some(a)) => [a[0], a[1]],
             (true, None) => [0.0; 2],
             (false, _) => self.offset(),
@@ -144,12 +148,12 @@ impl Node {
 
 /// 所有节点：热的部分、冷的部分、种类对象按同一个键存；还有用户的根元素和树的结构版本
 pub(super) struct NodeStore {
-    hot: SlotMap<NodeId, Node>,
-    cold: SecondaryMap<NodeId, Cold>,
+    hot: Arena<NodeId, Node>,
+    cold: Table<NodeId, Cold>,
     /// 带内容的节点的种类对象（节点上的 `has_kind` 为真的才有）
-    kinds: SecondaryMap<NodeId, Box<dyn ElementKind>>,
+    kinds: Table<NodeId, Box<dyn ElementKind>>,
     /// 带内容的节点的内容区离四边多远（内边距加边框：左、上、右、下），定位时按布局写（见 `tree/place.rs`）
-    insets: SecondaryMap<NodeId, [f32; 4]>,
+    insets: Table<NodeId, [f32; 4]>,
     /// 用户的根元素（挂在布局的内部根节点下面）
     roots: Vec<NodeId>,
     /// 树的结构版本：增删、重排子元素时加一（选择根按它判断成员表要不要重算）
@@ -164,15 +168,19 @@ pub(super) struct NodeStore {
 impl NodeStore {
     pub(super) fn new() -> Self {
         Self {
-            hot: SlotMap::with_key(),
-            cold: SecondaryMap::new(),
-            kinds: SecondaryMap::new(),
-            insets: SecondaryMap::new(),
+            hot: Arena::new(),
+            cold: Table::new(),
+            kinds: Table::new(),
+            insets: Table::new(),
             roots: Vec::new(),
             structure: 0,
             sorted: false,
             listening: 0,
         }
+    }
+
+    pub(super) fn reserve_batch(&mut self, additional: usize) {
+        self.hot.reserve_batch(additional);
     }
 
     /// 存一个新节点
@@ -290,9 +298,9 @@ impl NodeStore {
         self.hot.len()
     }
 
-    /// 节点的下标（[`slot_index`]）都小于它（存储里第 0 个位置是占位，`capacity` 不算它）
+    /// 节点的下标（[`slot_index`]）都小于它，用于按槽位寻址的临时表
     pub(super) fn slots(&self) -> usize {
-        self.hot.capacity() + 1
+        self.hot.slot_bound()
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = NodeId> + '_ {

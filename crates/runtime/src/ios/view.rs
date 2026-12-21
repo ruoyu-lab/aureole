@@ -23,7 +23,7 @@ use objc2_ui_kit::{
     UITextInputStringTokenizer, UITextInputTokenizer, UITextInputTraits, UITextLayoutDirection, UITextPosition, UITextRange,
     UITextSelectionRect, UITextStorageDirection, UITouch, UITraitCollection, UIView, UIViewController,
 };
-use smallvec::SmallVec;
+use aureole_inline::InlineVec;
 
 use aureole_core::{ImeRequest, InputEvent, Insets, TextInputState, host};
 
@@ -642,7 +642,7 @@ impl AureoleView {
         let active = self.ivars().active.get();
         let composing = self.ivars().snapshot.borrow().composing.is_some();
 
-        let mut core_events: SmallVec<[InputEvent; 4]> = SmallVec::new();
+        let mut core_events: InlineVec<InputEvent, 4> = InlineVec::new();
         let mut pass_to_super: Vec<Retained<UIPress>> = Vec::new();
         let mut any_handled = false;
 

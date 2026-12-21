@@ -34,7 +34,13 @@ media = { workspace = true, optional = true }
 # `camera` 特性
 camera = { workspace = true, optional = true }
 
+[[example]]
+name = "agent"
+required-features = ["agent"]
+
 [features]
+# 显式开启无头命令行入口，普通启动和发布构建无需打开。
+agent = ["runtime/agent"]
 # 默认开分词词典、菜单栏和托盘；不常用、带重依赖的功能由应用自己打开
 default = ["cjk-words", "char-grid", "menus"]
 # 双击选词、Option+方向键在中文、日文里按词走（二进制大约多 2 MB 的词典）；关掉时按字
@@ -53,7 +59,7 @@ svg = ["aureole-core/svg"]
 # `spawn_tokio`、`resource_tokio`、`TokioSpawner`、`TokioPlugin`：在 tokio 运行时上跑需要它的库（reqwest、sqlx、tonic……），结果照样交回主线程
 tokio = ["aureole-core/tokio", "runtime/tokio"]
 # 测试工具：`aureole::testing`（`Harness`、回放、离屏截图）。只在开发依赖里打开：
-# [dev-dependencies] aureole = { version = "0.0.1-beta.7", features = ["testing"] }
+# [dev-dependencies] aureole = { version = "0.0.1-beta.8", features = ["testing"] }
 testing = ["dep:testing", "runtime/testing"]
 # 开发工具：`aureole::devtools`（`DevtoolsPlugin` 连接独立工具窗口，以及文件热加载、重新编译后原地重启、`App::restarts_on_rebuild`）。发布的应用不开，多带开发工具与文件监视依赖
 devtools = ["dep:devtools", "runtime/devtools", "markup?/devtools"]

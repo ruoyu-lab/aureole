@@ -447,7 +447,8 @@ impl Element {
 
     /// 条件为真时显示子元素；条件变假时连同它的绑定和信号一起释放
     #[track_caller]
-    pub fn child_when<V: View>(mut self, when: impl Fn() -> bool + 'static, view: impl Fn() -> V + 'static) -> Self {
+    pub fn child_when<V: View>(mut self, when: impl IntoProp<bool>, view: impl Fn() -> V + 'static) -> Self {
+        let when = when.into_reader();
         let items = move || if when() { vec![()] } else { Vec::new() };
         self.children.push(Child::Dynamic(Box::new(Each { items, key: |_: &()| (), view: move |_| view(), origin: Origin::here(), what: "child_when" })));
         self
@@ -472,12 +473,12 @@ impl Element {
     /// });
     /// ```
     #[track_caller]
-    pub fn child_keyed<K, V>(mut self, key: impl Fn() -> K + 'static, view: impl Fn(K) -> V + 'static) -> Self
+    pub fn child_keyed<K, V>(mut self, key: impl IntoProp<K>, view: impl Fn(K) -> V + 'static) -> Self
     where
         K: PartialEq + Clone + 'static,
         V: View,
     {
-        self.children.push(Child::Dynamic(Box::new(crate::dynamic::Keyed { key, view, origin: Origin::here() })));
+        self.children.push(Child::Dynamic(Box::new(crate::dynamic::Keyed { key: key.into_reader(), view, origin: Origin::here() })));
         self
     }
 

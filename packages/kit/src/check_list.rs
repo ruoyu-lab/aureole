@@ -157,7 +157,7 @@ pub struct CheckList<T: 'static, K: 'static> {
     checked: Signal<Vec<K>>,
     all: Option<SharedText>,
     empty: Option<Rc<dyn Fn() -> Element>>,
-    full_height: bool,
+    virtualized: bool,
     row_height: Option<f32>,
     on_change: Option<Rc<dyn Fn(Vec<K>)>>,
     list_style: Style,
@@ -201,7 +201,7 @@ where
         checked,
         all: None,
         empty: None,
-        full_height: false,
+        virtualized: false,
         row_height: None,
         on_change: None,
         list_style: Style::new(),
@@ -227,12 +227,12 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> CheckList<T, K> {
     }
 
     /// 是否占满父容器高度并启用虚拟滚动（`true` 时仅挂载可视窗口内的行，适合数千条多选列表；`false` 为默认，跟随页面自然高度）
-    pub fn full_height(mut self, full: bool) -> Self {
-        self.full_height = full;
+    pub fn virtualized(mut self, virtualized: bool) -> Self {
+        self.virtualized = virtualized;
         self
     }
 
-    /// 指定虚拟滚动时的固定行高（逻辑像素）；不设时在 `full_height(true)` 下自动按内容实测行高
+    /// 指定虚拟滚动时的固定行高（逻辑像素）；不设时在 `virtualized(true)` 下自动按内容实测行高
     pub fn row_height(mut self, height: impl Number) -> Self {
         self.row_height = Some(height.to_f32().max(1.0));
         self
@@ -276,7 +276,7 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> CheckList<T, K> {
 
     /// 建成元素
     pub fn build(self) -> Element {
-        let CheckList { items, key, row, checked, all, empty, full_height, row_height, on_change, list_style, header_style, row_style, check_style, view, after } = self;
+        let CheckList { items, key, row, checked, all, empty, virtualized, row_height, on_change, list_style, header_style, row_style, check_style, view, after } = self;
         let keys = {
             let (items, key) = (items.clone(), key.clone());
             memo(move || items().iter().map(|t| key(t)).collect::<Vec<K>>())
@@ -303,7 +303,7 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> CheckList<T, K> {
             let of = key.clone();
             let row_style = row_style.clone();
             let check_style = check_style.clone();
-            let rows = if full_height {
+            let rows = if virtualized {
                 let m = aureole::theme::metrics();
                 let default_h = (44.0 + ((m.control_height - 26.0) / 8.0).clamp(0.0, 1.0) * 12.0).round();
                 let scroll = ScrollHandle::new();
@@ -357,13 +357,13 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> CheckList<T, K> {
             };
             let rows = state.attach_container(rows);
             let mut el = column().style(&parts::list::ROOT.style()).style(&list_style);
-            if full_height {
+            if virtualized {
                 el = el.grow(1).min_height(0);
             }
             if has_all { el.child(select_all(state, &header_style)).child(rows) } else { el.child(rows) }
         };
         let mut el = column().child_when(move || !state.shared.get().keys.with(Vec::is_empty), body);
-        if full_height {
+        if virtualized {
             el = el.grow(1).min_height(0);
         }
         let el = match empty {

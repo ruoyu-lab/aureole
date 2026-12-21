@@ -94,7 +94,7 @@ impl Sheet {
 ///             println!("{}", name.get_untracked());
 ///             d.close();
 ///         };
-///         sheet().child(form.field("名字").required(name).control(text_field(name))).actions(actions().confirm("保存", move || form.submit(save)))
+///         sheet().child(form.field("名字", name).required().control(text_field)).actions(actions().confirm("保存", move || form.submit(save)))
 ///     })
 ///     .show();
 /// ```

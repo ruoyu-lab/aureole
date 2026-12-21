@@ -77,7 +77,7 @@ fn tab_opacity(node: &super::Node) -> f32 {
 pub(super) struct FocusCache {
     structure: Option<u64>,
     order: Vec<NodeId>,
-    index: slotmap::SecondaryMap<NodeId, u32>,
+    index: arena::Table<NodeId, u32>,
 }
 
 impl FocusCache {
@@ -221,7 +221,7 @@ impl Tree {
         let lifted = self.drag_drop.lifted();
         let z = |c: &NodeId| if lifted == Some(*c) { i32::MAX } else { self.node_input(*c).map_or(0, |i| i.z) };
         let order = node.children.iter().any(|c| z(c) != 0).then(|| {
-            let mut order = node.children.clone();
+            let mut order = node.children.to_vec();
             order.sort_by_key(z);
             order.into_boxed_slice()
         });

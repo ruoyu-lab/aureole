@@ -194,7 +194,7 @@ impl BundleOptions {
         let icon = match overrides.icon {
             Some(path) => image_source(path),
             None => match &meta["icon"] {
-                Value::Null => VectorIcon::default().into_source(),
+                Value::Null => VectorIcon::aureole().into_source(),
                 Value::String(path) => image_source(in_package(path)),
                 Value::Object(_) => vector_icon(&meta["icon"])?.into_source(),
                 other => return Err(format!("icon 应该是图片路径或矢量图标的表，现在是 {other}")),
@@ -352,7 +352,7 @@ fn vector_icon(table: &Value) -> Result<VectorIcon, String> {
         Value::Null => default.foreground,
         v => color(v)?,
     };
-    Ok(VectorIcon { path, view_box, stroke, background, foreground })
+    Ok(VectorIcon { path, view_box, stroke, background, foreground, ..default })
 }
 
 /// 包标识符只能有字母、数字、点和连字符

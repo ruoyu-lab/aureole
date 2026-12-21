@@ -1,7 +1,7 @@
 //! 引擎级 GPU 实例化三维粒子系统（[`ParticleSystem3D`] / [`ParticleOptions`] / [`EmitterShape`]）：
 //! - 零外部第三方依赖、纯 Rust 确定性高速粒子模拟（单发射器数千至上万粒子仅需 1 次 Instanced Draw Call）；
 //! - 原生支持重力、风场、旋涡湍流、空气阻力、生命周期尺寸曲线、随机自旋与线性 HDR 渐变色（与 5 级物理 HDR Bloom 自动联动）；
-//! - 内置樱花花瓣、夏夜流萤、秋日红枫、冬日飞雪、瀑布水雾五套生态预设，可直接绑定到 [`crate::Viewport3D::particles`] 按 120Hz 自动推进。
+//! - 内置樱花花瓣、夏夜流萤、秋日红枫、冬日飞雪、瀑布水雾五套生态预设，可直接绑定到 [`crate::Viewport3D::driver`] 按 120Hz 自动推进。
 
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
@@ -10,9 +10,7 @@ use std::sync::{Arc, Mutex};
 use crate::camera::OrbitCamera;
 use crate::extend::FrameDriver;
 use crate::math::{Quat, Transform3D, Vec3};
-use crate::renderer::Renderer3D;
 use crate::scene::{InstanceData, NodeId, Scene3D};
-use crate::view::Viewport3D;
 
 /// 粒子发射器唯一编号
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -659,19 +657,5 @@ impl FrameDriver for ParticleSystem3D {
     fn advance(&mut self, scene: &Scene3D, _camera: &OrbitCamera, frame: crate::FrameTime) -> bool {
         self.step(frame, scene);
         self.is_active()
-    }
-}
-
-impl Renderer3D {
-    /// 每帧推进这个粒子系统（同 [`Renderer3D::with_driver`]）
-    pub fn with_particles(self, system: ParticleSystem3D) -> Self {
-        self.with_driver(system)
-    }
-}
-
-impl Viewport3D {
-    /// 每帧推进这个粒子系统；在播时视口连续出帧
-    pub fn particles(self, system: ParticleSystem3D) -> Self {
-        self.driver(system)
     }
 }

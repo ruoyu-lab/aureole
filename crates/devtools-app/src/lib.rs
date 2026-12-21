@@ -26,6 +26,7 @@ pub mod settings;
 pub mod source;
 #[doc(hidden)]
 pub mod ui;
+mod writeback;
 
 use aureole::prelude::*;
 use aureole::TitleBar;

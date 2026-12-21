@@ -61,6 +61,7 @@ mod timer;
 mod transparent;
 mod ui_texture;
 mod uploads;
+mod wait;
 
 // 要画什么的数据在 scene 里，照原来的路径转出：`renderer::Quad`、`renderer::Color` 等照旧能用
 pub use scene::{

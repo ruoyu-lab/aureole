@@ -91,7 +91,7 @@ impl Tree {
     /// 文字的原点（内容区左上角）相对元素左上角的位置
     pub(super) fn text_inset(&self, id: NodeId) -> [f32; 2] {
         let Some(node) = self.nodes.get(id) else { return [0.0, 0.0] };
-        self.layout.try_get(node.layout).map_or([0.0, 0.0], |l| [l.padding.left + l.border.left, l.padding.top + l.border.top])
+        self.layout.try_get(node.layout).map_or([0.0, 0.0], |l| [l.padding.left, l.padding.top])
     }
 
     /// 窗口坐标换算到文字里（相对文字原点）

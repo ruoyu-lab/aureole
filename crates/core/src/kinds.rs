@@ -229,11 +229,11 @@ pub enum AvailableSpace {
 
 impl AvailableSpace {
     /// 布局库给的空间换成这里的（不让布局库的类型出现在公开的接口里）
-    pub(crate) fn from_layout(space: taffy::AvailableSpace) -> Self {
+    pub(crate) fn from_layout(space: crate::layout_types::AvailableSpace) -> Self {
         match space {
-            taffy::AvailableSpace::Definite(v) => Self::Definite(v),
-            taffy::AvailableSpace::MinContent => Self::MinContent,
-            taffy::AvailableSpace::MaxContent => Self::MaxContent,
+            crate::layout_types::AvailableSpace::Definite(v) => Self::Definite(v),
+            crate::layout_types::AvailableSpace::MinContent => Self::MinContent,
+            crate::layout_types::AvailableSpace::MaxContent => Self::MaxContent,
         }
     }
 }

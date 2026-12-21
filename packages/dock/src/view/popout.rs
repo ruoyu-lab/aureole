@@ -19,7 +19,7 @@ use aureole_kit::host;
 use crate::controller::{Dock, PanelHandle, group_border_inset};
 use crate::drag::on_root_drag;
 use crate::interaction::{DragCarrier, Surface, mounted_panels};
-use crate::model::{DockRect, DockSide};
+use crate::model::{DockRect, Side};
 use crate::ops;
 use crate::parts;
 
@@ -117,7 +117,7 @@ pub(super) fn mount_popout_manager(dock: Dock, slots: Rc<RenderSlots>) {
                     if !programmatic_close.get() {
                         let still_exists = dock_close.inner.state.with_untracked(|s| s.popouts.iter().any(|w| w.id == wid_close));
                         if still_exists {
-                            dock_close.dock_window(&wid_close, DockSide::Right);
+                            dock_close.dock_window(&wid_close, Side::Right);
                         }
                     }
                 })

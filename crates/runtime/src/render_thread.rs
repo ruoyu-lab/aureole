@@ -1031,7 +1031,7 @@ impl RenderThread {
         }
         // 开发工具在看这个窗口的帧：各段交给它，按宿主时刻和主线程的那一帧对上
         #[cfg(feature = "devtools")]
-        if devtools::render::watched(self.timing.window) {
+        if devtools::render::is_watched(self.timing.window) {
             let ms = |d: Duration| d.as_secs_f32() * 1000.0;
             let phases = devtools::protocol::RenderPhases {
                 total: ms(work.elapsed().saturating_sub(waited)),
@@ -1055,7 +1055,7 @@ impl RenderThread {
 impl RenderThread {
     /// 每帧开始画之前：模拟显存紧时不留分组缓存（换了才设）；返回这一帧要不要量 GPU 时间（要时没有计时器就建一个）
     fn devtools_frame(&mut self) -> bool {
-        let tight = devtools::perf::tight_vram();
+        let tight = devtools::perf::is_vram_tight();
         if tight != self.timing.tight_vram {
             self.timing.tight_vram = tight;
             self.renderer.set_cache_budget(tight.then_some(0));

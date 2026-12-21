@@ -10,12 +10,11 @@ use std::mem;
 
 use animation::{Curve, CurveTrack, MAX_COMPONENTS, TrackState, Track, Tween};
 
-use taffy::ResolveOrZero;
-
 use super::{ChildSlot, Leave, NodeId, Tree, layer_key, timeline};
 use crate::property::{Mix, PropId, PropertyValue};
 use crate::compositor::{LayerTrack, is_compositor};
 use crate::layout::Length;
+use crate::layout_types::LengthPercentage;
 use crate::geometry::Rect;
 
 /// 这一帧的时刻和在动的动画
@@ -234,10 +233,12 @@ impl Tree {
             };
             let property = slot.property;
             if property == PropId::LAYOUT_POSITION {
-                slot.slide = [out[0], out[1]];
-                // 布局位置的过渡：只改合成层的额外平移，不重建图元
-                self.commit.offset(layer_key(id), node.layer_offset());
-                self.paint.mark_worlds();
+                // 同一宿主时刻可能有多遍写回，位置没变就不再提交。
+                if slot.slide != [out[0], out[1]] {
+                    slot.slide = [out[0], out[1]];
+                    self.commit.offset(layer_key(id), node.layer_offset());
+                    self.paint.mark_worlds();
+                }
                 if !moving {
                     self.accessibility.touch(id);
                 }
@@ -255,8 +256,9 @@ impl Tree {
             if layer && is_compositor(property) {
                 // 合成层的变换、透明度由渲染线程推进上屏；主线程只记下当前值，
                 // 用于命中测试和判断退场结束，不重建图元
-                node.set_value(property, value);
-                self.paint.mark_worlds();
+                if node.set_value(property, value) && property != PropId::OPACITY {
+                    self.paint.mark_worlds();
+                }
                 // 无障碍树里的变换在动画停下时才更新
                 if !moving {
                     self.accessibility.touch(id);
@@ -322,6 +324,7 @@ impl Tree {
     /// 开始退场：把声明的属性过渡到退场值，动画都停下后由 `finish_exits` 卸载
     pub(crate) fn begin_exit(&mut self, id: NodeId) {
         if self.nodes.contains_key(id) {
+            super::stylesheet::freeze_subtree(self, id);
             self.start_exit(id);
             self.anim.exiting.push(id);
         }
@@ -443,14 +446,7 @@ impl Tree {
             PropId::PATH => PropertyValue::Float(self.nodes.kind::<crate::vector::PathBlock>(id).and_then(|b| b.morph.as_ref()).map_or(1.0, |m| m.progress)),
             PropId::WIDTH => PropertyValue::Float(node.bounds.width),
             PropId::HEIGHT => PropertyValue::Float(node.bounds.height),
-            PropId::PADDING | PropId::GAP => {
-                let style = self.layout.style(node.layout);
-                let length = match property {
-                    PropId::PADDING => style.padding.top,
-                    _ => style.gap.width,
-                };
-                PropertyValue::Float(length.resolve_or_zero(None, |_, _| 0.0))
-            }
+            p if p.is_spacing() => PropertyValue::Float(self.layout.spacing_px(node.layout, p)),
             // 不能做动画的属性没有退场动画（声明时已经挡掉）
             _ => PropertyValue::Float(0.0),
         }
@@ -505,7 +501,8 @@ impl Tree {
                     #[cfg(feature = "inspect")]
                     let from = retarget.then(|| super::inspect::sample_now(track, now));
                     track.retarget(now, &components[..len]);
-                    if track.is_moving(now) && !slot.queued {
+                    // 零时长和小于弹簧阈值的变化也要采样一次，把终值交给布局和命中测试。
+                    if retarget && !slot.queued {
                         slot.queued = true;
                         self.anim.active.push((id, index));
                     }
@@ -580,6 +577,7 @@ impl Tree {
             return;
         }
         let current = self.current_value(id, property);
+        self.layout.motion(self.nodes[id].layout, property, false, true);
         let mut slot = AnimSlot::new(property, curve);
         if current.is_simple() {
             let mut components = [0.0; MAX_COMPONENTS];
@@ -622,15 +620,56 @@ impl Tree {
         }
     }
 
-    /// 四边的内边距、两个方向的间距：像素按声明的过渡走（和别的数值属性一样），百分比直接写进布局样式、停掉进行中的过渡
-    pub(super) fn set_spacing(&mut self, id: NodeId, property: PropId, length: Length) {
-        let Length::Pct(_) = length else {
-            let px = if let Length::Px(v) = length { v } else { 0.0 };
-            return self.set_property(id, property, PropertyValue::Float(px));
-        };
-        if !self.interrupt_timeline(id, property, timeline::Incoming::Size(length)) {
-            return;
+    pub(super) fn spacing(&self, id: NodeId, property: PropId) -> LengthPercentage {
+        let s = self.layout.style(self.nodes[id].layout);
+        match property {
+            PropId::PADDING_LEFT => s.padding.left,
+            PropId::PADDING_RIGHT => s.padding.right,
+            PropId::PADDING_TOP => s.padding.top,
+            PropId::PADDING_BOTTOM => s.padding.bottom,
+            PropId::GAP_X => s.gap.width,
+            PropId::GAP_Y => s.gap.height,
+            _ => unreachable!("间距属性必须先按边或轴展开"),
         }
+    }
+
+    pub(super) fn write_spacing(&mut self, id: NodeId, property: PropId, v: LengthPercentage) {
+        self.update_style(id, |s| match property {
+            PropId::PADDING_LEFT => s.padding.left = v,
+            PropId::PADDING_RIGHT => s.padding.right = v,
+            PropId::PADDING_TOP => s.padding.top = v,
+            PropId::PADDING_BOTTOM => s.padding.bottom = v,
+            PropId::GAP_X => s.gap.width = v,
+            PropId::GAP_Y => s.gap.height = v,
+            _ => unreachable!("间距属性必须先按边或轴展开"),
+        });
+    }
+
+    /// 像素值独立过渡。相对长度保留原始表达式，立即交回布局求解。
+    pub(super) fn set_spacing(&mut self, id: NodeId, property: PropId, length: Length) {
+        for &part in property.targets() {
+            self.set_spacing_part(id, part, length);
+        }
+    }
+
+    fn set_spacing_part(&mut self, id: NodeId, property: PropId, length: Length) {
+        if let Length::Px(px) = length {
+            let Some(node) = self.nodes.get_mut(id) else { return };
+            if node.bounds != Rect::default()
+                && let Some(slot) = node.animations.iter_mut().find(|s| s.property == property)
+                && slot.track.is_none()
+            {
+                let current = self.layout.spacing_px(node.layout, property);
+                slot.track = Some(slot.rest(&[current]));
+            }
+            return self.set_property(id, property, PropertyValue::Float(px));
+        }
+        if self.interrupt_timeline(id, property, timeline::Incoming::Size(length)) {
+            self.set_relative_spacing(id, property, length.lp());
+        }
+    }
+
+    pub(super) fn set_relative_spacing(&mut self, id: NodeId, property: PropId, value: LengthPercentage) {
         let Some(node) = self.nodes.get_mut(id) else { return };
         if let Some(index) = node.animations.iter().position(|slot| slot.property == property) {
             let slot = &mut node.animations[index];
@@ -639,11 +678,7 @@ impl Tree {
                 self.anim.active.retain(|&entry| entry != (id, index));
             }
         }
-        let v = length.lp();
-        self.update_style(id, |s| match property {
-            PropId::PADDING => s.padding = taffy::Rect { left: v, right: v, top: v, bottom: v },
-            _ => s.gap = taffy::Size { width: v, height: v },
-        });
+        self.write_spacing(id, property, value);
     }
 
     /// 新值是渐变、几层投影、内阴影（或者正在和它们过渡）：从此刻的样子按进度混合到新值。

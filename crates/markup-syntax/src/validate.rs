@@ -1,26 +1,38 @@
 //! 静态结构与语义校验：对照单一事实来源表 [`crate::schema`] 检验 [`ViewIr`] 与 [`SheetIr`]，
 //! 在编译期与调试期热重载阶段拦截拼写错误、非法属性、未知令牌与不支持的子节点结构。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use crate::ir::{ElementIr, ExprIr, InterpPart, LiteralIr, NodeIr, RuleIr, SelectorIr, SheetIr, ViewIr};
-use crate::lexer::is_ident_continue;
+use crate::ir::{ClassIr, DeclIr, ElementIr, ExprIr, InterpPart, LiteralIr, NodeIr, RuleIr, SelectorIr, SheetIr, ViewIr};
 use crate::parser_aur::is_valid_component_alias;
-use crate::parser_aurs::parse_aurs_with_vars;
-use crate::schema;
+use crate::parser_aurs::parse_aurs_in;
+use crate::schema::{self, PropKind, TokenKindSpec};
 use crate::span::Diagnostic;
 
 /// 校验一份 `.aur` 视图 IR，返回发现的全部错误（空表示通过）。
 pub fn validate_view(ir: &ViewIr) -> Vec<Diagnostic> {
-    validate_view_inner(ir, None)
+    let mut errors = validate_view_structure(ir);
+    let mut vars = crate::StyleScope::default();
+    for inline in &ir.inline_styles {
+        let offset = inline.content_span.start;
+        match parse_aurs_in(&inline.source, &vars) {
+            Err(err) => errors.push(err.shift(offset)),
+            Ok(sheet) => {
+                let strict = ir.styles.is_empty() && sheet.imports.is_empty();
+                vars = sheet.scope;
+                for rule in &sheet.rules {
+                    let mut issues = Vec::new();
+                    validate_rule_inner(rule, strict, &mut issues);
+                    errors.extend(issues.into_iter().map(|e| e.shift(offset)));
+                }
+            }
+        }
+    }
+    errors
 }
 
-/// 在已知外部 `.aurs` 变量表的前提下校验 `.aur` 视图（同步严格校验内联样式块里的 `$var` 与 `$token`）。
-pub fn validate_view_with_vars(ir: &ViewIr, external_vars: &HashMap<String, String>) -> Vec<Diagnostic> {
-    validate_view_inner(ir, Some(external_vars))
-}
-
-fn validate_view_inner(ir: &ViewIr, external_vars: Option<&HashMap<String, String>>) -> Vec<Diagnostic> {
+/// 校验组件引入、元素和属性。拥有文件解析器的调用方在解析完各内联块的导入后再校验样式。
+pub fn validate_view_structure(ir: &ViewIr) -> Vec<Diagnostic> {
     let mut errors = Vec::new();
 
     // 1. 校验顶部组件引入
@@ -44,26 +56,7 @@ fn validate_view_inner(ir: &ViewIr, external_vars: Option<&HashMap<String, Strin
 
     // 2. 校验视图节点树
     validate_node(&ir.root, &mut errors);
-
-    // 3. 校验同文件内联样式块（并把诊断位置精确映射回原 `.aur` 字节偏移）
-    let mut acc_vars = external_vars.cloned().unwrap_or_default();
-    let strict_tokens = external_vars.is_some() || ir.styles.is_empty();
-    for inline in &ir.inline_styles {
-        let delta = inline.content_span.start;
-        match parse_aurs_with_vars(&inline.source, &acc_vars) {
-            Err(err) => errors.push(err.shift(delta)),
-            Ok(sheet) => {
-                for v in &sheet.vars {
-                    acc_vars.insert(v.name.clone(), v.value.clone());
-                }
-                for rule in &sheet.rules {
-                    let mut rule_errs = Vec::new();
-                    validate_rule_inner(rule, strict_tokens, &mut rule_errs);
-                    errors.extend(rule_errs.into_iter().map(|e| e.shift(delta)));
-                }
-            }
-        }
-    }
+    crate::slots::validate(ir, &mut errors);
 
     errors
 }
@@ -126,30 +119,56 @@ fn validate_element(el: &ElementIr, errors: &mut Vec<Diagnostic>) {
     for arg in &el.args {
         validate_expr(arg, errors);
     }
-    for (_, cond, _) in &el.dynamic_classes {
-        validate_expr(cond, errors);
+    let mut axes = HashSet::new();
+    for class in &el.classes {
+        if let ClassIr::Variant(axis, expr) = class {
+            if !axes.insert(axis) {
+                errors.push(Diagnostic::new(format!("重复指定变体 {axis}"), expr.span()));
+            }
+            if matches!(expr, ExprIr::Literal(LiteralIr::Str(v), _) if !v.chars().all(crate::lexer::is_class_char))
+                || matches!(expr, ExprIr::Literal(v, _) if !matches!(v, LiteralIr::Str(_)))
+            {
+                errors.push(Diagnostic::new("变体需要单个类名片段", expr.span()));
+            }
+        }
     }
+    for expr in el.classes.iter().filter_map(ClassIr::expression) {
+        validate_expr(expr, errors);
+    }
+    validate_declarations(&el.style, true, errors);
 
     for attr in &el.attrs {
         validate_expr(&attr.value, errors);
         if is_custom_component {
             continue;
         }
-        // 写成字符串的长度在编译时就查，运行时不会因为写错而丢掉这个属性
-        if let ExprIr::Literal(LiteralIr::Str(text), span) = &attr.value
-            && let Some(problem) = if takes_several_values(&attr.name) {
-                several_values_problem(&attr.name, text)
-            } else if schema::prop_spec(&attr.name).is_some_and(|p| p.kind == schema::PropKind::Length) {
-                length_text_problem(text)
-            } else {
-                None
-            }
+        if let ExprIr::Ident(word, _) | ExprIr::Literal(LiteralIr::Str(word), _) = &attr.value
+            && (attr.name == "placement" || matches!(attr.value, ExprIr::Ident(..)))
+            && let Some(problem) = keyword_problem(&attr.name, word)
         {
-            errors.push(Diagnostic::new(format!("`{}` 的值不对：{problem}", attr.name), *span));
+            errors.push(Diagnostic::new(problem, attr.value.span()));
         }
         let allowed_extra = spec.is_some_and(|s| s.extra_attrs.contains(&attr.name.as_str()));
+        if !allowed_extra {
+            let problem = match &attr.value {
+                ExprIr::Literal(LiteralIr::Str(text), span) if attr.name == "exit" || schema::prop_spec(&attr.name).is_some() || takes_several_values(&attr.name) => {
+                    if !schema::prop_spec(&attr.name).is_some_and(|p| p.kind == PropKind::String) {
+                        validate_value_tokens(text, *span, errors);
+                    }
+                    style_value_problem(&attr.name, text)
+                }
+                _ => match crate::values::expand_attr(attr) {
+                    Err(problem) => Some(problem),
+                    Ok(fields) if fields.is_empty() => attribute_problem(&attr.name, &attr.value),
+                    Ok(fields) => fields.iter().find_map(|field| attribute_problem(&field.name, &field.value)),
+                },
+            };
+            if let Some(problem) = problem {
+                errors.push(Diagnostic::new(format!("`{}` 的值不对：{problem}", attr.name), attr.value.span()));
+            }
+        }
         if !allowed_extra
-            && schema::prop_spec(&attr.name).is_none()
+            && (!schema::allows_core_property(&el.tag, &attr.name) || schema::prop_spec(&attr.name).is_none())
             && !schema::is_shorthand_prop(&attr.name)
             && !schema::is_element_special_attr(&attr.name)
         {
@@ -162,7 +181,8 @@ fn validate_element(el: &ElementIr, errors: &mut Vec<Diagnostic>) {
                 .map(|p| p.name)
                 .chain(schema::SHORTHAND_PROPS.iter().copied())
                 .chain(schema::ELEMENT_SPECIAL_ATTRS.iter().copied())
-                .chain(spec.into_iter().flat_map(|s| s.extra_attrs.iter().copied()));
+                .chain(spec.into_iter().flat_map(|s| s.extra_attrs.iter().copied()))
+                .filter(|name| schema::allows_core_property(&el.tag, name));
             if let Some(hint) = schema::suggest(&attr.name, candidates) {
                 diag = diag.with_hint(format!("你是不是想写 `{hint}`？"));
             }
@@ -182,6 +202,22 @@ fn validate_element(el: &ElementIr, errors: &mut Vec<Diagnostic>) {
     }
 
     for child in &el.children {
+        if el.tag == "rich_text" && let NodeIr::Element(span) = child && span.tag == "span" {
+            if !span.classes.is_empty() {
+                errors.push(Diagnostic::new("富文本片段没有独立的元素节点，请直接写文字属性或行内 style", span.span));
+            }
+            for decl in &span.style {
+                let allowed = match decl.prop.as_str() {
+                    "color" => !decl.value.contains("linear(") && !decl.value.contains("radial(") && !decl.value.contains("conic("),
+                    "font_size" | "font_weight" | "font_family" | "italic" | "underline" | "strikethrough" => true,
+                    "letter_spacing" => !decl.value.contains('$'),
+                    _ => false,
+                };
+                if !allowed {
+                    errors.push(Diagnostic::new(format!("富文本片段不支持这项样式 `{}`，请使用文字属性或内联元素", decl.prop), decl.span));
+                }
+            }
+        }
         validate_node(child, errors);
     }
 }
@@ -202,109 +238,216 @@ pub fn length_text_problem(text: &str) -> Option<String> {
     }
     let number = ["%", "fr", "px", "vw", "vh", "rem", "em"].iter().find_map(|unit| t.strip_suffix(unit)).unwrap_or(t);
     match number.trim().parse::<f32>() {
-        Ok(_) => None,
-        Err(_) => Some(format!("“{t}”不是长度。{HINT}")),
+        Ok(v) if v.is_finite() => None,
+        _ => Some(format!("“{t}”不是长度。{HINT}")),
     }
+}
+
+fn attribute_problem(prop: &str, expr: &ExprIr) -> Option<String> {
+    match expr {
+        ExprIr::Token(token, _) => token_problem(prop, token, true),
+        ExprIr::Literal(LiteralIr::Dimension(_, unit), _) => {
+            let valid = match schema::prop_spec(prop)?.kind {
+                PropKind::Float => unit == "px",
+                PropKind::Angle => matches!(unit.as_str(), "deg" | "rad" | "turn"),
+                PropKind::Length => matches!(unit.as_str(), "px" | "%" | "em" | "rem" | "vw" | "vh" | "fr"),
+                _ => true,
+            };
+            (!valid).then(|| format!("`{prop}` 不支持单位 `{unit}`"))
+        }
+        _ => None,
+    }
+}
+
+fn token_problem(prop: &str, name: &str, single: bool) -> Option<String> {
+    let kind = schema::prop_spec(prop)?.kind;
+    let valid = match schema::theme_token_kind(name)? {
+        TokenKindSpec::Color => matches!(kind, PropKind::Fill | PropKind::Color)
+            || (!single && matches!(prop, "shadow" | "focus_ring" | "stroke" | "filter")),
+        TokenKindSpec::Metric => matches!(kind, PropKind::Float | PropKind::Length)
+            || (!single && matches!(prop, "shadow" | "focus_ring" | "stroke" | "filter" | "background" | "border_color" | "color")),
+    };
+    (!valid).then(|| format!("主题令牌 `${name}` 不能用于 `{prop}`"))
+}
+
+fn keyword_problem(name: &str, word: &str) -> Option<String> {
+    if name == "placement" && !schema::OVERLAY_PLACEMENTS.contains(&word) {
+        return Some(format!("浮层位置 `{word}` 无效，请使用 {}", schema::OVERLAY_PLACEMENTS.join("、")));
+    }
+    if matches!(name, "justify" | "align_content") {
+        let canonical = if word.contains('-') { word.replace('-', "_") } else { format!("space_{word}") };
+        if schema::layout_variant(name, &canonical).is_some() {
+            return Some(format!("`{name}` 的值 `{word}` 无效，请用 `{canonical}`"));
+        }
+    }
+    None
 }
 
 /// 能写几个值、由生成代码拆开再设的属性（`padding: 4px 10px`、`border: 1px $line`），不按一个值查
 fn takes_several_values(prop: &str) -> bool {
-    prop == "padding" || schema::is_shorthand_prop(prop)
+    matches!(prop, "padding" | "gap") || schema::is_shorthand_prop(prop)
 }
 
-/// 能写几个值的（简写和 `padding`）：按空白拆开（`calc(..)` 里的空白不算），每一段按它的种类查
-fn several_values_problem(prop: &str, v: &str) -> Option<String> {
-    let parts = split_top_level(v);
-    let each = |check: &dyn Fn(&str) -> Option<String>| parts.iter().filter(|p| !p.starts_with('$')).find_map(|p| check(p));
-    let number = |p: &str| p.strip_suffix("px").unwrap_or(p).parse::<f32>().is_err().then(|| format!("“{p}”不是数"));
-    match prop {
-        "padding" | "margin" | "margin_x" | "margin_y" | "inset" | "inset_x" | "inset_y" | "size" => each(&length_text_problem),
-        "translation" | "transform_origin" | "stroke_range" => each(&number),
-        "full_width" | "full_height" | "full_size" => (!matches!(v, "true" | "false")).then(|| format!("“{v}”要写 true 或 false")),
-        "border" => {
-            let parts: Vec<&str> = parts.into_iter().filter(|p| !p.eq_ignore_ascii_case("solid")).collect();
-            match parts.as_slice() {
-                [] => None,
-                [one] if one.eq_ignore_ascii_case("none") || *one == "0" => None,
-                [width, color] => number(width).or_else(|| (!color.starts_with('$')).then(|| color_text_problem(color)).flatten()),
-                _ => Some(format!("“{v}”要写成“宽度 颜色”，比如 1px $line")),
+/// 检查静态样式值、主题令牌类型与过渡目标。复杂结构再由核心解析器核对。
+pub fn style_value_problem(prop: &str, value: &str) -> Option<String> {
+    let v = value.trim();
+    if let Some(error) = keyword_problem(prop, v) {
+        return Some(error);
+    }
+    if prop == "grid_area" { return crate::grid::area(v); }
+    if prop == "animation" && v != "none" {
+        return Some("命名动画请写在定义 @keyframes 的样式表规则里".into());
+    }
+    if prop == "exit" {
+        let mut parts = crate::values::motion_segments(v).peekable();
+        if parts.peek().is_none() { return Some("退场需要属性名和目标值".into()); }
+        return parts.find_map(|part| crate::values::exit_segment(part).err());
+    }
+    if prop == "transition" {
+        if crate::values::motion_segments(v).next().is_none() {
+            return Some("过渡需要属性名".into());
+        }
+        for seg in crate::values::motion_segments(v) {
+            let parts = crate::values::split_value_items(seg);
+            if let Some((name, args)) = parts.split_first() {
+                if schema::prop_spec(name).is_none() {
+                    return Some(format!("`transition` 里的 `{name}` 不是属性"));
+                }
+                if !schema::is_animatable(name) {
+                    return Some(format!("属性 `{name}` 不支持过渡动画"));
+                }
+                if let Err(error) = crate::values::curve(args) {
+                    return Some(error);
+                }
             }
         }
-        _ => None,
+        return None;
     }
-}
-
-/// 按空白拆开，括号里的空白不算（`calc(100% - 8px) 12px` 是两段）
-fn split_top_level(v: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let (mut depth, mut start) = (0i32, None);
-    for (i, c) in v.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            c if c.is_whitespace() && depth == 0 => {
-                if let Some(s) = start.take() {
-                    parts.push(&v[s..i]);
-                }
-                continue;
+    if takes_several_values(prop) {
+        match crate::values::expand_text(prop, v) {
+            Err(error) => return Some(error),
+            Ok(fields) if !fields.is_empty() => {
+                return fields.into_iter().find_map(|(name, part)| style_value_problem(name, part));
             }
             _ => {}
         }
-        start.get_or_insert(i);
-    }
-    if let Some(s) = start {
-        parts.push(&v[s..]);
-    }
-    parts
-}
-
-/// 样式表里一条声明的值不对时说哪里不对：长度、数、颜色在编译时就查（和核心的解析一样，或者比它松）；
-/// 带 `$` 主题令牌的、渐变、角度、枚举这些留给运行时（不对时记警告、不设这个属性）
-pub fn style_value_problem(prop: &str, value: &str) -> Option<String> {
-    let v = value.trim();
-    if takes_several_values(prop) {
-        return several_values_problem(prop, v);
-    }
-    if v.contains('$') {
-        return None;
     }
     let kind = schema::prop_spec(prop)?.kind;
-    match kind {
-        schema::PropKind::Length => length_text_problem(v),
-        schema::PropKind::Float => {
-            let named_weight = prop == "font_weight" && matches!(v, "thin" | "light" | "normal" | "regular" | "medium" | "semibold" | "bold" | "black");
-            let number = v.strip_suffix("px").unwrap_or(v).trim();
-            (!named_weight && number.parse::<f32>().is_err()).then(|| format!("“{v}”不是数"))
+    if kind == PropKind::String {
+        return None;
+    }
+    if v.contains('$') {
+        let mut start = 0;
+        let mut sample = String::new();
+        for (range, name) in crate::values::tokens(v) {
+            if let Some(problem) = token_problem(prop, name, range.len() == v.len()) {
+                return Some(problem);
+            }
+            sample.push_str(&v[start..range.start]);
+            sample.push_str(match schema::theme_token_kind(name)? {
+                TokenKindSpec::Metric => "1",
+                TokenKindSpec::Color => "#123456",
+            });
+            start = range.end;
         }
-        schema::PropKind::Int => v.parse::<i32>().is_err().then(|| format!("“{v}”不是整数")),
-        schema::PropKind::Usize => v.parse::<usize>().is_err().then(|| format!("“{v}”不是非负整数")),
-        schema::PropKind::Color => color_text_problem(v),
-        schema::PropKind::Fill => fill_text_problem(v),
+        if start != 0 {
+            sample.push_str(&v[start..]);
+            return style_value_problem(prop, &sample);
+        }
+    }
+    match kind {
+        PropKind::Length => length_text_problem(v),
+        PropKind::Float => {
+            let number = crate::values::scalar(prop, v);
+            (!number.parse::<f32>().is_ok_and(f32::is_finite)).then(|| format!("“{v}”不是数"))
+        }
+        PropKind::Int => v.parse::<i32>().is_err().then(|| format!("“{v}”不是整数")),
+        PropKind::Usize => v.parse::<usize>().is_err().then(|| format!("“{v}”不是非负整数")),
+        PropKind::Color => color_text_problem(v),
+        PropKind::Fill => fill_text_problem(v),
+        PropKind::Bool => (!matches!(v, "true" | "false")).then(|| format!("“{v}”要写 true 或 false")),
+        PropKind::Angle => angle_problem(v),
+        PropKind::Structured if prop == "grid_areas" => crate::grid::areas(v).err(),
+        PropKind::Structured if matches!(prop, "grid_row" | "grid_column") => crate::grid::place(v),
+        PropKind::Structured if matches!(prop, "columns" | "rows" | "auto_columns" | "auto_rows") => crate::grid::tracks(v, false).err(),
+        PropKind::Structured if matches!(prop, "grid_flow" | "direction" | "focus_arrows" | "drag_preview_axis" | "align" | "align_self"
+            | "justify_items" | "justify_self" | "justify" | "align_content") =>
+        {
+            schema::layout_variant(prop, v).is_none().then(|| format!("`{prop}` 不支持 `{v}`"))
+        }
+        PropKind::Structured if prop == "shadow" && v != "none" => {
+            crate::values::motion_segments(v).find_map(|layer| {
+                let parts = crate::values::split_value_items(layer);
+                let parts = parts.strip_prefix(&["inset"]).unwrap_or(&parts);
+                let Some((color, lengths)) = parts.split_last() else { return Some("投影需要颜色".into()) };
+                if !(2..=4).contains(&lengths.len()) || lengths.iter().any(|p| !is_number(p)) {
+                    return Some(format!("投影 `{layer}` 需要 x、y、可选的模糊与扩展半径，最后写颜色"));
+                }
+                color_text_problem(color)
+            })
+        }
         _ => None,
     }
 }
 
-/// 填充：颜色（和核心一样按开头认），或者 `linear(..)`、`radial(..)`、`conic(..)` 渐变（括号里的留给运行时）
-fn fill_text_problem(v: &str) -> Option<String> {
-    let lower = v.to_ascii_lowercase();
-    if v.starts_with('#') || lower == "transparent" || lower.starts_with("rgb") {
-        return color_text_problem(v);
-    }
-    let gradient = ["linear(", "radial(", "conic("].iter().any(|f| lower.starts_with(f)) && lower.ends_with(')');
-    (!gradient).then(|| format!("“{v}”不是颜色也不是渐变：颜色写 #rrggbb、rgb(..)、transparent 或 $accent 这类，渐变写 linear(..)、radial(..)、conic(..)"))
+fn is_number(s: &str) -> bool {
+    s.strip_suffix("px").unwrap_or(s).trim().parse::<f32>().is_ok_and(f32::is_finite)
 }
 
-/// 颜色：`transparent`、`#rgb`、`#rgba`、`#rrggbb`、`#rrggbbaa`、`rgb(..)`、`rgba(..)`（括号里的分量留给运行时）
-fn color_text_problem(v: &str) -> Option<String> {
+pub(crate) fn angle_problem(v: &str) -> Option<String> {
+    let valid = ["deg", "rad", "turn", "turns"].iter().any(|unit| {
+        v.strip_suffix(unit).is_some_and(|n| n.trim().parse::<f32>().is_ok_and(f32::is_finite))
+    });
+    (!valid).then(|| format!("“{v}”需要带单位的角度（deg、rad、turn）"))
+}
+
+/// 渐变的顶层逗号分隔参数，颜色函数中的逗号不分段。
+fn fill_text_problem(v: &str) -> Option<String> {
+    if v.starts_with('#') || v.eq_ignore_ascii_case("transparent") || v.get(..3).is_some_and(|s| s.eq_ignore_ascii_case("rgb")) {
+        return color_text_problem(v);
+    }
+    let Some(inner) = ["linear(", "radial(", "conic("].iter().find_map(|prefix| v.strip_prefix(prefix)).and_then(|s| s.strip_suffix(')')) else {
+        return Some(format!("“{v}”不是颜色也不是渐变，请写颜色或 linear(..)、radial(..)、conic(..)"));
+    };
+    let mut stops = 0;
+    for part in crate::values::motion_segments(inner) {
+        let items = crate::values::split_value_items(part);
+        match items.as_slice() {
+            ["at", x, y] if is_number(x) && is_number(y) => {}
+            ["in", "oklab" | "srgb" | "linear"] => {}
+            ["radius", r] if is_number(r) => {}
+            [angle] if angle_problem(angle).is_none() => {}
+            [color, rest @ ..] => {
+                if let Some(problem) = color_text_problem(color) {
+                    return Some(problem);
+                }
+                if rest.len() > 1 || rest.first().is_some_and(|n| !is_number(n.strip_suffix('%').unwrap_or(n))) {
+                    return Some(format!("渐变色标位置无效 `{part}`"));
+                }
+                stops += 1;
+            }
+            [] => return Some("渐变参数为空".into()),
+        }
+    }
+    (stops == 0).then(|| "渐变至少要一个色标".into())
+}
+
+pub(crate) fn color_text_problem(v: &str) -> Option<String> {
     let lower = v.to_ascii_lowercase();
     let ok = if lower == "transparent" {
         true
     } else if let Some(hex) = v.strip_prefix('#') {
         matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else if let Some(inner) = lower.strip_prefix("rgb(").or_else(|| lower.strip_prefix("rgba(")).and_then(|s| s.strip_suffix(')')) {
+        let channels: Vec<_> = inner.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|c| !c.is_empty()).collect();
+        (3..=4).contains(&channels.len()) && channels.iter().enumerate().all(|(i, c)| {
+            let (value, limit) = c.strip_suffix('%').map_or((*c, if i == 3 { 1. } else { 255. }), |n| (n, 100.));
+            value.parse::<f32>().is_ok_and(|v| (0.0..=limit).contains(&v))
+        })
     } else {
-        (lower.starts_with("rgb(") || lower.starts_with("rgba(")) && lower.ends_with(')')
+        false
     };
-    (!ok).then(|| format!("“{v}”不是颜色：写 #rgb、#rrggbb、#rrggbbaa、rgb(r, g, b)、rgba(r, g, b, a)、transparent，或者主题颜色 $accent 这类"))
+    (!ok).then(|| format!("“{v}”不是颜色，请写 #rgb、#rgba、#rrggbb、#rrggbbaa、rgb(..)、rgba(..)、transparent 或主题颜色"))
 }
 
 /// `calc(..)` 这类的结构：括号配对、只有算式的字符、字母只能是函数名（后面跟括号）或者紧跟在数字后面的单位
@@ -396,7 +539,11 @@ fn validate_rule_inner(rule: &RuleIr, check_tokens: bool, errors: &mut Vec<Diagn
     for sel in &rule.selectors {
         validate_selector(sel, rule.span, errors);
     }
-    for decl in &rule.decls {
+    validate_declarations(&rule.decls, check_tokens, errors);
+}
+
+fn validate_declarations(decls: &[DeclIr], check_tokens: bool, errors: &mut Vec<Diagnostic>) {
+    for decl in decls {
         if !schema::is_style_prop(&decl.prop) {
             if schema::prop_spec(&decl.prop).is_some() {
                 errors.push(
@@ -424,7 +571,7 @@ fn validate_rule_inner(rule: &RuleIr, check_tokens: bool, errors: &mut Vec<Diagn
         if check_tokens {
             validate_value_tokens(&decl.value, decl.span, errors);
         }
-        if schema::is_style_prop(&decl.prop)
+        if decl.animation.is_none() && schema::is_style_prop(&decl.prop)
             && let Some(problem) = style_value_problem(&decl.prop, &decl.value)
         {
             errors.push(Diagnostic::new(format!("`{}` 的值不对：{problem}", decl.prop), decl.span));
@@ -448,52 +595,16 @@ fn validate_selector(sel: &SelectorIr, span: crate::span::Span, errors: &mut Vec
 }
 
 fn validate_value_tokens(value: &str, span: crate::span::Span, errors: &mut Vec<Diagnostic>) {
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    let mut in_quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
+    for (_, name) in crate::values::tokens(value) {
+        if schema::theme_token_kind(name).is_none() {
+            let mut diag = Diagnostic::new(format!("样式表未知变量或主题令牌 `${name}`"), span);
+            let all = schema::PALETTE_TOKENS.iter().chain(schema::METRIC_TOKENS.iter()).copied();
+            if let Some(hint) = schema::suggest(name, all) {
+                diag = diag.with_hint(format!("你是不是想写 `${hint}`？（或在文件顶部先声明 `${name}: ...;`）"));
+            } else {
+                diag = diag.with_hint(format!("请在 `.aurs` 顶部声明 `${name}: ...;`，或使用内置主题令牌如 `$surface`、`$text`、`$accent`"));
             }
-            if b == q {
-                in_quote = None;
-            }
-            i += 1;
-            continue;
+            errors.push(diag);
         }
-        if b == b'"' || b == b'\'' {
-            in_quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == b'$' {
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() {
-                let ch = value[end..].chars().next().unwrap();
-                if is_ident_continue(ch) {
-                    end += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let name = &value[start..end];
-            if schema::theme_token_kind(name).is_none() {
-                let mut diag = Diagnostic::new(format!("样式表未知变量或主题令牌 `${name}`"), span);
-                let all = schema::PALETTE_TOKENS.iter().chain(schema::METRIC_TOKENS.iter()).copied();
-                if let Some(hint) = schema::suggest(name, all) {
-                    diag = diag.with_hint(format!("你是不是想写 `${hint}`？（或在文件顶部先声明 `${name}: ...;`）"));
-                } else {
-                    diag = diag.with_hint(format!("请在 `.aurs` 顶部声明 `${name}: ...;`，或使用内置主题令牌如 `$surface`、`$text`、`$accent`"));
-                }
-                errors.push(diag);
-            }
-            i = end;
-            continue;
-        }
-        i += 1;
     }
 }

@@ -11,16 +11,13 @@ use std::rc::Rc;
 
 use aureole_core::property::PropId;
 use aureole_core::{
-    Date, Element, FocusHandle, Key, KeyEvent, Length, Placement, Property, PropertyValue,
+    Date, Element, FocusHandle, Length, Placement, Property,
     StyleSheet, Time, View,
 };
 use reactive::{Memo, Signal};
 use scene::Color;
 
-use crate::runtime::CompiledAurComponent;
-
-/// 声明式子组件的默认插槽保留键（供无参 `<slot />` / `slot` 渲染调用方传入的子内容）。
-pub const DEFAULT_SLOT: &str = "__default_slot";
+use crate::hot::PageScope;
 
 /// `.aur` 表达式在运行期求值得到的动态值。
 #[derive(Clone, Debug, PartialEq)]
@@ -241,12 +238,35 @@ impl From<PathBuf> for Val {
 /// 动作回调类型别名。
 pub type ActionFn = Rc<dyn Fn(&[Val])>;
 
+/// 仅在派发期间借用原生事件。
+#[derive(Clone)]
+pub struct EventHandler {
+    event: std::any::TypeId,
+    pub(crate) invoke: EventFn,
+}
+type EventFn = Rc<dyn Fn(&dyn Any)>;
+
+macro_rules! event_types {
+    ($($ty:ident => [$($name:ident),+]),+ $(,)?) => {
+        impl EventHandler {
+            pub(crate) fn accepts(&self, name: &str) -> bool {
+                match name {
+                    $($(stringify!($name))|+ => self.event == std::any::TypeId::of::<aureole_core::$ty>(),)+
+                    _ => false,
+                }
+            }
+        }
+    };
+}
+markup_syntax::native_events!(event_types);
+
 /// 视图插槽回调类型别名：由 `.rs` 侧构造任意 `impl View`（包括第三方组件、泛型表格、图表、停靠布局），
 /// 经 `slot(...)` / `<slot of={...} />` 零适配嵌入 `.aur` 并参与热重载。
 pub type SlotFn = Rc<dyn Fn() -> Element>;
 
 /// 开放自定义组件工厂类型：供官方包或第三方组件接入调试期热重载。
 pub type ComponentFactory = Rc<dyn Fn(ComponentProps) -> Element>;
+type Factories = HashMap<String, (Option<usize>, ComponentFactory)>;
 
 // 限于视图的 UI 线程，不把句柄放进可展开、可遍历的 Val。
 #[derive(Clone)]
@@ -387,35 +407,6 @@ impl ComponentProps {
     }
 }
 
-thread_local! {
-    static GLOBAL_COMPONENTS: RefCell<HashMap<String, ComponentFactory>> = RefCell::default();
-}
-
-/// 在当前 UI 线程全局注册一个开放自定义组件工厂，供 `.aur` 调试热重载直接按名字（如 `"kit::badge"` 或 `"MyCard"`）实例化。
-///
-/// 发布构建采用静态零开销代码展开，不依赖此注册表。
-pub fn register_component(name: impl Into<String>, factory: impl Fn(ComponentProps) -> Element + 'static) {
-    GLOBAL_COMPONENTS.with(|reg| {
-        reg.borrow_mut().insert(name.into(), Rc::new(factory));
-    });
-}
-
-/// 从全局注册表查找自定义组件工厂（同时回退匹配路径尾段，如 `kit::badge` 可命中 `"kit::badge"` 或 `"badge"`）。
-pub fn lookup_component(name: &str) -> Option<ComponentFactory> {
-    GLOBAL_COMPONENTS.with(|reg| {
-        let map = reg.borrow();
-        if let Some(f) = map.get(name) {
-            return Some(f.clone());
-        }
-        if let Some((_, tail)) = name.rsplit_once("::")
-            && let Some(f) = map.get(tail)
-        {
-            return Some(f.clone());
-        }
-        None
-    })
-}
-
 /// 绑定表中的单个条目。
 #[derive(Clone)]
 pub enum Binding {
@@ -431,8 +422,8 @@ pub enum Binding {
     F32Signal(Signal<f32>),
     /// 双向双精度信号（供 `number_field`）
     F64Signal(Signal<f64>),
-    /// 双向无符号索引信号（供 `select`、`segmented`、`radio_group`）
-    UsizeSignal(Signal<usize>),
+    /// 保留真实键类型的双向选项绑定。
+    Choice(ChoiceBinding),
     /// 双向颜色信号（供 `color_picker`）
     ColorSignal(Signal<Color>),
     /// 双向日期信号（供 `date_picker`、`calendar`）
@@ -453,6 +444,8 @@ pub enum Binding {
     Slot(SlotFn),
     /// 事件动作处理器（接收已求值的参数切片）
     Action(ActionFn),
+    /// 在派发期借用原始事件，保留停止传播、指针捕获等能力。
+    Event(EventHandler),
 }
 
 impl Binding {
@@ -465,7 +458,7 @@ impl Binding {
             Self::BoolSignal(s) => Val::Bool(s.get()),
             Self::F32Signal(s) => Val::Float(f64::from(s.get())),
             Self::F64Signal(s) => Val::Float(s.get()),
-            Self::UsizeSignal(s) => Val::Int(s.get() as i64),
+            Self::Choice(choice) => (choice.read)(),
             Self::ColorSignal(s) => Val::Color(s.get()),
             Self::DateSignal(s) => Val::Str(s.get().to_string()),
             Self::OptDateSignal(s) => s.get().map_or(Val::None, |d| Val::Str(d.to_string())),
@@ -473,13 +466,13 @@ impl Binding {
             Self::OptTimeSignal(s) => s.get().map_or(Val::None, |t| Val::Str(t.to_string())),
             Self::PathSignal(s) => s.get().map_or(Val::None, |p| Val::Str(p.display().to_string())),
             Self::PathsSignal(s) => Val::List(s.get().into_iter().map(|p| Val::Str(p.display().to_string())).collect()),
-            Self::Focus(_) | Self::Slot(_) | Self::Action(_) => Val::None,
+            Self::Focus(_) | Self::Slot(_) | Self::Action(_) | Self::Event(_) => Val::None,
         }
     }
 
     /// 是否需要动态订阅求值。
     pub fn is_reactive(&self) -> bool {
-        !matches!(self, Self::Value(_) | Self::Focus(_) | Self::Slot(_) | Self::Action(_))
+        !matches!(self, Self::Value(_) | Self::Focus(_) | Self::Slot(_) | Self::Action(_) | Self::Event(_))
     }
 }
 
@@ -525,9 +518,30 @@ impl IntoBinding for Signal<f64> {
     }
 }
 
-impl IntoBinding for Signal<usize> {
+/// 可直接用于选择控件的键。无载荷枚举通过 `#[derive(aureole::ViewData)]` 自动实现。
+pub trait ViewChoice: FromVal + Into<Val> + Clone + PartialEq + 'static {}
+
+impl ViewChoice for usize {}
+
+type ChoiceRenderer = dyn Fn(&markup_syntax::ElementIr, &ViewBindings) -> Element;
+
+/// 热重载选择控件使用的类型化构造器，持有原始信号。
+#[derive(Clone)]
+pub struct ChoiceBinding {
+    read: Rc<dyn Fn() -> Val>,
+    pub(crate) render: Rc<ChoiceRenderer>,
+    pub(crate) accepts: fn(&Val) -> bool,
+    pub(crate) key_type: &'static str,
+}
+
+impl<T: ViewChoice> IntoBinding for Signal<T> {
     fn into_binding(self) -> Binding {
-        Binding::UsizeSignal(self)
+        Binding::Choice(ChoiceBinding {
+            read: Rc::new(move || self.get().into()),
+            render: Rc::new(move |el, bindings| crate::runtime::build_choice(self, el, bindings)),
+            accepts: |v| T::from_val(v).is_some(),
+            key_type: type_name::<T>(),
+        })
     }
 }
 
@@ -856,15 +870,27 @@ where
     }
 }
 
+/// 仅在视图重建的一次挂载期间移交焦点。相同名字换绑到另一份数据时不抢焦点。
+#[derive(Clone, PartialEq, Eq)]
+struct EditorKey {
+    name: String,
+    value: Signal<String>,
+}
+
+#[derive(Default)]
+struct Editors {
+    focused: Option<EditorKey>,
+    restore: Option<EditorKey>,
+}
+
 /// 一份视图的运行期绑定表（克隆廉价，内部共享）。
 #[derive(Clone, Default)]
 pub struct ViewBindings {
     entries: Rc<HashMap<String, Binding>>,
     native: Rc<HashMap<String, NativeValue>>,
-    components: Rc<HashMap<String, ComponentFactory>>,
-    aur_components: Rc<HashMap<String, CompiledAurComponent>>,
-    rust_aliases: Rc<HashMap<String, String>>,
-    active_sheet: Option<Signal<StyleSheet>>,
+    components: Rc<Factories>,
+    page: Option<PageScope>,
+    editors: Option<Rc<RefCell<Editors>>>,
     locals: Vec<(String, Val)>,
 }
 
@@ -872,6 +898,43 @@ impl ViewBindings {
     /// 空绑定表。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn for_preview(mut self) -> Self {
+        self.editors = Some(Rc::default());
+        self
+    }
+
+    pub(crate) fn prepare_remount(&self) {
+        if let Some(editors) = &self.editors {
+            let mut editors = editors.borrow_mut();
+            editors.restore = editors.focused.clone();
+        }
+    }
+
+    pub(crate) fn finish_remount(&self) {
+        if let Some(editors) = &self.editors {
+            editors.borrow_mut().restore = None;
+        }
+    }
+
+    pub(crate) fn track_editor(&self, el: Element, name: &str, value: Signal<String>, handle: Option<FocusHandle>) -> Element {
+        let Some(editors) = self.editors.clone() else { return el };
+        let key = EditorKey { name: name.to_owned(), value };
+        let mut el = el;
+        if editors.borrow().restore.as_ref() == Some(&key) {
+            editors.borrow_mut().restore = None;
+            let handle = handle.unwrap_or_default();
+            el = el.focus_handle(handle).on_mount(move || handle.focus());
+        }
+        el.on_focus(move |on| {
+            let mut state = editors.borrow_mut();
+            if on {
+                state.focused = Some(key.clone());
+            } else if state.focused.as_ref() == Some(&key) {
+                state.focused = None;
+            }
+        })
     }
 
     /// 按原始 Rust 类型绑定视图局部的值或信号句柄，供 [ComponentProps::typed] 读取。
@@ -937,65 +1000,45 @@ impl ViewBindings {
         self
     }
 
-    /// 在当前视图局部注册一个开放自定义组件工厂（优先于全局注册表）。
+    /// 为当前视图及它导入的子组件登记原生构造器。名称与导入的 Rust 路径精确匹配。
     pub fn component(mut self, name: impl Into<String>, factory: impl Fn(ComponentProps) -> Element + 'static) -> Self {
-        Rc::make_mut(&mut self.components).insert(name.into(), Rc::new(factory));
+        Rc::make_mut(&mut self.components).insert(name.into(), (None, Rc::new(factory)));
         self
     }
 
-    /// 查找自定义组件工厂（先查本视图局部表，再查全局注册表；自动展开 `import` 声明的 Rust 路径别名）。
-    pub fn lookup_component(&self, name: &str) -> Option<ComponentFactory> {
-        let resolved = self.rust_aliases.get(name).map_or(name, String::as_str);
-        if let Some(f) = self.components.get(resolved).or_else(|| self.components.get(name)) {
-            return Some(f.clone());
-        }
-        if let Some((_, tail)) = resolved.rsplit_once("::")
-            && let Some(f) = self.components.get(tail)
-        {
-            return Some(f.clone());
-        }
-        lookup_component(resolved).or_else(|| lookup_component(name))
-    }
-
-    /// 绑定声明式 `.aur` 子组件表、Rust 组件路径别名表与当前作用域样式表信号（供热重载引擎注入）。
-    pub(crate) fn with_declarative_imports(
-        mut self,
-        aur_components: Rc<HashMap<String, CompiledAurComponent>>,
-        rust_aliases: Rc<HashMap<String, String>>,
-        active_sheet: Option<Signal<StyleSheet>>,
-    ) -> Self {
-        self.aur_components = aur_components;
-        self.rust_aliases = rust_aliases;
-        self.active_sheet = active_sheet;
+    /// 宏为编译期已知的组件登记参数个数，保存视图时可提前发现签名变化。
+    #[doc(hidden)]
+    pub fn __component(mut self, name: &str, count: usize, factory: impl Fn(ComponentProps) -> Element + 'static) -> Self {
+        Rc::make_mut(&mut self.components).insert(name.into(), (Some(count), Rc::new(factory)));
         self
     }
 
-    /// 派生给声明式 `.aur` 子组件的独立绑定表（保留宿主注册的开放组件工厂，隔离外层字段与局部变量）。
-    pub(crate) fn fork_for_child(
-        &self,
-        aur_components: Rc<HashMap<String, CompiledAurComponent>>,
-        rust_aliases: Rc<HashMap<String, String>>,
-        child_sheet: Option<Signal<StyleSheet>>,
-    ) -> Self {
+    pub(crate) fn factory(&self, path: &str) -> Option<&(Option<usize>, ComponentFactory)> {
+        self.components.get(path)
+    }
+
+    pub(crate) fn component_path(&self, name: &str) -> String {
+        self.page.as_ref().and_then(|p| p.alias(name)).unwrap_or_else(|| name.to_owned())
+    }
+
+    pub(crate) fn with_page(mut self, page: PageScope) -> Self {
+        self.page = Some(page);
+        self
+    }
+
+    pub(crate) fn fork_for_child(&self, page: PageScope) -> Self {
         Self {
-            entries: Rc::default(),
-            native: Rc::default(),
             components: self.components.clone(),
-            aur_components,
-            rust_aliases,
-            active_sheet: child_sheet,
-            locals: Vec::new(),
+            page: Some(page),
+            editors: self.editors.clone(),
+            ..Self::default()
         }
     }
 
-    /// 当前视图作用域生效的样式表信号（用于向 `<slot />` 传入子内容延续词法作用域样式）。
-    pub(crate) fn active_sheet(&self) -> Option<Signal<StyleSheet>> {
-        self.active_sheet
-    }
+    pub(crate) fn active_sheet(&self) -> Option<Signal<StyleSheet>> { self.page.as_ref().map(|p| p.sheet) }
 
-    /// 查找由 `<import>` / `import` 引入的声明式 `.aur` 子组件。
-    pub(crate) fn lookup_aur_component(&self, name: &str) -> Option<CompiledAurComponent> {
-        self.aur_components.get(name).cloned()
+    pub(crate) fn lookup_aur_component(&self, name: &str) -> Option<PageScope> {
+        self.page.as_ref()?.child(name)
     }
 
     /// 派生带循环局部变量的绑定视图（如 `for item in items` 的 `item`）。
@@ -1015,6 +1058,23 @@ impl ViewBindings {
         self.entries.get(name).cloned()
     }
 
+    /// 注册原生事件处理器。类型与同名 Rust 元素方法的参数一致。
+    pub fn bind_event<E: 'static>(mut self, name: impl Into<String>, f: impl Fn(&E) + 'static) -> Self {
+        let name = name.into();
+        let handler = EventHandler {
+            event: std::any::TypeId::of::<E>(),
+            invoke: Rc::new(move |event| {
+                if let Some(event) = event.downcast_ref::<E>() {
+                    f(event);
+                } else {
+                    tracing::warn!(expected = type_name::<E>(), "事件类型与 Rust 声明不一致");
+                }
+            }),
+        };
+        self.insert(name, Binding::Event(handler));
+        self
+    }
+
     /// 调用具名动作。
     pub fn invoke(&self, name: &str, args: &[Val]) {
         if let Some(Binding::Action(f)) = self.entries.get(name) {
@@ -1031,18 +1091,6 @@ pub trait ViewMethodsBridge: Clone + 'static {
     /// 把结构体的方法注册进绑定表（默认无操作）。
     fn register_view_methods(&self, bindings: ViewBindings) -> ViewBindings {
         bindings
-    }
-}
-
-/// 辅助函数：把一个结构体字段按反射能力尽力注册进 `ViewBindings`（无感跳过不可转换的内部字段）。
-pub trait MaybeIntoBinding {
-    /// 若可绑定为视图值则返回 `Some(Binding)`，否则 `None`。
-    fn maybe_into_binding(self) -> Option<Binding>;
-}
-
-impl<T: IntoBinding> MaybeIntoBinding for T {
-    fn maybe_into_binding(self) -> Option<Binding> {
-        Some(self.into_binding())
     }
 }
 
@@ -1074,7 +1122,7 @@ impl FromVal for i32 {
 }
 impl FromVal for usize {
     fn from_val(v: &Val) -> Option<Self> {
-        v.as_i64().map(|n| n.max(0) as usize)
+        v.as_i64().and_then(|n| usize::try_from(n).ok())
     }
 }
 impl FromVal for f32 {
@@ -1098,56 +1146,53 @@ impl FromVal for Color {
     }
 }
 
-/// 抽取按键事件的规范键名（命名键如 `"Escape"` / `"Enter"` / `"ArrowDown"`，字符键如 `"a"`）。
-pub fn key_event_name(e: &KeyEvent) -> String {
-    match &e.key {
-        Key::Named(n) => n.name().to_owned(),
-        Key::Character(s) => s.to_string(),
-        _ => String::new(),
-    }
-}
-
 /// 按名称解析浮层摆放位置（如 `"bottom_start"`、`"top"`、`"right_end"`）。
 pub fn parse_placement(name: &str) -> Option<Placement> {
     Some(match name.trim() {
         "top" => Placement::top(),
-        "top_start" | "top-start" => Placement::top().start(),
-        "top_end" | "top-end" => Placement::top().end(),
+        "top_start" => Placement::top().start(),
+        "top_end" => Placement::top().end(),
         "bottom" => Placement::bottom(),
-        "bottom_start" | "bottom-start" => Placement::bottom().start(),
-        "bottom_end" | "bottom-end" => Placement::bottom().end(),
+        "bottom_start" => Placement::bottom().start(),
+        "bottom_end" => Placement::bottom().end(),
         "left" => Placement::left(),
-        "left_start" | "left-start" => Placement::left().start(),
-        "left_end" | "left-end" => Placement::left().end(),
+        "left_start" => Placement::left().start(),
+        "left_end" => Placement::left().end(),
         "right" => Placement::right(),
-        "right_start" | "right-start" => Placement::right().start(),
-        "right_end" | "right-end" => Placement::right().end(),
+        "right_start" => Placement::right().start(),
+        "right_end" => Placement::right().end(),
         _ => return None,
     })
 }
 
+/// 解析视图元素的过渡声明，供静态编译和热重载共用。
+pub fn apply_transition_spec(mut el: Element, raw: &str) -> Element {
+    for seg in markup_syntax::values::motion_segments(raw) {
+        let parts = markup_syntax::values::split_value_items(seg);
+        if let Some((name, args)) = parts.split_first()
+            && let Some(prop) = PropId::from_name(name).and_then(Property::from_id)
+            && let Ok(curve) = crate::sheet::parse_curve(args)
+        {
+            el = el.transition(prop, curve);
+        } else {
+            tracing::warn!("无法应用过渡声明 `{seg}`");
+        }
+    }
+    el
+}
+
 /// 解析 `.aur` 元素的 `exit` 退场动画声明并挂到元素上（支持多条逗号分隔与可选缓动曲线，如 `"opacity 0 120ms ease_out, scale 0.96"`）。
 pub fn apply_exit_spec(mut el: Element, raw: &str) -> Element {
-    for seg in raw.split(',') {
-        let parts: Vec<&str> = seg.split_whitespace().collect();
-        let [pname, raw_val, curve_parts @ ..] = parts.as_slice() else { continue };
-        let Some(pid) = PropId::from_name(pname) else { continue };
-        let Some(prop) = Property::from_id(pid) else { continue };
-        let value = if let Ok(n) = raw_val.strip_suffix("px").unwrap_or(raw_val).parse::<f32>() {
-            PropertyValue::Float(n)
-        } else if let Ok(v) = PropId::TINT.metadata().parse(raw_val)
-            && let Some(c) = v.get::<Color>().copied()
-        {
-            PropertyValue::Color(c)
-        } else {
-            continue;
-        };
-        if curve_parts.is_empty() {
-            el = el.exit(prop, value);
-        } else if let Ok(curve) = crate::sheet::parse_curve(curve_parts) {
-            el = el.exit_with(prop, value, curve);
-        } else {
-            el = el.exit(prop, value);
+    for seg in markup_syntax::values::motion_segments(raw) {
+        let item = markup_syntax::values::exit_segment(seg).and_then(|(name, raw, curve)| {
+            let prop = PropId::from_name(name).and_then(Property::from_id).ok_or_else(|| format!("无效属性 {name}"))?;
+            let value = crate::sheet::frame_value(prop.id(), raw)?;
+            Ok((prop, value, curve.map(crate::sheet::compile_curve)))
+        });
+        match item {
+            Ok((prop, value, Some(curve))) => el = el.exit_with(prop, value, curve),
+            Ok((prop, value, None)) => el = el.exit(prop, value),
+            Err(problem) => tracing::warn!("无法应用退场声明 `{seg}`，{problem}"),
         }
     }
     el

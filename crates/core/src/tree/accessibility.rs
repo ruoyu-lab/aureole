@@ -26,7 +26,7 @@ use accesskit::{
     TreeId, TreeInfo, TreeUpdate,
 };
 use reactive::batch;
-use slotmap::{Key as _, KeyData, SecondaryMap};
+use arena::Table;
 
 use super::interaction::KeyScroll;
 use super::route::{finish_edit, send_click};
@@ -98,7 +98,7 @@ pub(crate) struct Accessibility {
     /// 有辅助技术在用：只有这时才记脏节点、生成更新
     active: bool,
     /// 只有声明了无障碍属性的元素才有（装箱：表按元素的下标排，空位只占一个指针）
-    pub(super) props: SecondaryMap<NodeId, Box<NodeProps>>,
+    pub(super) props: Table<NodeId, Box<NodeProps>>,
     /// 声明了 `accessibility_live` 的元素个数：没有时不用往上找实时区域
     live: usize,
     dirty: Vec<NodeId>,
@@ -106,7 +106,7 @@ pub(crate) struct Accessibility {
     root_dirty: bool,
     /// 重新布局过：更新前比较一遍边界
     relayout: bool,
-    sent: SecondaryMap<NodeId, Sent>,
+    sent: Table<NodeId, Sent>,
     /// 根节点的子节点
     root: Vec<NodeId>,
     stamp: u32,
@@ -114,7 +114,7 @@ pub(crate) struct Accessibility {
     focus: Option<AxId>,
     title: String,
     /// 虚拟子节点的前缀，和反查
-    runs: SecondaryMap<NodeId, u64>,
+    runs: Table<NodeId, u64>,
     owners: HashMap<u64, NodeId>,
     next_run: u64,
     /// 上一次更新发了多少个节点（测试和基准用）
@@ -181,7 +181,7 @@ impl Accessibility {
 
 /// 节点在无障碍树里的编号
 pub fn accessibility_id(id: NodeId) -> AxId {
-    AxId(id.data().as_ffi())
+    AxId(id.raw())
 }
 
 /// 元素在父元素里的位置和大小（根元素、浮层相对窗口）
@@ -283,7 +283,7 @@ impl Tree {
             return;
         }
         let a = &mut self.accessibility;
-        let Some(props) = a.props.entry(id).map(|e| e.or_default()) else { return };
+        let Some(props) = a.props.get_or_default(id) else { return };
         let (hidden, live) = (props.hidden, props.live.is_some());
         f(props);
         if props.live.is_some() != live {
@@ -512,7 +512,7 @@ impl Tree {
             self.nodes
                 .get(id)
                 .and_then(|node| node.animations.get(index))
-                .is_some_and(|slot| matches!(slot.property, PropId::WIDTH | PropId::HEIGHT | PropId::PADDING | PropId::GAP))
+                .is_some_and(|slot| matches!(slot.property, PropId::WIDTH | PropId::HEIGHT) || slot.property.is_spacing())
         })
     }
 
@@ -933,7 +933,7 @@ impl Tree {
         let (element, child) = if id.0 & VIRTUAL != 0 {
             (*self.accessibility.owners.get(&((id.0 & !VIRTUAL) >> 32))?, Some(id.0 as u32))
         } else {
-            (KeyData::from_ffi(id.0).into(), None)
+            (NodeId::from_raw(id.0), None)
         };
         self.nodes.contains_key(element).then_some((element, child))
     }

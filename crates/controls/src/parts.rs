@@ -291,7 +291,7 @@ pub mod slider {
 
     /// 横着的外壳：宽 200
     pub static ROOT: Part = Part::new("slider", |m| dim(m).width(200).height(16).radius(8));
-    /// 竖着的外壳（`Slider::vertical`）：高 200
+    /// 竖着的外壳（`Slider::direction`）：高 200
     pub static ROOT_VERTICAL: Part = Part::new("slider.vertical", |m| dim(m).width(16).height(200).radius(8));
     /// 横着的轨道（`track_style`）
     pub static TRACK: Part = Part::new("slider.track", |_| Style::new().height(4).radius(2).background(tone(|p| p.track)));

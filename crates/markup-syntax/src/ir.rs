@@ -108,15 +108,60 @@ pub enum NodeIr {
     },
 }
 
+impl NodeIr {
+    /// 按源码顺序访问所有元素，包含条件的两支和列表模板。
+    pub fn visit_elements(&self, visit: &mut impl FnMut(&ElementIr)) {
+        let children = match self {
+            Self::Element(el) => {
+                visit(el);
+                &el.children
+            }
+            Self::If { then_branch, else_branch, .. } => {
+                for node in then_branch {
+                    node.visit_elements(visit);
+                }
+                else_branch
+            }
+            Self::For { body, .. } => body,
+        };
+        for child in children {
+            child.visit_elements(visit);
+        }
+    }
+}
+
+/// 视图的类名声明。列表绑定可同时提供多个以空白分隔的类名。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClassIr {
+    /// 单个静态类名。
+    Static(String),
+    /// 类名字符串表达式或插值。
+    Binding(ExprIr),
+    /// 条件成立时添加一个类名。
+    When(String, ExprIr),
+    /// 命名变体，展开为一个带轴名前缀的类。
+    Variant(String, ExprIr),
+}
+
+impl ClassIr {
+    /// 此声明中需要校验和捕获的表达式。
+    pub fn expression(&self) -> Option<&ExprIr> {
+        match self {
+            Self::Static(_) => None,
+            Self::Binding(e) | Self::When(_, e) | Self::Variant(_, e) => Some(e),
+        }
+    }
+}
+
 /// 元素或基础控件节点。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementIr {
     /// 元素种类名（如 `column`、`text`、`button`、`text_field`）
     pub tag: String,
-    /// 静态样式类名列表（按书写顺序）
-    pub classes: Vec<String>,
-    /// 动态条件类名：`(类名, 条件表达式, 源码范围)`
-    pub dynamic_classes: Vec<(String, ExprIr, Span)>,
+    /// 按书写顺序列出的静态类名、类名绑定与条件类名。
+    pub classes: Vec<ClassIr>,
+    /// 元素的行内样式声明，优先于样式表，低于直接属性。
+    pub style: Vec<DeclIr>,
     /// 位置参数（如 `text("你好")`、`button("保存")`、`text_field(name)`）
     pub args: Vec<ExprIr>,
     /// 命名属性列表（含简写属性与控件参数）
@@ -312,6 +357,8 @@ impl ExprIr {
 /// 一份 `.aurs` 样式表的中间表示（嵌套规则与嵌套 `@media` 已展平，保持书写顺序）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct SheetIr {
+    /// 本样式表对后续导入方可见的变量、组合与动画。
+    pub scope: crate::StyleScope,
     /// `@import "./tokens.aurs";` 引入的外部样式表列表（按书写顺序）
     pub imports: Vec<StyleUse>,
     /// 文件顶层声明的局部样式变量（已按声明顺序解析）
@@ -348,12 +395,41 @@ pub enum MediaCondIr {
     Regular,
     /// 宽屏尺寸档（`SizeClass::Wide`）
     Wide,
+    /// 矮屏
+    Short,
+    /// 中等高度
+    MediumHeight,
+    /// 高屏
+    Tall,
+    /// 高度大于宽度
+    Portrait,
+    /// 宽高相同
+    Square,
+    /// 宽度大于高度
+    Landscape,
+    /// 最小缩放因子
+    MinScale(f32),
+    /// 最大缩放因子
+    MaxScale(f32),
+    /// 最小宽高比
+    MinAspectRatio(f32),
+    /// 最大宽高比
+    MaxAspectRatio(f32),
     /// 深色外观
     Dark,
     /// 浅色外观
     Light,
     /// 系统开启减弱动态效果
     ReducedMotion,
+}
+
+/// 按最近的匹配祖先求值的容器条件。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainerIr {
+    /// 空名匹配任意已声明的容器。
+    pub name: String,
+    /// 同一个容器上的各项约束。
+    pub conditions: Vec<MediaCondIr>,
 }
 
 /// 一条展平后的样式规则。
@@ -363,6 +439,8 @@ pub struct RuleIr {
     pub selectors: Vec<SelectorIr>,
     /// 关联的 `@media` 响应式条件列表（空表示无条件规则，多项全部成立时生效）
     pub media: Vec<MediaCondIr>,
+    /// 嵌套容器条件，各自独立寻找祖先。
+    pub containers: Vec<ContainerIr>,
     /// 属性声明列表
     pub decls: Vec<DeclIr>,
     /// 源码范围
@@ -374,9 +452,9 @@ pub struct RuleIr {
 pub enum StateIr {
     /// `:hover`
     Hovered,
-    /// `:focused` / `:focus`
+    /// `:focus`
     Focused,
-    /// `:pressed` / `:active`
+    /// `:pressed`
     Pressed,
     /// `:selected`
     Selected,
@@ -389,18 +467,23 @@ pub enum StateIr {
 }
 
 impl StateIr {
+    /// 样式表中的规范拼写，不含冒号。
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Hovered => "hover",
+            Self::Focused => "focus",
+            Self::Pressed => "pressed",
+            Self::Selected => "selected",
+            Self::Checked => "checked",
+            Self::Open => "open",
+            Self::Disabled => "disabled",
+        }
+    }
+
     /// 从 `.aurs` 冒号后的名字解析。
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "hover" | "hovered" => Some(Self::Hovered),
-            "focus" | "focused" => Some(Self::Focused),
-            "pressed" | "active" => Some(Self::Pressed),
-            "selected" => Some(Self::Selected),
-            "checked" => Some(Self::Checked),
-            "open" => Some(Self::Open),
-            "disabled" => Some(Self::Disabled),
-            _ => None,
-        }
+        [Self::Hovered, Self::Focused, Self::Pressed, Self::Selected, Self::Checked, Self::Open, Self::Disabled]
+            .into_iter().find(|s| s.name() == name)
     }
 
     /// 规范名称（对应 `aureole_core::State` 变体名）。
@@ -426,6 +509,52 @@ pub enum CombinatorIr {
     Child,
     /// 紧邻后继兄弟（`+`）
     NextSibling,
+    /// 任意后继兄弟（`~`）。
+    FollowingSibling,
+}
+
+/// 兄弟元素中的结构位置。序号从 1 开始，按挂载顺序计算。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChildPositionIr {
+    /// 第一个子元素。
+    First,
+    /// 最后一个子元素。
+    Last,
+    /// 唯一的子元素。
+    Only,
+    /// 正数第 step * n + offset 项，n 从零开始。
+    Nth {
+        /// 步长，可以为负或零。
+        step: i32,
+        /// 起点。
+        offset: i32,
+    },
+    /// 由末尾倒数第 step * n + offset 项。
+    NthLast {
+        /// 步长，可以为负或零。
+        step: i32,
+        /// 起点。
+        offset: i32,
+    },
+}
+
+impl std::fmt::Display for ChildPositionIr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, step, offset) = match *self {
+            Self::First => return f.write_str("first_child"),
+            Self::Last => return f.write_str("last_child"),
+            Self::Only => return f.write_str("only_child"),
+            Self::Nth { step, offset } => ("nth_child", step, offset),
+            Self::NthLast { step, offset } => ("nth_last_child", step, offset),
+        };
+        match (step, offset) {
+            (2, 0) => write!(f, "{name}(even)"),
+            (2, 1) => write!(f, "{name}(odd)"),
+            (0, b) => write!(f, "{name}({b})"),
+            (a, 0) => write!(f, "{name}({a}n)"),
+            (a, b) => write!(f, "{name}({a}n{b:+})"),
+        }
+    }
 }
 
 /// 复合选择器（作用在同一个元素上）。
@@ -437,6 +566,12 @@ pub struct CompoundSelectorIr {
     pub part: Option<String>,
     /// 类名列表（不含 `.`）
     pub classes: Vec<String>,
+    /// 排除的类。
+    pub excluded_classes: Vec<String>,
+    /// 排除的动态状态。
+    pub excluded_states: Vec<StateIr>,
+    /// 结构位置列表。
+    pub positions: Vec<ChildPositionIr>,
     /// 状态列表
     pub states: Vec<StateIr>,
 }
@@ -453,6 +588,13 @@ impl CompoundSelectorIr {
         for c in &other.classes {
             if !self.classes.contains(c) {
                 self.classes.push(c.clone());
+            }
+        }
+        self.excluded_classes.extend(other.excluded_classes.iter().cloned());
+        self.excluded_states.extend(other.excluded_states.iter().copied());
+        for p in &other.positions {
+            if !self.positions.contains(p) {
+                self.positions.push(*p);
             }
         }
         for s in &other.states {
@@ -491,12 +633,114 @@ impl SelectorIr {
 }
 
 /// 样式规则里的一条属性声明：`prop: value;`。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeclIr {
+    /// 已链接的本地关键帧。普通属性以及 animation: none 不需要轨道。
+    pub animation: Option<Box<crate::values::AnimationIr>>,
     /// 属性名（`snake_case`）
     pub prop: String,
     /// 展开局部变量后的规范值文本（保留主题 `$token` 引用与 `calc(...)`）
     pub value: String,
     /// 源码范围
     pub span: Span,
+}
+
+impl NodeIr {
+    /// 清除位置以按语义比较两份视图。只用于副本，保留原树供诊断与定位。
+    pub fn clear_spans(&mut self) {
+        match self {
+            NodeIr::Element(el) => {
+                el.span = Span::default();
+                for a in &mut el.args {
+                    strip_spans_expr(a);
+                }
+                for cls in &mut el.classes {
+                    if let ClassIr::Binding(e) | ClassIr::When(_, e) | ClassIr::Variant(_, e) = cls {
+                        strip_spans_expr(e);
+                    }
+                }
+                for decl in &mut el.style {
+                    decl.span = Span::default();
+                }
+                for attr in &mut el.attrs {
+                    attr.span = Span::default();
+                    strip_spans_expr(&mut attr.value);
+                }
+                for ev in &mut el.events {
+                    ev.span = Span::default();
+                    strip_spans_expr(&mut ev.handler);
+                }
+                for ch in &mut el.children {
+                    ch.clear_spans();
+                }
+            }
+            NodeIr::If { cond, then_branch, else_branch, span } => {
+                *span = Span::default();
+                strip_spans_expr(cond);
+                for n in then_branch {
+                    n.clear_spans();
+                }
+                for n in else_branch {
+                    n.clear_spans();
+                }
+            }
+            NodeIr::For { key, iter, body, span, .. } => {
+                *span = Span::default();
+                if let Some(k) = key {
+                    strip_spans_expr(k);
+                }
+                strip_spans_expr(iter);
+                for n in body {
+                    n.clear_spans();
+                }
+            }
+        }
+    }
+
+}
+
+fn strip_spans_expr(expr: &mut ExprIr) {
+    match expr {
+        ExprIr::Ident(_, s) | ExprIr::Literal(_, s) | ExprIr::Token(_, s) => *s = Span::default(),
+        ExprIr::Field { base, span, .. } => {
+            *span = Span::default();
+            strip_spans_expr(base);
+        }
+        ExprIr::Interp { parts, span } => {
+            *span = Span::default();
+            for p in parts {
+                if let InterpPart::Expr(e) = p {
+                    strip_spans_expr(e);
+                }
+            }
+        }
+        ExprIr::Unary { expr, span, .. } => {
+            *span = Span::default();
+            strip_spans_expr(expr);
+        }
+        ExprIr::Binary { left, right, span, .. } => {
+            *span = Span::default();
+            strip_spans_expr(left);
+            strip_spans_expr(right);
+        }
+        ExprIr::Ternary { cond, then_expr, else_expr, span } => {
+            *span = Span::default();
+            strip_spans_expr(cond);
+            strip_spans_expr(then_expr);
+            strip_spans_expr(else_expr);
+        }
+        ExprIr::Call { callee, args, span } => {
+            *span = Span::default();
+            strip_spans_expr(callee);
+            for a in args {
+                strip_spans_expr(a);
+            }
+        }
+        ExprIr::Tuple(items, span) | ExprIr::List(items, span) => {
+            *span = Span::default();
+            for i in items {
+                strip_spans_expr(i);
+            }
+        }
+    }
 }

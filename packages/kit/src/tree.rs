@@ -200,7 +200,7 @@ pub struct Tree<T: Clone + 'static, K: Clone + Eq + Hash + 'static> {
     load: Option<Rc<dyn Fn(T)>>,
     selected: Option<Signal<Option<K>>>,
     expanded: Option<Signal<Vec<K>>>,
-    full_height: bool,
+    virtualized: bool,
     row_height: Option<f32>,
     on_change: Option<Rc<dyn Fn(Option<K>)>>,
     box_style: Style,
@@ -241,7 +241,7 @@ where
         load: None,
         selected: None,
         expanded: None,
-        full_height: false,
+        virtualized: false,
         row_height: None,
         on_change: None,
         box_style: Style::new(),
@@ -281,8 +281,8 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Tree<T, K> {
 
     /// 是否占满父元素的高度并启用虚拟滚动（`true` 时只挂载看得见的行，没有自己的底，适合成百上千条；
     /// `false` 时与内容等高，跟着页面滚）
-    pub fn full_height(mut self, full: bool) -> Self {
-        self.full_height = full;
+    pub fn virtualized(mut self, virtualized: bool) -> Self {
+        self.virtualized = virtualized;
         self
     }
 
@@ -298,7 +298,7 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Tree<T, K> {
         self
     }
 
-    /// 覆写卡片外框样式（`full_height(false)` 模式生效）
+    /// 覆写卡片外框样式（`virtualized(false)` 模式生效）
     pub fn box_style(mut self, style: &Style) -> Self {
         self.box_style = self.box_style.extend(style);
         self
@@ -330,7 +330,7 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Tree<T, K> {
 
     /// 建成元素
     pub fn build(self) -> Element {
-        let Tree { roots, key, row, children, load, selected, expanded, full_height, row_height, on_change, box_style, row_style, arrow_style, loading_style, view, after } = self;
+        let Tree { roots, key, row, children, load, selected, expanded, virtualized, row_height, on_change, box_style, row_style, arrow_style, loading_style, view, after } = self;
         let expanded = expanded.unwrap_or_else(|| signal(Vec::new()));
         let selected = selected.unwrap_or_else(|| signal(None));
         let rows = signal(Vec::<TreeNode<T, K>>::new());
@@ -363,7 +363,7 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Tree<T, K> {
         };
         let id = TreeNode::identity;
         let root = column().style(&part::ROOT.style()).accessibility_role(Role::Tree);
-        let root = if full_height {
+        let root = if virtualized {
             let height = row_height.unwrap_or_else(|| aureole::theme::metrics().control_height);
             let scroll = ScrollHandle::new();
             follow(state, scroll, height);

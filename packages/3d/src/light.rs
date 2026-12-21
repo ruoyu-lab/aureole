@@ -496,7 +496,7 @@ impl RayTracedEffects {
     }
 
     /// 是否有任意一项混合光追效果开启
-    pub fn any_enabled(&self) -> bool {
+    pub fn has_enabled_effects(&self) -> bool {
         self.shadows || self.ambient_occlusion || self.reflections
     }
 

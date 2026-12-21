@@ -6,8 +6,8 @@
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.7"
-aureole-webview = "0.0.1-beta.7"
+aureole = "0.0.1-beta.8"
+aureole-webview = "0.0.1-beta.8"
 ```
 
 第一次编译时自动下载内核（约 500 MB，设 `CEF_PATH` 换个固定的地方放），还要 cmake 和 Ninja。各平台怎么运行、怎么打包、
@@ -33,6 +33,22 @@ row()
 
 第一个视图挂上时才启动内核（几百毫秒），没用到的运行不占内存、不多开进程。视图卸载以后页面转到后台，不关；
 控制器和视图都放掉以后才关。
+
+## 切换、收起和关闭标签
+
+会话与标签示例把 `WebController` 放在标签自己的作用域里，视图重挂时复用控制器。用页面中的输入框写一段草稿，切到终端再回来，草稿应当还在。关闭页面标签后重新打开，示例页的草稿应为空。这里使用内置页面，不请求外部网站。
+
+终端使用真实 PTY 和固定的行编号程序。它不启动交互式 shell，不执行用户输入的命令，也不保存输入历史。切换标签后可用 PID 和行编号检查进程是否延续。源码预览用内置源码和异步延迟演示取消，不依赖网络。
+
+从仓库根目录运行，macOS 和 Linux 使用下面的脚本。第二条命令自动验证页面后台切换、草稿、新页面和 PTY 退出，然后关闭窗口。Windows 的打包脚本见 [WebView 说明](../../crates/webview/README.md)。
+
+```sh
+crates/webview/run-example.sh session_tabs
+crates/webview/run-example.sh session_tabs -- --check
+CEF_PATH="$PWD/target/cef" cargo test --locked --manifest-path crates/webview/Cargo.toml --example session_tabs
+```
+
+更多关于父子作用域与清理的说明见[第 16 章](16-异步任务与数据资源.md)。
 
 ## 应用自带的页面
 

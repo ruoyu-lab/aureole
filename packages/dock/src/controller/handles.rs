@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::model::{
-    DockPlacement, DockRect, DockSide, DockSize, GroupLocation, PanelPatch, PanelState, ParamValue,
+    DockPlacement, DockRect, Side, DockSize, GroupLocation, PanelPatch, PanelState, ParamValue,
 };
 use crate::ops;
 
@@ -156,14 +156,14 @@ impl PanelHandle {
     /// 向右拆分该面板到新组。
     pub fn split_right(&self) {
         if let Some(group) = self.group() {
-            self.dock.move_panel(&self.id, DockPlacement::side(group.id(), DockSide::Right));
+            self.dock.move_panel(&self.id, DockPlacement::side(group.id(), Side::Right));
         }
     }
 
     /// 向下拆分该面板到新组。
     pub fn split_down(&self) {
         if let Some(group) = self.group() {
-            self.dock.move_panel(&self.id, DockPlacement::side(group.id(), DockSide::Bottom));
+            self.dock.move_panel(&self.id, DockPlacement::side(group.id(), Side::Bottom));
         }
     }
 
@@ -316,7 +316,7 @@ impl GroupHandle {
     }
 
     /// 将整组停靠回主网格指定边缘。
-    pub fn dock_to(&self, side: DockSide) {
+    pub fn dock_to(&self, side: Side) {
         self.dock.dock_group(&self.id, side);
     }
 

@@ -20,7 +20,7 @@ use std::time::Duration;
 use aureole_core::theme::tone;
 use super::parts;
 use aureole_core::{
-    Align, Color, ColorSpace, Dismiss, Element, Gradient, Justify, KeyEvent, Overlay, Placement, PointerEvent, PointerKind, Property, Role, Shadow, Signal, Style, Tween, VectorPath,
+    Align, Color, ColorSpace, Direction, Dismiss, Element, Gradient, Justify, KeyEvent, Overlay, Placement, PointerEvent, PointerKind, Property, Role, Shadow, Signal, Style, Tween, VectorPath,
     View, HitTest,
     column, deg, scroll_y_fit, ms, path, pct, rect, row, sleep, spawn_local, text, Rect, TextAlign,
 };
@@ -712,7 +712,7 @@ fn volume(player: &Player, scrub: &Scrub, popup: &Popup) -> Element {
         let level = signal(untracked(|| if player.is_muted() { 0.0 } else { player.volume() }));
         let (p, start, end) = (player.clone(), content_popup.clone(), content_popup.clone());
         let slider = Slider::new(level)
-            .vertical(true)
+            .direction(Direction::Column)
             .track_style(&Style::new().width(4).radius(2).background(tone(|p| p.track)))
             .fill_style(&parts::VOLUME_FILL.style().radius(2))
             .thumb_style(&parts::VOLUME_THUMB.style().border(0, Color::TRANSPARENT))

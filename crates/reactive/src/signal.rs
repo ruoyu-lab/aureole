@@ -40,7 +40,7 @@ impl<T: 'static> Signal<T> {
     /// 开发工具认它用的编号（和 [`crate::inspect::NodeInfo::id`] 一样）
     #[cfg(feature = "inspect")]
     pub fn inspect_id(&self) -> u64 {
-        slotmap::Key::data(&self.id).as_ffi()
+        self.id.raw()
     }
 
     /// 借用读取并订阅：在派生值或副作用里调用时，信号变化会让它们重新执行。

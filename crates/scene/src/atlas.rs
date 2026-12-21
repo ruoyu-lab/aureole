@@ -166,7 +166,7 @@ impl GlyphAtlas {
                         y: 0,
                         width: page.size,
                         height: page.size,
-                        pixels: page.pixels.clone(),
+                        pixels: page.snapshot(),
                     },
                 ]
             })
@@ -191,8 +191,14 @@ struct Shelf {
 
 impl Page {
     fn new(kind: AtlasKind, size: u32) -> Self {
-        let len = (size * size * kind.bytes_per_pixel()) as usize;
-        Self { kind, size, pixels: vec![0; len], shelves: Vec::new(), next_y: 0 }
+        Self { kind, size, pixels: Vec::new(), shelves: Vec::new(), next_y: 0 }
+    }
+
+    // CPU 副本按写入的行数增长。快照仍包含整张纹理，保留原有行距、UV 和协议。
+    fn snapshot(&self) -> Vec<u8> {
+        let mut pixels = vec![0; (self.size * self.size * self.kind.bytes_per_pixel()) as usize];
+        pixels[..self.pixels.len()].copy_from_slice(&self.pixels);
+        pixels
     }
 
     fn reset_update(&self) -> AtlasUpdate {
@@ -224,6 +230,12 @@ impl Page {
     fn blit(&mut self, x: u32, y: u32, width: u32, height: u32, pixels: &[u8]) {
         let bpp = self.kind.bytes_per_pixel() as usize;
         let row = width as usize * bpp;
+        let stride = self.size as usize * bpp;
+        let end = (y + height) as usize;
+        if end * stride > self.pixels.len() {
+            let rows = end.next_power_of_two().min(self.size as usize);
+            self.pixels.resize(rows * stride, 0);
+        }
         for r in 0..height as usize {
             let dst = ((y as usize + r) * self.size as usize + x as usize) * bpp;
             self.pixels[dst..dst + row].copy_from_slice(&pixels[r * row..(r + 1) * row]);

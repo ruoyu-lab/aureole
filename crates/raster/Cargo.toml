@@ -1,0 +1,16 @@
+[package]
+name = "aureole-raster"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+description = "Aureole 矢量路径填充与抗锯齿覆盖率计算"
+
+[lints]
+workspace = true
+
+[dependencies]

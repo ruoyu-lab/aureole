@@ -14,11 +14,11 @@
 //! use aureole_charts::prelude::*;
 //!
 //! let view = chart([
-//!     Series::area_values("访问量", [120.0, 185.0, 162.0, 240.0, 310.0, 295.0]).smooth(),
-//!     Series::line_values("转化数", [32.0, 48.0, 41.0, 66.0, 88.0, 82.0]).smooth(),
+//!     Series::area_values("访问量", [120.0, 185.0, 162.0, 240.0, 310.0, 295.0]).curve(CurveStyle::Smooth),
+//!     Series::line_values("转化数", [32.0, 48.0, 41.0, 66.0, 88.0, 82.0]).curve(CurveStyle::Smooth),
 //! ])
 //! .title("近六月趋势")
-//! .categories(["1月", "2月", "3月", "4月", "5月", "6月"])
+//! .x_axis(AxisOptions::category(["1月", "2月", "3月", "4月", "5月", "6月"]))
 //! .height(260);
 //! ```
 
@@ -112,7 +112,7 @@ pub use sunburst::{
 };
 pub use tooltip::{TooltipViewFn, default_tooltip_card};
 pub use treemap::{
-    HierarchyNode, IntoHierarchySource, TreemapChart, TreemapLayout, TreemapNode, TreemapOverlayDrawFn, TreemapTile,
+    HierarchyNode, IntoHierarchySource, TreemapChart, TreemapLayout, TreemapOverlayDrawFn, TreemapTile,
     export_treemap_svg, solve_treemap, treemap_chart,
 };
 pub use waterfall::{
@@ -131,7 +131,7 @@ pub mod prelude {
         RadarIndicator, RadarLayout, RadarSeries, RadarShape, RadarState, RoseChart, RoseLayout, RoseMode, RoseState,
         SankeyChart, SankeyLayout, SankeyLink, SankeyNode, SankeyState, Series, SeriesKind, Sparkline, SparklineKind,
         StackMode, SunburstChart, SunburstLayout, SunburstState, SvgBuilder, TimeScale, TreemapChart, TreemapLayout,
-        TreemapNode, TreemapState, WaterfallChart, WaterfallItem, WaterfallKind, WaterfallLayout, WaterfallState,
+        TreemapState, WaterfallChart, WaterfallItem, WaterfallKind, WaterfallLayout, WaterfallState,
         YAxisSlot, chart, donut_chart, funnel_chart, gauge_chart, heatmap_chart, moving_average, pie_chart,
         radar_chart, rose_chart, sankey_chart, sparkline, sunburst_chart, treemap_chart, waterfall_chart,
     };

@@ -1,14 +1,14 @@
 //! 插入点交给系统闪烁。
 //!
 //! 有焦点的输入框静置时，插入点每 0.53 秒换一次亮灭，每次都要画一帧；Metal 驱动在最后一次画完空闲约 1.1 秒才放掉它给
-//! 画东西的进程分的那块内存（M4 Pro 上约 113 MB），所以一直占着。窗口能交给系统时（[`HostWindow::system_caret`]），
+//! 画东西的进程分的那块内存（M4 Pro 上约 113 MB），所以一直占着。窗口能交给系统时（[`HostWindow::uses_system_caret`]），
 //! 插入点刚从亮换成灭、画好了没有它的一帧、之后又没有别的帧要出时，把它交给渲染线程（[`CaretHandoff::Give`]）：
 //! 渲染线程画好插入点那一小块交给系统闪烁，主线程不再为它的亮灭出帧。之后只要有一帧要交给渲染线程，就在这一帧收回来
 //! （[`CaretHandoff::Take`]，渲染线程补画、系统停下，同时生效），这一刻插入点该亮时输入框重画一次，下一帧起插入点又画在
 //! 显示列表里。渲染线程做不了、或者自己要画一帧时退回来（[`crate::host::Handback::return_caret`]），主线程接着自己闪
 //! （同样是该亮时才重画）。
 //!
-//! [`HostWindow::system_caret`]: crate::host::HostWindow::system_caret
+//! [`HostWindow::uses_system_caret`]: crate::host::HostWindow::uses_system_caret
 
 use super::Tree;
 use crate::editor::EditorBlock;

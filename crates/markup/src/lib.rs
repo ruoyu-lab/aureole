@@ -4,28 +4,27 @@
 //! - [`compile_sheet`] / [`compile_sheet_ir`]：把 `.aurs` 编译为带动态主题令牌与 `calc(...)` 的 [`aureole_core::StyleSheet`]；
 //! - [`ViewBindings`] / [`Val`] / [`IntoBinding`]：为调试期热重载提供与 `.rs` 状态解耦的绑定表；
 //! - [`render_view`]：把统一 [`markup_syntax::ViewIr`] 解释构造成实时响应的 [`aureole_core::Element`]；
-//! - [`HotSession`]（及启用 `devtools` 特性后的 `live_view` / `live_style_sheet`）：
-//!   支持改 `.aurs` 原地热换零重建、改 `.aur` 保留全部 `Signal` 状态零丢失、语法出错不崩溃并浮现精准行列提示条。
+//! - [`HotSession`] 按路径管理视图和样式依赖，整组校验成功才更新预览。
 
 pub mod bindings;
 pub mod hot;
+#[cfg(feature = "devtools")]
+mod origin;
 pub mod runtime;
 pub mod sheet;
+mod template;
 
 pub use bindings::{
     ActionFn, BindProbe, BindProbeFallback, BindProbeHit, BindProbeSlot, Binding, ClosureReturn,
-    ComponentFactory, ComponentProps, DEFAULT_SLOT, FromVal, IntoBinding, MaybeIntoBinding, PropFn,
-    PropVal, ReadPropValue, SlotFn, TypedPropError, Val, ViewBindings, ViewMethodsBridge, apply_exit_spec,
-    build_radio_group, build_select, build_segmented, key_event_name, lookup_component,
-    parse_placement, register_component,
+    ComponentFactory, ComponentProps, FromVal, IntoBinding, PropFn,
+    PropVal, ReadPropValue, SlotFn, TypedPropError, Val, ViewBindings, ViewChoice, ViewMethodsBridge, apply_exit_spec, apply_transition_spec,
+    build_radio_group, build_select, build_segmented, parse_placement,
 };
-#[cfg(feature = "devtools")]
-pub use hot::{live_style_sheet, live_view};
-pub use hot::{HotSession, SourceResolver};
-pub use runtime::{CompiledAurComponent, SharedViewIr, eval_expr, render_node, render_view};
+pub use hot::{HotSession, Reload, ReloadStats, SourceResolver};
+pub use runtime::{eval_expr, render_node, render_view};
 pub use sheet::{
-    compile_sheet, compile_sheet_ir, compile_sheet_with_imports, merge_sheets, metric_picker,
-    palette_picker, parse_curve,
+    compile_sheet, compile_sheet_ir, compile_style_ir, compile_sheet_with_imports, metric_picker,
+    palette_picker,
 };
 
 /// 内部宏：依据 `aureole-markup` 是否启用 `debug_assertions + devtools` 在编译期择一展开热重载分支或零开销静态分支。
@@ -51,33 +50,80 @@ macro_rules! __dispatch_backend {
 // 供过程宏展开代码稳定引用的底层重导出
 #[doc(hidden)]
 pub mod __private {
+    pub use markup_syntax::MediaCondIr;
+    pub use crate::sheet::{animation_track, matches_media};
+    #[cfg(feature = "devtools")]
+    pub use crate::hot::disk::{watch_sheet, watch_view};
     use aureole_core::property::PropId;
     use aureole_core::{Element, Length, Style};
 
     pub use animation::{Curve, Spring, Tween};
 
-    /// 写成字符串的长度（`width: "calc(100% - 24px)"`）：编译时查过结构，核心再解析一遍；
-    /// 还是不对时记警告、不设这个属性，不会让界面崩掉
-    pub fn set_length_text(el: Element, id: PropId, text: &str, at: &str) -> Element {
-        match id.metadata().parse(text) {
-            // 和 `set_parsed` 用的是同一个解析，这里不会失败
-            Ok(_) => el.set_parsed(id, text).unwrap_or_else(|e| unreachable!("{e:?}")),
-            Err(e) => {
-                tracing::warn!("{at}：`{}` 的值“{text}”不是长度（{e:?}），没有设", id.metadata().name);
-                el
+    // 宏的单个声明失败时只跳过这一项，已设置的属性与子元素都要保留。
+    fn parsed<T: crate::template::Target>(
+        target: T,
+        id: PropId,
+        text: &str,
+        at: &str,
+        set: impl FnOnce(T, PropId, &str) -> Result<T, aureole_core::property::ParseError>,
+    ) -> T {
+        let result = crate::template::Template::prepare(id, text).and_then(|template| {
+            if template.is_none() {
+                id.metadata().parse(text).map_err(|err| err.to_string())?;
+            }
+            Ok(template)
+        });
+        match result {
+            Ok(Some(template)) => template.apply(target),
+            Ok(None) => set(target, id, text).unwrap_or_else(|e| unreachable!("{e:?}")),
+            Err(error) => {
+                tracing::warn!("{at}：`{}` 的值“{text}”不对（{error}），没有设", id.name());
+                target
             }
         }
     }
 
-    /// 样式表（`.aurs`）里一条声明的值：编译时查过长度、数、颜色，别的（渐变、角度、枚举）这里解析；
-    /// 不对时记警告、不设这个属性
+    /// 视图属性的文字值。
+    pub fn element_parsed(el: Element, id: PropId, text: &str, at: &str) -> Element {
+        parsed(el, id, text, at, Element::set_parsed)
+    }
+
+    /// 样式声明的文字值。
     pub fn style_parsed(style: Style, id: PropId, text: &str, at: &str) -> Style {
-        match id.metadata().parse(text) {
-            Ok(_) => style.set_parsed(id, text).unwrap_or_else(|e| unreachable!("{e:?}")),
-            Err(e) => {
-                tracing::warn!("{at}：样式表里 `{}` 的值“{text}”不对（{e:?}），没有设", id.metadata().name);
-                style
+        parsed(style, id, text, at, Style::set_parsed)
+    }
+
+    /// 富文本片段不单独挂载元素，静态与热重载都直接应用片段支持的文字声明。
+    pub fn span_declaration(span: aureole_core::Span, name: &str, value: &str) -> aureole_core::Span {
+        use aureole_core::property::PropType;
+        use aureole_core::theme;
+        if let Some(token) = value.strip_prefix('$') {
+            if name == "color" && let Some(pick) = crate::palette_picker(token) {
+                return span.color(theme::tone(pick));
             }
+            if let Some(pick) = crate::metric_picker(token) {
+                let read = move || pick(&theme::theme().current_metrics());
+                return match name {
+                    "font_size" => span.font_size(read),
+                    "font_weight" => span.font_weight(read),
+                    _ => span,
+                };
+            }
+        }
+        let scalar = markup_syntax::values::scalar(name, value);
+        match (name, scalar.parse::<f32>()) {
+            ("font_size", Ok(value)) => span.font_size(value),
+            ("font_weight", Ok(value)) => span.font_weight(value),
+            ("letter_spacing", Ok(value)) => span.letter_spacing(value),
+            ("font_family", _) => span.font_family(scalar.to_owned()),
+            ("italic", _) => span.italic(scalar == "true"),
+            ("strikethrough", _) => span.strikethrough(scalar == "true"),
+            ("underline", _) => span.underline(scalar == "true"),
+            ("color", _) => match scene::Color::parse(scalar) {
+                Ok(color) => span.color(color),
+                Err(_) => span,
+            },
+            _ => span,
         }
     }
 

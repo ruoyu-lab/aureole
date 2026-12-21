@@ -11,12 +11,25 @@
 
 use std::collections::HashMap;
 
-use slotmap::SecondaryMap;
+use arena::Table;
+use crate::{Animation, MotionHandle, Timeline};
+use reactive::Scope;
+
+/// 作用域归节点所有。样式重新匹配或重新运行绑定时，内容没变的动画继续走原来的播放头。
+struct Declaration {
+    value: Animation,
+    handle: MotionHandle,
+    scope: Scope,
+}
+
+impl Drop for Declaration {
+    fn drop(&mut self) { self.scope.dispose(); }
+}
 use std::mem;
 use std::sync::Arc;
 
 use animation::{CurveTrack, KeyframePlacement, KeyframePlayback, MAX_COMPONENTS, Track};
-use taffy::{Dimension, LengthPercentage, Size, Style};
+use crate::layout_types::{Dimension, LengthPercentage, Style};
 
 use super::{NodeId, Tree, TreeRef, layer_key};
 use crate::property::PropertyValue;
@@ -38,8 +51,7 @@ enum Base {
     /// 文字颜色：元素自己设的（`None` 是继承来的）
     Color(Option<Fill>),
     Size(Dimension),
-    Padding(taffy::Rect<LengthPercentage>),
-    Gap(Size<LengthPercentage>),
+    Spacing(LengthPercentage),
 }
 
 /// 时间线动的一个（元素，属性）
@@ -84,6 +96,7 @@ pub(crate) struct Host {
     /// 这棵树的编号：推进播放头的窗口记的是它
     id: u64,
     /// 句柄 → 成员（挂载的先后）
+    declarations: HashMap<NodeId, Declaration>,
     members: HashMap<u64, Vec<NodeId>>,
     /// 成员有变化的句柄
     changed: Vec<u64>,
@@ -98,7 +111,7 @@ pub(crate) struct Host {
     events: Events,
     /// 每个节点被时间线接管着的属性（节点上只有一个 `TAKEN` 标记，绘制遍历先看标记）。
     /// 按节点的下标存：开始播放时一万个元素各记一次，比散列表快
-    taken: SecondaryMap<NodeId, PropSet>,
+    taken: Table<NodeId, PropSet>,
 }
 
 impl Host {
@@ -113,6 +126,7 @@ impl Default for Host {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Self {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            declarations: HashMap::new(),
             members: HashMap::new(),
             changed: Vec::new(),
             removed: Vec::new(),
@@ -120,7 +134,7 @@ impl Default for Host {
             seen: u64::MAX,
             layers_stale: false,
             events: Events::default(),
-            taken: SecondaryMap::new(),
+            taken: Table::new(),
         }
     }
 }
@@ -154,6 +168,28 @@ fn dimension(length: Length) -> Dimension {
 }
 
 impl Tree {
+    pub(super) fn animation(&self, id: NodeId) -> Option<Animation> {
+        self.motion.declarations.get(&id).map(|d| d.value.clone())
+    }
+
+    pub(super) fn set_animation(&mut self, id: NodeId, value: Animation) {
+        if self.motion.declarations.get(&id).is_some_and(|d| d.value == value) { return }
+        let old = self.motion.declarations.remove(&id);
+        if let Some(d) = &old { self.motion.members.remove(&d.handle.0); }
+        let handle = MotionHandle::new();
+        if let Some(motion) = value.bind(handle) {
+            let scope = reactive::detached(Scope::new);
+            scope.run(|| Timeline::new(motion).play());
+            self.nodes[id].motion |= MEMBER;
+            // 私有句柄只属于这一个元素，不需要检查共享句柄的成员变更。
+            self.motion.members.insert(handle.0, vec![id]);
+            self.motion.declarations.insert(id, Declaration { value, handle, scope });
+        } else if old.is_none() {
+            return;
+        }
+        self.paint.invalidate();
+    }
+
     /// 元素挂载时加入句柄
     pub(super) fn join_motion(&mut self, id: NodeId, handles: &[u64]) {
         self.nodes[id].motion |= MEMBER;
@@ -167,6 +203,9 @@ impl Tree {
 
     /// 元素卸载：下次同步时从句柄里去掉，时间线不再动它（节点已经删了，不用交还）
     pub(super) fn forget_motion(&mut self, id: NodeId) {
+        if let Some(d) = self.motion.declarations.remove(&id) {
+            self.motion.members.remove(&d.handle.0);
+        }
         self.motion.removed.push(id);
         self.motion.taken.remove(id);
     }
@@ -178,15 +217,19 @@ impl Tree {
 
     fn mark_taken(&mut self, id: NodeId, property: PropId) {
         let Some(node) = self.nodes.get_mut(id) else { return };
+        self.layout.motion(node.layout, property, true, true);
         node.motion |= TAKEN;
-        if let Some(set) = self.motion.taken.entry(id) {
-            set.or_default().insert(property);
+        if let Some(set) = self.motion.taken.get_or_default(id) {
+            set.insert(property);
         }
     }
 
     fn unmark_taken(&mut self, id: NodeId, property: PropId) {
         let Some(set) = self.motion.taken.get_mut(id) else { return };
         set.remove(property);
+        if let Some(node) = self.nodes.get(id) {
+            self.layout.motion(node.layout, property, true, false);
+        }
         if set.is_empty() {
             self.motion.taken.remove(id);
             if let Some(node) = self.nodes.get_mut(id) {
@@ -578,8 +621,7 @@ impl Tree {
         match property {
             PropId::WIDTH => Base::Size(style().size.width),
             PropId::HEIGHT => Base::Size(style().size.height),
-            PropId::PADDING => Base::Padding(style().padding),
-            PropId::GAP => Base::Gap(style().gap),
+            p if p.is_spacing() => Base::Spacing(self.spacing(id, p)),
             PropId::COLOR => Base::Color(node.text.color.clone()),
             _ => {
                 if let Some(slot) = node.animations.iter().find(|slot| slot.property == property) {
@@ -656,8 +698,10 @@ impl Tree {
                     }
                 }),
             },
-            Base::Padding(padding) => self.update_style(id, |s| s.padding = padding),
-            Base::Gap(gap) => self.update_style(id, |s| s.gap = gap),
+            Base::Spacing(v) => match v.expand() {
+                crate::layout_types::style::ExpandedLengthPercentage::Length(px) => self.set_property(id, property, PropertyValue::Float(px)),
+                _ => self.set_relative_spacing(id, property, v),
+            },
         }
     }
 
@@ -671,7 +715,7 @@ impl Tree {
         let mut proceed = true;
         for (timeline, b) in bound.iter_mut() {
             let Some(i) = b.targets.iter().position(|t| t.node == id && t.property == property) else { continue };
-            if incoming.matches(&b.targets[i].base) {
+            if !self.nodes[id].exiting && incoming.matches(&b.targets[i].base) {
                 proceed = false;
                 break;
             }
@@ -713,14 +757,8 @@ impl Incoming<'_> {
             (Incoming::Value(PropertyValue::Gradient(g)), Base::Color(Some(Fill::Gradient(b)))) => g == b,
             (Incoming::Value(PropertyValue::Float(px)), Base::Size(d)) => *d == Dimension::length(*px),
             (Incoming::Size(length), Base::Size(d)) => dimension(*length) == *d,
-            (Incoming::Value(PropertyValue::Float(px)), Base::Padding(p)) => {
-                let v = LengthPercentage::length(*px);
-                [p.left, p.right, p.top, p.bottom].iter().all(|&side| side == v)
-            }
-            (Incoming::Value(PropertyValue::Float(px)), Base::Gap(g)) => {
-                let v = LengthPercentage::length(*px);
-                g.width == v && g.height == v
-            }
+            (Incoming::Value(PropertyValue::Float(px)), Base::Spacing(v)) => *v == LengthPercentage::length(*px),
+            (Incoming::Size(length), Base::Spacing(v)) => *v == length.lp(),
             _ => false,
         }
     }

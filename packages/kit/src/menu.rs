@@ -73,6 +73,23 @@ pub enum MenuEntryKind {
     Separator,
 }
 
+/// 子菜单的指针状态。只有斜向移动的宽限期能拥有计时器。
+#[derive(Clone, Copy, Default)]
+enum Aim {
+    #[default]
+    Ready,
+    Inside,
+    Waiting { target: Option<usize>, ticket: u64, timer: aureole::Timer },
+}
+
+impl Aim {
+    fn change(state: &Cell<Self>, next: Self) {
+        if let Self::Waiting { timer, .. } = state.replace(next) {
+            timer.cancel();
+        }
+    }
+}
+
 struct MenuShared {
     entries: Vec<Entry>,
     focusables: Vec<(usize, FocusHandle)>,
@@ -81,11 +98,16 @@ struct MenuShared {
     open_sub: Signal<Option<usize>>,
     keyboard_sub: Signal<bool>,
     sub_bounds: Signal<Rect>,
-    in_sub: Rc<Cell<bool>>,
+    aim: Cell<Aim>,
     aim_anchor: Rc<Cell<Option<[f32; 2]>>>,
     trig_rect: Rc<Cell<Option<Rect>>>,
-    pending_target: Rc<Cell<Option<Option<usize>>>>,
-    grace_serial: Rc<Cell<u64>>,
+    next_ticket: Cell<u64>,
+}
+
+impl Drop for MenuShared {
+    fn drop(&mut self) {
+        Aim::change(&self.aim, Aim::Ready);
+    }
 }
 
 /// 弹出菜单的无头状态（`Copy`）：管理菜单条目、键盘聚焦循环、子菜单展开与斜向移动楔形安全区；
@@ -172,6 +194,7 @@ impl MenuState {
     /// 关掉整棵菜单树
     pub fn close(self) {
         if let Some(shared) = self.shared.try_get() {
+            Aim::change(&shared.aim, Aim::Ready);
             (shared.close_root)();
         }
     }
@@ -192,6 +215,7 @@ impl MenuState {
         let shared = self.shared.get();
         match shared.entries.get(index) {
             Some(Entry::Item { disabled: false, on_click, .. }) => {
+                Aim::change(&shared.aim, Aim::Ready);
                 let close_root = shared.close_root.clone();
                 let on_click = on_click.clone();
                 drop(shared);
@@ -210,24 +234,20 @@ impl MenuState {
 
     /// 立即展开第 `index` 项的子菜单；`via_keyboard` 为 `true` 时子菜单挂载后自动聚焦其首项
     pub fn open_submenu(self, index: usize, via_keyboard: bool) {
-        let shared = self.shared.get();
-        shared.keyboard_sub.set(via_keyboard);
-        drop(shared);
-        self.commit_sub(Some(index));
+        self.commit_sub(Some(index), via_keyboard);
     }
 
     /// 立即关闭当前展开的子菜单
     pub fn close_submenu(self) {
-        self.commit_sub(None);
+        self.commit_sub(None, false);
     }
 
-    fn commit_sub(self, target: Option<usize>) {
+    fn commit_sub(self, target: Option<usize>, via_keyboard: bool) {
         let Some(shared) = self.shared.try_get() else { return };
-        shared.grace_serial.set(shared.grace_serial.get().wrapping_add(1));
-        shared.pending_target.set(None);
+        Aim::change(&shared.aim, Aim::Ready);
+        shared.keyboard_sub.set(via_keyboard);
         if shared.open_sub.get_untracked() != target {
             shared.sub_bounds.set(Rect::default());
-            shared.in_sub.set(false);
             shared.aim_anchor.set(None);
             shared.trig_rect.set(None);
             shared.open_sub.set(target);
@@ -236,19 +256,19 @@ impl MenuState {
 
     fn schedule_grace(self, target: Option<usize>) {
         let Some(shared) = self.shared.try_get() else { return };
-        shared.pending_target.set(Some(target));
-        let seq = shared.grace_serial.get().wrapping_add(1);
-        shared.grace_serial.set(seq);
-        let _ = after(Duration::from_millis(AIM_GRACE_MS), move || {
+        let ticket = shared.next_ticket.get().wrapping_add(1);
+        shared.next_ticket.set(ticket);
+        // 定时器归菜单所有，避免每次指针移动都给作用域追加一条清理回调。
+        let timer = aureole::detached(|| after(Duration::from_millis(AIM_GRACE_MS), move || {
             let Some(shared) = self.shared.try_get() else { return };
-            if shared.grace_serial.get() == seq
-                && !shared.in_sub.get()
-                && let Some(t) = shared.pending_target.take()
+            // 同一轮已经取出的过期回调可能来不及撤销。
+            if let Aim::Waiting { target, ticket: active, .. } = shared.aim.get()
+                && ticket == active
             {
-                drop(shared);
-                self.commit_sub(t);
+                self.commit_sub(target, false);
             }
-        });
+        }));
+        Aim::change(&shared.aim, Aim::Waiting { target, ticket, timer });
     }
 
     /// 指针悬停到另一项时请求切换子菜单目标（若当前正展开着别的子菜单且处于瞄准安全区，会自动走宽限延时）
@@ -256,13 +276,12 @@ impl MenuState {
         let shared = self.shared.get();
         let current = shared.open_sub.get_untracked();
         if current == target {
-            shared.grace_serial.set(shared.grace_serial.get().wrapping_add(1));
-            shared.pending_target.set(None);
+            Aim::change(&shared.aim, Aim::Ready);
             return;
         }
         if current.is_none() {
             drop(shared);
-            self.commit_sub(target);
+            self.commit_sub(target, false);
             return;
         }
         let has_anchor = shared.aim_anchor.get().is_some();
@@ -270,7 +289,7 @@ impl MenuState {
         if has_anchor && self.resolve_sub_rect().is_some() {
             self.schedule_grace(target);
         } else {
-            self.commit_sub(target);
+            self.commit_sub(target, false);
         }
     }
 
@@ -294,21 +313,22 @@ impl MenuState {
     pub fn handle_pointer_move_list(self, window_pos: [f32; 2]) {
         let (target, anchor) = {
             let shared = self.shared.get();
-            (shared.pending_target.get(), shared.aim_anchor.get())
+            let Aim::Waiting { target, .. } = shared.aim.get() else { return };
+            (target, shared.aim_anchor.get())
         };
-        let Some(target) = target else { return };
         if let (Some(anchor), Some(rect)) = (anchor, self.resolve_sub_rect())
             && Self::in_aim_wedge(window_pos, anchor, rect)
         {
             self.schedule_grace(target);
         } else {
-            self.commit_sub(target);
+            self.commit_sub(target, false);
         }
     }
 
     /// 按步长在可用菜单项之间循环移动键盘焦点（正数向下、负数向上），返回新聚焦的条目下标
     pub fn step(self, delta: isize) -> Option<usize> {
         let shared = self.shared.get();
+        Aim::change(&shared.aim, Aim::Ready);
         if shared.focusables.is_empty() {
             return None;
         }
@@ -373,10 +393,13 @@ impl MenuState {
         });
         let on_enter_sub: Rc<dyn Fn(bool)> = Rc::new(move |entered| {
             let Some(shared) = self.shared.try_get() else { return };
-            shared.in_sub.set(entered);
-            if entered {
-                shared.grace_serial.set(shared.grace_serial.get().wrapping_add(1));
-                shared.pending_target.set(None);
+            // 前一个子菜单仍可能在退场，旧的离开事件不能取消新菜单的宽限期。
+            if shared.open_sub.get_untracked() == Some(index) {
+                if entered {
+                    Aim::change(&shared.aim, Aim::Inside);
+                } else if matches!(shared.aim.get(), Aim::Inside) {
+                    shared.aim.set(Aim::Ready);
+                }
             }
         });
         Some(
@@ -673,11 +696,10 @@ impl Menu {
                 open_sub: signal(None),
                 keyboard_sub: signal(false),
                 sub_bounds: signal(Rect::default()),
-                in_sub: Rc::new(Cell::new(false)),
+                aim: Cell::default(),
                 aim_anchor: Rc::new(Cell::new(None)),
                 trig_rect: Rc::new(Cell::new(None)),
-                pending_target: Rc::new(Cell::new(None)),
-                grace_serial: Rc::new(Cell::new(0)),
+                next_ticket: Cell::new(0),
             }),
         };
 

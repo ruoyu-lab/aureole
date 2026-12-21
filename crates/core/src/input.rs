@@ -9,4 +9,6 @@ pub use event::{
     Buttons, GestureInput, GesturePhase, Ime, ImePurpose, ImeRequest, InputEvent, InputKind, KeyInput, MouseButton, PointerId, PointerInput,
     PointerKind, TextInputState, WheelDelta, WheelInput,
 };
+/// 逻辑键、物理键名和按键输入使用的短文本。
+pub use aureole_inline::InlineStr as KeyText;
 pub use keys::{Key, Modifiers, NamedKey, PhysicalKey};

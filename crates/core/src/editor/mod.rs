@@ -13,7 +13,7 @@ pub(crate) mod motion;
 use std::borrow::Cow;
 use std::ops::Range;
 
-use parley::BoundingBox;
+use crate::typeset::BoundingBox;
 use reactive::Signal;
 use scene::{Color, Quad};
 
@@ -475,7 +475,7 @@ impl EditorBlock {
 
     /// 换提示文字，变了返回 true（要重画；空着的输入框按提示文字量大小）
     pub fn set_placeholder(&mut self, text: String) -> bool {
-        self.placeholder.update(|content, _| *content = text)
+        self.placeholder.update(|content, _| *content = text.into())
     }
 
     /// 多行输入框里提交的键

@@ -48,6 +48,7 @@ pub fn render_to_extended_image(
 /// 测试、截图、基准用；每帧读回像素，[`Offscreen::stats`] 是这一帧的绘制统计
 pub struct Offscreen {
     renderer: Renderer,
+    readback: Option<wgpu::Buffer>,
     texture: wgpu::Texture,
     viewport: Viewport,
     format: wgpu::TextureFormat,
@@ -62,7 +63,7 @@ impl Offscreen {
     fn with_format(gpu: &Gpu, viewport: Viewport, format: wgpu::TextureFormat, headroom: f32) -> Self {
         let mut renderer = Renderer::from_gpu(gpu, format);
         renderer.set_headroom(headroom);
-        Self { renderer, texture: target(gpu, viewport, format), viewport, format }
+        Self { renderer, readback: None, texture: target(gpu, viewport, format), viewport, format }
     }
 
     /// 里面的渲染器（调缓存预算等）
@@ -87,6 +88,7 @@ impl Offscreen {
 
     /// 改变目标大小和缩放系数（渲染器和它的缓存保留）
     pub fn resize(&mut self, gpu: &Gpu, viewport: Viewport) {
+        self.readback = None;
         self.texture = target(gpu, viewport, self.format);
         self.viewport = viewport;
     }
@@ -94,11 +96,24 @@ impl Offscreen {
     /// 画一帧并读回像素，逐行紧密排列（8 位 sRGB 的目标是 RGBA8）。
     /// 读回失败（设备丢失、等不到 GPU）时记一条错误，返回同样长度的全零（全透明）像素
     pub fn render(&mut self, gpu: &Gpu, layers: &[LayerTransform], clear: Color, time: Duration) -> Vec<u8> {
-        self.renderer.render(gpu, &self.texture, self.viewport, layers, time, clear, None);
-        read_pixels(gpu, &self.texture, self.viewport).unwrap_or_else(|(error, len)| {
+        self.try_render(gpu, layers, clear, time).unwrap_or_else(|error| {
             tracing::error!("离屏渲染读回像素失败，返回全透明的像素：{error}");
-            vec![0; len]
+            let pixel = self.format.block_copy_size(None).unwrap_or(4);
+            vec![0; self.viewport.width as usize * self.viewport.height as usize * pixel as usize]
         })
+    }
+
+    /// 和 [`Self::render`] 一样，读回失败时返回错误。适合需要区分失败和透明画面的截图工具。
+    pub fn try_render(
+        &mut self,
+        gpu: &Gpu,
+        layers: &[LayerTransform],
+        clear: Color,
+        time: Duration,
+    ) -> Result<Vec<u8>, String> {
+        read_pixels_cached(gpu, &self.texture, self.viewport, &mut self.readback, |dst| {
+            self.renderer.render_at(gpu, &self.texture, self.viewport, layers, time, clear, None, std::time::Instant::now(), Some(dst));
+        }).map_err(|(reason, _)| reason)
     }
 
     /// 画一帧到内部纹理但不做 CPU 读回，直接借出目标纹理供零拷贝 GPU 采样（如 3D 表面嵌入 2D UI）
@@ -133,27 +148,43 @@ fn target(gpu: &Gpu, viewport: Viewport, format: wgpu::TextureFormat) -> wgpu::T
 
 /// 读回目标纹理的像素。失败时给出原因和本该有的字节数
 pub(crate) fn read_pixels(gpu: &Gpu, texture: &wgpu::Texture, viewport: Viewport) -> Result<Vec<u8>, (String, usize)> {
+    read_pixels_cached(gpu, texture, viewport, &mut None, |dst| {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let size = wgpu::Extent3d { width: viewport.width, height: viewport.height, depth_or_array_layers: 1 };
+        encoder.copy_texture_to_buffer(texture.as_image_copy(), dst, size);
+        gpu.queue.submit([encoder.finish()]);
+    })
+}
+
+// 在同一离屏目标上复用回读缓冲。失败时直接丢弃，避免下次复用一个映射状态未知的缓冲。
+fn read_pixels_cached(
+    gpu: &Gpu,
+    texture: &wgpu::Texture,
+    viewport: Viewport,
+    slot: &mut Option<wgpu::Buffer>,
+    submit: impl FnOnce(wgpu::TexelCopyBufferInfo<'_>),
+) -> Result<Vec<u8>, (String, usize)> {
     let Viewport { width, height, .. } = viewport;
     let pixel = texture.format().block_copy_size(None).unwrap_or(4);
     let row = width * pixel;
-    let len = (row * height) as usize;
+    let len = row as usize * height as usize;
     let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("offscreen readback"),
-        size: (padded_row * height) as u64,
-        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+    let readback = slot.take().unwrap_or_else(|| {
+        gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("offscreen readback"),
+            size: u64::from(padded_row) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
     });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded_row), rows_per_image: Some(height) },
+    submit(wgpu::TexelCopyBufferInfo {
+        buffer: &readback,
+        layout: wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(padded_row),
+            rows_per_image: Some(height),
         },
-        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-    );
-    gpu.queue.submit([encoder.finish()]);
+    });
     // 映射的结果从回调里带出来，不在回调里 panic（回调在 poll 里调用）
     let (sender, mapped) = std::sync::mpsc::channel();
     readback.map_async(wgpu::MapMode::Read, .., move |result| {
@@ -166,9 +197,17 @@ pub(crate) fn read_pixels(gpu: &Gpu, texture: &wgpu::Texture, viewport: Viewport
         return Err((format!("回读映射失败：{e}"), len));
     }
     let data = readback.get_mapped_range(..).map_err(|e| (format!("读取回读缓冲失败：{e}"), len))?;
-    let mut pixels = Vec::with_capacity(len);
-    for padded in data.chunks(padded_row as usize) {
-        pixels.extend_from_slice(&padded[..row as usize]);
-    }
+    let pixels = if row == padded_row {
+        data.to_vec()
+    } else {
+        let mut pixels = Vec::with_capacity(len);
+        for padded in data.chunks(padded_row as usize) {
+            pixels.extend_from_slice(&padded[..row as usize]);
+        }
+        pixels
+    };
+    drop(data);
+    readback.unmap();
+    *slot = Some(readback);
     Ok(pixels)
 }

@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
-use objc2::{MainThreadMarker, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventType, NSView, NSWindow, NSWindowNumberListOptions};
-use objc2_foundation::{NSArray, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes};
+use objc2::{AllocAnyThread, MainThreadMarker, msg_send, sel};
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventType, NSImage, NSView, NSWindow, NSWindowNumberListOptions};
+use objc2_foundation::{NSArray, NSData, NSProcessInfo, NSRunLoop, NSRunLoopCommonModes};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// 指针此刻在窗口内容区里的位置（逻辑像素，左上角为原点），也可能在窗口外（负数或超出大小）。
@@ -116,16 +116,23 @@ pub fn bring_to_front(window: &dyn HasWindowHandle) -> bool {
     true
 }
 
-/// 没打包成 .app 时（从终端直接运行可执行文件）把应用设成普通的前台应用并激活：不这样做时窗口出来了，
-/// 系统却不把它当前台应用，拿不到键盘。打包后由系统按 Info.plist 管（可能是只在菜单栏的应用），不做。
+/// 没打包成 .app 时（从终端直接运行可执行文件）把应用设成普通的前台应用、挂上默认程序坞图标并激活：不这样做时窗口出来了，
+/// 系统却不把它当前台应用，拿不到键盘，程序坞里也只是默认的通用终端可执行图标。打包后由系统按 Info.plist 与 AppIcon.icns 管，不做。
 /// 只在主线程上有效，返回做了没有
 pub fn activate_if_unpackaged() -> bool {
+    static DEFAULT_ICON_SET: AtomicBool = AtomicBool::new(false);
     let Some(mtm) = MainThreadMarker::new() else { return false };
     if objc2_foundation::NSBundle::mainBundle().bundleIdentifier().is_some() {
         return false;
     }
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    if !DEFAULT_ICON_SET.swap(true, Ordering::Relaxed)
+        && let Some(icon) = default_app_nsimage()
+    {
+        // SAFETY: `icon` 是有效的 `NSImage`，仅在未打包进程的主线程上设置一次
+        unsafe { app.setApplicationIconImage(Some(&icon)) };
+    }
     // macOS 14 起老的 activateIgnoringOtherApps 不再把应用带到前台，要用协作式的 activate；更早的系统没有 activate
     if app.respondsToSelector(sel!(activate)) {
         app.activate();
@@ -139,6 +146,12 @@ pub fn activate_if_unpackaged() -> bool {
         window.makeKeyAndOrderFront(None);
     }
     true
+}
+
+/// 把内嵌的默认应用图标 PNG 解码为 `NSImage`
+fn default_app_nsimage() -> Option<Retained<NSImage>> {
+    let data = NSData::with_bytes(crate::default_icon::DEFAULT_ICON_PNG);
+    NSImage::initWithData(NSImage::alloc(), &data)
 }
 
 /// 投递到主线程的运行循环（common 模式），这次系统事件处理完、运行循环下一次转起来时执行 `f`，不在窗口库的事件回调里。
@@ -163,7 +176,7 @@ pub fn run_outside_event_callback(f: Box<dyn FnOnce()>) {
 }
 
 /// 现在正在处理的系统事件是不是滚轮事件
-pub fn handling_wheel_event() -> bool {
+pub fn is_handling_wheel_event() -> bool {
     let Some(mtm) = MainThreadMarker::new() else { return false };
     NSApplication::sharedApplication(mtm).currentEvent().is_some_and(|event| event.r#type() == NSEventType::ScrollWheel)
 }

@@ -29,7 +29,7 @@ use crate::gradient::Fill;
 use crate::geometry::Rect;
 use crate::image::{HeldImage, ImageRef, ImageSource, ImageState};
 use crate::layout::Align;
-use crate::text::{SpanId, TextStyle, TextSystem};
+use crate::text::{TextStyle, TextSystem};
 use crate::vector::{CanvasPath, CanvasRaster, LineCap, LineJoin, VectorPath, Stroke};
 
 /// 画布：`draw` 在里面自由地画图形、路径、文字，适合图表、大量的点、自己画的控件。
@@ -441,7 +441,7 @@ impl<'a> std::borrow::Borrow<dyn TextKeyLookup + 'a> for TextKey {
 
 /// 缓存的文字排版及最近命中的帧戳
 pub(crate) struct CachedText {
-    pub layout: parley::Layout<SpanId>,
+    pub layout: crate::typeset::Layout,
     pub stamp: u64,
 }
 
@@ -501,7 +501,7 @@ impl CanvasTexts {
         content: &str,
         style: &TextStyle,
         painting: bool,
-        use_layout: impl FnOnce(&mut TextSystem, &parley::Layout<SpanId>) -> R,
+        use_layout: impl FnOnce(&mut TextSystem, &crate::typeset::Layout) -> R,
     ) -> R {
         // 量字和绘制之间也可能刚同步了新字体，旧的缺字回退不能再用。
         if self.fonts != text.font_revision() {
@@ -912,6 +912,15 @@ impl Canvas {
         self.stroke_path(&VectorPath::polyline(points.iter().copied()), stroke, fill);
     }
 
+    /// 将已栅格化的等间隔波形贴到逻辑坐标矩形。保留快照，后续更新不会改变这次记录。
+    /// 像素尺寸宜匹配显示区域的物理尺寸，两边都要小于路径图集的最大边长。
+    pub fn waveform(&mut self, frame: &crate::WaveformFrame, bounds: Rect, fill: impl Into<Fill>) {
+        if bounds.width <= 0. || bounds.height <= 0. { return; }
+        let State { transform, clip, opacity } = self.state;
+        let path = CanvasPath::Waveform(frame.clone(), bounds);
+        self.rec.items.push(Item::Path(Box::new(PathItem { path, transform, fill: fill.into(), opacity, clip, bounds })));
+    }
+
     /// 填充路径（按路径的填充规则）。路径坐标就是画布坐标，再经过当前的变换
     pub fn fill_path(&mut self, path: &VectorPath, fill: impl Into<Fill>) {
         self.path(path, None, fill.into());
@@ -1137,7 +1146,7 @@ impl Canvas {
         let grow = stroke.map_or(0.0, |s| s.width * 0.5);
         let bounds = Rect { x: x0 - grow, y: y0 - grow, width: x1 - x0 + grow * 2.0, height: y1 - y0 + grow * 2.0 };
         let State { transform, clip, opacity } = self.state;
-        let path = CanvasPath { commands: commands.clone(), hash: hasher.finish(), stroke, even_odd: path.is_even_odd() };
+        let path = CanvasPath::Vector { commands: commands.clone(), hash: hasher.finish(), stroke, even_odd: path.is_even_odd() };
         self.rec.items.push(Item::Path(Box::new(PathItem { path, transform, fill, opacity, clip, bounds })));
     }
 
@@ -1190,17 +1199,17 @@ fn segment_bounds(points: &[[f32; 2]], width: f32) -> Rect {
     Rect { x: x0 - half, y: y0 - half, width: x1 - x0 + width, height: y1 - y0 + width }
 }
 
-fn hash_command(command: &zeno::Command, hasher: &mut DefaultHasher) {
-    use zeno::Command::*;
+fn hash_command(command: &raster::Command, hasher: &mut DefaultHasher) {
+    use raster::Command::*;
     std::mem::discriminant(command).hash(hasher);
-    let points: &[zeno::Point] = match command {
+    let points: &[raster::Point] = match command {
         MoveTo(p) | LineTo(p) => std::slice::from_ref(p),
         QuadTo(c, p) => &[*c, *p],
         CurveTo(a, b, p) => &[*a, *b, *p],
         Close => &[],
     };
     for p in points {
-        (p.x.to_bits(), p.y.to_bits()).hash(hasher);
+        (p[0].to_bits(), p[1].to_bits()).hash(hasher);
     }
 }
 

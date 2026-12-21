@@ -9,13 +9,14 @@
 //! 手指拖动（触摸屏）和触控板共用这份物理：跟手、橡皮筋、松手的回弹和惯性都是同一段代码（`Pan`），
 //! 手指的识别在 `route/touch.rs`。
 
+pub(super) mod sticky;
 use std::cell::RefCell;
 use std::mem;
 use std::rc::Rc;
 
 use reactive::{Effect, Signal, batch};
 use scene::{DisplayList, Quad};
-use taffy::{AlignItems, Dimension, LengthPercentageAuto, Overflow, Point, Position};
+use crate::layout_types::{AlignItems, Dimension, LengthPercentageAuto, Overflow, Point, Position};
 
 use super::interaction::{KeyScroll, sub};
 use super::route::{HitPath, Options, dispatch};
@@ -40,6 +41,7 @@ thread_local! {
 /// 滚动的全局状态：所有视口、需要每帧推进的视口、进行中的手势、拖着的滚动条、要写回句柄的信号
 #[derive(Default)]
 pub(crate) struct Scrolls {
+    pub(super) sticky: std::collections::HashMap<NodeId, sticky::Sticky>,
     all: Vec<NodeId>,
     awake: Vec<NodeId>,
     gesture: Gesture,
@@ -712,6 +714,15 @@ impl Tree {
         } else if let Some(node) = self.nodes.get_mut(content) {
             node.shift = [-shown[0], -shown[1]];
         }
+        for (&child, state) in &self.scrolls.sticky {
+            if let Some(link) = state.link && link.viewport == layer_key(id) {
+                let offset = link.offset(shown);
+                if self.nodes[child].shift != offset {
+                    self.nodes[child].shift = offset;
+                    self.accessibility.touch(child);
+                }
+            }
+        }
         // 无障碍树：内容的变换、视口的滚动位置
         self.accessibility.touch(content);
         self.accessibility.touch(id);
@@ -1204,8 +1215,7 @@ impl Tree {
         let Some(s) = node.scroll.as_deref() else { return };
         for axis in 0..2 {
             let Some((rect, position)) = scroll::thumb(s, node.bounds, axis) else { continue };
-            // 和渲染线程算的一样（它按自己那份状态覆盖这里的位置和透明度）
-            let position = scroll::snap(position, s.scale);
+            // 滑块沿轨道连续移动。内容层仍按物理像素取整，文字不被纹理过滤。
             layers.push(LayerInfo {
                 key: thumb_key(id, axis),
                 parent,
@@ -1222,7 +1232,7 @@ impl Tree {
                 },
                 group: false,
                 filter: crate::visual_effects::Filter::NONE,
-                depth: None,
+                sticky: None, depth: None,
             });
             let mut quad = Quad::new(rect.x, rect.y, rect.width, rect.height).radius(s.bar_thickness() * 0.5).fill(s.bar.unwrap_or(self.paint.colors().scrollbar));
             quad.layer = layers.len() as u32;

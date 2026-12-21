@@ -1,0 +1,14 @@
+use "./main.aurs"
+
+column.page {
+    text.title("今日计数")
+    text_field(goal, name: "goal", placeholder: "想记录什么？")
+    column.summary {
+        text.label("{goal} · 已完成")
+        text.count("{count}", name: "count")
+    }
+    row.actions {
+        button("重置", name: "reset", on_click: reset, disabled: count == 0)
+        button.primary("完成一次", name: "add", on_click: add)
+    }
+}

@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Aureole · 逐帧分析</title>
+<style>
+:root{color-scheme:light;--ink:#152e2c;--sub:#58716d;--line:#d8e3df;--green:#007962;--alert:#b84b20}
+*{box-sizing:border-box}
+body{margin:0;background:#f4f7f6;color:var(--ink);font:14px/1.5 system-ui;font-variant-numeric:tabular-nums}
+main{margin:28px auto;padding:0 24px;max-width:1136px}
+header,.group,.line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header,.line{justify-content:space-between}
+h1,h2,p{margin:0}h1{font-size:23px;letter-spacing:-.5px}h2{font-size:15px}
+small,#status,.sub,dt,label{color:var(--sub);font-size:13px}
+button,select{border:1px solid #cbd9d4;background:white;color:var(--ink);border-radius:8px;font:inherit;height:34px;padding:0 11px;cursor:pointer}
+button:hover,select:hover{border-color:var(--green)}button:disabled{opacity:.5;cursor:default}
+button:focus-visible,input:focus-visible,select:focus-visible,canvas:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+#pause{background:var(--green);color:white;border-color:var(--green)}
+section,.workspace{background:white;border:1px solid var(--line);border-radius:14px;margin:16px 0;overflow:hidden}
+.workspace{display:grid;grid-template-columns:1.35fr 1fr}
+.preview{background:#f5f6f4;position:relative;display:flex;flex-direction:column;justify-content:center}
+canvas{display:block;width:100%;height:300px;touch-action:none;outline-offset:-2px!important}
+.preview p{text-align:center;padding:0 12px 14px}
+aside{padding:18px 20px;border-left:1px solid var(--line)}
+dl{margin:12px 0 0;display:grid;grid-template-columns:1fr 1fr;gap:10px 16px}
+dd{margin:0;font-size:16px;font-weight:550}
+#metrics{display:grid;grid-template-columns:repeat(5,1fr)}
+#metrics div{padding:14px 18px}
+#metrics strong{display:block;font-size:23px;font-weight:600}
+.timeline{padding:16px 20px}
+#plot{height:130px;display:flex;align-items:end;gap:2px;position:relative;margin:16px 0 8px;background:repeating-linear-gradient(to top,#e9efed 0 1px,transparent 1px 25%)}
+#plot:after{content:"";border-top:1px dashed #a84d2b;position:absolute;left:0;right:0;bottom:var(--limit);pointer-events:none}
+#plot i{flex:1;max-width:16px;display:flex;height:100%;align-items:end;cursor:pointer}
+#plot i:hover,#plot i[data-current]{background:#e1efeb}
+#plot i:before{content:"";width:100%;height:var(--level);min-height:3px;background:#188874;border-radius:2px 2px 0 0}
+#plot i[data-empty]:before{background:#b4c4c0}
+#plot i[data-peak]:before{background:#075448}
+#plot i[data-slow]:before{background:#d56a38}
+#plot i[data-current]:before{outline:2px solid #122e2a;outline-offset:1px}
+#range{width:100%;margin:8px 0;accent-color:var(--green)}
+#state{color:var(--green);font-weight:600}
+#status[role=alert],.warn{color:var(--alert)}
+#plot[data-fit]:after{display:none}
+@media(max-width:820px){main{padding:0 12px;margin:16px auto}.workspace{grid-template-columns:1fr}aside{border-left:0;border-top:1px solid var(--line)}#metrics{grid-template-columns:repeat(3,1fr)}#metrics div{padding:10px}#metrics strong{font-size:18px}.timeline{padding:12px}#plot{gap:1px}}
+@media(max-width:520px){#metrics small{font-size:11px}#metrics small span{display:none}#metrics div{padding:9px 6px}#metrics strong{font-size:16px}}
+</style>
+<main>
+<header>
+  <div><h1>Aureole 逐帧分析</h1><p id="status">正在加载窗口</p></div>
+  <div class="group">
+    <label>场景 <select id="scene"><option value="reading">阅读进度</option><option value="journal">图文滚动</option><option value="fade">整层淡出</option><option value="repaint">淡出并换色</option><option value="mixed">混合负载</option></select></label>
+    <label>线程 <select id="thread"><option value="auto">自动</option><option value="main">主线程</option><option value="worker">Worker</option></select></label>
+    <label>后端 <select id="backend"><option value="auto">优先 WebGPU</option><option value="cpu">CPU</option></select></label>
+    <label>CPU 调度 <select id="workers"><option value="auto">自动</option><option value="1">本地</option><option value="2">2</option><option value="4">4</option><option value="6">6</option><option value="8">8</option></select></label>
+    <button id="restart">重启示例</button>
+  </div>
+</header>
+<section id="metrics">
+  <div><small>连续绘制 FPS</small><strong id="fps">—</strong></div>
+  <div><small>绘制 P95 · ms</small><strong id="p95">—</strong></div>
+  <div><small>输入到提交 P95<span> · ms</span></small><strong id="input">—</strong></div>
+  <div><small>绘制超预算</small><strong id="over">—</strong></div>
+  <div><small>长间隔</small><strong id="long">—</strong></div>
+</section>
+<div class="workspace">
+  <div class="preview"><div id="surface"></div><p class="sub" id="guide">点击 Add book 或 Reset 录制交互和过渡动画</p></div>
+  <aside>
+    <div class="line"><h2 id="selected">帧详情</h2><span id="state"></span></div>
+    <dl id="details"></dl>
+  </aside>
+</div>
+<section class="timeline">
+  <div class="line">
+    <div class="group"><select aria-label="时间线指标" id="metric">
+      <option value="workMs">绘制耗时</option><option value="intervalMs">帧间隔</option>
+      <option value="wasmMs">WASM</option><option value="layoutMs">布局</option>
+      <option value="paintMs">生成显示列表</option><option value="submitMs">提交</option>
+      <option value="inputMs">输入到提交</option>
+    </select><span class="sub" id="count"></span></div>
+    <div class="group">
+      <label>预算 <select id="hz"><option value="0">自动</option></select></label>
+      <button id="peak">最慢帧</button><button id="pause">暂停记录</button><button id="clear">清空</button>
+    </div>
+  </div>
+  <div id="plot" aria-hidden="true"></div>
+  <div class="line sub"><span id="extent"></span><span id="limit"></span></div>
+  <input id="range" type="range" min="0" max="0" value="0" aria-label="查看记录中的帧">
+  <div class="line"><span class="sub">选帧或导出时暂停记录。保留最近 600 帧。</span>
+    <div class="group"><button id="json">导出 JSON</button><button id="csv">导出 CSV</button></div>
+  </div>
+</section>
+<p class="sub">帧间隔超过预算的 1.5 倍记为长间隔。空闲等待不计入连续绘制 FPS。布局与生成显示列表均计入宿主耗时，宿主耗时计入 WASM。提交只计浏览器调用，无法据此确定屏幕上实际显示的时间。</p>
+</main>
+<script type="module">
+import { mountApp } from "./host.js";
+import { cadence, csv, download, format, summarize } from "./metrics.js";
+
+const el = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const frames = [];
+let measured = 0, next = 0, paused = false, selected = 0, stop, startAt, epoch = 0;
+let mutedUntil = 0;
+for (const id of ["backend", "thread", "hz", "scene", "workers"]) {
+    if (id === "hz") {
+        for (const hz of [60, 90, 120, 144, 165, 240]) el(id).add(new Option(hz + " Hz", hz));
+    }
+    if ([...el(id).options].some(o => o.value === params.get(id))) el(id).value = params.get(id);
+}
+function rate() {
+    return Number(el("hz").value) || measured;
+}
+function detail(label, value) {
+    const cell = document.createElement("div");
+    const dt = document.createElement("dt"), dd = document.createElement("dd");
+    dt.textContent = label;
+    dd.textContent = value;
+    cell.append(dt, dd);
+    el("details").append(cell);
+}
+function update() {
+    const n = frames.length;
+    const summary = summarize(frames, rate());
+    const key = el("metric").value;
+    const limit = summary.budgetMs * (key === "intervalMs" ? 1.5 : 1);
+    const peak = Math.max(0, ...frames.map(f => f[key] ?? 0));
+    const current = frames[selected];
+    el("fps").textContent = format(summary.fps, 1);
+    el("p95").textContent = format(summary.workP95Ms);
+    el("input").textContent = format(summary.inputP95Ms);
+    el("over").textContent = summary.overBudget + " / " + n;
+    el("long").textContent = summary.longIntervals + " / " + summary.intervals;
+    el("limit").textContent = rate() ? "虚线 · " + format(summary.budgetMs) + " ms" : "正在测量回调频率";
+    el("count").textContent = n + " 帧";
+    el("pause").textContent = paused ? "继续记录" : "暂停记录";
+    for (const id of ["range", "json", "csv", "peak", "clear"]) el(id).disabled = !n;
+    if (!rate()) el("json").disabled = true;
+    el("peak").disabled = !frames.some(f => f[key] != null);
+    el("plot").toggleAttribute("data-fit", !n);
+    el("range").max = Math.max(0, n - 1);
+    el("range").value = selected;
+    el("details").replaceChildren();
+    el("plot").replaceChildren();
+    el("selected").textContent = current ? "第 " + current.id + " 帧" : "等待下一次绘制";
+    el("state").textContent = "";
+    el("extent").textContent = "";
+    if (!current) return;
+    const ms = value => value == null ? "—" : format(value) + " ms";
+    el("state").textContent = current.workMs > summary.budgetMs ? "超预算" :
+        current.intervalMs > summary.budgetMs * 1.5 ? "长间隔" :
+        current.layout ? "布局更新" : current.paint ? "绘制更新" : "合成 / 提交";
+    detail("绘制总耗时", ms(current.workMs));
+    detail("与前帧间隔", ms(current.intervalMs));
+    detail("WASM", ms(current.wasmMs));
+    detail("提交", ms(current.submitMs));
+    detail("宿主推进", ms(current.hostMs));
+    detail("输入到提交", ms(current.inputMs));
+    detail("布局", current.layout ? ms(current.layoutMs) : "未执行");
+    detail("生成显示列表", current.paint ? ms(current.paintMs) : "未执行");
+    detail("图元 / 修补 / 图层", [current.quads, current.patched, current.layers].join(" / "));
+    detail("数据量 · " + (current.backend === "webgpu" ? "WebGPU" : "CPU"), format(current.bytes / 1024, 1) + " KiB");
+    if (current.backend === "cpu") {
+        const paths = { patch: "局部重绘", single: "本地整帧", scroll: "滚动复用", bands: "并行分块" };
+        detail("调度路径", paths[current.path] || "—");
+        detail("提交区域数", current.patches);
+        detail("命中 / 修补 / 重建", [current.cacheHits, current.cacheRepairs, current.cacheMisses - current.cacheRepairs].join(" / "));
+        detail("缓存占用", format(current.cacheBytes / 1048576, 1) + " MiB");
+        const i = current.lastLane;
+        if (i != null) {
+            detail("最后返回的分块", (i+1) + " / " + current.workers);
+            detail("每块指令", format(current.packetBytes / 1024, 1) + " KiB");
+            detail("排队 / 回传", format(current.laneQueueMs[i]) + " / " + ms(current.laneReturnMs[i]));
+            detail("光栅、编码和复制", ms(current.laneMs[i]));
+        }
+    }
+    const from = Math.max(0, Math.min(selected - 45, n - 90));
+    const shown = frames.slice(from, from + 90);
+    const max = Math.max(0.1, ...shown.map(f => f[key] ?? 0)) * 1.1;
+    el("plot").toggleAttribute("data-fit", limit > max);
+    if (rate()) el("limit").textContent = (limit > max ? "" : "虚线 · ") +
+        (key === "intervalMs" ? "长间隔阈值 " : "帧预算 ") + ms(limit);
+    el("plot").style.setProperty("--limit", rate() ? (100 * limit / max) + "%" : "100%");
+    el("extent").textContent = "第 " + shown[0].id + " – " + shown.at(-1).id + " 帧 · 纵轴 " + format(max, 1) + " ms";
+    for (const [i, f] of shown.entries()) {
+        const bar = document.createElement("i");
+        bar.style.setProperty("--level", (100 * (f[key] ?? 0) / max) + "%");
+        bar.toggleAttribute("data-empty", f[key] == null);
+        bar.toggleAttribute("data-peak", f[key] === peak);
+        bar.title = "#" + f.id + " · " + ms(f[key]);
+        bar.toggleAttribute("data-current", f === current);
+        bar.toggleAttribute("data-slow", f[key] > limit);
+        bar.onpointerdown = () => selectFrame(from + i);
+        el("plot").append(bar);
+    }
+}
+function selectFrame(i) {
+    paused = true;
+    selected = i;
+    update();
+}
+function reset() {
+    frames.length = selected = next = 0;
+    startAt = mutedUntil = performance.timeOrigin + performance.now();
+    paused = false;
+    update();
+}
+function restart() {
+    stop?.();
+    const run = ++epoch;
+    reset();
+    const canvas = document.createElement("canvas");
+    canvas.tabIndex = 0;
+    const scene = el("scene").value;
+    canvas.setAttribute("aria-label", scene === "reading" ? "Reading goal" : "Field notes");
+    el("guide").textContent = scene === "mixed" ? "点击卡片，每 6 步切换一次标题、渐变和滚动负载" : scene === "fade" || scene === "repaint"
+        ? "点击卡片推进一帧，选择 CPU 后端查看图层缓存命中"
+        : scene === "journal" ? "滚动列表或点击卡片，查看嵌套裁剪和图片重绘" : "点击 Add book 或 Reset 录制交互和过渡动画";
+    el("surface").replaceChildren(canvas);
+    el("status").textContent = "正在加载窗口";
+    el("status").removeAttribute("role");
+    stop = mountApp(canvas, {
+        scene, workers: el("workers").value, thread: el("thread").value, backend: el("backend").value,
+        onError(e) {
+            el("status").setAttribute("role", "alert");
+            el("status").textContent = String(e);
+        },
+        onFrames(batch) {
+            if (run !== epoch) return;
+            const live = el("surface").firstChild;
+            const last = batch.at(-1);
+            el("status").textContent = [live.dataset.thread === "worker" ? "Worker" : "主线程",
+                (last.backend === "webgpu" ? "WebGPU" : last.workers > 1 ? "CPU × " + last.workers : "CPU"), last.width + " × " + last.height].join("   ·   ");
+            if (paused || document.hidden) return;
+            for (const f of batch) {
+                if (f.at < mutedUntil) continue;
+                const { at, start, ...values } = f;
+                if (mutedUntil) values.intervalMs = null;
+                mutedUntil = 0;
+                frames.push({ id: ++next, timeMs: at - startAt, thread: live.dataset.thread, ...values });
+            }
+            if (frames.length > 600) frames.splice(0, frames.length - 600);
+            selected = Math.max(0, frames.length - 1);
+            update();
+        },
+    });
+}
+el("hz").onchange = el("metric").onchange = update;
+el("range").oninput = () => selectFrame(Number(el("range").value));
+el("peak").onclick = () => {
+    const key = el("metric").value;
+    selectFrame(frames.reduce((a, f, i) => (f[key] ?? -1) > (frames[a][key] ?? -1) ? i : a, 0));
+};
+el("pause").onclick = () => {
+    paused = !paused;
+    if (!paused) mutedUntil = performance.timeOrigin + performance.now();
+    update();
+};
+el("clear").onclick = reset;
+el("restart").onclick = restart;
+// 导出按钮也会触发画布失焦和悬停变化。冻结同一批样本，避免两份报告相差一帧。
+el("json").onclick = () => {
+    selectFrame(selected);
+    download("aureole-frames.json", JSON.stringify({
+        version: 1, summary: summarize(frames, rate()), frames,
+    }, null, 2), "application/json");
+};
+el("csv").onclick = () => {
+    selectFrame(selected);
+    download("aureole-frames.csv", csv(frames, Object.keys(frames[0])), "text/csv");
+};
+async function calibrate() {
+    measured = await cadence();
+    el("hz").options[0].textContent = "自动 " + measured + " Hz";
+    update();
+}
+document.addEventListener("visibilitychange", () => {
+    mutedUntil = performance.timeOrigin + performance.now();
+    if (!document.hidden) calibrate();
+});
+restart();
+calibrate();
+</script>
+</html>

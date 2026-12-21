@@ -32,7 +32,7 @@ use std::f32::consts::{PI, TAU};
 use std::rc::Rc;
 
 use reactive::batch;
-use smallvec::SmallVec;
+use aureole_inline::InlineVec;
 
 use super::super::interaction::{Drag, distance, sub};
 use super::super::scrolling::PanTarget;
@@ -87,7 +87,7 @@ pub(in crate::tree) struct Finger {
 #[derive(Default)]
 pub(in crate::tree) struct Touches {
     /// 按放上的先后
-    fingers: SmallVec<[Finger; 4]>,
+    fingers: InlineVec<Finger, 4>,
     /// 主手指还在屏幕上时是它
     primary: Option<PointerId>,
     /// 两根手指的识别器
@@ -744,7 +744,7 @@ pub(crate) fn touch_cancel(tree: &TreeRef, id: PointerId) {
 
 /// 窗口失去焦点：所有手指都算系统收走了
 pub(super) fn cancel_fingers(tree: &TreeRef) {
-    let ids: SmallVec<[PointerId; 4]> = match tree.borrow().router.touches() {
+    let ids: InlineVec<PointerId, 4> = match tree.borrow().router.touches() {
         Some(touches) => touches.fingers.iter().map(|f| f.id).collect(),
         None => return,
     };

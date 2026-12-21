@@ -129,8 +129,8 @@ impl FramePacer {
         }
     }
 
-    /// 换一个要的帧率（低电量模式开了、关了）：下一帧起按它出
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    /// 显示器、系统刷新率或限帧设置变了，更新帧时钟提示。
+    #[cfg(not(target_os = "ios"))]
     pub(crate) fn set_rate_hint(&self, range: platform::FrameRateRange) {
         if let Some(clock) = &self.clock {
             clock.set_rate_hint(range);

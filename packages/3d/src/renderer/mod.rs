@@ -778,7 +778,7 @@ impl Renderer3D {
     }
 
     /// 读取当前是否允许启用 GPU 驱动剔除
-    pub fn gpu_culling(&self) -> bool {
+    pub fn is_gpu_culling_enabled(&self) -> bool {
         self.gpu_culling_policy != GpuCullingPolicy::Disabled
     }
 
@@ -797,7 +797,7 @@ impl Renderer3D {
     }
 
     /// 读取当前是否开启两遍遮挡剔除
-    pub fn occlusion_culling(&self) -> bool {
+    pub fn is_occlusion_culling_enabled(&self) -> bool {
         self.occlusion_culling_enabled
     }
 

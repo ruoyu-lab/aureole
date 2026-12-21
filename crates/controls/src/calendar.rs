@@ -161,7 +161,7 @@ impl Default for CalendarOptions {
 
 impl CalendarOptions {
     /// 这一天能不能选
-    pub fn allowed(&self, date: Date) -> bool {
+    pub fn is_allowed(&self, date: Date) -> bool {
         self.in_range(date) && !self.blocked.as_ref().is_some_and(|blocked| blocked(date))
     }
 
@@ -181,7 +181,7 @@ impl CalendarOptions {
         for direction in [direction, -direction] {
             let mut date = start;
             for _ in 0..=366 {
-                if self.allowed(date) {
+                if self.is_allowed(date) {
                     return Some(date);
                 }
                 date = date.add_days(direction);
@@ -300,18 +300,18 @@ impl CalendarState {
     }
 
     /// 这一天是不是在这一页显示的月份里，响应式
-    pub fn in_month(self, date: Date) -> bool {
+    pub fn is_in_month(self, date: Date) -> bool {
         let first = self.month.get();
         date.year() == first.year() && date.month() == first.month()
     }
 
     /// 这一天能不能选：在范围里，也没有被 [`Calendar::disabled_dates`] 禁用
     pub fn is_allowed(self, date: Date) -> bool {
-        self.shared().options.allowed(date)
+        self.shared().options.is_allowed(date)
     }
 
     /// 能不能清除：绑定的是 `Option` 时能
-    pub fn clearable(self) -> bool {
+    pub fn is_clearable(self) -> bool {
         self.shared().clearable
     }
 
@@ -341,7 +341,7 @@ impl CalendarState {
     /// 用户选了这一天：不能选的不收。值变了才调用 `on_change`、`on_commit`（`source` 是怎么选的）
     pub fn pick(self, date: Date, source: ChangeSource) {
         let shared = self.shared();
-        if shared.options.allowed(date) {
+        if shared.options.is_allowed(date) {
             self.cursor.set(date);
             (shared.pick)(Some(date), source);
         }
@@ -458,7 +458,7 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
 
     let cell = |i: usize| {
         let date = move || state.day(i);
-        let usable = move || state.in_month(date()) && state.is_allowed(date());
+        let usable = move || state.is_in_month(date()) && state.is_allowed(date());
         let press = Press::new();
         let chosen = move || state.selected() == Some(date());
         let shown_today = today();
@@ -517,12 +517,12 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
     if options.today_button {
         footer = footer.child(
             part(button(options.texts.today.clone()).name(options.texts.today.clone()), &parts::calendar::ACTION.style(), &options.action, &States::new())
-                .disabled(!options.allowed(today()))
+                .disabled(!options.is_allowed(today()))
                 .on_click(move |e: &ClickEvent| state.pick_today(e.source.into())),
         );
         has_footer = true;
     }
-    if state.clearable() {
+    if state.is_clearable() {
         footer = footer.child(
             part(button(options.texts.clear.clone()).name(options.texts.clear.clone()), &parts::calendar::ACTION.style(), &options.action, &States::new())
                 .on_click(move |e: &ClickEvent| state.clear(e.source.into())),
@@ -596,7 +596,7 @@ macro_rules! calendar_options {
         }
 
         /// 显示不显示"今天"按钮（默认显示）
-        pub fn today_button(mut self, show: bool) -> Self {
+        pub fn show_today_button(mut self, show: bool) -> Self {
             self.options.today_button = show;
             self
         }
@@ -693,7 +693,7 @@ impl<V: PickerValue<Date>> Calendar<V> {
                 changes.both(next, source);
             }
         });
-        calendar_panel(Rc::new(options), move || value.with(V::picked), V::clearable(), pick, false).field_handle(field)
+        calendar_panel(Rc::new(options), move || value.with(V::picked), V::is_clearable(), pick, false).field_handle(field)
     }
 }
 

@@ -1,0 +1,31 @@
+.page {
+    full_size: true;
+    padding: 24px;
+    gap: 16px;
+    background: $surface;
+    color: $text;
+
+    .title { font_size: 21px; font_weight: bold; }
+    text_field { full_width: true; }
+    .summary {
+        grow: 1;
+        justify: center;
+        align: center;
+        gap: 6px;
+        radius: $panel_radius;
+        background: $accent_soft;
+        color: $accent_text;
+    }
+    .label { font_size: 14px; }
+    .count { font_size: 48px; font_weight: bold; tabular_numbers: true; }
+    .actions { gap: 10px; justify: end; }
+    .primary {
+        background: $accent;
+        color: $on_accent;
+        border_color: $accent;
+        transition: background 120ms ease_out;
+        &:hover { background: $accent_hover; }
+        &:pressed { background: $accent_pressed; }
+    }
+    @media (max_width: 380px) { padding: 16px; }
+}

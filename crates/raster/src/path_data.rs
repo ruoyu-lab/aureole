@@ -5,10 +5,10 @@
 
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-use zeno::{Command, Point};
+use crate::Command;
 
 /// 解析：命令，和错在第几个字节（全部读完时是 `None`）
-pub(super) fn parse(data: &str) -> (Vec<Command>, Option<usize>) {
+pub fn parse(data: &str) -> (Vec<Command>, Option<usize>) {
     let mut parser = Parser { data: data.as_bytes(), at: 0, commands: Vec::new(), start: [0.0; 2], current: [0.0; 2], control: Control::None };
     let error = parser.run();
     (parser.commands, error)
@@ -78,7 +78,7 @@ impl Parser<'_> {
             b'M' => {
                 self.current = self.point(relative)?;
                 self.start = self.current;
-                self.commands.push(Command::MoveTo(point(self.current)));
+                self.commands.push(Command::MoveTo(self.current));
             }
             b'L' => {
                 let to = self.point(relative)?;
@@ -128,18 +128,18 @@ impl Parser<'_> {
 
     fn line(&mut self, to: [f32; 2]) {
         self.current = to;
-        self.commands.push(Command::LineTo(point(to)));
+        self.commands.push(Command::LineTo(to));
     }
 
     fn cubic(&mut self, c1: [f32; 2], c2: [f32; 2], to: [f32; 2]) -> Control {
         self.current = to;
-        self.commands.push(Command::CurveTo(point(c1), point(c2), point(to)));
+        self.commands.push(Command::CurveTo(c1, c2, to));
         Control::Cubic(c2)
     }
 
     fn quadratic(&mut self, c: [f32; 2], to: [f32; 2]) -> Control {
         self.current = to;
-        self.commands.push(Command::QuadTo(point(c), point(to)));
+        self.commands.push(Command::QuadTo(c, to));
         Control::Quadratic(c)
     }
 
@@ -264,8 +264,4 @@ impl Parser<'_> {
         self.skip_comma();
         self.skip_space();
     }
-}
-
-fn point([x, y]: [f32; 2]) -> Point {
-    Point::new(x, y)
 }

@@ -585,11 +585,11 @@ impl Tree {
     fn paint_padding(&self, list: &mut DisplayList, id: NodeId, b: Rect) {
         let Some(node) = self.nodes.get(id) else { return };
         let Some(layout) = self.layout.try_get(node.layout) else { return };
-        let (padding, border) = (layout.padding, layout.border);
+        let padding = layout.padding;
         if padding.left + padding.right + padding.top + padding.bottom <= 0.0 {
             return;
         }
-        let outer = Rect { x: b.x + border.left, y: b.y + border.top, width: (b.width - border.left - border.right).max(0.0), height: (b.height - border.top - border.bottom).max(0.0) };
+        let outer = b;
         let inner = Rect {
             x: outer.x + padding.left,
             y: outer.y + padding.top,
@@ -604,9 +604,9 @@ impl Tree {
         let b = place.rect;
         let outline = |list: &mut DisplayList, r: Rect, color: Color| list.quads.push(Quad::new(r.x, r.y, r.width, r.height).fill(Color::TRANSPARENT).border(1.0, color));
         let Some(layout) = self.nodes.get(id).and_then(|n| self.layout.try_get(n.layout)) else { return MARK };
-        let (padding, border, margin) = (layout.padding, layout.border, layout.margin);
+        let (padding, margin) = (layout.padding, layout.margin);
         let inset = |r: Rect, t: f32, rt: f32, bt: f32, l: f32| Rect { x: r.x + l, y: r.y + t, width: (r.width - l - rt).max(0.0), height: (r.height - t - bt).max(0.0) };
-        let inside_border = inset(b, border.top, border.right, border.bottom, border.left);
+        let inside_border = b;
         let content = inset(inside_border, padding.top, padding.right, padding.bottom, padding.left);
         match part {
             LayoutPart::Margin => {
@@ -646,8 +646,8 @@ impl Tree {
     fn paint_tag(&mut self, list: &mut DisplayList, block: &mut TextBlock, text: &str, size: f32, height: f32, pad: f32, at: [f32; 2], color: Color, clamp: Option<(f32, f32)>) {
         let style = TextStyle { size, line_height: 1.2, tabular: true, ..TextStyle::default() };
         block.update(|content, s| {
-            if content != text {
-                text.clone_into(content);
+            if content.as_str() != text {
+                *content = text.into();
             }
             *s = style;
         });

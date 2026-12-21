@@ -35,7 +35,7 @@ use crate::property::{PropId, Property, PropertyValue};
 /// // 颜色也行（在预乘的 OKLab 里插值）
 /// let flash = Keyframes::new(Color::hex(0x138a84)).at(ms(150), Color::WHITE).at(ms(400), Color::hex(0x138a84));
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Keyframes {
     start: PropertyValue,
     keys: Vec<(Duration, PropertyValue, KeyCurve)>,
@@ -96,6 +96,83 @@ impl Keyframes {
     }
 }
 
+/// 一个元素上的关键帧动画，可用于普通属性、信号和状态样式。
+/// 每次从未命中切到命中时从头播放，命中期间保持最后一帧，取消时交还原属性。
+/// 在多个元素上复用同一份声明时，每个元素都有独立的播放头。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Animation(Option<Arc<Definition>>);
+
+#[derive(Clone, Debug, PartialEq)]
+struct Definition {
+    tracks: Vec<(Property, Keyframes)>,
+    delay: Duration,
+    iterations: Option<u32>,
+    alternate: bool,
+}
+
+impl Animation {
+    /// 创建第一条属性轨道。
+    pub fn new(property: Property, frames: Keyframes) -> Self {
+        Self::default().track(property, frames)
+    }
+
+    /// 同时播放另一条轨道。同一属性再次声明时覆盖整条旧轨道。
+    pub fn track(mut self, property: Property, frames: Keyframes) -> Self {
+        let def = self.0.get_or_insert_with(|| Arc::new(Definition {
+            tracks: Vec::new(), delay: Duration::ZERO, iterations: Some(1), alternate: false,
+        }));
+        let tracks = &mut Arc::make_mut(def).tracks;
+        if let Some((_, old)) = tracks.iter_mut().find(|(p, _)| *p == property) {
+            *old = frames;
+        } else {
+            tracks.push((property, frames));
+        }
+        self
+    }
+
+    /// 首轮开始前等待的时间。
+    pub fn delay(mut self, delay: Duration) -> Self {
+        if let Some(def) = &mut self.0 { Arc::make_mut(def).delay = delay; }
+        self
+    }
+
+    /// 播放轮数，至少一轮。
+    pub fn times(mut self, count: u32) -> Self {
+        if let Some(def) = &mut self.0 { Arc::make_mut(def).iterations = Some(count.max(1)); }
+        self
+    }
+
+    /// 命中期间一直循环。
+    pub fn forever(mut self) -> Self {
+        if let Some(def) = &mut self.0 { Arc::make_mut(def).iterations = None; }
+        self
+    }
+
+    /// 偶数轮倒放。
+    pub fn alternate(mut self, alternate: bool) -> Self {
+        if let Some(def) = &mut self.0 { Arc::make_mut(def).alternate = alternate; }
+        self
+    }
+
+    pub(crate) fn bind(&self, handle: MotionHandle) -> Option<Motion> {
+        let def = self.0.as_ref()?;
+        // 纯位移动画在减弱动态效果时直接取终值。无限循环不能因此空跑。
+        let reduced = def.tracks.iter().all(|(p, _)| is_movement(p.id()))
+            && reactive::untracked(crate::system::is_motion_reduced);
+        let motion = parallel(def.tracks.iter().map(|(prop, keys)| handle.track(*prop, keys)))
+            .delay(def.delay).alternate(def.alternate);
+        if reduced { return Some(motion.times(1).delay(Duration::ZERO)); }
+        Some(match def.iterations {
+            Some(n) => motion.times(n),
+            None => motion.forever(),
+        })
+    }
+}
+
+impl crate::IntoProp<Animation> for Animation {
+    fn into_prop(self) -> crate::Prop<Animation> { crate::Prop::Static(self) }
+}
+
 /// 时间线要动的元素。和信号一样是 `Copy` 的：先创建，用 [`crate::Element::motion_handle`] 交给一个或多个元素
 /// （比如列表的每一行），再用 [`MotionHandle::animate`] 写它们的关键帧。交给多个元素时一起动，
 /// [`Motion::stagger`] 按它们在界面里的先后错开
@@ -117,6 +194,10 @@ impl MotionHandle {
 
     /// 时间线上的一段：这些元素的 `property` 按 `keyframes` 变。值的种类和属性不符时 panic
     pub fn animate(&self, property: Property, keyframes: Keyframes) -> Motion {
+        self.track(property, &keyframes)
+    }
+
+    fn track(&self, property: Property, keyframes: &Keyframes) -> Motion {
         let property = property.id();
         let track = Arc::new(keyframes.compile(property));
         Motion::new(MotionKind::Track { handle: self.0, property, track })
@@ -227,12 +308,12 @@ impl Motion {
         let period = self.period(counts);
         chain.push(Timing { start: start + self.delay, stagger: self.stagger, period, iterations: self.iterations, alternate: self.alternate });
         match &self.kind {
-            MotionKind::Track { handle, property, track } => out.push(Placed {
-                handle: *handle,
-                property: *property,
-                track: track.clone(),
-                levels: chain.as_slice().into(),
-            }),
+            MotionKind::Track { handle, property, track } => {
+                let levels: Arc<[Timing]> = chain.as_slice().into();
+                for &part in property.targets() {
+                    out.push(Placed { handle: *handle, property: part, track: track.clone(), levels: levels.clone() });
+                }
+            }
             MotionKind::Sequence(motions) => {
                 let mut offset = 0.0;
                 for motion in motions {
@@ -257,7 +338,7 @@ pub(crate) struct Placed {
 
 /// 减少动态效果时去掉的属性：移动、缩放、旋转、尺寸、描线；透明度、颜色、模糊等照常
 pub(crate) fn is_movement(property: PropId) -> bool {
-    matches!(
+    property.is_spacing() || matches!(
         property,
         PropId::TRANSLATION_X
             | PropId::TRANSLATION_Y
@@ -268,8 +349,6 @@ pub(crate) fn is_movement(property: PropId) -> bool {
             | PropId::PERSPECTIVE
             | PropId::WIDTH
             | PropId::HEIGHT
-            | PropId::PADDING
-            | PropId::GAP
             | PropId::STROKE_START
             | PropId::STROKE_END
     )

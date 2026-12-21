@@ -2,7 +2,7 @@
 
 use aureole::Number;
 
-use crate::model::{DockSize, LayoutNode, LayoutState, SplitDirection};
+use crate::model::{DockSize, LayoutNode, LayoutState, Direction};
 use crate::ops::is_hidden_node;
 use crate::options::TabPosition;
 
@@ -130,12 +130,12 @@ pub fn min_size_of_for(
             }
             let gaps = (shown.len().saturating_sub(1)) as f32 * limits.gap;
             match split.direction {
-                SplitDirection::Row => {
+                Direction::Row => {
                     let width = shown.iter().map(|s| s.width).sum::<f32>() + gaps;
                     let height = shown.iter().map(|s| s.height).fold(0.0f32, f32::max);
                     DockSize::new(width, height)
                 }
-                SplitDirection::Column => {
+                Direction::Column => {
                     let width = shown.iter().map(|s| s.width).fold(0.0f32, f32::max);
                     let height = shown.iter().map(|s| s.height).sum::<f32>() + gaps;
                     DockSize::new(width, height)
@@ -217,11 +217,11 @@ pub fn max_size_of_for(
                 iter.flatten().reduce(f32::min)
             };
             let (raw_w, raw_h) = match split.direction {
-                SplitDirection::Row => (
+                Direction::Row => (
                     sum_all(Box::new(shown.iter().map(|s| s.0))),
                     min_some(Box::new(shown.iter().map(|s| s.1))),
                 ),
-                SplitDirection::Column => (
+                Direction::Column => (
                     min_some(Box::new(shown.iter().map(|s| s.0))),
                     sum_all(Box::new(shown.iter().map(|s| s.1))),
                 ),

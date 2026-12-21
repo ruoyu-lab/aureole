@@ -12,7 +12,7 @@ pub use worker::{SimulationInput, SimulationThread};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-pub use clock::{FixedStep, SimulationConfig, SimulationFrame};
+pub use clock::{FixedStep, SimulationOptions, SimulationFrame};
 pub use poses::SimulationPoses;
 use clock::Clock;
 use crate::{OrbitCamera, Renderer3D, Scene3D, ViewOptions3D, Viewport3D, viewport_3d};
@@ -58,7 +58,7 @@ impl Simulation3D {
     /// 使用自动视口时回调运行在渲染线程，耗时的求解宜交给外部线程。
     pub fn new(
         source: &Scene3D,
-        config: SimulationConfig,
+        config: SimulationOptions,
         solve: impl FnMut(FixedStep, &mut SimulationPoses) + Send + 'static,
     ) -> Self {
         let runner = Runner { clock: Clock::new(config), solve: Box::new(solve), poses: SimulationPoses::default() };

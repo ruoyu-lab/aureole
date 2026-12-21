@@ -21,7 +21,7 @@
 //! dock.add_panel(PanelState::new("editor", "code", "main.rs"), None);
 //! dock.add_panel(
 //!     PanelState::new("term", "terminal", "终端").keeps_size(true).min_height(120.0),
-//!     Some(DockPlacement::beside_panel("editor", DockSide::Bottom).share(0.28)),
+//!     Some(DockPlacement::beside_panel("editor", Side::Bottom).share(0.28)),
 //! );
 //!
 //! let view = dock_view(dock, |panel| {
@@ -57,8 +57,8 @@ pub use drag::DockDragSourceExt;
 pub use history::History;
 pub use interaction::{DockKeyAction, DragCarrier, DragSnapshot, DragSubject, DropTarget, ResizeEdge, Surface};
 pub use model::{
-    DockPlacement, DockRect, DockSide, DockSize, FloatingGroup, GroupLocation, GroupNode, LAYOUT_VERSION, LayoutNode, LayoutState,
-    PanelPatch, PanelRelation, PanelState, ParamValue, PopoutWindow, RenderMode, SplitDirection, SplitNode, new_id,
+    DockPlacement, DockRect, Side, DockSize, FloatingGroup, GroupLocation, GroupNode, LAYOUT_VERSION, LayoutNode, LayoutState,
+    PanelPatch, PanelRelation, PanelState, ParamValue, PopoutWindow, RenderMode, Direction, SplitNode, new_id,
 };
 pub use options::{
     DockKeys, DockMenuContext, DockOptions, DockTexts, DoubleClickAction, DragOptions, DropContext, FloatingOptions, GroupActionsVisibility,
@@ -72,9 +72,9 @@ pub use workspaces::{Workspace, Workspaces};
 pub mod prelude {
     pub use crate::{
         Dock, DockDragSourceExt, DockInsets, DockKeyAction, DockKeys, DockLimits, DockListener, DockMenuContext, DockOptions, DockPlacement,
-        DockRect, DockSide, DockSize, DockTexts, DockView, DoubleClickAction, DragCarrier, DragOptions, DragSnapshot, DragSubject, DropContext,
+        DockRect, Side, DockSize, DockTexts, DockView, DoubleClickAction, DragCarrier, DragOptions, DragSnapshot, DragSubject, DropContext,
         DropTarget, FloatingGroup, FloatingOptions, GroupActionsVisibility, GroupButton, GroupHandle, GroupLocation, GroupNode, LayoutNode,
         LayoutState, PanelHandle, PanelMove, PanelPatch, PanelRelation, PanelState, ParamValue, PopoutWindow, RenderMode, ResizeEdge,
-        SingleTabHeader, SplitDirection, SplitNode, Surface, TabCloseMode, TabPosition, TabStyle, Workspace, Workspaces, dock_view,
+        SingleTabHeader, Direction, SplitNode, Surface, TabCloseMode, TabPosition, TabStyle, Workspace, Workspaces, dock_view,
     };
 }

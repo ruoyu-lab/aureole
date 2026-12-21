@@ -1,4 +1,4 @@
-//! 编辑器的文档：按换行分段，每段单独用 parley 排版。
+//! 编辑器的文档：按换行分段，每段单独用核心排版器处理。
 //!
 //! 改一处只重新整形那一段：一万字的文档里打一个字，也只排插入点所在的那一段；画的时候只画看得见的段。
 //! 很长的一段（上万字不换行）再切成块，只重新整形一块（见 [`super::flow`]），这里的查询都先问"放着这个位置的是哪份排版"（[`Piece`]）。
@@ -7,13 +7,13 @@
 
 use std::ops::Range;
 
-use parley::{Affinity, AlignmentOptions, BoundingBox, Cluster, Cursor, Layout, Selection as Span};
+use crate::typeset::{Affinity, BoundingBox, Cluster, Cursor, Layout, Selection as Span};
 use scene::Quad;
 
 use super::flow::{Flow, Near, Piece, Tuning, needs_whole};
 use super::motion;
 use crate::geometry::Affine;
-use crate::text::{GlyphQuads, Ink, SpanId, TextStyle, TextSystem, word_range};
+use crate::text::{GlyphQuads, Ink, TextStyle, TextSystem, word_range};
 use crate::segmentation;
 
 /// 排出来的一行（自动折出来的也算一行），无障碍按行给文字片段时用
@@ -89,7 +89,7 @@ impl Selection {
 
 struct Paragraph {
     text: String,
-    layout: Layout<SpanId>,
+    layout: Layout,
     /// 内容或样式变了，还没重新整形
     stale: bool,
     /// 按哪个宽度断的行；`None` 表示整形之后还没断过
@@ -275,7 +275,7 @@ impl Document {
             0 => 0.0,
             i => self.paras[i - 1].top + self.paras[i - 1].height,
         };
-        let alignment = self.style.alignment();
+        let alignment = self.style.align;
         let (wrap, style, tuning, focus) = (self.wrap, self.style, self.tuning, self.selection.focus.offset);
         for (i, p) in self.paras[first..end].iter_mut().enumerate() {
             // 很长的一段改过之后分块排版；短的（绝大多数）只多这一次判断
@@ -296,7 +296,7 @@ impl Document {
                 self.shaped += 1;
             }
             if p.broken != Some(self.wrap) {
-                p.layout.set_alignment(alignment, AlignmentOptions::default());
+                p.layout.set_alignment(alignment);
                 p.layout.break_all_lines(self.wrap);
                 p.broken = Some(self.wrap);
                 p.height = p.layout.height().round();

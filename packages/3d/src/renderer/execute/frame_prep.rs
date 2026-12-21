@@ -120,7 +120,7 @@ impl Renderer3D {
         let want_pt = pt_options.is_some();
         #[cfg(not(feature = "raytracing"))]
         let want_pt = false;
-        let want_cpu_meshes = want_pt || (hw_ray_query_ok && self.frame.environment.ray_traced.any_enabled());
+        let want_cpu_meshes = want_pt || (hw_ray_query_ok && self.frame.environment.ray_traced.has_enabled_effects());
 
         let new_device = self.gpu.as_ref().is_none_or(|g| g.gpu_id != cx.gpu_id);
         let adaptive = !want_pt && self.quality.adaptive();

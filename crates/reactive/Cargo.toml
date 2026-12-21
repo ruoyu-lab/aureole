@@ -14,7 +14,7 @@ description = "Aureole 的细粒度响应式：信号、派生值、副作用、
 workspace = true
 
 [dependencies]
-slotmap.workspace = true
+arena.workspace = true
 # 副作用循环、同一轮里多个 panic 时报错误（只记录，不替应用装订阅者）
 tracing.workspace = true
 

@@ -89,13 +89,16 @@ impl ScenePatch {
     /// 画布本身就是连续区间。多次写回的区间可相交，合并时不拆成逐个图元的下标。
     pub(super) fn from_ranges(ranges: &mut Vec<Range<u32>>) -> Self {
         ranges.sort_unstable_by_key(|r| r.start);
-        let mut quads: Vec<Range<u32>> = Vec::new();
-        for r in ranges.drain(..) {
-            match quads.last_mut() {
-                Some(last) if last.end >= r.start => last.end = last.end.max(r.end),
-                _ => quads.push(r),
+        // 先在工作区合并，只为实际交付的范围分配一次。连续改色可能把几千项合成一段。
+        ranges.dedup_by(|next, last| {
+            if last.end < next.start {
+                return false;
             }
-        }
+            last.end = last.end.max(next.end);
+            true
+        });
+        let quads = ranges.clone();
+        ranges.clear();
         Self { quads }
     }
 
@@ -108,6 +111,64 @@ impl ScenePatch {
     pub fn is_empty(&self) -> bool {
         self.quads.is_empty()
     }
+}
+
+// 布局后有些普通文字直接从上份列表同一位置复制，剩余区间再按字节核对。
+// 只对无额外资源的平面列表生成增量上传。图元数变化、分组或裁剪变化均整份交付。
+// 返回零时调用方丢弃本次和此前积累的范围，确保渲染线程拿到完整快照。
+pub(super) fn layout_ranges(
+    old: &DisplayList,
+    new: &DisplayList,
+    stable: &[Range<u32>],
+    touched: &mut Vec<Range<u32>>,
+) -> usize {
+    let flat = |l: &DisplayList| {
+        l.clips.is_empty()
+            && l.layer_bounds.is_empty()
+            && l.groups.is_empty()
+            && l.quad_effects.is_empty()
+            && l.shaders.is_empty()
+            && !l.animated
+            && l.gradients.is_empty()
+    };
+    let n = new.quads.len();
+    if n != old.quads.len()
+        || old.extended != new.extended
+        || !flat(old)
+        || !flat(new)
+        || n > u32::MAX as usize
+    {
+        return 0;
+    }
+    // 只有少量图元不变时，整份上传能省下分段的记录和提交开销。
+    let unchanged = stable.iter().map(|r| r.len()).sum::<usize>();
+    if unchanged < n / 4 {
+        return 0;
+    }
+    let mut cursor = 0;
+    let mut total = 0;
+    for range in stable
+        .iter()
+        .cloned()
+        .chain(std::iter::once(n as u32..n as u32))
+    {
+        let mut end = range.start as usize;
+        debug_assert!(cursor <= end && end <= n);
+        let same =
+            |i: usize| bytemuck::bytes_of(&old.quads[i]) == bytemuck::bytes_of(&new.quads[i]);
+        while cursor < end && same(cursor) {
+            cursor += 1;
+        }
+        while cursor < end && same(end - 1) {
+            end -= 1;
+        }
+        if cursor < end {
+            touched.push(cursor as u32..end as u32);
+            total += end - cursor;
+        }
+        cursor = range.end as usize;
+    }
+    total
 }
 
 impl Spans {

@@ -818,8 +818,7 @@ impl Physics {
 /// 自己滚的元素（多行输入框）画内容的那一层的标识（见 [`DerivedLayer`]）。
 /// 渲染线程按这个元素的滚动状态平移这一层，和滚动视口的内容层一样
 pub(crate) fn own_content_key(id: NodeId) -> u64 {
-    use slotmap::Key as _;
-    DerivedLayer::OwnContent.key(id.data().as_ffi())
+    DerivedLayer::OwnContent.key(id.raw())
 }
 
 /// 一个视口的滚动状态：物理（[`Physics`]，渲染线程有同样的一份）加上只在主线程用的部分：

@@ -1,21 +1,22 @@
 //! 编译期 `.aur` 代码生成：
 //! - 静态零开销后端：将 [`ViewIr`] 直接展开为原生类型安全的 Aureole 链式 API + 编译期静态 [`StyleSheet`]；
-//! - 调试热重载后端：生成绑定表并接入 `aureole::markup::live_view`（由 `aureole-markup` 的 `debug_assertions + devtools` 自动切换）。
+//! - 调试热重载后端：生成绑定表并接入 `aureole::markup::__private::watch_view`（由 `aureole-markup` 的 `debug_assertions + devtools` 自动切换）。
 
 use std::collections::{HashMap, HashSet};
 
 use markup_syntax::{
-    AttrIr, BinaryOp, ElementIr, EventIr, ExprIr, InterpPart, LiteralIr, NodeIr, UnaryOp, ViewIr,
+    AttrIr, BinaryOp, ClassIr, ElementIr, EventIr, ExprIr, InterpPart, LiteralIr, NodeIr, UnaryOp, ViewIr,
     schema,
 };
 
+use markup_syntax::slots::{self, DEFAULT_SLOT};
 use crate::CompiledComponentAsset;
 
 /// 编译期静态代码生成环境（提供当前 `.aur` 引入的声明式子组件、Rust 路径别名与默认插槽状态）。
 pub(crate) struct ViewGenEnv<'a> {
     pub components: &'a HashMap<String, CompiledComponentAsset>,
     pub rust_aliases: &'a HashMap<String, String>,
-    pub has_default_slot: bool,
+    pub slots: Option<&'a HashSet<String>>,
 }
 
 /// 视图绑定的宿主上下文。
@@ -103,35 +104,30 @@ impl BindingCtx {
 
 /// 收集一棵 `ViewIr` 中在事件里以带参方式被调用的动作名（如 `on_click: remove(item.id)` 或 `on_change: set_text`），
 /// 供 `view!` 调试期热重载准确按带参回调注册。
-pub fn collect_arg_event_handlers(ir: &ViewIr) -> HashSet<String> {
-    let mut out = HashSet::new();
+pub enum Callback {
+    Event(&'static str),
+    Values(usize),
+}
+
+pub fn collect_arg_event_handlers(ir: &ViewIr) -> HashMap<String, Callback> {
+    let mut out = HashMap::new();
     collect_node_event_handlers(&ir.root, &mut out);
     out
 }
 
-fn collect_node_event_handlers(node: &NodeIr, out: &mut HashSet<String>) {
+fn collect_node_event_handlers(node: &NodeIr, out: &mut HashMap<String, Callback>) {
     match node {
         NodeIr::Element(el) => {
             for ev in &el.events {
-                let passes_arg = matches!(
-                    ev.name.as_str(),
-                    "on_change"
-                        | "on_commit"
-                        | "on_submit"
-                        | "on_focus"
-                        | "on_hover"
-                        | "on_press"
-                        | "on_key_down"
-                        | "on_key_up"
-                );
                 match &ev.handler {
                     ExprIr::Call { callee, args, .. } if !args.is_empty() => {
                         if let ExprIr::Ident(name, _) = callee.as_ref() {
-                            out.insert(name.clone());
+                            out.insert(name.clone(), Callback::Values(args.len()));
                         }
                     }
-                    ExprIr::Ident(name, _) if passes_arg => {
-                        out.insert(name.clone());
+                    ExprIr::Ident(name, _) if event_passes_arg(&ev.name) => {
+                        let kind = schema::native_event_type(&ev.name).map_or(Callback::Values(1), Callback::Event);
+                        out.insert(name.clone(), kind);
                     }
                     _ => {}
                 }
@@ -240,6 +236,7 @@ fn gen_append_child(
     env: &ViewGenEnv<'_>,
 ) -> Result<String, String> {
     match child {
+        NodeIr::Element(el) if el.tag == "slot" && el.children.is_empty() && !provided(el, env) => Ok(parent),
         NodeIr::Element(el) => {
             let c = gen_element(el, ctx, env)?;
             parent.push_str(&format!(".child({c})"));
@@ -283,6 +280,22 @@ fn gen_append_child(
     }
 }
 
+fn gen_appearance(code: &mut String, el: &ElementIr, ctx: &BindingCtx) -> Result<(), String> {
+    for class in &el.classes {
+        match class {
+            ClassIr::Variant(name, expr) => code.push_str(&format!(".variant({name:?}, {})", gen_prop_expr(expr, ctx, false)?)),
+            ClassIr::Static(name) => code.push_str(&format!(".class({name:?})")),
+            ClassIr::Binding(expr) => code.push_str(&format!(".class({})", gen_prop_expr(expr, ctx, false)?)),
+            ClassIr::When(name, cond) => code.push_str(&format!(".class_when({name:?}, {})", gen_prop_expr(cond, ctx, false)?)),
+        }
+    }
+    if !el.style.is_empty() {
+        let style = crate::codegen_sheet::gen_style(&el.style)?;
+        code.push_str(&format!(".style(&{style})"));
+    }
+    Ok(())
+}
+
 fn gen_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> Result<String, String> {
     // 开放自定义/第三方组件与 `<import>` 引入的声明式 `.aur` 子组件
     if schema::is_custom_component(&el.tag) {
@@ -295,14 +308,7 @@ fn gen_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> Result
 
     let mut code = gen_base_element(el, ctx, env)?;
 
-    for cls in &el.classes {
-        code.push_str(&format!(".class({cls:?})"));
-    }
-    for (cls, cond, _) in &el.dynamic_classes {
-        let caps = ctx.capture_clones(&HashSet::new());
-        let c = gen_expr(cond, ctx)?;
-        code.push_str(&format!(".class_when({cls:?}, {{ {caps} move || ({c}) }})"));
-    }
+    gen_appearance(&mut code, el, ctx)?;
 
     let control_handles_focus_disabled = matches!(
         el.tag.as_str(),
@@ -381,7 +387,7 @@ fn gen_custom_component(
     // 组件自身方法/属性（核心属性与自定义构建器方法均可直接链式调用；`part`/`exit` 在转成 `Element` 后统一挂载）
     let mut post_attrs = Vec::new();
     for attr in &el.attrs {
-        if matches!(attr.name.as_str(), "part" | "exit") {
+        if matches!(attr.name.as_str(), "part" | "container_name" | "exit") || schema::is_style_prop(&attr.name) {
             post_attrs.push(attr);
         } else if schema::prop_spec(&attr.name).is_some() || schema::is_shorthand_prop(&attr.name) {
             code = gen_attr(code, attr, ctx)?;
@@ -396,16 +402,9 @@ fn gen_custom_component(
 
     // 统一转为 Element，确保任何返回 `impl View` 的第三方组件都能挂类名、部位、退场动画与子元素
     code = format!("::aureole::View::into_element({code})");
+    gen_appearance(&mut code, el, ctx)?;
     for attr in post_attrs {
         code = gen_attr(code, attr, ctx)?;
-    }
-    for cls in &el.classes {
-        code.push_str(&format!(".class({cls:?})"));
-    }
-    for (cls, cond, _) in &el.dynamic_classes {
-        let caps = ctx.capture_clones(&HashSet::new());
-        let c = gen_expr(cond, ctx)?;
-        code.push_str(&format!(".class_when({cls:?}, {{ {caps} move || ({c}) }})"));
     }
     for ch in &el.children {
         code = gen_append_child(code, ch, ctx, env)?;
@@ -452,43 +451,9 @@ fn is_two_way_control(tag: &str) -> bool {
 }
 
 fn event_passes_arg(name: &str) -> bool {
-    matches!(
-        name,
-        "on_change"
-            | "on_commit"
-            | "on_submit"
-            | "on_focus"
-            | "on_hover"
-            | "on_press"
-            | "on_key_down"
-            | "on_key_up"
+    schema::native_event_type(name).is_some() || matches!(name,
+        "on_change" | "on_commit" | "on_submit" | "on_focus" | "on_keyboard_focus" | "on_hover" | "on_press"
     )
-}
-
-fn is_enum_keyword_for_attr(attr: &str, kw: &str) -> bool {
-    match attr {
-        "align" | "align_self" | "justify_items" | "justify_self" => align_variant(kw).is_some(),
-        "justify" | "align_content" => justify_variant(kw).is_some(),
-        "direction" => direction_variant(kw).is_some(),
-        "placement" => matches!(
-            kw,
-            "top"
-                | "top_start"
-                | "top_end"
-                | "bottom"
-                | "bottom_start"
-                | "bottom_end"
-                | "left"
-                | "left_start"
-                | "left_end"
-                | "right"
-                | "right_start"
-                | "right_end"
-                | "window"
-                | "center"
-        ),
-        _ => false,
-    }
 }
 
 fn collect_child_usage_node(node: &NodeIr, locals: &mut HashSet<String>, u: &mut ChildUsage) {
@@ -523,8 +488,10 @@ fn collect_child_usage_node(node: &NodeIr, locals: &mut HashSet<String>, u: &mut
                 }
             }
 
-            for (_, cond, _) in &el.dynamic_classes {
-                collect_child_expr(cond, locals, true, u);
+            for class in &el.classes {
+                if let Some(expr) = class.expression() {
+                    collect_child_expr(expr, locals, matches!(class, ClassIr::When(..)), u);
+                }
             }
 
             let two_way = is_two_way_control(&el.tag);
@@ -533,12 +500,12 @@ fn collect_child_usage_node(node: &NodeIr, locals: &mut HashSet<String>, u: &mut
                     continue;
                 }
                 if let ExprIr::Ident(kw, _) = &attr.value
-                    && is_enum_keyword_for_attr(&attr.name, kw)
+                    && schema::is_view_keyword(&attr.name, kw)
                 {
                     continue;
                 }
                 if two_way
-                    && matches!(attr.name.as_str(), "value" | "checked")
+                    && attr.name == "value"
                     && let ExprIr::Ident(name, _) = &attr.value
                     && !locals.contains(name)
                 {
@@ -770,37 +737,31 @@ fn gen_imported_aur_component(
         }
     }
 
-    // 默认插槽：支持 `<Card><text>...</text></Card>` 以及纯文本简写 `<Badge>已发布</Badge>`，
-    // 若调用方持有样式表则延续其词法作用域样式，防止子组件的 `scoped` 阻断父级插槽内容的样式匹配
-    let has_default_slot = !el.children.is_empty() || !el.args.is_empty();
-    let sheet_attach = if ctx.has_sheet() {
-        ".stylesheet(__aureole_sheet.clone())"
-    } else {
-        ""
-    };
-    if !el.children.is_empty() {
+    let mut provided = usage.slot_idents.intersection(&bound_names).cloned().collect::<HashSet<_>>();
+    let sheet_attach = if ctx.has_sheet() { ".stylesheet(__aureole_sheet.clone())" } else { "" };
+    for (name, nodes) in slots::contents(el) {
         let caps = ctx.capture_clones(&HashSet::new());
-        let body = gen_wrapped_nodes(&el.children, ctx, env)?;
-        temp_bindings.push((
-            "__default_slot".to_owned(),
-            format!("::std::rc::Rc::new({{ {caps} move || -> ::aureole::Element {{ ({body}){sheet_attach} }} }})"),
-        ));
-        bound_names.insert("__default_slot".to_owned());
-    } else if let Some(first_arg) = el.args.first() {
+        let body = gen_wrapped_nodes(&nodes, ctx, env)?;
+        temp_bindings.push((name.to_owned(), format!("::std::rc::Rc::new({{ {caps} move || -> ::aureole::Element {{ ({body}){sheet_attach} }} }})")));
+        bound_names.insert(name.to_owned());
+        provided.insert(name.to_owned());
+    }
+    if let Some(first_arg) = el.args.first() {
         let arg = gen_prop_expr(first_arg, ctx, false)?;
         let caps = ctx.capture_clones(&HashSet::new());
         temp_bindings.push((
-            "__default_slot".to_owned(),
+            DEFAULT_SLOT.to_owned(),
             format!("::std::rc::Rc::new({{ {caps} move || -> ::aureole::Element {{ ::aureole::text({arg}){sheet_attach} }} }})"),
         ));
-        bound_names.insert("__default_slot".to_owned());
+        bound_names.insert(DEFAULT_SLOT.to_owned());
+        provided.insert(DEFAULT_SLOT.to_owned());
     }
 
     let child_ctx = BindingCtx::Locals { names: bound_names, locals: HashSet::new(), has_sheet: false };
     let child_env = ViewGenEnv {
         components: &comp.components,
         rust_aliases: &comp.rust_aliases,
-        has_default_slot,
+        slots: Some(&provided),
     };
     let child_view = gen_static_view(&comp.ir, &child_ctx, comp.sheet_expr.as_deref(), &child_env)?;
 
@@ -816,14 +777,7 @@ fn gen_imported_aur_component(
     block.push_str(" })");
 
     // 外层附着的类名、透传布局属性与事件均放在子作用域块外求值，确保严格读取父作用域
-    for cls in &el.classes {
-        block.push_str(&format!(".class({cls:?})"));
-    }
-    for (cls, cond, _) in &el.dynamic_classes {
-        let caps = ctx.capture_clones(&HashSet::new());
-        let c = gen_expr(cond, ctx)?;
-        block.push_str(&format!(".class_when({cls:?}, {{ {caps} move || ({c}) }})"));
-    }
+    gen_appearance(&mut block, el, ctx)?;
     for attr in fallthrough_attrs {
         block = gen_attr(block, attr, ctx)?;
     }
@@ -831,6 +785,11 @@ fn gen_imported_aur_component(
         block = gen_event(block, ev, ctx)?;
     }
     Ok(block)
+}
+
+fn provided(el: &ElementIr, env: &ViewGenEnv<'_>) -> bool {
+    let name = slots::outlet(el);
+    env.slots.map_or(name != DEFAULT_SLOT, |names| names.contains(name))
 }
 
 fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> Result<String, String> {
@@ -845,37 +804,21 @@ fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> R
         "flow" => Ok("::aureole::flow()".to_owned()),
         "spacer" => Ok("::aureole::rect().grow(1.0f32)".to_owned()),
         "slot" => {
-            if let Some(expr) = first_arg.or_else(|| attr("of")) {
-                let call = match expr {
-                    ExprIr::Ident(name, _) => match ctx {
-                        BindingCtx::Struct { fields, .. } => {
-                            if fields.contains(name) {
-                                format!("(__this.{name})()")
-                            } else {
-                                format!("__this.{name}()")
-                            }
-                        }
-                        BindingCtx::Locals { .. } => format!("(__b_{name})()"),
-                    },
-                    other => gen_expr(other, ctx)?,
-                };
-                return Ok(format!("::aureole::View::into_element({call})"));
-            }
-            // 无参默认插槽 `<slot />` / `slot`
-            if env.has_default_slot {
-                Ok("(__b___default_slot)()".to_owned())
-            } else if !el.children.is_empty() {
-                gen_wrapped_nodes(&el.children, ctx, env)
-            } else {
-                Ok("::aureole::rect()".to_owned())
-            }
+            if !provided(el, env) { return gen_wrapped_nodes(&el.children, ctx, env); }
+            let name = slots::outlet(el);
+            let call = match ctx {
+                BindingCtx::Struct { fields, .. } if fields.contains(name) => format!("(__this.{name})()"),
+                BindingCtx::Struct { .. } => format!("__this.{name}()"),
+                BindingCtx::Locals { .. } => format!("(__b_{name})()"),
+            };
+            Ok(format!("::aureole::View::into_element({call})"))
         }
         "rich_text" => {
             let mut s = "::aureole::rich_text()".to_owned();
             for ch in &el.children {
                 match ch {
                     NodeIr::Element(se) if se.tag == "span" => {
-                        s.push_str(&format!(".span({})", gen_span(se, ctx)?));
+                        s.push_str(&format!(".span({})", gen_span(se, ctx, true)?));
                     }
                     other => {
                         s.push_str(&format!(".span(::aureole::Span::inline({}))", gen_node(other, ctx, env)?));
@@ -884,14 +827,14 @@ fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> R
             }
             Ok(s)
         }
-        "span" => Ok(format!("::aureole::rich_text().span({})", gen_span(el, ctx)?)),
+        "span" => Ok(format!("::aureole::rich_text().span({})", gen_span(el, ctx, false)?)),
         "overlay" => gen_overlay(el, ctx, env),
         "scroll" => Ok(format!("::aureole::scroll({})", gen_wrapped_nodes(&el.children, ctx, env)?)),
         "scroll_x" => Ok(format!("::aureole::scroll_x({})", gen_wrapped_nodes(&el.children, ctx, env)?)),
         "scroll_y" => Ok(format!("::aureole::scroll_y({})", gen_wrapped_nodes(&el.children, ctx, env)?)),
         "scroll_y_fit" => Ok(format!("::aureole::scroll_y_fit({})", gen_wrapped_nodes(&el.children, ctx, env)?)),
         "text" => {
-            if let Some(expr) = first_arg.or_else(|| attr("value")).or_else(|| attr("text")) {
+            if let Some(expr) = first_arg.or_else(|| attr("value")) {
                 let arg = gen_prop_expr(expr, ctx, false)?;
                 Ok(format!("::aureole::text({arg})"))
             } else {
@@ -929,7 +872,7 @@ fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> R
             Ok(format!("::aureole::text_area({sig})"))
         }
         "checkbox" => {
-            let sig = gen_signal_arg(first_arg.or_else(|| attr("value")).or_else(|| attr("checked")), ctx, "::aureole::signal(false)")?;
+            let sig = gen_signal_arg(first_arg.or_else(|| attr("value")), ctx, "::aureole::signal(false)")?;
             let mut s = format!("::aureole::checkbox({sig})");
             if let Some(lbl) = attr("label").or_else(|| el.args.get(1)) {
                 let l = gen_prop_expr(lbl, ctx, false)?;
@@ -940,7 +883,7 @@ fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> R
             Ok(format!("{s}.build().tag_name(\"checkbox\")"))
         }
         "switch" => {
-            let sig = gen_signal_arg(first_arg.or_else(|| attr("value")).or_else(|| attr("checked")), ctx, "::aureole::signal(false)")?;
+            let sig = gen_signal_arg(first_arg.or_else(|| attr("value")), ctx, "::aureole::signal(false)")?;
             let mut s = format!("::aureole::switch({sig})");
             if let Some(lbl) = attr("label").or_else(|| el.args.get(1)) {
                 let l = gen_prop_expr(lbl, ctx, false)?;
@@ -961,10 +904,6 @@ fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> R
             if let Some(step) = attr("step") {
                 let st = gen_expr(step, ctx)?;
                 s.push_str(&format!(".step(({st}) as f32)"));
-            }
-            if let Some(vert) = attr("vertical") {
-                let v = gen_expr(vert, ctx)?;
-                s.push_str(&format!(".vertical({v})"));
             }
             s = gen_control_common(s, el, ctx)?;
             s = gen_control_events(s, el, ctx)?;
@@ -1025,10 +964,6 @@ fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> R
             let sig = gen_signal_arg(first_arg.or_else(|| attr("value")), ctx, "::aureole::signal(::std::string::String::new())")?;
             let opts = gen_options_expr(el.args.get(1).or_else(|| attr("options")), ctx)?;
             let mut s = format!("::aureole::markup::build_radio_group({sig}, {opts})");
-            if let Some(h) = attr("horizontal") {
-                let v = gen_expr(h, ctx)?;
-                s = format!("(if {v} {{ ({s}).direction(::aureole::Direction::Row) }} else {{ {s} }})");
-            }
             s = gen_control_common(s, el, ctx)?;
             s = gen_control_events(s, el, ctx)?;
             Ok(format!("{s}.build().tag_name(\"radio_group\")"))
@@ -1051,14 +986,6 @@ fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> R
                 let p = gen_expr(ph, ctx)?;
                 s.push_str(&format!(".placeholder({p})"));
             }
-            if let Some(sec) = attr("seconds") {
-                let v = gen_expr(sec, ctx)?;
-                s.push_str(&format!(".seconds({v})"));
-            }
-            if let Some(th) = attr("twelve_hour") {
-                let v = gen_expr(th, ctx)?;
-                s.push_str(&format!(".twelve_hour({v})"));
-            }
             s = gen_control_common(s, el, ctx)?;
             s = gen_control_events(s, el, ctx)?;
             Ok(format!("{s}.build().tag_name(\"time_picker\")"))
@@ -1077,14 +1004,6 @@ fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> R
                 let v = gen_expr(t, ctx)?;
                 s.push_str(&format!(".title({v})"));
             }
-            if let Some(c) = attr("clearable") {
-                let v = gen_expr(c, ctx)?;
-                s.push_str(&format!(".clearable({v})"));
-            }
-            if let Some(d) = attr("droppable") {
-                let v = gen_expr(d, ctx)?;
-                s.push_str(&format!(".droppable({v})"));
-            }
             s = gen_control_common(s, el, ctx)?;
             s = gen_control_events(s, el, ctx)?;
             Ok(format!("{s}.build().tag_name(\"file_picker\")"))
@@ -1092,18 +1011,19 @@ fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> R
         "calendar" => {
             let sig = gen_signal_arg(first_arg.or_else(|| attr("value")), ctx, "::aureole::signal(::aureole::today())")?;
             let mut s = format!("::aureole::calendar({sig})");
+            s = gen_control_options(s, el, ctx)?;
             s = gen_control_events(s, el, ctx)?;
             Ok(format!("{s}.build().tag_name(\"calendar\")"))
         }
         "image" => {
-            let src = match first_arg.or_else(|| attr("src")).or_else(|| attr("source")) {
+            let src = match first_arg.or_else(|| attr("src")) {
                 Some(e) => gen_prop_expr(e, ctx, false)?,
                 None => "\"\"".to_owned(),
             };
             Ok(format!("::aureole::image({src})"))
         }
         "path" => {
-            let d = match first_arg.or_else(|| attr("d")).or_else(|| attr("path")) {
+            let d = match first_arg.or_else(|| attr("d")) {
                 Some(e) => gen_expr(e, ctx)?,
                 None => "\"\"".to_owned(),
             };
@@ -1113,7 +1033,32 @@ fn gen_base_element(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> R
     }
 }
 
+fn gen_control_options(mut code: String, el: &ElementIr, ctx: &BindingCtx) -> Result<String, String> {
+    let Some(spec) = schema::element_spec(&el.tag) else { return Ok(code) };
+    for attr in &el.attrs {
+        let name = attr.name.as_str();
+        if !spec.extra_attrs.contains(&name) {
+            continue;
+        }
+        if name == "direction" {
+            let value = if let ExprIr::Ident(k, _) | ExprIr::Literal(LiteralIr::Str(k), _) = &attr.value
+                && let Some((_, variant)) = schema::layout_variant(name, k)
+            {
+                format!("::aureole::Direction::{variant}")
+            } else {
+                gen_expr(&attr.value, ctx)?
+            };
+            code.push_str(&format!(".direction({value})"));
+        } else if schema::is_control_flag(name) {
+            let value = gen_expr(&attr.value, ctx)?;
+            code.push_str(&format!(".{name}({value})"));
+        }
+    }
+    Ok(code)
+}
+
 fn gen_control_common(mut code: String, el: &ElementIr, ctx: &BindingCtx) -> Result<String, String> {
+    code = gen_control_options(code, el, ctx)?;
     if let Some(dis) = el.attrs.iter().find(|a| a.name == "disabled") {
         let v = gen_prop_expr(&dis.value, ctx, false)?;
         code.push_str(&format!(".disabled({v})"));
@@ -1148,14 +1093,25 @@ fn gen_options_expr(expr: Option<&ExprIr>, ctx: &BindingCtx) -> Result<String, S
     gen_expr(expr, ctx)
 }
 
-fn gen_span(el: &ElementIr, ctx: &BindingCtx) -> Result<String, String> {
+fn gen_span(el: &ElementIr, ctx: &BindingCtx, inline: bool) -> Result<String, String> {
     let attr = |name: &str| el.attrs.iter().find(|a| a.name == name).map(|a| &a.value);
-    let content = match el.args.first().or_else(|| attr("value")).or_else(|| attr("text")) {
+    let content = match el.args.first().or_else(|| attr("value")) {
         Some(e) => gen_prop_expr(e, ctx, false)?,
         None => "\"\"".to_owned(),
     };
     let mut s = format!("::aureole::span({content})");
+    if inline {
+        for decl in &el.style {
+            s = format!("::aureole::markup::__private::span_declaration({s}, {:?}, {:?})", decl.prop, decl.value);
+        }
+    }
     for a in &el.attrs {
+        if let ExprIr::Literal(LiteralIr::Dimension(n, unit), _) = &a.value
+            && unit == "px" && matches!(a.name.as_str(), "font_size" | "font_weight" | "letter_spacing")
+        {
+            s.push_str(&format!(".{}({n:?}f32)", a.name));
+            continue;
+        }
         match a.name.as_str() {
             "font_size" | "font_weight" => {
                 if expr_is_static(&a.value) {
@@ -1213,7 +1169,7 @@ fn gen_overlay(el: &ElementIr, ctx: &BindingCtx, env: &ViewGenEnv<'_>) -> Result
             _ => None,
         };
         if let Some(p_str) = raw {
-            if matches!(p_str.trim(), "window" | "center") {
+            if p_str.trim() == "center" {
                 ov.push_str(".centered(true)");
             } else {
                 ov.push_str(&format!(
@@ -1307,54 +1263,22 @@ fn gen_signal_arg(expr: Option<&ExprIr>, ctx: &BindingCtx, default_code: &str) -
 }
 
 fn gen_attr(mut code: String, attr: &AttrIr, ctx: &BindingCtx) -> Result<String, String> {
-    let name = attr.name.as_str();
+    let fields = markup_syntax::values::expand_attr(attr)?;
+    if fields.is_empty() {
+        return gen_field(code, attr, ctx);
+    }
+    for field in fields {
+        code = gen_field(code, &field, ctx)?;
+    }
+    Ok(code)
+}
 
-    // 简写属性
+fn gen_field(mut code: String, attr: &AttrIr, ctx: &BindingCtx) -> Result<String, String> {
+    let name = attr.name.as_str();
     match name {
-        "size" => {
-            if let ExprIr::Tuple(items, _) = &attr.value
-                && items.len() == 2
-            {
-                let w = gen_prop_expr(&items[0], ctx, true)?;
-                let h = gen_prop_expr(&items[1], ctx, true)?;
-                code.push_str(&format!(".size({w}, {h})"));
-                return Ok(code);
-            }
-            let s = gen_prop_expr(&attr.value, ctx, true)?;
-            code.push_str(&format!(".width({s}).height({s})"));
-            return Ok(code);
-        }
-        "border" => {
-            if let ExprIr::Tuple(items, _) = &attr.value
-                && items.len() == 2
-            {
-                let w = gen_prop_expr(&items[0], ctx, false)?;
-                let c = gen_prop_expr(&items[1], ctx, false)?;
-                code.push_str(&format!(".border({w}, {c})"));
-                return Ok(code);
-            }
-            return Ok(code);
-        }
-        "translation" => {
-            if let ExprIr::Tuple(items, _) = &attr.value
-                && items.len() == 2
-            {
-                let x = gen_prop_expr(&items[0], ctx, false)?;
-                let y = gen_prop_expr(&items[1], ctx, false)?;
-                code.push_str(&format!(".translation({x}, {y})"));
-                return Ok(code);
-            }
-            return Ok(code);
-        }
-        "full_width" | "full_height" | "full_size" => {
+        "transition" => {
             let v = gen_expr(&attr.value, ctx)?;
-            code.push_str(&format!(".{name}({v})"));
-            return Ok(code);
-        }
-        "margin" | "margin_x" | "margin_y" => {
-            let v = gen_prop_expr(&attr.value, ctx, true)?;
-            code.push_str(&format!(".{name}({v})"));
-            return Ok(code);
+            return Ok(format!("::aureole::markup::apply_transition_spec({code}, &::std::string::String::from({v}))"));
         }
         "exit" => {
             let v = gen_expr(&attr.value, ctx)?;
@@ -1373,31 +1297,12 @@ fn gen_attr(mut code: String, attr: &AttrIr, ctx: &BindingCtx) -> Result<String,
         _ => {}
     }
 
-    // 枚举关键字属性
     if let ExprIr::Ident(kw, _) = &attr.value
         && !is_bound_ident(kw, ctx)
+        && let Some((ty, variant)) = schema::layout_variant(name, kw)
     {
-        match name {
-            "align" | "align_self" | "justify_items" | "justify_self" => {
-                if let Some(v) = align_variant(kw) {
-                    code.push_str(&format!(".{name}(::aureole::Align::{v})"));
-                    return Ok(code);
-                }
-            }
-            "justify" | "align_content" => {
-                if let Some(v) = justify_variant(kw) {
-                    code.push_str(&format!(".{name}(::aureole::Justify::{v})"));
-                    return Ok(code);
-                }
-            }
-            "direction" => {
-                if let Some(v) = direction_variant(kw) {
-                    code.push_str(&format!(".{name}(::aureole::Direction::{v})"));
-                    return Ok(code);
-                }
-            }
-            _ => {}
-        }
+        code.push_str(&format!(".{name}(::aureole::{ty}::{variant})"));
+        return Ok(code);
     }
 
     // 动态主题令牌 `$token`
@@ -1420,21 +1325,25 @@ fn gen_attr(mut code: String, attr: &AttrIr, ctx: &BindingCtx) -> Result<String,
     let is_len = schema::prop_spec(name).is_some_and(|p| p.kind == schema::PropKind::Length);
     let is_f32 = schema::prop_spec(name).is_some_and(|p| p.kind == schema::PropKind::Float);
 
-    // 浮点属性（如 `font_size: 16`、`radius: 8px`、`grow: 1`）：字面量统一补 `f32`
-    if is_f32 && expr_is_static(&attr.value) {
-        let v = gen_expr(&attr.value, ctx)?;
-        code.push_str(&format!(".{name}(({v}) as f32)"));
-        return Ok(code);
-    }
-
-    // `Length` 属性若写成字符串（如 `width: "calc(100% - 20px)"`），经 `set_parsed` 透传
-    if is_len
+    // 有类型的属性也可写成字符串，交给与热重载相同的注册表解析。
+    if schema::prop_spec(name).is_some_and(|p| p.kind != schema::PropKind::String)
         && let ExprIr::Literal(LiteralIr::Str(s), _) = &attr.value
     {
+        let s = markup_syntax::values::scalar(name, s);
         let upper = name.to_ascii_uppercase();
         return Ok(format!(
-            "::aureole::markup::__private::set_length_text({code}, ::aureole::property::{upper}.id(), {s:?}, ::std::concat!(::std::file!(), \":\", ::std::line!()))"
+            "::aureole::markup::__private::element_parsed({code}, ::aureole::property::{upper}.id(), {s:?}, ::std::concat!(::std::file!(), \":\", ::std::line!()))"
         ));
+    }
+
+    // 浮点属性（如 `font_size: 16`、`radius: 8px`、`grow: 1`）：字面量统一补 `f32`
+    if is_f32 && expr_is_static(&attr.value) {
+        let v = match &attr.value {
+            ExprIr::Literal(LiteralIr::Dimension(n, unit), _) if unit == "px" => format!("{n:?}"),
+            _ => gen_expr(&attr.value, ctx)?,
+        };
+        code.push_str(&format!(".{name}(({v}) as f32)"));
+        return Ok(code);
     }
 
     let val_code = gen_prop_expr(&attr.value, ctx, is_len)?;
@@ -1443,100 +1352,41 @@ fn gen_attr(mut code: String, attr: &AttrIr, ctx: &BindingCtx) -> Result<String,
 }
 
 fn gen_event(mut code: String, ev: &EventIr, ctx: &BindingCtx) -> Result<String, String> {
-    if matches!(ev.name.as_str(), "on_key_down" | "on_key_up") {
-        let caps = ctx.capture_clones(&HashSet::new());
-        let closure = match &ev.handler {
-            ExprIr::Ident(name, _) => match ctx {
-                BindingCtx::Struct { .. } => {
-                    format!("{{ {caps} move |__e: &::aureole::KeyEvent| {{ __this.{name}(::aureole::markup::key_event_name(__e)); }} }}")
-                }
-                BindingCtx::Locals { .. } => {
-                    format!("{{ {caps} move |__e: &::aureole::KeyEvent| {{ (__b_{name})(::aureole::markup::key_event_name(__e)); }} }}")
-                }
-            },
-            ExprIr::Call { callee, args, .. } => {
-                let mut pre = String::new();
-                let mut call_args = Vec::with_capacity(args.len());
-                for (idx, a) in args.iter().enumerate() {
-                    let a_code = gen_expr(a, ctx)?;
-                    pre.push_str(&format!("let __arg{idx} = ({a_code}).clone();"));
-                    call_args.push(format!("__arg{idx}.clone()"));
-                }
-                let args_joined = call_args.join(", ");
-                let call_stmt = match callee.as_ref() {
-                    ExprIr::Ident(name, _) => match ctx {
-                        BindingCtx::Struct { .. } => format!("__this.{name}({args_joined})"),
-                        BindingCtx::Locals { .. } => format!("(__b_{name})({args_joined})"),
-                    },
-                    other => format!("({})({args_joined})", gen_expr(other, ctx)?),
-                };
-                format!("{{ {caps} {pre} move |_e: &::aureole::KeyEvent| {{ {call_stmt}; }} }}")
-            }
-            other => {
-                let body = gen_expr(other, ctx)?;
-                format!("{{ {caps} move |_e: &::aureole::KeyEvent| {{ {body}; }} }}")
-            }
-        };
-        code.push_str(&format!(".{}({closure})", ev.name));
-        return Ok(code);
-    }
-    let passes_arg = matches!(
-        ev.name.as_str(),
-        "on_change" | "on_commit" | "on_submit" | "on_focus" | "on_hover" | "on_press"
-    );
-    let closure = gen_event_closure(&ev.handler, ctx, passes_arg)?;
+    let closure = if let Some(ty) = schema::native_event_type(&ev.name) {
+        action_closure(&ev.handler, ctx, &format!("__v: &::aureole::{ty}"))?
+    } else {
+        gen_event_closure(&ev.handler, ctx, event_passes_arg(&ev.name))?
+    };
     code.push_str(&format!(".{}({closure})", ev.name));
     Ok(code)
 }
 
 fn gen_event_closure(handler: &ExprIr, ctx: &BindingCtx, passes_arg: bool) -> Result<String, String> {
-    let caps = ctx.capture_clones(&HashSet::new());
-    match handler {
-        ExprIr::Ident(name, _) => {
-            if passes_arg {
-                match ctx {
-                    BindingCtx::Struct { .. } => Ok(format!("{{ {caps} move |__v| {{ __this.{name}(__v); }} }}")),
-                    BindingCtx::Locals { .. } => Ok(format!("{{ {caps} move |__v| {{ (__b_{name})(__v); }} }}")),
-                }
-            } else {
-                match ctx {
-                    BindingCtx::Struct { .. } => Ok(format!("{{ {caps} move || {{ __this.{name}(); }} }}")),
-                    BindingCtx::Locals { .. } => Ok(format!("{{ {caps} move || {{ (__b_{name})(); }} }}")),
-                }
-            }
-        }
+    action_closure(handler, ctx, if passes_arg { "__v" } else { "" })
+}
+
+fn action_closure(handler: &ExprIr, ctx: &BindingCtx, param: &str) -> Result<String, String> {
+    let mut used = HashSet::new();
+    collect_expr_idents(handler, &mut used);
+    let caps = ctx.capture_clones(&used);
+    let call = |name: &str, args: &str| match ctx {
+        BindingCtx::Struct { .. } => format!("__this.{name}({args})"),
+        BindingCtx::Locals { .. } => format!("(__b_{name})({args})"),
+    };
+    let body = match handler {
+        ExprIr::Ident(name, _) => call(name, if param.is_empty() { "" } else { "__v" }),
         ExprIr::Call { callee, args, .. } => {
-            // 预先在闭包外对实参求值并克隆，避免循环项 `item` 被多次移动
-            let mut pre = String::new();
-            let mut call_args = Vec::with_capacity(args.len());
-            for (idx, a) in args.iter().enumerate() {
-                let a_code = gen_expr(a, ctx)?;
-                pre.push_str(&format!("let __arg{idx} = ({a_code}).clone();"));
-                call_args.push(format!("__arg{idx}.clone()"));
-            }
-            let args_joined = call_args.join(", ");
-            let call_stmt = match callee.as_ref() {
-                ExprIr::Ident(name, _) => match ctx {
-                    BindingCtx::Struct { .. } => format!("__this.{name}({args_joined})"),
-                    BindingCtx::Locals { .. } => format!("(__b_{name})({args_joined})"),
-                },
-                other => format!("({})({args_joined})", gen_expr(other, ctx)?),
-            };
-            if passes_arg {
-                Ok(format!("{{ {caps} {pre} move |_| {{ {call_stmt}; }} }}"))
-            } else {
-                Ok(format!("{{ {caps} {pre} move || {{ {call_stmt}; }} }}"))
+            // 外层只捕获绑定和循环项。信号值必须在此次事件内读取。
+            let args = args.iter().map(|a| gen_expr(a, ctx).map(|value| format!("({value}).clone()")))
+                .collect::<Result<Vec<_>, _>>()?.join(", ");
+            match callee.as_ref() {
+                ExprIr::Ident(name, _) => call(name, &args),
+                other => format!("({})({args})", gen_expr(other, ctx)?),
             }
         }
-        other => {
-            let body = gen_expr(other, ctx)?;
-            if passes_arg {
-                Ok(format!("{{ {caps} move |_| {{ {body}; }} }}"))
-            } else {
-                Ok(format!("{{ {caps} move || {{ {body}; }} }}"))
-            }
-        }
-    }
+        other => gen_expr(other, ctx)?,
+    };
+    Ok(format!("{{ {caps} move |{param}| {{ {body}; }} }}"))
 }
 
 fn gen_prop_expr(expr: &ExprIr, ctx: &BindingCtx, as_length: bool) -> Result<String, String> {
@@ -1827,37 +1677,6 @@ fn collect_expr_idents(expr: &ExprIr, out: &mut HashSet<String>) {
     }
 }
 
-fn align_variant(s: &str) -> Option<&'static str> {
-    Some(match s {
-        "start" => "Start",
-        "center" => "Center",
-        "end" => "End",
-        "stretch" => "Stretch",
-        "baseline" => "Baseline",
-        _ => return None,
-    })
-}
-
-fn justify_variant(s: &str) -> Option<&'static str> {
-    Some(match s {
-        "start" => "Start",
-        "center" => "Center",
-        "end" => "End",
-        "between" | "space_between" => "SpaceBetween",
-        "around" | "space_around" => "SpaceAround",
-        "evenly" | "space_evenly" => "SpaceEvenly",
-        _ => return None,
-    })
-}
-
-fn direction_variant(s: &str) -> Option<&'static str> {
-    Some(match s {
-        "row" => "Row",
-        "column" => "Column",
-        _ => return None,
-    })
-}
-
 // ---- 编译时查绑定：名字写错、控件的值类型不对时报 `.aur` 的行列 ----
 
 /// `.aur` 里用到的一个外部名字（结构体字段、`#[view_methods]` 方法、`aur!` 传进来的绑定）
@@ -1899,23 +1718,18 @@ fn refs_in_node(node: &NodeIr, ctx: &BindingCtx, out: &mut Vec<BindingRef>) {
                 let control = if i == 0 { value_type } else { None };
                 refs_in_expr(arg, ctx, control, out);
             }
-            for (_, cond, _) in &el.dynamic_classes {
-                refs_in_expr(cond, ctx, None, out);
+            for expr in el.classes.iter().filter_map(ClassIr::expression) {
+                refs_in_expr(expr, ctx, None, out);
             }
             for attr in &el.attrs {
                 // `align: center` 这类枚举关键字不是绑定
                 if let ExprIr::Ident(kw, _) = &attr.value
                     && !is_bound_ident(kw, ctx)
-                    && match attr.name.as_str() {
-                        "align" | "align_self" | "justify_items" | "justify_self" => align_variant(kw).is_some(),
-                        "justify" | "align_content" => justify_variant(kw).is_some(),
-                        "direction" => direction_variant(kw).is_some(),
-                        _ => false,
-                    }
+                    && schema::is_view_keyword(&attr.name, kw)
                 {
                     continue;
                 }
-                let control = if matches!(attr.name.as_str(), "value" | "checked") { value_type } else { None };
+                let control = if attr.name == "value" { value_type } else { None };
                 refs_in_expr(&attr.value, ctx, control, out);
             }
             for ev in &el.events {

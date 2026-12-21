@@ -86,11 +86,40 @@ pub(crate) fn shader_module(device: &wgpu::Device, label: &str, source: wgpu::Sh
     module
 }
 
+/// 每台设备共用两份内置着色器。管线仍按渲染器自己的布局和格式创建。
+#[derive(Default)]
+pub(crate) struct Modules {
+    quad: std::sync::OnceLock<wgpu::ShaderModule>,
+    blur: std::sync::OnceLock<wgpu::ShaderModule>,
+    warmup: std::sync::OnceLock<()>,
+}
+
+impl Modules {
+    fn quad(&self, device: &wgpu::Device) -> &wgpu::ShaderModule {
+        self.quad.get_or_init(|| shader_module(device, "quad", wgpu::ShaderSource::Wgsl(QUAD_SHADER.into())))
+    }
+}
+
+impl crate::Gpu {
+    /// 在创建窗口表面和挂载视图期间预热主着色器。每台设备最多启动一次，失败时由首次绘制补齐。
+    pub fn prepare_ui(&self) {
+        self.modules.warmup.get_or_init(|| {
+            if self.modules.quad.get().is_some() { return; }
+            let modules = self.modules.clone();
+            let device = self.device.clone();
+            if let Err(error) = std::thread::Builder::new().name("aureole-shader".into()).spawn(move || {
+                modules.quad(&device);
+            }) {
+                tracing::warn!("无法预热主着色器：{error}");
+            }
+        });
+    }
+}
+
 /// 建管线要的东西：着色器模块、管线布局、设备的磁盘缓存。克隆只加引用计数，后台线程拿一份
 #[derive(Clone)]
 pub(crate) struct Sources {
-    pub module: wgpu::ShaderModule,
-    pub blur_module: wgpu::ShaderModule,
+    pub modules: Arc<Modules>,
     /// `fs_main` 和自定义着色器的管线布局
     pub quad_layout: wgpu::PipelineLayout,
     /// `fs_composite` 的管线布局：第 1 组绑定是内容和遮罩，第 3 组是后面的内容
@@ -105,9 +134,9 @@ impl Sources {
     fn create(&self, device: &wgpu::Device, (entry, format, features): Key) -> wgpu::RenderPipeline {
         let cache = self.cache();
         match entry {
-            Entry::Quad => create(device, &self.quad_layout, &self.module, "fs_main", format, features, cache),
-            Entry::Composite => create(device, &self.composite_layout, &self.module, "fs_composite", format, features, cache),
-            Entry::Blur => create_blur(device, &self.blur_layout, &self.blur_module, format, cache),
+            Entry::Quad => create(device, &self.quad_layout, self.modules.quad(device), "fs_main", format, features, cache),
+            Entry::Composite => create(device, &self.composite_layout, self.modules.quad(device), "fs_composite", format, features, cache),
+            Entry::Blur => create_blur(device, &self.blur_layout, self.modules.blur.get_or_init(|| blur_module(device)), format, cache),
         }
     }
 
@@ -233,7 +262,7 @@ impl Pipelines {
             .or_insert_with(|| {
                 let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let pipeline = create(device, layout, module, "fs_custom", format, features, cache);
-                match pollster::block_on(scope.pop()) {
+                match crate::wait::block_on(scope.pop()) {
                     Some(error) => {
                         tracing::error!("自定义着色器创建管线失败：\n{error}");
                         None
@@ -292,7 +321,7 @@ impl Job {
 fn compile_custom(device: &wgpu::Device, source: &str) -> Option<wgpu::ShaderModule> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = shader_module(device, "custom shader", wgpu::ShaderSource::Wgsl(format!("{QUAD_SHADER}\n{CUSTOM_SHADER}\n{source}").into()));
-    match pollster::block_on(scope.pop()) {
+    match crate::wait::block_on(scope.pop()) {
         Some(error) => {
             tracing::error!("自定义着色器编译失败：\n{error}");
             None

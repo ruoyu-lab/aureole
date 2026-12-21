@@ -232,6 +232,25 @@ pub fn restart() {
         state.push(("窗口.大小".into(), format!("{w},{h}")));
     }
     SAVERS.with(|s| state.extend(s.borrow().iter().map(|(_, (key, save))| (key.clone(), save()))));
+    // cargo aureole dev 正在等待这个进程退出。Windows 没有 exec，
+    // 把下一次启动交还给开发命令，避免第一次重启后源码监视随父进程结束。
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("AUREOLE_DEV_HANDOFF") {
+        use std::io::Write;
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(encode(&state).as_bytes()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    tracing::error!("保存开发会话失败，{error}");
+                    return;
+                }
+                crate::quit();
+            }
+            Err(error) => tracing::error!("无法交接开发会话，{error}"),
+        }
+        return;
+    }
     let path = std::env::temp_dir().join(format!("aureole-restart-{}.txt", std::process::id()));
     if let Err(e) = std::fs::write(&path, encode(&state)) {
         tracing::error!("保存状态失败，不重启：{e}");

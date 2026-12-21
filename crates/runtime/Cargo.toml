@@ -14,6 +14,7 @@ description = "Aureole 的运行时：应用、窗口和事件循环、输入换
 workspace = true
 
 [dependencies]
+testing = { workspace = true, optional = true, features = ["agent"] }
 aureole-core.workspace = true
 # `devtools` 特性：重新编译后原地重启要监视自己的可执行文件
 devtools = { workspace = true, optional = true }
@@ -25,8 +26,7 @@ raw-window-handle.workspace = true
 wgpu.workspace = true
 accesskit.workspace = true
 # 一个窗口事件换算出的几个输入事件、按键的文字：和核心用同一版
-smallvec.workspace = true
-smol_str.workspace = true
+aureole-inline.workspace = true
 tracing.workspace = true
 # `tokio` 特性：TokioPlugin 收应用自己的运行时
 tokio = { workspace = true, optional = true }
@@ -56,6 +56,7 @@ objc2-ui-kit = { workspace = true, features = ["NSText", "UIApplication", "UICol
 block2.workspace = true
 
 [features]
+agent = ["dep:testing"]
 default = ["menus"]
 # 菜单栏和托盘（`Menu`、`Tray`、`App::menu`、`App::tray`）
 menus = ["platform/menus"]

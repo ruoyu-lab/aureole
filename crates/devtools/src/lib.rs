@@ -63,4 +63,4 @@ where
     reactive::inspect::edit_value::<T>();
 }
 #[doc(hidden)]
-pub use watch::{FileWatch, watch_metadata};
+pub use watch::{FileWatch, watch_changes, watch_metadata};

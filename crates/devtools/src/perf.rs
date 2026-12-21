@@ -6,7 +6,7 @@
 //!   （[`set_source`]）；帧由运行时在主线程、渲染线程上每帧交来（[`main_frame`]、[`render_frame`]、[`gpu_frame`]），
 //!   没在看时只多读一个原子量。
 //! - **模拟**（`simulate`）：CPU、GPU 慢几倍在核心里（主线程、渲染线程、后台线程池干完一段活多等几倍），帧率上限、
-//!   低电量、显存紧由运行时读这里的开关（[`frame_rate_cap`]、[`low_power`]、[`tight_vram`]），"减少动态效果"
+//!   低电量、显存紧由运行时读这里的开关（[`frame_rate_cap`]、[`is_low_power_mode`]、[`is_vram_tight`]），"减少动态效果"
 //!   换掉核心里那个信号的值。工具断开时代理还原。
 
 use std::collections::HashMap;
@@ -76,8 +76,41 @@ static WATCHED: AtomicU64 = AtomicU64::new(0);
 /// 在看的窗口所在显示器的刷新率（f32 的位）
 static REFRESH: AtomicU32 = AtomicU32::new(0);
 
+// 正常半秒内即使 1000 Hz 也不会填满。后台采样线程延迟时只保留最近一段。
+const SAMPLE_LIMIT: usize = 1024;
+
+#[derive(Default)]
+struct Timings(Vec<u64>);
+
+impl Timings {
+    fn record(&mut self, count: u32, elapsed: Duration) {
+        let ns = elapsed.as_nanos() as u64;
+        if self.0.len() < SAMPLE_LIMIT {
+            self.0.push(ns);
+        } else {
+            self.0[(count as usize - 1) % SAMPLE_LIMIT] = ns;
+        }
+    }
+
+    fn distribution(mut self, hz: f32) -> crate::protocol::FrameDistribution {
+        let count = self.0.len();
+        if count == 0 {
+            return Default::default();
+        }
+        self.0.sort_unstable();
+        let limit = (1e9 / f64::from(hz)).round() as u64;
+        crate::protocol::FrameDistribution {
+            count,
+            p95_ms: self.0[(count * 95).div_ceil(100) - 1] as f32 / 1e6,
+            peak_ms: self.0[count - 1] as f32 / 1e6,
+            over_budget: count - self.0.partition_point(|&ns| ns <= limit),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Frames {
+    stages: [Timings; 3],
     main: u32,
     main_ns: u64,
     render: u32,
@@ -89,14 +122,17 @@ struct Frames {
     last: Option<(Instant, bool)>,
 }
 
-static FRAMES: Mutex<Frames> = Mutex::new(Frames { main: 0, main_ns: 0, render: 0, render_ns: 0, gpu: 0, gpu_ns: 0, dropped: 0, last: None });
+static FRAMES: Mutex<Frames> = Mutex::new(Frames {
+    stages: [const { Timings(Vec::new()) }; 3],
+    main: 0, main_ns: 0, render: 0, render_ns: 0, gpu: 0, gpu_ns: 0, dropped: 0, last: None,
+});
 
 fn frames() -> std::sync::MutexGuard<'static, Frames> {
     FRAMES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 工具在看这个窗口的性能
-pub fn watched(window: u64) -> bool {
+pub fn is_watched(window: u64) -> bool {
     WATCHED.load(Ordering::Relaxed) == window.wrapping_add(1)
 }
 
@@ -107,13 +143,15 @@ pub fn measures_gpu() -> bool {
 
 /// 主线程推进完一帧（在主线程上）：`spent` 不含模拟多等的，`wants_next` 是这一帧要下一帧马上接着来（在动）
 pub fn main_frame(window: u64, spent: Duration, wants_next: bool) {
-    if !watched(window) {
+    if !is_watched(window) {
         return;
     }
     let now = Instant::now();
     let mut f = frames();
     f.main += 1;
     f.main_ns += spent.as_nanos() as u64;
+    let count = f.main;
+    f.stages[0].record(count, spent);
     // 上一帧要接着来：隔了几帧的时间就是掉了几帧
     if let Some((last, true)) = f.last {
         let gap = now - last;
@@ -127,19 +165,23 @@ pub fn main_frame(window: u64, spent: Duration, wants_next: bool) {
 
 /// 渲染线程画完一帧（在渲染线程上）：`spent` 不含等交换链、模拟多等的
 pub fn render_frame(window: u64, spent: Duration) {
-    if watched(window) {
+    if is_watched(window) {
         let mut f = frames();
         f.render += 1;
         f.render_ns += spent.as_nanos() as u64;
+        let count = f.render;
+        f.stages[1].record(count, spent);
     }
 }
 
 /// 渲染线程量到一帧的 GPU 时间（晚一两帧才量到）
 pub fn gpu_frame(window: u64, took: Duration) {
-    if watched(window) {
+    if is_watched(window) {
         let mut f = frames();
         f.gpu += 1;
         f.gpu_ns += took.as_nanos() as u64;
+        let count = f.gpu;
+        f.stages[2].record(count, took);
     }
 }
 
@@ -188,12 +230,12 @@ pub fn frame_rate_cap() -> Option<f32> {
 }
 
 /// 运行时：当作开着低电量模式
-pub fn low_power() -> bool {
+pub fn is_low_power_mode() -> bool {
     LOW_POWER.load(Ordering::Relaxed)
 }
 
 /// 运行时：显存紧，渲染器不留分组缓存
-pub fn tight_vram() -> bool {
+pub fn is_vram_tight() -> bool {
     TIGHT_VRAM.load(Ordering::Relaxed)
 }
 
@@ -293,6 +335,7 @@ impl Sampler {
         let more: Vec<Duration> = extra.iter().zip(&self.extra).map(|(now, before)| now.saturating_sub(*before)).collect();
         self.extra = extra;
         let f = take_frames();
+        let hz = max_fps();
         let avg = |ns: u64, n: u32| if n == 0 { 0.0 } else { ns as f32 / n as f32 / 1e6 };
         let gpu_ms = (f.gpu > 0).then(|| avg(f.gpu_ns, f.gpu));
         // 这一段 GPU 忙的时间：每帧的 GPU 时间乘出了几帧（GPU 的时间晚一两帧量到，个数和主线程的帧不一定一样）
@@ -302,7 +345,8 @@ impl Sampler {
             span,
             frames: f.main,
             dropped: f.dropped,
-            max_fps: max_fps(),
+            max_fps: hz,
+            stages: f.stages.map(|samples| samples.distribution(hz)),
             main_ms: avg(f.main_ns, f.main),
             render_ms: avg(f.render_ns, f.render),
             gpu_ms,

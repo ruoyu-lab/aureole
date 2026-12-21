@@ -28,7 +28,7 @@ pub(super) const INDENT: f32 = 16.0;
 /// 选中的元素
 pub fn view(model: Model, id: u64) -> Element {
     let tab = |name: &'static str, label: &'static str, which: ElementTab| {
-        theme::tab(name, label, TABS, move || model.element_tab.get() == which, move || model.element_tab.set(which))
+        theme::tab(name, label, TABS, move || model.element_tab.get() == which, move || model.show_element_tab(which))
     };
     column()
         .name("element-view")
@@ -43,8 +43,19 @@ pub fn view(model: Model, id: u64) -> Element {
                 // 比标题栏浅一档：两条页签不混在一起
                 .background(theme::chrome)
                 .child(tab("element-tab-styles", "样式", ElementTab::Styles))
+                .child(tab("element-tab-layout", "布局", ElementTab::Layout))
                 .child(tab("element-tab-computed", "已计算", ElementTab::Computed))
-                .child(tab("element-tab-events", "事件", ElementTab::Events)),
+                .child(tab("element-tab-events", "事件", ElementTab::Events))
+                .child(rect().grow(1))
+                .child(theme::small_button("watch-layout", move || {
+                    match model.layout_watch.get() {
+                        Some(n) if n == id => "停止跟踪",
+                        Some(_) => "改跟踪此项",
+                        None => "跟踪布局",
+                    }.to_owned()
+                }, move || {
+                    model.watch_layout((model.layout_watch.get_untracked() != Some(id)).then_some(id));
+                }).margin_right(4).tooltip("记录后续帧的尺寸，点时间线上的帧进行对比")),
         )
         // 页签下面这一块自己滚，页签不跟着走；换页签时从顶上看起
         .child(column().grow(1).min_height(0).child_keyed(move || (model.detail.with(|d| d.as_ref().is_some_and(|d| d.id == id)), model.element_tab.get()), move |(ready, tab)| {
@@ -53,6 +64,7 @@ pub fn view(model: Model, id: u64) -> Element {
             }
             let page = match tab {
                 ElementTab::Styles => styles_page(model, id),
+                ElementTab::Layout => super::layout::view(model, id),
                 ElementTab::Computed => computed_page(model),
                 ElementTab::Events => events_section(model, id),
             };
@@ -70,7 +82,9 @@ fn kind_of(model: Model, id: u64) -> String {
 
 /// 样式：按来源分块的代码
 fn styles_page(model: Model, id: u64) -> Element {
-    column().padding_x(PAGE).padding_top(6).padding_bottom(12).child(blocks(model, id))
+    column().padding_x(PAGE).padding_top(6).padding_bottom(12)
+        .child_when(move || model.detail.with(|d| d.as_ref().is_some_and(|d| !d.sources.is_empty())), move || super::author::sources(model, id))
+        .child(blocks(model, id))
 }
 
 /// 按来源分块：元素上自己设的、每个样式对象（后用的在上面，它盖过前面的）、继承自哪个祖先的
@@ -1614,7 +1628,7 @@ fn source_label(source: Source) -> &'static str {
 }
 
 /// 一个属性：`.padding(6)`，值能点开改
-fn prop_line(model: Model, name: String, indent: f32) -> Element {
+pub(super) fn prop_line(model: Model, name: String, indent: f32) -> Element {
     let prop = {
         let name = name.clone();
         memo(move || model.detail.with(|d| d.as_ref().and_then(|d| d.props.iter().find(|p| p.name == name).cloned())))
@@ -1647,7 +1661,7 @@ fn prop_line(model: Model, name: String, indent: f32) -> Element {
         .align(Align::Center)
         .min_width(0)
         .child(text(".").color(ink3))
-        .child(text(name.clone()).color(ink).shrink(0))
+        .child(super::author::drag_label(model, name.clone(), prop))
         .child(text("(").color(ink3))
         .child(value_view)
         .child(text(")").color(ink3))
@@ -1691,7 +1705,9 @@ fn editable_value(model: Model, prop: Memo<Option<PropInfo>>, name: String) -> E
     };
     {
         let hovered = signal(false);
-        row().align(Align::Center).min_width(0).shrink(1).child(swatch).child_keyed(editing, move |on| {
+        let mut controls = row().align(Align::Center).min_width(0).shrink(1).child(swatch);
+        if matches!(name.as_str(), "background" | "border_color" | "color") { controls = controls.child(super::author::gradient(model, prop)); }
+        controls.child_keyed(editing, move |on| {
             if on && let (Some(p), Some(d)) = (prop.get_untracked(), model.detail.get_untracked()) {
                 let target = Target {
                     node: d.id,

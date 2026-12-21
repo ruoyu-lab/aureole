@@ -18,8 +18,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use smallvec::SmallVec;
-use smol_str::SmolStr;
+use aureole_inline::InlineVec;
+use aureole_core::KeyText;
 use winit::event::{ElementState, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::keyboard::{Key as WinitKey, NamedKey as WinitNamedKey, PhysicalKey as WinitPhysicalKey};
 
@@ -48,13 +48,13 @@ pub(crate) struct TranslateState {
     file_hovered_at: Option<Option<[f32; 2]>>,
     dropped: Vec<PathBuf>,
     /// 屏幕上的手指（系统给的编号）：只数的话丢一次抬起，鼠标就一直被挡着
-    fingers: SmallVec<[u64; 4]>,
+    fingers: InlineVec<u64, 4>,
     /// 最后一根手指离开屏幕的时间
     lifted_at: Option<Duration>,
     /// 最近一次交出去的、别的应用拖来的内容的经过（位置、种类）；一样时不再交
     external_hovered_at: Option<([f32; 2], ExternalDataKinds)>,
     /// 按着的修饰键（物理键分左右）和它是哪个修饰键：松开左 Shift 时右 Shift 还按着，Shift 还算按着
-    held_modifiers: SmallVec<[(WinitPhysicalKey, Modifiers); 4]>,
+    held_modifiers: InlineVec<(WinitPhysicalKey, Modifiers), 4>,
 }
 
 impl TranslateState {
@@ -75,10 +75,10 @@ impl TranslateState {
             file_hovering: false,
             file_hovered_at: None,
             dropped: Vec::new(),
-            fingers: SmallVec::new(),
+            fingers: InlineVec::new(),
             lifted_at: None,
             external_hovered_at: None,
-            held_modifiers: SmallVec::new(),
+            held_modifiers: InlineVec::new(),
         }
     }
 
@@ -203,8 +203,8 @@ impl TranslateState {
 
 /// 一个窗口事件换算成输入事件（和输入无关的窗口事件、暂不支持的事件换算成空的）。
 /// 时间戳取 [`TranslateState::time`]；位置、滚动的像素按状态里的缩放换算；按键、指针事件带上状态里的修饰键
-pub(crate) fn translate(event: &WindowEvent, state: &mut TranslateState) -> SmallVec<[InputEvent; 2]> {
-    let mut out = SmallVec::new();
+pub(crate) fn translate(event: &WindowEvent, state: &mut TranslateState) -> InlineVec<InputEvent, 2> {
+    let mut out = InlineVec::new();
     let kind = match event {
         WindowEvent::Resized(size) => {
             let scale = state.scale as f32;
@@ -275,7 +275,7 @@ pub(crate) fn translate(event: &WindowEvent, state: &mut TranslateState) -> Smal
             let modifiers = state.own_modifier(&event.logical_key, event.physical_key, pressed);
             let mut input = KeyInput::new(key(&event.logical_key), modifiers).physical(physical_key(event.physical_key)).repeated(event.repeat);
             input.base = base_key(event).map(|k| key(&k));
-            input.text = event.text.clone();
+            input.text = event.text.as_deref().map(KeyText::new);
             keyboard(input, pressed, *is_synthetic)
         }
         WindowEvent::Ime(event) => Some(InputKind::Ime(ime(event))),
@@ -345,7 +345,7 @@ fn from_winit_modifiers(state: winit::keyboard::ModifiersState) -> Modifiers {
 fn key(key: &WinitKey) -> Key {
     match key {
         WinitKey::Named(named) => named_key(*named).map_or(Key::Unidentified, Key::Named),
-        WinitKey::Character(c) => Key::Character(c.clone()),
+        WinitKey::Character(c) => Key::Character(KeyText::new(c.as_str())),
         WinitKey::Dead(c) => Key::Dead(*c),
         WinitKey::Unidentified(_) => Key::Unidentified,
     }
@@ -367,8 +367,8 @@ aureole_core::named_keys!(named_key_from_winit);
 /// 物理键的名字：认得的键是键位名（`KeyA`、`ShiftLeft`），认不出的带上平台的编码
 fn physical_key(key: WinitPhysicalKey) -> PhysicalKey {
     match key {
-        WinitPhysicalKey::Code(code) => PhysicalKey::new(SmolStr::new(format!("{code:?}"))),
-        WinitPhysicalKey::Unidentified(native) => PhysicalKey::new(SmolStr::new(format!("Unidentified:{native:?}"))),
+        WinitPhysicalKey::Code(code) => PhysicalKey::new(KeyText::from_fmt(format_args!("{code:?}"))),
+        WinitPhysicalKey::Unidentified(native) => PhysicalKey::new(KeyText::from_fmt(format_args!("Unidentified:{native:?}"))),
     }
 }
 

@@ -1,6 +1,6 @@
 //! Android 的按键码、修饰键和输入用途的换算（纯换算，不调系统）。
 
-use smol_str::SmolStr;
+use aureole_core::KeyText;
 
 use aureole_core::{ImePurpose, Key, KeyInput, Modifiers, NamedKey};
 
@@ -70,7 +70,7 @@ pub(crate) fn key_input(code: i32, unicode: u32, meta: i32, repeat: bool, suppre
     let printable = char::from_u32(unicode).filter(|c| !c.is_control());
     let key = match (named, printable) {
         (Some(n), _) => Key::Named(n),
-        (None, Some(c)) => Key::Character(SmolStr::new(c.encode_utf8(&mut [0; 4]))),
+        (None, Some(c)) => Key::Character(KeyText::new(c.encode_utf8(&mut [0; 4]))),
         (None, None) => return None,
     };
     let mut input = KeyInput::new(key, modifiers).repeated(repeat);

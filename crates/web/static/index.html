@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>Reading goal · Aureole</title>
+<style>
+body { margin: 0; background: #f5f6f4; font: 16px system-ui; }
+canvas { width: 100%; height: 100dvh; min-height: 240px; display: block; touch-action: none; }
+canvas:focus-visible { outline: 2px solid #007962; outline-offset: -2px; }
+output { position: fixed; inset: 12px auto auto 12px; color: #943111; }
+</style>
+<canvas tabindex="0" aria-label="Reading goal"></canvas><output role="alert"></output>
+<script type="module">
+import { mountApp } from "./host.js";
+
+const options = new URLSearchParams(location.search);
+const canvas = document.querySelector("canvas");
+if (["journal", "fade", "repaint", "mixed"].includes(options.get("scene"))) {
+    document.title = "Field notes · Aureole";
+    canvas.setAttribute("aria-label", "Field notes");
+}
+mountApp(canvas, {
+    scene: options.get("scene"), workers: options.get("workers") || "auto",
+    backend: options.get("backend") || "auto",
+    thread: options.get("thread") || "auto",
+    onError(e) {
+        document.querySelector("output").textContent = String(e);
+        console.error(e);
+    },
+});
+</script>
+</html>

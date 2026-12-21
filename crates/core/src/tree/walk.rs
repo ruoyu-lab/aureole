@@ -10,6 +10,7 @@
 
 use scene::{Clip, DisplayList, Group, Quad};
 
+use super::retained::Region;
 use super::depth::{self, NodeExtra};
 use super::node::slot_index;
 use super::paint::{Paint, PaintFlags, ShadowSlot};
@@ -227,7 +228,8 @@ impl Tree {
     ///
     /// 半透明（或透明度在动）、模糊的元素是分组的候选：它也成为一个层，离开它的子树时，
     /// 如果子树里不止一个图元（或者有模糊），就记成分组，渲染时先画到离屏纹理再整体合成
-    pub(super) fn build_list(&mut self) {
+    pub(super) fn build_list(&mut self, stats: &mut super::FrameStats, region: Region) -> usize {
+        self.text.stable_text.clear();
         // 时间线在合成层上的值：层表里的值要用
         self.sync_timeline_layers();
         // 拖放的影子画在源元素此刻在屏幕上的位置
@@ -251,8 +253,32 @@ impl Tree {
             sorted: self.nodes.sorted(),
         };
         // 浮层画在所有根元素之后（栈底），不受任何祖先的裁剪；拖放的影子在最底下（最后画）
-        w.stack.extend(ghost.map(Step::Ghost));
-        w.stack.extend(self.overlays.hosts().rev().chain(self.nodes.roots().iter().rev().copied()).map(|id| Step::Enter(id, 0)));
+        let mut recording = false;
+        if let Region::Branch { node, ref old, .. } = region {
+            w.list
+                .quads
+                .extend_from_slice(&self.paint.list().quads[..old.start]);
+            if old.start != 0 {
+                self.text.stable_text.push(0..old.start as u32);
+            }
+            w.stack.push(Step::Enter(node, 0));
+        } else {
+            let root = self.branch_root().filter(|_| self.text.fonts_ready());
+            recording = root.is_some();
+            self.paint.branches.begin(
+                root,
+                self.nodes.structure(),
+                root.map_or(0, |id| self.nodes[id].children.len()),
+            );
+            w.stack.extend(ghost.map(Step::Ghost));
+            w.stack.extend(
+                self.overlays
+                    .hosts()
+                    .rev()
+                    .chain(self.nodes.roots().iter().rev().copied())
+                    .map(|id| Step::Enter(id, 0)),
+            );
+        }
         // 正在飞的共享元素：别的都画完以后（拖放的影子之前）再画；它起飞之后才挂上的子树盖住它，在那之前画
         let covers = self.flight_covers();
 
@@ -280,7 +306,18 @@ impl Tree {
             };
             match step {
                 Step::Enter(id, f) => {
+                    stats.paint_visits += 1;
                     let node = &self.nodes[id];
+                    if recording {
+                        self.paint.branches.enter(node.parent, w.list.quads.len());
+                        if (node.flags != PaintFlags::default()
+                            && node.flags != PaintFlags::CONTENT)
+                            || node.offset() != [0.; 2]
+                        {
+                            self.paint.branches.discard();
+                            recording = false;
+                        }
+                    }
                     debug_assert_eq!(node.flags, node.compute_flags(), "节点的绘制标记没跟上属性的变化");
                     // 快路径：没有不常见的东西。算一次仿射变换、写一个形状图元，子元素压栈
                     if node.flags.is_plain() && !marks.marked(id) {
@@ -307,6 +344,49 @@ impl Tree {
                             w.stack.extend(order.iter().rev().map(|&c| Step::Enter(c, child)));
                         }
                         continue;
+                    }
+                    // 普通文字叶子没有子树和独立变换，背景最多一个形状。直接在显示列表尾部写入，
+                    // 省去取出再放回种类对象、选区、行内元素和分组等完整绘制步骤。
+                    if node.flags == PaintFlags::CONTENT && node.children.is_empty()
+                        && !marks.marked(id) && node.offset() == [0.; 2]
+                        && let Fill::Color(color) = node.paint.color
+                    {
+                        let bounds = node.bounds;
+                        let frame = w.frames[f as usize];
+                        let background = if frame.opacity > 0.0 && node.paint.visible() {
+                            Some(make_quad(bounds, &node.paint, frame.local.apply(bounds.center()),
+                                frame.local.linear, frame.opacity, frame.layer, frame.clip))
+                        } else { None };
+                        let [left, top, right, _] = self.nodes.insets(id);
+                        if let Some(label) = self.nodes.kind_mut::<crate::text::TextBlock>(id)
+                            && label.simple_label()
+                        {
+                            if frame.opacity > 0.0 {
+                                if let Some(quad) = background { w.list.quads.push(quad); }
+                                let start = w.list.quads.len();
+                                let origin = [bounds.x + left, bounds.y + top];
+                                let ink = Ink { color, opacity: frame.opacity, gradient: 0 };
+                                let previous = (self.paint.generation, self.paint.list().quads.as_slice());
+                                label.paint_label(&mut self.text, bounds.width - left - right, origin, &frame.local,
+                                    ink, &[], previous, &mut w.list.quads);
+                                // 同一文字区间共享层和裁剪。父级从裁剪/合成状态切回时也要刷新。
+                                let glyphs = &mut w.list.quads[start..];
+                                if glyphs.first().is_some_and(|q| q.layer != frame.layer || q.clip != frame.clip) {
+                                    for q in glyphs {
+                                        q.layer = frame.layer;
+                                        q.clip = frame.clip;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    // 只有静态图片可以沿用前一份普通显示列表。其他种类可能读取外部状态。
+                    if recording && (marks.marked(id) || !self.nodes[id].children.is_empty()
+                        || self.nodes.kind::<ImageBlock>(id).is_none())
+                    {
+                        self.paint.branches.discard();
+                        recording = false;
                     }
                     self.enter(id, f, false, &mut w, &marks);
                 }
@@ -340,23 +420,69 @@ impl Tree {
         }
 
         let Walk { mut list, mut layers, spans, folded, stack, frames, exits, lifted, .. } = w;
+        let mut replacement = None;
+        if let Region::Branch { ref old, index, .. } = region {
+            let from = self.paint.list();
+            let start = list.quads.len();
+            replacement = Some((index, old.clone(), start));
+            list.quads.extend_from_slice(&from.quads[old.end..]);
+            if start == old.end && start < list.quads.len() {
+                self.text.stable_text.push(start as u32..list.quads.len() as u32);
+            }
+        }
         // 用影子拖动时源元素变淡：它的层（第一遍画的那个，影子里的是第二个）透明度乘上去
         if let Some(source) = ghost {
             self.dim_source(source, &mut layers);
         }
         // 分组按前序排列（离开子树时才登记的，外层的排在后面）
-        list.groups.sort_by_key(|g| (g.quads.start, std::cmp::Reverse(g.quads.end), g.layers.start));
+        list.groups.sort_by_key(|g| {
+            (
+                g.quads.start,
+                std::cmp::Reverse(g.quads.end),
+                g.layers.start,
+            )
+        });
         if !list.groups.is_empty() {
-            list.layer_bounds.resize(layers.len() + 1, scene::EMPTY_BOUNDS);
+            list.layer_bounds
+                .resize(layers.len() + 1, scene::EMPTY_BOUNDS);
             self.paint.canvases.layer_bounds(&mut list, false);
         }
         #[cfg(feature = "inspect")]
-        self.paint_inspector_highlight(&mut list, &layers);
+        {
+            let before = list.quads.len();
+            self.paint_inspector_highlight(&mut list, &layers);
+            if list.quads.len() != before {
+                self.paint.branches.discard();
+            }
+        }
+        if !layers.is_empty()
+            || !folded.is_empty()
+            || !list.clips.is_empty()
+            || !list.gradients.is_empty()
+            || !list.groups.is_empty()
+            || !list.quad_effects.is_empty()
+            || list.extended
+            || list.animated
+            || !list.shaders.is_empty()
+        {
+            self.paint.branches.discard();
+        }
+        self.paint.branches.finish(list.quads.len(), &region);
         // 拖放的影子把源元素的子树又画了一遍（同一个节点两个图元）：这一份不能原地修补
-        self.paint.set_list(list, layers, spans, &folded, ghost.is_none());
+        let stable = if stats.laid_out {
+            self.text.stable_text.as_slice()
+        } else {
+            &[]
+        };
+        let previous = self.paint.generation;
+        let patched = self
+            .paint
+            .set_list(list, layers, spans, &folded, ghost.is_none(), stable);
+        self.text.note_replacement(previous, self.paint.generation, replacement);
         self.paint.put_buffers(WalkBuffers { stack, frames, exits, lifted, folded });
         // 这一帧之前给的滚动偏移都已经写进新的层表
         self.commit.clear_offsets();
+        patched
     }
 
     /// 完整的路径：有不常见的东西（内容、合成层、滚动、3D、透明度、模糊、效果、背景模糊、着色器、裁剪、几层投影、
@@ -389,6 +515,7 @@ impl Tree {
         // 绕 x、y 轴转过的、背面不可见的、飞着的元素也是合成层（它们的变换不能烘焙进图元）
         let (local, opacity, layer) = if node.layer || group || extra.is_some_and(NodeExtra::needs_layer) {
             w.layers.push(LayerInfo {
+                sticky: self.scrolls.sticky.get(&id).and_then(|s| s.link).map(Box::new),
                 key: layer_key(id),
                 parent: layer,
                 base: local,

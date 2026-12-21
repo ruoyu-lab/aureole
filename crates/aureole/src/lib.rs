@@ -81,7 +81,7 @@
 //!
 //! ```toml
 //! [dev-dependencies]
-//! aureole = { version = "0.0.1-beta.7", features = ["testing"] }
+//! aureole = { version = "0.0.1-beta.8", features = ["testing"] }
 //! ```
 //!
 //! 这个 crate 是门面：只重新导出，加上特性开关。元素树、布局、文字、输入、动画在 `aureole-core`，应用、窗口、
@@ -104,11 +104,11 @@ pub use aureole_core::{
     // 日期和时间、文件对话框的类型
     Date, ParseDateError, Time, Weekday, local_date_time, today, FileDialogKind, FileDialogRequest, FileFilter, PhotoRequest, ShareRequest,
     // 样式对象、样式表、外观、效果
-    Combinator, CompoundSelector, Selector, State, States, Style, StyleRule, StyleSheet, SubmitKey, BlendMode, Filter, FilterChain, Mask, theme::Theme,
+    ChildPosition, Combinator, CompoundSelector, Selector, State, States, Style, StyleRule, StyleSheet, SubmitKey, BlendMode, Filter, FilterChain, Mask, theme::Theme,
     // 元素
     Element, ElementMethods, ElementProps, Shader, View, column, path, rect, row, text, text_area, text_field, TextAlign, InlineAlign, IntoInline, Span, SpanInfo, rich_text, span, flow,
     // 布局
-    CalcId, Length, Number, Place, Track, Tracks, auto, auto_fill, auto_fit, calc, em, fr, grid, max_content, min_content, pct, px, rem, vh, vw,
+    CalcId, Length, Number, GridAreas, GridFlow, Place, Track, Tracks, auto, calc, em, fr, grid, max_content, min_content, pct, px, rem, vh, vw,
     // 角度
     Angle, deg, rad, turns,
     // 时长
@@ -117,7 +117,7 @@ pub use aureole_core::{
     ImageCacheStats, ImageFit, PlaybackHandle, ImageSource, ImageState, RgbaImage, image, image_cache_stats, set_image_cache_budget,
     Fill, Gradient, StopColor, ColorSpace, LineCap, LineJoin, VectorPath, VectorPathBuilder, Stroke,
     // 数据加载、按窗口大小切换、安全区和软键盘、系统外观
-    Resource, debounced, resource, Insets, SizeClass, TitleBarInfo, is_window_at_least, keyboard_inset, responsive, safe_area, set_size_class_widths, title_bar_info, window_size_class, window_size, Appearance, AppearanceMode, appearance_mode, set_appearance_mode, Conventions, conventions, DisplayInfo,
+    Resource, debounced, resource, HeightClass, Insets, SizeClass, WindowShape, window_height_class, window_shape, window_scale_factor, TitleBarInfo, is_window_at_least, keyboard_inset, responsive, safe_area, set_size_class_widths, set_size_class_heights, title_bar_info, window_size_class, window_size, Appearance, AppearanceMode, appearance_mode, set_appearance_mode, Conventions, conventions, DisplayInfo,
     // 任务和定时器、时间线
     LocalTask, Sleep, Task, sleep, spawn, spawn_blocking, spawn_local, Timer, after, every,
     // 后台执行器：内置的线程池，或者应用换上的
@@ -126,7 +126,7 @@ pub use aureole_core::{
     MainThreadSender, main_thread_sender,
     // 能取消的登记和它的守卫
     Cancel, CancelGuard,
-    Finished, Keyframes, Motion, MotionHandle, Timeline, parallel, sequence,
+    Animation, Finished, Keyframes, Motion, MotionHandle, Timeline, parallel, sequence,
     // 输入：事件对象和传播、指针、手势、焦点、快捷键、浮层、拖放
     ClickSource, Builtin, ChangeEvent, ChangeSource, ClickEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropData, ExternalDropEffect, ExternalDropEvent,
     FieldChangeEvent, FieldHandle, FieldValue, FileDropEvent, IntoChangeHandler,
@@ -135,14 +135,14 @@ pub use aureole_core::{
     RotateEvent, Shortcut, shortcut, Dismiss, Overlay, Placement, Side, DragOut, DragPreview, DropEvent, Reorderable, reorderable,
     KeyUpListener, is_key_down, key_up_listener,
     // 按键、修饰键，窗口交给元素树的输入事件（测试工具、录制回放也用它们）
-    Buttons, GestureInput, Ime, ImePurpose, ImeRequest, InputEvent, InputKind, Key, KeyInput, Modifiers, NamedKey, PhysicalKey, PointerId, PointerInput, PointerKind,
+    Buttons, GestureInput, Ime, ImePurpose, ImeRequest, InputEvent, InputKind, Key, KeyInput, KeyText, Modifiers, NamedKey, PhysicalKey, PointerId, PointerInput, PointerKind,
     TextInputState, WheelDelta, WheelInput,
     // 属性的值、响应式
     IntoProp, Prop, Effect, Memo, Scope, Signal, StoredValue, batch, detached, effect, flush_effects, live_node_count, memo, on_cleanup, signal, stored_value, untracked,
     // 颜色、滚动、虚拟列表、样式的值、画布
     Color, WideColor, decode_srgb, encode_srgb, ElementHandle, ScrollHandle, scroll, scroll_x, scroll_y, scroll_y_fit,
     IntoListSource, ListReader, ListSource, Measured, IntoRowHeights, RowHeights, measured, virtual_list,
-    Align, Direction, Justify, Rect, Shadow, Shadows, Canvas, CanvasHits, CanvasImageStyle, CanvasTextMetrics, CanvasTextStyle, Drawing, canvas, FrameStats, without_animation,
+    Align, Direction, Justify, Rect, Shadow, Shadows, Canvas, CanvasHits, CanvasImageStyle, CanvasTextMetrics, CanvasTextStyle, Drawing, canvas, Waveform, WaveformFrame, WaveformStats, WaveformError, FrameStats, without_animation,
     // 元素种类：自己定义带内容的元素（见 `kinds` 模块）
     ElementKind,
     // 动画的时钟（暂停、慢放、拖动时间）
@@ -162,7 +162,7 @@ pub use devtools::{watch_file, watch_file_with, set_image_watching};
 
 // 声明式标记写法（.aur / .aurs）
 #[cfg(feature = "markup")]
-pub use markup_macros::{ViewData, live_style_sheet, style_sheet, view, view_macro as aur, view_methods};
+pub use markup_macros::{ViewData, aur, style_sheet, view, view_methods};
 
 #[cfg(feature = "markup")]
 pub mod markup {
@@ -171,11 +171,10 @@ pub mod markup {
     //! 两种入口可并存使用：
     //! - `#[aureole::view]` + `#[aureole::view_methods]`：把结构体关联到同目录同名或指定 `.aur` 文件并自动实现 [`crate::View`]；
     //! - `aureole::aur!("./panel.aur", { a, b, on_save })`：函数内轻量局部视图宏；
-    //! - `aureole::style_sheet!("./panel.aurs")` / `aureole::live_style_sheet!("./panel.aurs")`：供链式 API 直接复用 `.aurs` 样式表；
-    //! - `#[derive(aureole::ViewData)]`：为 `for` 循环数据结构体自动生成运行期绑定映射。
+    //! - `aureole::style_sheet!("./panel.aurs")`：供链式 API 直接复用 `.aurs` 样式表；
+    //! - `#[derive(aureole::ViewData)]`：为列表数据结构体和选项枚举生成运行期绑定。
 
     pub use markup::*;
-    pub use markup_macros::{ViewData, live_style_sheet, style_sheet, view_macro as aur};
 }
 
 // 零拷贝 GPU 渲染表面与低层 wgpu 接入

@@ -1,7 +1,7 @@
 //! 监视文件：文件变了（保存、整个替换）在后台线程重新读取、解析，结果交回主线程写进信号。
 //!
 //! 用 `notify` crate 监视文件所在的文件夹（macOS 上是 FSEvents）：编辑器"先写临时文件再改名"的保存方式也能收到。
-//! 一个后台线程等事件，没有事件时一直睡，**不轮询**；同一次保存的一串事件攒 30 毫秒一起处理，
+//! 一个后台线程等事件，没有事件时一直睡，**不轮询**；声明式源码优先处理，其他文件等 30 毫秒合并同一轮保存，
 //! 内容和上次一样时不交回。结果投递回订阅它的线程（[`MainThreadSender`]，信号不能跨线程），
 //! 和任务、解码好的图片走同一个收件箱：投递时叫醒事件循环，那个线程在这一轮或者下一帧开始时写进信号。
 //!
@@ -35,7 +35,7 @@ enum Message {
 }
 
 type Parse = Box<dyn Fn(&[u8]) -> Box<dyn Any + Send> + Send + Sync>;
-type Deliver = Box<dyn Fn(Box<dyn Any + Send>)>;
+type Deliver = Box<dyn Fn(Box<dyn Any + Send>, Duration)>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -82,6 +82,12 @@ fn service() -> &'static Arc<Service> {
             .expect("启动文件监视线程失败");
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(event) = event {
+                if event.need_rescan() {
+                    let _ = sender.send(Message::Rescan);
+                }
+                if event.kind.is_access() {
+                    return;
+                }
                 for path in event.paths {
                     let _ = sender.send(Message::Changed(path));
                 }
@@ -108,13 +114,23 @@ impl Service {
 
     fn watch(&self, receiver: &Receiver<Message>) {
         while let Ok(first) = receiver.recv() {
+            let started = std::time::Instant::now();
             let mut changed = HashSet::new();
             let mut rescan = false;
             let mut message = Some(first);
+            let mut preview = false;
             while let Some(m) = message.take() {
                 match m {
-                    Message::Changed(path) => _ = changed.insert(path),
+                    Message::Changed(path) => {
+                        preview |= matches!(path.extension().and_then(|s| s.to_str()), Some("aur" | "aurs"));
+                        changed.insert(path);
+                    }
                     Message::Rescan => rescan = true,
+                }
+                // 视图和样式按完整图校验，先处理已到达的一批，避免每次编辑再额外等一个静默期。
+                if preview {
+                    message = receiver.try_recv().ok();
+                    continue;
                 }
                 message = match receiver.recv_timeout(SETTLE) {
                     Ok(m) => Some(m),
@@ -122,21 +138,33 @@ impl Service {
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
             }
+            let mut checked_transient_write = false;
             let subscribers: Vec<(u64, Arc<Subscriber>)> = lock(&self.subscribers).iter().map(|(&id, s)| (id, s.clone())).collect();
             for (id, subscriber) in subscribers {
                 let hit = rescan || changed.iter().any(|p| *p == subscriber.file || subscriber.file.parent() == Some(p.as_path()));
                 if !hit {
                     continue;
                 }
-                let now = read(&subscriber.file, subscriber.metadata);
+                let mut now = read(&subscriber.file, subscriber.metadata);
                 let mut last = lock(&subscriber.last);
+                // 某些编辑器先截断原文件再写入。空值和删除仍然合法，给写入再留一个
+                // 安静期后复读，避免把瞬时的空文件交给解析器。同一批最多多等一次。
+                if !subscriber.metadata && now.as_ref().is_none_or(Vec::is_empty)
+                    && last.as_ref().is_some_and(|bytes| !bytes.is_empty())
+                {
+                    if !checked_transient_write {
+                        std::thread::sleep(SETTLE);
+                        checked_transient_write = true;
+                    }
+                    now = read(&subscriber.file, false);
+                }
                 if *last == now {
                     continue;
                 }
                 let parsed = catch_unwind(AssertUnwindSafe(|| (subscriber.parse)(now.as_deref().unwrap_or_default())));
                 *last = now;
                 match parsed {
-                    Ok(value) => _ = subscriber.sender.send(move || deliver(id, value)),
+                    Ok(value) => _ = subscriber.sender.send(move || deliver(id, value, started.elapsed())),
                     // 这一次不交回，等文件下次改了再读
                     Err(panic) => tracing::error!(file = %subscriber.file.display(), "解析监视的文件时出错：{}", panic_message(&*panic)),
                 }
@@ -144,11 +172,11 @@ impl Service {
         }
     }
 
-    fn subscribe(&self, path: &Path, metadata: bool, parse: Parse, sender: MainThreadSender) -> u64 {
+    fn subscribe(&self, path: &Path, metadata: bool, initial: Option<Vec<u8>>, parse: Parse, sender: MainThreadSender) -> u64 {
         let file = real_path(path);
         let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let last = Mutex::new(read(&file, metadata));
+        let last = Mutex::new(initial);
         lock(&self.subscribers).insert(id, Arc::new(Subscriber { file, parse, metadata, last, sender }));
         let mut dirs = lock(&self.dirs);
         let count = dirs.entry(dir.clone()).or_insert(0);
@@ -161,6 +189,9 @@ impl Service {
                 Ok(()) => _ = lock(&self.worker).send(Message::Rescan),
                 Err(e) => tracing::error!(dir = %dir.display(), "监视文件夹失败：{e}"),
             }
+        } else if *count > 1 {
+            // 首次读取和登记之间也可能发生保存，复用已有目录时同样要核对一次。
+            let _ = lock(&self.worker).send(Message::Changed(real_path(path)));
         }
         id
     }
@@ -215,10 +246,10 @@ thread_local! {
 }
 
 /// 后台读好的一个文件投递回来了：交给订阅的处理器，写进信号（在主线程的批量更新里，不在借用元素树时）
-fn deliver(id: u64, value: Box<dyn Any + Send>) {
+fn deliver(id: u64, value: Box<dyn Any + Send>, latency: Duration) {
     // 先拿出来再调用（处理器里可能又订阅、取消订阅），调用完还在订阅着就放回去
     let Some(handler) = HANDLERS.with(|handlers| handlers.borrow_mut().remove(&id)) else { return };
-    handler(value);
+    handler(value, latency);
     if lock(&service().subscribers).contains_key(&id) {
         HANDLERS.with(|handlers| {
             handlers.borrow_mut().entry(id).or_insert(handler);
@@ -227,8 +258,8 @@ fn deliver(id: u64, value: Box<dyn Any + Send>) {
 }
 
 /// 订阅一个文件：`deliver` 在主线程收到解析好的新内容。返回订阅编号
-fn subscribe(path: &Path, metadata: bool, parse: Parse, deliver: Deliver) -> u64 {
-    let id = service().subscribe(path, metadata, parse, main_thread_sender());
+fn subscribe(path: &Path, metadata: bool, initial: Option<Vec<u8>>, parse: Parse, deliver: Deliver) -> u64 {
+    let id = service().subscribe(path, metadata, initial, parse, main_thread_sender());
     HANDLERS.with(|handlers| handlers.borrow_mut().insert(id, deliver));
     id
 }
@@ -277,12 +308,12 @@ pub fn watch_file_with<T: Send + 'static>(path: impl AsRef<Path>, parse: impl Fn
     }
     let value = signal(parse(initial.as_deref().unwrap_or_default()));
     let parse: Parse = Box::new(move |bytes| Box::new(parse(bytes)));
-    let deliver: Deliver = Box::new(move |any| {
+    let deliver: Deliver = Box::new(move |any, _| {
         if let Ok(v) = any.downcast::<T>() {
             value.set(*v);
         }
     });
-    let id = subscribe(path, false, parse, deliver);
+    let id = subscribe(path, false, initial, parse, deliver);
     if Scope::current().is_some() {
         on_cleanup(move || unsubscribe(id));
     }
@@ -299,11 +330,18 @@ impl Cancel for FileWatch {
     }
 }
 
+/// 按文件内容比较，保存、删除或重新创建时在主线程回调。守卫释放时取消。
+/// 回调接收从本批首个文件事件到主线程投递的时间。
+pub fn watch_changes(path: &Path, changed: impl Fn(Duration) + 'static) -> CancelGuard<FileWatch> {
+    let parse: Parse = Box::new(|_| Box::new(()));
+    FileWatch(subscribe(path, false, read(path, false), parse, Box::new(move |_, delay| changed(delay)))).guard()
+}
+
 /// 监视一个大文件的大小和修改时间（不读内容），变了在主线程调用 `changed`。不归任何作用域：
 /// 返回的守卫丢掉时停止监视（运行时监视自己的可执行文件，守卫留到应用退出）
 pub fn watch_metadata(path: &Path, changed: impl Fn() + 'static) -> CancelGuard<FileWatch> {
     let parse: Parse = Box::new(|_| Box::new(()));
-    FileWatch(subscribe(path, true, parse, Box::new(move |_| changed()))).guard()
+    FileWatch(subscribe(path, true, read(path, true), parse, Box::new(move |_, _| changed()))).guard()
 }
 
 // ---------- 图片 ----------
@@ -357,7 +395,7 @@ fn image_revision(path: &Path) -> u64 {
         return rev;
     }
     let owned = path.to_path_buf();
-    let deliver: Deliver = Box::new(move |_| {
+    let deliver: Deliver = Box::new(move |_, _| {
         let bumped = IMAGES.with(|images| {
             let mut images = images.borrow_mut();
             let entry = images.paths.get_mut(&owned)?;
@@ -369,7 +407,7 @@ fn image_revision(path: &Path) -> u64 {
         }
     });
     let parse: Parse = Box::new(|_| Box::new(()));
-    let id = subscribe(path, false, parse, deliver);
+    let id = subscribe(path, false, read(path, false), parse, deliver);
     IMAGES.with(|images| images.borrow_mut().paths.insert(path.to_path_buf(), (0, id)));
     0
 }

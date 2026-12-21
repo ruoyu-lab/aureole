@@ -23,11 +23,14 @@ use std::panic::Location;
 use std::panic::{self, AssertUnwindSafe};
 use std::rc::Rc;
 
-use slotmap::{SlotMap, new_key_type};
+use arena::Arena;
 
-new_key_type! {
-    pub(crate) struct NodeId;
-}
+mod links;
+use links::Links;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum NodeTag {}
+pub(crate) type NodeId = arena::Id<NodeTag>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
@@ -153,9 +156,9 @@ struct Node {
     value: Option<Value>,
     compute: Option<Rc<dyn Compute>>,
     /// 本节点上次计算时读过的节点，无重复
-    sources: Vec<NodeId>,
+    sources: Links,
     /// 读过本节点的计算；其中已释放的节点惰性清理
-    observers: Vec<NodeId>,
+    observers: Links,
     /// 本节点拥有的节点：本节点释放或重新计算时一起释放
     children: Vec<NodeId>,
     owner: Option<NodeId>,
@@ -168,12 +171,12 @@ const SMALL: usize = 32;
 struct Tracker {
     node: NodeId,
     /// 上一次的依赖
-    old: Vec<NodeId>,
+    old: Links,
     /// 与上一次依赖顺序完全一致的前缀长度。依赖不变时（最常见的情况）
     /// 每次读取只是前缀加一，整个计算不改动任何链接。
     matched: usize,
     /// 偏离上一次顺序之后读到的依赖
-    new: Vec<NodeId>,
+    new: Links,
     /// 依赖很多时用于去重
     seen: Option<HashSet<NodeId>>,
 }
@@ -195,7 +198,7 @@ impl Tracker {
         }
         self.new.push(source);
         if self.matched + self.new.len() > SMALL {
-            self.seen = Some(self.old[..self.matched].iter().chain(&self.new).copied().collect());
+            self.seen = Some(self.old[..self.matched].iter().chain(self.new.iter()).copied().collect());
         }
     }
 }
@@ -252,7 +255,7 @@ impl Panics {
 }
 
 pub(crate) struct Runtime {
-    nodes: RefCell<SlotMap<NodeId, Node>>,
+    nodes: RefCell<Arena<NodeId, Node>>,
     /// 正在执行的计算的依赖收集栈；栈顶为 `None` 表示处在 untracked 里
     trackers: RefCell<Vec<Option<Tracker>>>,
     /// 新建节点的拥有者
@@ -288,7 +291,7 @@ pub(crate) fn with_runtime<R>(f: impl FnOnce(&Runtime) -> R) -> R {
 impl Runtime {
     fn new() -> Self {
         Self {
-            nodes: RefCell::new(SlotMap::with_key()),
+            nodes: RefCell::new(Arena::new()),
             trackers: RefCell::new(Vec::new()),
             owner: Cell::new(None),
             batch_depth: Cell::new(0),
@@ -316,7 +319,7 @@ impl Runtime {
         let nodes = self.nodes.borrow();
         let node = nodes.get(id)?;
         let observers = node.observers.iter().copied().filter(|&o| nodes.contains_key(o)).collect();
-        Some((observers, node.sources.clone(), node.value.clone()))
+        Some((observers, node.sources.to_vec(), node.value.clone()))
     }
 
     /// 开发工具改信号的值：换成 `value`（类型已经对过）。信号释放了、正在它自己的 `update` 里时返回 `false`
@@ -340,8 +343,8 @@ impl Runtime {
             state,
             value,
             compute,
-            sources: Vec::new(),
-            observers: Vec::new(),
+            sources: Links::default(),
+            observers: Links::default(),
             children: Vec::new(),
             owner,
         });
@@ -572,7 +575,8 @@ impl Runtime {
                 stack.extend(node.observers.iter().map(|&o| (o, State::Check, id)));
             }
             for id in has_dead {
-                let alive: Vec<NodeId> = nodes[id].observers.iter().copied().filter(|&o| nodes.contains_key(o)).collect();
+                let mut alive = mem::take(&mut nodes[id].observers);
+                alive.retain(|&o| nodes.contains_key(o));
                 nodes[id].observers = alive;
             }
         }
@@ -663,9 +667,9 @@ impl Runtime {
         if self.state(root) == State::Clean {
             return;
         }
-        // (节点, 下一个要检查的依赖下标)
-        let mut walk = Walk { rt: self, stack: vec![(root, 0)] };
-        'walk: while let Some(&(id, start)) = walk.stack.last() {
+        // 当前节点直接放在守卫里。只有遇到过期的上游派生值时才需要分配回溯栈。
+        let mut walk = Walk { rt: self, current: Some((root, 0)), stack: Vec::new() };
+        'walk: while let Some((id, start)) = walk.current {
             // 上游派生值变了会把本节点标成 Dirty，这时不用再检查剩下的依赖
             if self.state(id) == State::Check {
                 let mut i = start;
@@ -680,10 +684,8 @@ impl Runtime {
                     match next {
                         None => break,
                         Some((source, true)) => {
-                            if let Some(top) = walk.stack.last_mut() {
-                                top.1 = i + 1;
-                            }
-                            walk.stack.push((source, 0));
+                            walk.stack.push((id, i + 1));
+                            walk.current = Some((source, 0));
                             continue 'walk;
                         }
                         Some((_, false)) => i += 1,
@@ -696,7 +698,7 @@ impl Runtime {
             if let Some(node) = self.nodes.borrow_mut().get_mut(id) {
                 node.state = State::Clean;
             }
-            walk.stack.pop();
+            walk.current = walk.stack.pop();
         }
     }
 
@@ -711,7 +713,7 @@ impl Runtime {
         let Some(node) = nodes.get_mut(id) else { return };
         // 先拿出来、改完放回去：不复制一份（每次派生值变了都走这里）
         let observers = mem::take(&mut node.observers);
-        for &o in &observers {
+        for &o in observers.iter() {
             let Some(observer) = nodes.get_mut(o) else { continue };
             // 通常它已经是 Check 并且排过队；从 Clean（或上次没算完）直接变 Dirty 的副作用要补排
             if matches!(observer.state, State::Clean | State::Interrupted) && observer.kind == Kind::Effect {
@@ -758,7 +760,7 @@ impl Runtime {
             let compute = node.compute.clone().expect("只有派生值和副作用可以重新计算");
             (compute, mem::take(&mut node.sources))
         };
-        self.trackers.borrow_mut().push(Some(Tracker { node: id, old, matched: 0, new: Vec::new(), seen: None }));
+        self.trackers.borrow_mut().push(Some(Tracker { node: id, old, matched: 0, new: Links::default(), seen: None }));
         let previous_owner = self.owner.replace(Some(id));
         // 正常结束和 panic 展开都要：恢复拥有者、弹出依赖收集、按这次读到的依赖更新链接
         // （panic 时是 panic 之前读到的那些，以后它们变了这个节点会再算一次）
@@ -805,8 +807,7 @@ impl Runtime {
             }
         }
 
-        old.truncate(matched);
-        old.extend(new);
+        old.replace_suffix(matched, new);
         if let Some(node) = nodes.get_mut(id) {
             node.sources = old;
         }
@@ -910,7 +911,7 @@ impl Runtime {
             }
             // 读过本节点的计算：从它们的依赖里去掉。
             // 本节点读过的源：它们观察者列表里的记录在下次通知时惰性清理。
-            for &observer in &node.observers {
+            for &observer in node.observers.iter() {
                 if let Some(observer) = nodes.get_mut(observer) {
                     observer.sources.retain(|&s| s != id);
                 }
@@ -955,13 +956,15 @@ impl Drop for Taken<'_> {
 /// [`Runtime::update_if_necessary`] 的显式栈：离开时栈里还有节点（中途 panic 了），把它们标成被打断
 struct Walk<'a> {
     rt: &'a Runtime,
+    // (节点, 下一个要检查的依赖下标)
+    current: Option<(NodeId, usize)>,
     stack: Vec<(NodeId, usize)>,
 }
 
 impl Drop for Walk<'_> {
     fn drop(&mut self) {
-        if !self.stack.is_empty() {
-            self.rt.interrupt(self.stack.iter().map(|&(id, _)| id));
+        if let Some((current, _)) = self.current {
+            self.rt.interrupt(self.stack.iter().map(|&(id, _)| id).chain([current]));
         }
     }
 }

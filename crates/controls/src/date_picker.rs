@@ -182,7 +182,7 @@ impl<V: PickerValue<Date>> DatePicker<V> {
         let apply: Rc<dyn Fn(Option<Date>, ChangeSource)> = {
             let (options, shown) = (options.clone(), shown.clone());
             Rc::new(move |date, source| {
-                let acceptable = date.is_none_or(|d| options.allowed(d));
+                let acceptable = date.is_none_or(|d| options.is_allowed(d));
                 if acceptable && let Some(next) = V::from_picked(date) && value.with_untracked(|current| *current != next) {
                     value.set(next.clone());
                     changes.both(next, source);
@@ -212,7 +212,7 @@ impl<V: PickerValue<Date>> DatePicker<V> {
                 open.set(false);
                 focus.focus();
             });
-            let panel = calendar_panel(options.clone(), move || value.with(V::picked), V::clearable(), pick, true);
+            let panel = calendar_panel(options.clone(), move || value.with(V::picked), V::is_clearable(), pick, true);
             // 自己重做的界面的名字留着
             if options.view.is_some() { panel } else { panel.name("date-picker-panel") }
         });

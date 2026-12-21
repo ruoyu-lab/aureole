@@ -19,6 +19,7 @@ mod display;
 mod alert;
 mod backend;
 mod biometrics;
+pub mod default_icon;
 mod device;
 mod hotkey;
 mod location;

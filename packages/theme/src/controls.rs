@@ -95,6 +95,5 @@ fn pill(theme: Theme, size: Size) -> Theme {
         .part(&parts::text_area::ROOT, |s| s.radius(12).padding_x(12))
         .part(&parts::button::ROOT, move |s| s.padding_x(if small { 14 } else { 16 }))
         .part(&aureole_kit::parts::tag::ROOT, move |s| s.radius(if small { 10 } else { 11 }).padding_x(if small { 8 } else { 10 }))
-        .part(&aureole_kit::parts::search::ROOT, |s| s.padding_x(12))
         .part(&aureole_kit::parts::tree::ROW, |s| s.radius(10))
 }

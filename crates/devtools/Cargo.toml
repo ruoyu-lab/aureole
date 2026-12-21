@@ -37,4 +37,4 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage
 [dev-dependencies]
 # 文档里的例子按应用的写法用门面（`use aureole::prelude::*`）
 # 只写路径不写版本：发布时 cargo 会去掉这条开发依赖，门面依赖这个 crate，写了版本就成了发布不了的循环
-aureole = { path = "../aureole", features = ["devtools", "testing"] }
+aureole = { path = "../aureole", features = ["devtools", "testing", "markup"] }

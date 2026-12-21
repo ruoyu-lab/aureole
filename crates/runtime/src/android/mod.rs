@@ -169,6 +169,12 @@ fn handle(msg: Msg) {
     }
 }
 
+// Choreographer 跟随系统刷新，配置读数仅给计时器和初始间隔作参考。
+fn android_rate(refresh: Option<f32>) -> FrameRateRange {
+    let hz = refresh.unwrap_or(60.0);
+    FrameRateRange::new(hz.min(60.0), 1000.0, hz).sanitized()
+}
+
 /// 系统配置变了（第一次是活动建好时）：屏幕密度、深浅色、刷新率
 fn on_config(density: f64, dark: bool, refresh: f32) {
     let density = if density.is_finite() && density > 0.0 { density } else { 1.0 };
@@ -183,6 +189,7 @@ fn on_config(density: f64, dark: bool, refresh: f32) {
     crate::system::refresh_settings();
     if let Some(open) = current_open_window() {
         open.native.set_refresh_rate(refresh);
+        open.pacer.borrow().set_rate_hint(android_rate(refresh));
         let size = open.native.inner_size();
         on_layout(size, density);
         open.pacer.borrow().wake_up();
@@ -334,9 +341,8 @@ fn open_main_window(surface: NativeWindowPtr, size: [u32; 2]) {
     let (tree, scope) = session::mount_window_tree(main_handle, native_dyn.clone(), viewport, &initial_title, build, |_| {});
     tree.set_accessibility_title(&initial_title);
 
-    let max_rate = refresh.unwrap_or(60.0).max(60.0);
     // 显示同步（Choreographer）：时钟线程等到刷新叫醒主线程
-    let clock_options = FrameClockOptions { rate: FrameRateRange::up_to(max_rate), waker: Some(jni::frame_waker()) };
+    let clock_options = FrameClockOptions { rate: android_rate(refresh), waker: Some(jni::frame_waker()) };
     let StartedRender { sender, output, refill, clock, render_thread } = match session::start_render_session(RenderSessionConfig {
         handle: main_handle,
         native: &*native_dyn,

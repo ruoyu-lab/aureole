@@ -82,6 +82,13 @@ impl<T> PropKey<T> {
     }
 }
 
+impl<T: PropType> PropKey<T> {
+    /// 此属性的注册默认值，保留键的值类型。
+    pub fn default_value(self) -> T {
+        T::unstore((self.metadata().default_stored)()).expect("属性键与注册类型一致")
+    }
+}
+
 impl<T> Clone for PropKey<T> {
     fn clone(&self) -> Self {
         *self
@@ -244,7 +251,9 @@ pub struct PropMetadata {
     pub name: &'static str,
     /// 说明（链式方法的文档）
     pub doc: &'static str,
-    /// 值的类型（写在定义里的样子）
+    /// 注册的值类型
+    pub(crate) type_id: std::any::TypeId,
+    /// 声明中的类型名
     pub value_type: &'static str,
     /// 存在节点的哪一块
     pub storage: Storage,
@@ -256,7 +265,7 @@ pub struct PropMetadata {
     pub animation: Option<AnimationSpec>,
     /// 适用于哪些元素
     pub applies_to: KindMask,
-    /// 绑定的顺序：越小越先绑定。整体和局部是两个属性时（`padding` 和 `padding_x`），局部的排在后面，盖过整体的
+    /// 挂载时越小越先绑定。简写在声明时展开，覆盖关系与这里的顺序无关。
     pub order: u16,
     /// 有对应的链式方法（`false`：由工厂函数设，或者由别的方法一起设）
     pub has_method: bool,
@@ -685,6 +694,8 @@ macro_rules! boxed_types {
 
 boxed_types!(
     usize,
+    crate::layout::GridFlow,
+    crate::layout::GridAreas,
     crate::layout::Tracks,
     crate::layout::Place,
     crate::text::TextAlign,
@@ -734,7 +745,18 @@ macro_rules! exact_values {
     };
 }
 
+impl PropType for crate::Animation {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        if text.trim() == "none" { Ok(Self::default()) } else { Err(invalid(text, "动画声明，需要在样式表里定义关键帧")) }
+    }
+
+    fn format(&self, out: &mut String) {
+        if *self == Self::default() { out.push_str("none"); } else { let _ = write!(out, "{self:?}"); }
+    }
+}
+
 exact_values!(
+    crate::Animation,
     f32,
     bool,
     i32,
@@ -746,7 +768,8 @@ exact_values!(
     Direction,
     Align,
     Justify,
-    crate::layout::Tracks,
+    crate::layout::GridFlow,
+    crate::layout::GridAreas,
     crate::layout::Place,
     crate::text::TextAlign,
     crate::text::InlineAlign,
@@ -782,7 +805,7 @@ macro_rules! converted_values {
     };
 }
 
-converted_values!(Length, Fill, Shadows, String, crate::image::ImageSource, accesskit::Toggled, animation::Curve);
+converted_values!(Length, crate::layout::Tracks, Fill, Shadows, String, crate::image::ImageSource, accesskit::Toggled, animation::Curve);
 
 /// 按文字解析：注册表的解析函数用它（默认不支持）
 trait Parse: Sized {
@@ -984,6 +1007,20 @@ macro_rules! named {
             }
         }
     };
+}
+
+named!(crate::layout::GridFlow { Row => "row", Column => "column", RowDense => "row_dense", ColumnDense => "column_dense" });
+
+impl Parse for crate::layout::GridAreas {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        Self::read_text(text).map_err(ParseError::Invalid)
+    }
+}
+
+impl Format for crate::layout::GridAreas {
+    fn format(&self, out: &mut String) {
+        self.write_text(out);
+    }
 }
 
 named!(Direction { Row => "row", Column => "column" });
@@ -1501,12 +1538,60 @@ pub struct Entry {
 /// 元素上设了的属性：按编号排好（也就是按绑定的顺序），一个属性一条。大多数元素不超过 8 个属性，不用分配
 #[derive(Default)]
 #[doc(hidden)]
-pub struct Props(smallvec::SmallVec<[Entry; 8]>);
+pub struct Props(aureole_inline::InlineVec<Entry, 8>);
+
+impl PropId {
+    /// 按注册的值类型取键。运行时按名称查到属性后，可用此键绑定信号，无需解析文本。
+    /// 类型必须完全相同，例如宽度用 `Length`，不能直接用 `f32`。
+    pub fn key<T: PropType>(self) -> Option<PropKey<T>> {
+        (self.metadata().type_id == std::any::TypeId::of::<T>()).then(|| PropKey::new(self))
+    }
+
+    /// 简写只在声明时存在。样式层叠、绑定、动画和调试覆盖都使用相同的实际属性。
+    #[inline]
+    pub(crate) fn targets(&self) -> &[Self] {
+        match *self {
+            Self::PADDING => &[Self::PADDING_LEFT, Self::PADDING_RIGHT, Self::PADDING_TOP, Self::PADDING_BOTTOM],
+            Self::PADDING_X => &[Self::PADDING_LEFT, Self::PADDING_RIGHT],
+            Self::PADDING_Y => &[Self::PADDING_TOP, Self::PADDING_BOTTOM],
+            Self::GAP => &[Self::GAP_X, Self::GAP_Y],
+            _ => std::slice::from_ref(self),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn assign(self, slot: Slot, mut write: impl FnMut(PropId, Slot)) {
+        match *self.targets() {
+            [a, b] => {
+                let [x, y] = split(slot);
+                write(a, x);
+                write(b, y);
+            }
+            [a, b, c, d] => {
+                let [left, right, top, bottom] = split(slot);
+                write(a, left);
+                write(b, right);
+                write(c, top);
+                write(d, bottom);
+            }
+            _ => write(self, slot),
+        }
+    }
+
+    pub(crate) fn is_spacing(self) -> bool {
+        matches!(self, Self::PADDING_LEFT | Self::PADDING_RIGHT | Self::PADDING_TOP | Self::PADDING_BOTTOM | Self::GAP_X | Self::GAP_Y)
+    }
+}
 
 impl Props {
     /// 设一个属性：已经有了就换掉（后调用的算数）
     #[inline]
     pub(crate) fn put(&mut self, id: PropId, slot: Slot, span: bool) {
+        id.assign(slot, |id, slot| self.put_one(id, slot, span));
+    }
+
+    #[inline]
+    fn put_one(&mut self, id: PropId, slot: Slot, span: bool) {
         let entries = &mut self.0;
         // 多数链式调用按编号从小到大来：从后往前找插入的位置
         let mut at = entries.len();
@@ -1536,7 +1621,7 @@ impl Props {
         self.0.iter().find(|e| e.id == id)
     }
 
-    pub(crate) fn into_entries(self) -> smallvec::IntoIter<[Entry; 8]> {
+    pub(crate) fn into_entries(self) -> aureole_inline::IntoIter<Entry, 8> {
         self.0.into_iter()
     }
 
@@ -1770,6 +1855,7 @@ macro_rules! props {
                     id: PropId(Index::$name as u16),
                     name: stringify!($name),
                     doc: concat!($($doc, "\n"),*),
+                    type_id: std::any::TypeId::of::<$ty>(),
                     value_type: stringify!($ty),
                     storage: Storage::$storage,
                     dirty: Dirty::from_bits_retain($(Dirty::$dirty.bits())|+),

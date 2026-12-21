@@ -23,7 +23,7 @@ use std::panic::Location;
 
 use animation::Curve;
 use reactive::Effect;
-use slotmap::{Key as _, KeyData, SecondaryMap};
+use arena::Table;
 
 pub use frames::{FramePhases, LayoutCause, LayoutReason};
 pub use repaints::{PaintCause, PaintReason};
@@ -62,15 +62,10 @@ impl SourceLine {
     fn of(location: &'static Location<'static>) -> Self {
         Self { file: location.file(), line: location.line(), column: location.column() }
     }
-
-    /// 写在框架自己的代码里（基础控件、内置的处理器）：工具显示应用里放它的那一行
-    pub fn in_framework(&self) -> bool {
-        in_framework(self.file)
-    }
 }
 
 /// 路径在框架自己的 crate 里：发布到 crates.io 的是 `aureole-*/src`，工作区里是 `crates/<名字>/src`
-pub fn in_framework(file: &str) -> bool {
+pub fn is_framework_source(file: &str) -> bool {
     const CRATES: [&str; 13] = ["aureole", "core", "reactive", "runtime", "render", "platform", "controls", "testing", "devtools", "animation", "scene", "webview", "bundle"];
     let file = file.replace('\\', "/");
     if file.contains("/aureole-") || file.starts_with("aureole-") {
@@ -230,9 +225,36 @@ pub struct InspectedHandler {
     pub location: SourceLine,
 }
 
+/// 布局页的局部几何。只采集指定范围的直接子节点，不读取文本、输入值或控件绑定。
+#[derive(Clone, Debug, PartialEq)]
+pub struct InspectedLayout {
+    /// 最近一次实际放置是否使用了简化规则。
+    pub simplified: bool,
+    /// 未叠加变换和滚动的布局宽高。
+    pub size: [f32; 2],
+    /// 窗口逻辑尺寸。
+    pub viewport: [f32; 2],
+    /// 窗口像素倍率。
+    pub scale: f32,
+    /// 当前排布模式。
+    pub mode: &'static str,
+    /// 本节点声明的查询容器。
+    pub container: Option<String>,
+    /// 最近的查询容器祖先及其尺寸。
+    pub ancestor: Option<(u64, String, [f32; 2])>,
+    /// 父节点下的子项总数、此次采样起点。
+    pub total: usize,
+    /// 此次采样的起点。
+    pub start: usize,
+    /// 子项编号及相对于本节点的 x、y、宽、高。
+    pub children: Vec<(u64, [f32; 4])>,
+}
+
 /// 一个元素此刻的详细信息
 #[derive(Clone, Debug, PartialEq)]
 pub struct InspectedElement {
+    /// 当前节点及选择器匹配的声明式源码候选。
+    pub sources: Vec<crate::StyleOrigin>,
     /// 编号
     pub id: u64,
     /// 种类名
@@ -293,11 +315,11 @@ struct Group {
 /// 元素树上开发工具用的状态
 #[derive(Default)]
 pub(super) struct Inspector {
-    records: SecondaryMap<NodeId, Record>,
+    records: Table<NodeId, Record>,
     groups: HashMap<(NodeId, usize), Group>,
     highlight: highlight::Painter,
     /// 每个元素按顺序用了的样式对象
-    styles: SecondaryMap<NodeId, Vec<Style>>,
+    styles: Table<NodeId, Vec<Style>>,
     /// 强制状态的副作用：信号被交互改掉时再把强制的位写回去
     keepers: HashMap<NodeId, Effect>,
     /// 有按状态改的值、强制过状态的元素：状态一变按此刻的状态重新选值的副作用
@@ -339,11 +361,11 @@ impl Inspector {
 }
 
 pub(crate) fn raw(id: NodeId) -> u64 {
-    id.data().as_ffi()
+    id.raw()
 }
 
 fn node_id(id: u64) -> NodeId {
-    KeyData::from_ffi(id).into()
+    NodeId::from_raw(id)
 }
 
 /// 事件种类的名字（蛇形，和处理器的方法同名，去掉 `on_`）
@@ -775,10 +797,14 @@ impl Tree {
         let overlays: Vec<NodeId> = self.overlays.hosts().collect();
         let described = self.describe(id, 0, &Default::default(), &overlays);
         let layout = self.layout.try_get(node.layout)?;
-        let edges = |r: taffy::Rect<f32>| [r.top, r.right, r.bottom, r.left];
+        let edges = |r: crate::layout_types::Rect<f32>| [r.top, r.right, r.bottom, r.left];
         let mut path: Vec<(u64, String)> = std::iter::successors(self.logical_parent(id), |&p| self.logical_parent(p)).map(|p| (raw(p), self.inspect_label(p))).collect();
         path.reverse();
-        let props: Vec<InspectedProp> = PropId::all().filter(|prop| prop.metadata().applies_to.intersects(mask)).filter_map(|prop| self.inspect_prop(id, prop)).collect();
+        // 调试器显示最终绑定的边与轴，避免混合值被误报为一个整体值。
+        let props: Vec<InspectedProp> = PropId::all()
+            .filter(|prop| prop.targets().len() == 1 && prop.metadata().applies_to.intersects(mask))
+            .filter_map(|prop| self.inspect_prop(id, prop))
+            .collect();
         let mut styles = self.inspect_styles(id, &props);
         let (transitions, style_transitions) = self.inspect_transitions(id);
         for (style, list) in styles.iter_mut().zip(style_transitions) {
@@ -796,7 +822,10 @@ impl Tree {
                     .collect()
             })
             .unwrap_or_default();
+        let sources = self.nodes.cold(id).and_then(|c| c.sheet.as_deref()).into_iter()
+            .flat_map(|s| &s.sources).flat_map(|read| reactive::untracked(&**read)).take(512).collect();
         Some(InspectedElement {
+            sources,
             id: raw(id),
             kind: described.kind,
             name: described.name,
@@ -806,7 +835,7 @@ impl Tree {
             path,
             bounds: self.screen_rect(id).unwrap_or(node.bounds),
             margin: edges(layout.margin),
-            border: edges(layout.border),
+            border: edges(crate::layout_types::Rect::ZERO),
             padding: edges(layout.padding),
             flags: self.flags_of(id),
             states,
@@ -963,6 +992,45 @@ impl TreeInspector {
         self.0.borrow().inspect_element(node_id(id))
     }
 
+    /// 获取选中节点的布局图。使用已有布局结果，不请求新帧，最多返回 64 个子项。
+    pub fn layout_map(&self, id: u64, start: usize) -> Option<InspectedLayout> {
+        use crate::layout_types::{Display, FlexDirection, FlexWrap};
+        const LIMIT: usize = 64;
+        let tree = self.0.borrow();
+        let id = node_id(id);
+        let node = tree.nodes.get(id)?;
+        let layout = tree.layout.try_get(node.layout)?;
+        let style = tree.layout.style(node.layout);
+        let mode = match style.display {
+            Display::Grid => "grid",
+            Display::None => "none",
+            Display::Flex => match (style.flex_direction, style.flex_wrap) {
+                (FlexDirection::Row, FlexWrap::Wrap) => "row wrap",
+                (FlexDirection::Column, FlexWrap::Wrap) => "column wrap",
+                (FlexDirection::Row, _) => "row",
+                (FlexDirection::Column, _) => "column",
+            },
+        };
+        let name = |key| tree.nodes.cold(key)?.sheet.as_deref()?.container_name().map(|s| s.chars().take(128).collect());
+        let ancestor = std::iter::successors(tree.logical_parent(id), |&p| tree.logical_parent(p)).find_map(|key| {
+            let name = name(key)?;
+            let size = tree.layout.try_get(tree.nodes.get(key)?.layout)?.size;
+            Some((raw(key), name, [size.width, size.height]))
+        });
+        let total = node.children.len();
+        let start = start.min(total.saturating_sub(1)) / LIMIT * LIMIT;
+        let children = node.children.iter().skip(start).take(LIMIT).filter_map(|&child| {
+            let b = tree.layout.try_get(tree.nodes.get(child)?.layout)?;
+            Some((raw(child), [b.location.x, b.location.y, b.size.width, b.size.height]))
+        }).collect();
+        Some(InspectedLayout {
+            simplified: tree.layout.simplified(node.layout),
+            size: [layout.size.width, layout.size.height],
+            viewport: tree.viewport(), scale: tree.scale(), mode,
+            container: name(id), ancestor, total, start, children,
+        })
+    }
+
     /// 取当前元素上的局部点。沿用指针事件的变换、偏移和滚动换算。
     pub fn local_point(&self, id: u64, window: [f32; 2]) -> Option<[f32; 2]> {
         let tree = self.0.borrow();
@@ -1003,10 +1071,12 @@ impl TreeInspector {
         if !t.nodes.contains_key(id) {
             return Err("元素已经卸载了".to_owned());
         }
-        if !t.override_prop(id, prop, Some(value)) {
-            return Err(format!("{name} 不能现场改"));
+        for &prop in prop.targets() {
+            if !t.override_prop(id, prop, Some(value.clone())) {
+                return Err(format!("{name} 不能现场改"));
+            }
+            t.removed_props.remove(&(id, prop));
         }
-        t.removed_props.remove(&(id, prop));
         Ok(())
     }
 
@@ -1019,15 +1089,17 @@ impl TreeInspector {
         if !t.nodes.contains_key(id) {
             return Err("元素已经卸载了".to_owned());
         }
-        let fallback = t.inspector.styles.get(id).and_then(|styles| styles.iter().rev().find_map(|s| s.plain_value(prop)));
-        let done = match fallback {
-            Some(value) => t.override_prop(id, prop, Some(value)),
-            None => t.unset_prop(id, prop),
-        };
-        if !done {
-            return Err(format!("{name} 不能删掉"));
+        for &prop in prop.targets() {
+            let fallback = t.inspector.styles.get(id).and_then(|styles| styles.iter().rev().find_map(|s| s.plain_value(prop)));
+            let done = match fallback {
+                Some(value) => t.override_prop(id, prop, Some(value.clone())),
+                None => t.unset_prop(id, prop),
+            };
+            if !done {
+                return Err(format!("{name} 不能删掉"));
+            }
+            t.removed_props.insert((id, prop));
         }
-        t.removed_props.insert((id, prop));
         Ok(())
     }
 
@@ -1058,7 +1130,9 @@ impl TreeInspector {
     /// 还原现场改过的属性：回到绑定此刻的值
     pub fn restore_property(&self, id: u64, name: &str) {
         let Some(prop) = PropId::from_name(name) else { return };
-        self.0.borrow_mut().override_prop(node_id(id), prop, None);
+        for &prop in prop.targets() {
+            self.0.borrow_mut().override_prop(node_id(id), prop, None);
+        }
     }
 
     /// 现场改样式对象在一个状态下给这个元素的值（`state` 是 `hovered`、`checked+hovered` 这样的名字，空的是平时的值）：
@@ -1072,8 +1146,10 @@ impl TreeInspector {
         if !t.nodes.contains_key(id) {
             return Err("元素已经卸载了".to_owned());
         }
-        if matches!(prop, PropId::MASK | PropId::LAYOUT_POSITION) || !t.set_state_override(id, prop, mask, Some(value)) {
-            return Err(format!("{name} 不能现场改"));
+        for &prop in prop.targets() {
+            if matches!(prop, PropId::MASK | PropId::LAYOUT_POSITION) || !t.set_state_override(id, prop, mask, Some(value.clone())) {
+                return Err(format!("{name} 不能现场改"));
+            }
         }
         drop(t);
         self.watch_states(id);
@@ -1084,12 +1160,14 @@ impl TreeInspector {
     pub fn restore_style_property(&self, id: u64, name: &str, state: Option<&str>) {
         let (id, Some(prop)) = (node_id(id), PropId::from_name(name)) else { return };
         let mut t = self.0.borrow_mut();
-        let masks: Vec<u16> = match state {
-            Some(state) => Style::state_mask(state).into_iter().collect(),
-            None => t.state_overrides.get(&(id, prop)).map(|e| e.values.iter().map(|(m, _)| *m).collect()).unwrap_or_default(),
-        };
-        for mask in masks {
-            t.set_state_override(id, prop, mask, None);
+        for &prop in prop.targets() {
+            let masks: Vec<u16> = match state {
+                Some(state) => Style::state_mask(state).into_iter().collect(),
+                None => t.state_overrides.get(&(id, prop)).map(|e| e.values.iter().map(|(m, _)| *m).collect()).unwrap_or_default(),
+            };
+            for mask in masks {
+                t.set_state_override(id, prop, mask, None);
+            }
         }
     }
 
@@ -1114,8 +1192,10 @@ impl TreeInspector {
         if prop.metadata().animation.is_none() && prop != PropId::LAYOUT_POSITION {
             return Err(format!("{name} 不能做动画"));
         }
-        if !self.0.borrow_mut().set_transition(node_id(id), prop, Some(curve)) {
-            return Err("元素已经卸载了".to_owned());
+        for &prop in prop.targets() {
+            if !self.0.borrow_mut().set_transition(node_id(id), prop, Some(curve)) {
+                return Err("元素已经卸载了".to_owned());
+            }
         }
         Ok(())
     }
@@ -1123,7 +1203,9 @@ impl TreeInspector {
     /// 撤掉开发工具对这条过渡的改动：换回原来的曲线，加的撤掉
     pub fn restore_transition(&self, id: u64, name: &str) {
         if let Some(prop) = PropId::from_name(name) {
-            self.0.borrow_mut().set_transition(node_id(id), prop, None);
+            for &part in prop.targets() {
+                self.0.borrow_mut().set_transition(node_id(id), part, None);
+            }
         }
     }
 

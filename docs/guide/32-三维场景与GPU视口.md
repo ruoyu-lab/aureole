@@ -7,8 +7,8 @@
 
 ```toml
 [dependencies]
-aureole = { version = "0.0.1-beta.7", features = ["gpu"] }
-aureole-3d = "0.0.1-beta.7" # 使用官方完整 3D 引擎包时加上
+aureole = { version = "0.0.1-beta.8", features = ["gpu"] }
+aureole-3d = "0.0.1-beta.8" # 使用官方完整 3D 引擎包时加上
 ```
 
 仓库里的综合例子是 **四季浮空小岛**（14.5 万个体素、4 级 Vertex AO、折射的池塘和瀑布、春夏秋冬与晴日/夕照/星夜切换、Gizmo 拖拽变换、框选拾取、世界锚定 2D 地标、双视口联动与万级 GPU 粒子压测），可以运行起来对照源码看：
@@ -48,7 +48,7 @@ cd packages && cargo run --release -p aureole-3d --example floating_island
 
 ```toml
 [dependencies]
-aureole-3d = { version = "0.0.1-beta.7", default-features = false, features = ["gltf"] } # gltf 会带上 animation
+aureole-3d = { version = "0.0.1-beta.8", default-features = false, features = ["gltf"] } # gltf 会带上 animation
 ```
 
 | 特性 | 内容 |
@@ -419,7 +419,7 @@ fn walkthrough_collision_demo() {
 
 - **后台加载**：在主线程的异步任务里调 `load_gltf_async(path).await`（里面用 `aureole::spawn_blocking` 在后台线程解码网格、贴图、骨骼、动画，不卡主线程和渲染，异步任务机制见[第 16 章](16-异步任务与数据资源.md)）；同步解析可用 `GltfAsset::from_file`、`GltfAsset::from_glb_bytes` 或 `GltfAsset::from_gltf_bytes`。失败时返回 `GltfError`：`Io`（读文件失败，带路径）或 `Invalid`（内容不对）。坏文件、恶意文件只会返回错误，不会让程序崩掉或吃光内存（写错的个数按实际数据读，JSON 最多嵌套 128 层，下标越界、偏移溢出都报错）。
 - **一键实例化**：调用 `let inst = asset.instantiate(&scene);` 自动注册全部贴图、材质、网格、层级节点、`Skin3D` 蒙皮与 `MorphTarget` 变形目标，并返回绑定好真实 `NodeId` 的 `inst.player: AnimationPlayer`。
-- **播放与混合**：把 `AnimationPlayer` 经 `.animation(player)` 挂进 `viewport_3d`，播放期间自动按显示器刷新率推进，暂停后自动休眠；支持 `play(idx)`、`crossfade_to(idx, duration)` 平滑交叉过渡、`set_speed`、`set_looping` 与 `seek`。若需手写程序化循环动画（如风车旋转、浮岛悬浮），也可以直接构造 `AnimationClip` 与 `AnimationTrack` 交给 `AnimationPlayer::new(vec![clip])`。
+- **播放与混合**：把 `AnimationPlayer` 经 `.driver(player)` 挂进 `viewport_3d`，播放期间自动按显示器刷新率推进，暂停后自动休眠；支持 `play(idx)`、`crossfade_to(idx, duration)` 平滑交叉过渡、`set_speed`、`set_looping` 与 `seek`。若需手写程序化循环动画（如风车旋转、浮岛悬浮），也可以直接构造 `AnimationClip` 与 `AnimationTrack` 交给 `AnimationPlayer::new(vec![clip])`。
 
 ```rust
 /// 后台异步加载 glTF/GLB 资产、挂载动画播放器并支持片段平滑交叉切换
@@ -449,7 +449,7 @@ fn gltf_viewer(path: PathBuf) -> Element {
     });
 
     viewport_3d(scene, camera)
-        .animation(player)
+        .driver(player)
         .overlay(hud_pill(text(move || status.get())).position(px(12.0), px(12.0)))
         .size(480, 320)
         .into_element()
@@ -612,7 +612,7 @@ fn particles_and_split_view() -> Element {
         .size(680, 300)
         .child(
             viewport_3d(scene.clone(), cam_persp)
-                .particles(particles)
+                .driver(particles)
                 .stats(stats)
                 .continuous(true)
                 .grow(1),
@@ -1588,7 +1588,7 @@ fn mini_game_loop_sketch() -> Element {
     let node = scene.add_mesh_node("方块", mesh, mat, Transform3D::from_xyz(0.0, 0.5, 0.0));
 
     let mut phase = 0.0_f64;
-    let sim = Simulation3D::new(&scene, SimulationConfig::new(60), move |step, poses| {
+    let sim = Simulation3D::new(&scene, SimulationOptions::new(60), move |step, poses| {
         phase += step.delta_seconds * 2.5;
         let x = (phase.sin() * 0.8) as f32;
         poses.set_node(node, Transform3D::from_xyz(x, 0.5, 0.0));
@@ -1608,11 +1608,11 @@ fn mini_game_loop_sketch() -> Element {
 - **外部时钟、多个独立窗口或后台求解** 让应用统一调用 `sim.advance_to(Duration)`。用 `viewport_3d(sim.scene().clone(), camera)` 绘制已经发布的姿态，避免混用时间基准。自动视口的求解回调运行在渲染线程，请避免阻塞或重入同一时间线。
 - **逐帧检查和导出** 用 `sim.pause()` 停在完整解，`sim.step()` 精确推进一步并保持暂停，`sim.play()` 重新校时。要求确定性重放时，按 `step.tick` 读取已记录输入，求解器自己保管速度、位置和随机数状态。显示场景可能经过插值，不要将它读回作为下一步的输入。
 
-默认每秒 60 步，每次最多执行 8 步。`SimulationConfig::new(120).max_steps(4).interpolate(false)` 改用 120 Hz、最多追 4 步并直接显示最新解。超过上限的整步时间在返回值 `dropped_steps` 中报告，步号始终连续。默认插值会引入一个固定步的延迟，平移和缩放线性插值，旋转取四元数球面插值。
+默认每秒 60 步，每次最多执行 8 步。`SimulationOptions::new(120).max_steps(4).interpolate(false)` 改用 120 Hz、最多追 4 步并直接显示最新解。超过上限的整步时间在返回值 `dropped_steps` 中报告，步号始终连续。默认插值会引入一个固定步的延迟，平移和缩放线性插值，旋转取四元数球面插值。
 
 ### 后台仿真与外部系统
 
-渲染与仿真使用独立时钟时，用 `SimulationThread::spawn(&source, SimulationConfig::new(120), 60, solve)?` 每秒求解 120 步，目标每秒发布 60 次。保留返回的句柄，调用 `worker.viewport(camera)` 创建只读视口。句柄释放时结束线程，显式 `join()` 可以检查线程错误。播放场景的 `batch` 内允许暂停、继续和单步。控制方法会等待正在运行的求解回调结束，回调不能重入同一时间线，也不要等待调用控制方法的线程。
+渲染与仿真使用独立时钟时，用 `SimulationThread::spawn(&source, SimulationOptions::new(120), 60, solve)?` 每秒求解 120 步，目标每秒发布 60 次。保留返回的句柄，调用 `worker.viewport(camera)` 创建只读视口。句柄释放时结束线程，显式 `join()` 可以检查线程错误。播放场景的 `batch` 内允许暂停、继续和单步。控制方法会等待正在运行的求解回调结束，回调不能重入同一时间线，也不要等待调用控制方法的线程。
 
 外部实体系统可持有物理世界、音频队列和脚本状态。独立分区实现 `SimulationSystem` 或传入闭包，写入各自的 `PoseBatch`。用 `set_range` 写连续实例，瞬移用 `snap_instance`。把分区交给 `ParallelSolver::new(systems, 4)?`，在固定步回调中调用 `solver.solve(step, out)`。同一步的重复写入按注册顺序取最后一次。需要相互约束的物体应放在同一分区或由外部求解器先处理依赖。自带线程池的引擎可以直接把结果用 `PoseBatch::drain_into` 交给固定步回调。
 
@@ -1952,7 +1952,7 @@ cd packages && cargo test --release -p aureole-3d --test large_scene_bench -- --
 1. **`AfterDepthPrepass`**：深度预通道之后、主不透明几何之前。开启硬件混合光追时位于 G-Buffer 深度/法线预通道之后；纯前向模式没有独立深度预通道时，渲染器会先清空 HDR 颜色、反向深度（以及 TAA 运动矢量）再在此位置（即不透明几何之前）执行，确保自定义通道可安全读写。
 2. **`AfterOpaque`**：不透明几何、天空盒与剖面盖之后，透射玻璃与半透明几何之前（适合屏幕空间贴花、不透明后自定义光效）。
 3. **`AfterTransparent`**：透射玻璃与半透明几何之后、时间抗锯齿解析之前。
-4. **`AfterGeometry`**：几何与时间抗锯齿解析之后、SSAO / SSR / Bloom 等后处理之前（保留与既有代码的兼容）。
+4. **`AfterGeometry`**：几何与时间抗锯齿解析之后、SSAO / SSR / Bloom 等后处理之前。未开启时间抗锯齿时，紧接 `AfterTransparent` 执行。
 5. **`BeforeTonemap`**：后处理完成之后、色调映射之前（HDR 线性空间最后注入点）。
 6. **`AfterTonemap`**：色调映射写入视口之后（适合抗锯齿屏幕空间叠加与调试界面）。
 

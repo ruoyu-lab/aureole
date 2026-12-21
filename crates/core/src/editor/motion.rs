@@ -1,15 +1,14 @@
 //! 位置怎么走：输入框和选择（选择根、单独一段可选中的文字，见 `tree/selection.rs`）共用的规则。
 //!
-//! 这里有三样：哪个键是往哪走（修饰键按平台惯例，[`Motion::of_key`]），一段排好的文字之内怎么走（交给 parley 的
+//! 这里有三样：哪个键是往哪走（修饰键按平台惯例，[`Motion::of_key`]），一段排好的文字之内怎么走（交给排版器的
 //! `Cursor` / `Selection`，中日文按词查词典），选区盖住哪些矩形（[`selection_boxes`]）。走到段的边上之后去哪归调用的人：输入框到文档的下一段
 //! （跨过换行符算一步，插入点看得见），选择到下一段文字（要选区变了才算一步，那里没有插入点）。
 
-use parley::{Affinity, BoundingBox, BreakReason, Cluster, Cursor, Layout, Line, Selection};
+use crate::typeset::{Affinity, BoundingBox, BreakReason, Cluster, Cursor, Layout, Line, Selection, NEWLINE_WIDTH};
 
 use crate::event::KeyEvent;
 use crate::input::{Key, NamedKey};
 use crate::segmentation;
-use crate::text::SpanId;
 
 /// 按键要往哪走。"范围"在输入框里是整个文档，在选择里是选择根（或者那一段文字）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +66,7 @@ impl Motion {
 
 /// 往右一个字（`word` 时到词尾，中日文按词典分的词；平台惯例是到下一个词的开头时（Windows），再跳过词后面的空白）；
 /// 走不动（到了这一段的右边）时原样返回
-pub(crate) fn right(layout: &Layout<SpanId>, text: &str, from: Cursor, word: bool) -> Cursor {
+pub(crate) fn right(layout: &Layout, text: &str, from: Cursor, word: bool) -> Cursor {
     if !word {
         return from.next_visual(layout);
     }
@@ -100,7 +99,7 @@ pub(crate) fn after_spaces(text: &str, index: usize) -> Option<usize> {
 }
 
 /// 往右到词尾（中日文按词典分的词）
-fn word_end(layout: &Layout<SpanId>, text: &str, from: Cursor) -> Cursor {
+fn word_end(layout: &Layout, text: &str, from: Cursor) -> Cursor {
     if !layout.is_rtl()
         && let Some(end) = segmentation::next_word_end(text, from.index())
     {
@@ -118,7 +117,7 @@ fn word_end(layout: &Layout<SpanId>, text: &str, from: Cursor) -> Cursor {
 }
 
 /// 往左一个字（`word` 时到词首，中日文按词典分的词）；走不动（到了这一段的左边）时原样返回
-pub(crate) fn left(layout: &Layout<SpanId>, text: &str, from: Cursor, word: bool) -> Cursor {
+pub(crate) fn left(layout: &Layout, text: &str, from: Cursor, word: bool) -> Cursor {
     if word
         && !layout.is_rtl()
         && let Some(start) = segmentation::previous_word_start(text, from.index())
@@ -139,18 +138,15 @@ pub(crate) fn left(layout: &Layout<SpanId>, text: &str, from: Cursor, word: bool
     )
 }
 
-/// 一个字一个字走到词的边上。判断和 parley 的 `next_visual_word`、`previous_visual_word` 一样，只多一条：转圈了就停。
-///
-/// 那两个方法只在走不动时停。从右到左的字正好在折行处结束时，按视觉顺序走到这一行的边上会回到这串字里面，
-/// 它们就永远出不来了，界面卡死。转圈时只走一个字，和不按词走时一样（走不出去是不按词走本来就有的，见现存限制）。
-///
+/// 逐个视觉字素走到词的边界。混合书写方向时保留循环检测，
+/// 确保任何异常排版也不会卡住输入线程。
 /// 查转圈不用存走过的位置：每隔 1、2、4、8… 步记一个，又碰到记下的那个就是转圈。不分配，走多远都是线性的。
-/// `测试：word_moves_end_where_visual_moves_go_round`
+/// `测试：visual_moves_do_not_cycle_at_bidi_wraps`
 fn to_word_edge(
-    layout: &Layout<SpanId>,
+    layout: &Layout,
     from: Cursor,
     step: impl Fn(Cursor) -> Cursor,
-    stop: impl Fn(&Cluster<'_, SpanId>, &Cluster<'_, SpanId>) -> bool,
+    stop: impl Fn(&Cluster<'_>, &Cluster<'_>) -> bool,
 ) -> Cursor {
     let (mut now, mut mark) = (from, from);
     let (mut since_mark, mut mark_every) = (0u32, 1u32);
@@ -175,52 +171,45 @@ fn to_word_edge(
 }
 
 /// 所在（折行后的）这一行的开头
-pub(crate) fn line_start(layout: &Layout<SpanId>, from: Cursor) -> Cursor {
+pub(crate) fn line_start(layout: &Layout, from: Cursor) -> Cursor {
     Selection::from(from).line_start(layout, false).focus()
 }
 
 /// 所在这一行的末尾
-pub(crate) fn line_end(layout: &Layout<SpanId>, from: Cursor) -> Cursor {
+pub(crate) fn line_end(layout: &Layout, from: Cursor) -> Cursor {
     Selection::from(from).line_end(layout, false).focus()
 }
 
 /// 这个位置在第几行（按它的纵向中点找）
-pub(crate) fn line_index(layout: &Layout<SpanId>, cursor: Cursor) -> usize {
+pub(crate) fn line_index(layout: &Layout, cursor: Cursor) -> usize {
     let rect = cursor.geometry(layout, 0.0);
     line_at_y(layout, ((rect.y0 + rect.y1) * 0.5) as f32)
 }
 
 /// 纵坐标 `y` 在第几行
-pub(crate) fn line_at_y(layout: &Layout<SpanId>, y: f32) -> usize {
+pub(crate) fn line_at_y(layout: &Layout, y: f32) -> usize {
     let lines = layout.len();
     (0..lines).find(|&i| layout.get(i).is_some_and(|l| y < l.metrics().block_max_coord)).unwrap_or(lines.saturating_sub(1))
 }
 
 /// 这个位置的横坐标（相对文字原点，含每行自己的起点：绕排时行从旁边的元素后面开始）
-pub(crate) fn x_of(layout: &Layout<SpanId>, cursor: Cursor) -> f32 {
+pub(crate) fn x_of(layout: &Layout, cursor: Cursor) -> f32 {
     cursor.geometry(layout, 0.0).x0 as f32
 }
 
 /// 第 `line` 行上横坐标 `x` 处的位置（上下移动的落点）
-pub(crate) fn on_line(layout: &Layout<SpanId>, line: usize, x: f32) -> Option<Cursor> {
+pub(crate) fn on_line(layout: &Layout, line: usize, x: f32) -> Option<Cursor> {
     let target = layout.get(line)?;
     let metrics = target.metrics();
     Some(Cursor::from_point(layout, x, (metrics.block_min_coord + metrics.block_max_coord) * 0.5))
 }
 
-/// 选中的换行符在行尾补的一小段有多宽：这一行最后一个字体的字高的几分之几（和 parley 的 `Selection::geometry` 一样）
-const NEWLINE_WIDTH: f64 = 0.25;
-
 /// 选区盖住的矩形（相对文字原点），自上而下，一行一个；一行里从左到右、从右到左的字混着、只选中一部分时可能几个。
 /// 选中了行尾的换行符时往后补一小段，选中空行也看得见。
 ///
-/// 和 parley 的 `Selection::geometry` 一样，几处不同：
-/// - 整行都选中的行不逐个字走，宽度是这一行各段（同样式、同方向的字）的宽度加起来（[`line_box`]）：选择根里一次全选上万段，
-///   每段都要算，逐个字走占了那一帧的大半；
-/// - parley 中间那些行的宽度不算两端对齐加进去的空隙，选区比字短一截；
-/// - parley 按插入点画出来的位置找选区从第几行到第几行，从右到左的字和别的混着时会找偏，把只选中一部分的行画成整行。
-///   这里看每行的范围和选区有没有交集
-pub(crate) fn selection_boxes(layout: &Layout<SpanId>, selection: &Selection, mut f: impl FnMut(BoundingBox)) {
+/// 整行选中时按视觉片段累加宽度，部分选中时按字素累加。
+/// 两种路径都需要计算两端对齐的空隙，按每行的逻辑字节范围判定相交。
+pub(crate) fn selection_boxes(layout: &Layout, selection: &Selection, mut f: impl FnMut(BoundingBox)) {
     let range = selection.text_range();
     for line in layout.lines() {
         let text = line.text_range();
@@ -256,7 +245,7 @@ pub(crate) fn selection_boxes(layout: &Layout<SpanId>, selection: &Selection, mu
 }
 
 /// 整行字的矩形（相对文字原点）。宽度是各段的宽度加起来：含字距、词距和两端对齐加进去的空隙，不含行内元素
-pub(crate) fn line_box(line: &Line<'_, SpanId>) -> BoundingBox {
+pub(crate) fn line_box(line: &Line<'_>) -> BoundingBox {
     let m = line.metrics();
     let x = f64::from(m.offset) + f64::from(m.inline_min_coord);
     let width: f64 = line.runs().map(|run| f64::from(run.advance())).sum();
@@ -264,7 +253,7 @@ pub(crate) fn line_box(line: &Line<'_, SpanId>) -> BoundingBox {
 }
 
 /// 这一行末尾的换行符补多宽
-fn newline_width(layout: &Layout<SpanId>, line: &Line<'_, SpanId>) -> f64 {
+fn newline_width(layout: &Layout, line: &Line<'_>) -> f64 {
     let cluster = line.text_range().end.checked_sub(1).and_then(|index| Cluster::from_byte_index(layout, index));
     cluster.map_or(0.0, |cluster| {
         let run = cluster.run();

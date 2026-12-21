@@ -19,7 +19,7 @@ use crate::options::{
 use crate::controller::{Dock, GroupHandle, PanelHandle};
 use crate::drag::{DragCarrier, DragSubject, press, press_if_empty};
 use crate::menus::{build_group_menu, build_tab_menu};
-use crate::model::{DockRect, DockSide, GroupLocation};
+use crate::model::{DockRect, Side, GroupLocation};
 use crate::ops;
 use crate::parts;
 use super::RenderSlots;
@@ -544,8 +544,8 @@ fn handle_header_double_click(dock: &Dock, group_id: &str, e: &ClickEvent) {
         .state
         .with_untracked(|s| (ops::location_of(s, group_id), ops::is_sole_popout_group(s, group_id)));
     match loc {
-        Some(GroupLocation::Floating) => dock.dock_group(group_id, DockSide::Right),
-        Some(GroupLocation::Popout) if sole_popout => dock.dock_group(group_id, DockSide::Right),
+        Some(GroupLocation::Floating) => dock.dock_group(group_id, Side::Right),
+        Some(GroupLocation::Popout) if sole_popout => dock.dock_group(group_id, Side::Right),
         Some(GroupLocation::Grid | GroupLocation::Popout) => match mode {
             DoubleClickAction::Maximize => dock.toggle_maximize(group_id),
             DoubleClickAction::Float => dock.float_group(group_id, None),
@@ -771,7 +771,7 @@ fn build_one_group_button(
                                 return;
                             }
                             if state.get().unwrap_or(false) {
-                                d_click.dock_group(&gid_click, DockSide::Right);
+                                d_click.dock_group(&gid_click, Side::Right);
                             } else {
                                 d_click.float_group(&gid_click, None);
                             }

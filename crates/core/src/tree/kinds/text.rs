@@ -77,7 +77,8 @@ impl ElementKind for TextBlock {
             list.quads.push(crate::editor::selection_quad(origin, rect, &local, fill, opacity));
         }
         let inks = self.inks(theme.links);
-        self.paint_glyphs(&mut tree.text, content.width, origin, &local, ink, &inks, &mut list.quads);
+        let previous = (tree.paint.generation, tree.paint.list().quads.as_slice());
+        self.paint_label(&mut tree.text, content.width, origin, &local, ink, &inks, previous, &mut list.quads);
     }
 
     fn input_target(&self) -> Option<&dyn InputTarget> {

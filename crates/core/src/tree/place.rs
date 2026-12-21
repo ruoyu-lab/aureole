@@ -172,11 +172,11 @@ impl Tree {
 
 /// 内容区离四边多远：内边距加边框（左、上、右、下）
 #[inline(always)]
-fn insets(layout: &taffy::Layout) -> [f32; 4] {
+fn insets(layout: &crate::layout_types::Layout) -> [f32; 4] {
     [
-        layout.padding.left + layout.border.left,
-        layout.padding.top + layout.border.top,
-        layout.padding.right + layout.border.right,
-        layout.padding.bottom + layout.border.bottom,
+        layout.padding.left,
+        layout.padding.top,
+        layout.padding.right,
+        layout.padding.bottom,
     ]
 }

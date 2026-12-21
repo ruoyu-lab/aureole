@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use aureole_core::host::WeakWindowTree;
 use aureole_core::internal::{
     EventCategory, FramePhases, HighlightBox, InspectedChange, HighlightStyle, HighlightTag, Highlights, LayoutPart, Sides, InspectedAnimation, InspectedElement, InspectedNode, NodeFlags, SourceLine, TraceStop, TracedEvent,
-    TreeInspector, host_now, in_framework, register_value_formats,
+    TreeInspector, host_now, is_framework_source, register_value_formats,
 };
 use aureole_core::property::ValueSource;
 use aureole_core::{Curve, MainThreadSender, PropagationPhase, animation_clock, main_thread_sender};
@@ -135,6 +135,7 @@ struct Agent {
     wanted: Wanted,
     /// 选中的元素
     node: Option<u64>,
+    layout_start: Option<usize>,
     /// 工具要在应用的窗口里画的
     highlight: Highlight,
     /// 点选时指针在哪个窗口的哪个元素上（可能不是在看的那个窗口）
@@ -171,6 +172,7 @@ struct Agent {
     paused: Option<Paused>,
     /// 主线程的帧里刚画完、渲染线程还没交回分段的：等下一批一起发
     pending_frames: Vec<FrameSample>,
+    layout_watch: Option<u64>,
     /// 控制台发到了第几条、盯着的值发到了哪个修订号
     console_sent: u64,
     watches_sent: u64,
@@ -228,6 +230,7 @@ pub fn start(app: String) -> io::Result<()> {
             window: None,
             wanted: Wanted::default(),
             node: None,
+            layout_start: None,
             highlight: Highlight::default(),
             pick_window: None,
             pick_hover: None,
@@ -252,6 +255,7 @@ pub fn start(app: String) -> io::Result<()> {
             clock_touched: false,
             paused: None,
             pending_frames: Vec::new(),
+            layout_watch: None,
             console_sent: 0,
             watches_sent: 0,
             flusher,
@@ -404,11 +408,11 @@ fn send_lines(mut stream: TcpStream, queue: mpsc::Receiver<String>) {
 // ---- 核心的记录换成协议里的样子 ----
 
 fn location(line: SourceLine) -> SourceLocation {
-    SourceLocation { file: line.file.to_owned(), line: line.line, column: line.column, framework: line.in_framework() }
+    SourceLocation { file: line.file.to_owned(), line: line.line, column: line.column, framework: is_framework_source(line.file) }
 }
 
 fn raw_location(at: &'static std::panic::Location<'static>) -> SourceLocation {
-    SourceLocation { file: at.file().to_owned(), line: at.line(), column: at.column(), framework: in_framework(at.file()) }
+    SourceLocation { file: at.file().to_owned(), line: at.line(), column: at.column(), framework: is_framework_source(at.file()) }
 }
 
 fn node_flags(f: NodeFlags) -> u16 {
@@ -556,6 +560,11 @@ fn inspection_info(mut info: aureole_core::Inspection, point: Option<[f32; 2]>) 
 fn detail(e: InspectedElement, speed: f64) -> ElementDetail {
     let b = e.bounds;
     ElementDetail {
+        sources: e.sources.into_iter().map(|s| DeclarationSite {
+            location: SourceLocation { file: s.file.to_string(), line: s.line, column: s.column, framework: false },
+            property: s.property, range: s.range, stamp: s.stamp, writable: s.writable, attribute: s.attribute,
+        }).collect(),
+        layout: None,
         inspection: None,
         id: e.id,
         kind: e.kind.to_owned(),
@@ -722,6 +731,20 @@ fn frame_sample(f: FramePhases) -> FrameSample {
         quads: f.quads,
         layers: f.layers,
         animations: f.animations,
+        geometry: f.geometry.map(|g| LayoutSnapshot {
+            parent: g.parent,
+            omitted: g.omitted,
+            boxes: g.boxes.into_iter().map(|b| LayoutBox {
+                id: b.id,
+                rect: b.rect,
+                size: b.size,
+                basis: b.basis,
+                factors: b.factors,
+                row: b.row,
+                allocation: b.allocation,
+                source: b.source.map(location),
+            }).collect(),
+        }),
         layout: f.layout_reason.map(|r| LayoutInfo {
             causes: r.causes.into_iter().map(|c| CauseInfo { node: c.node, label: c.label, why: c.why.to_owned() }).collect(),
             total: r.total_causes,
@@ -732,7 +755,7 @@ fn frame_sample(f: FramePhases) -> FrameSample {
             causes: r
                 .causes
                 .into_iter()
-                .map(|c| PaintCauseInfo { inspector: c.by_inspector(), patch: c.patch, node: c.node, label: c.label, property: c.property.map(str::to_owned), why: c.why.to_owned() })
+                .map(|c| PaintCauseInfo { inspector: c.is_from_inspector(), patch: c.patch, node: c.node, label: c.label, property: c.property.map(str::to_owned), why: c.why.to_owned() })
                 .collect(),
             total: r.total_causes,
         }),
@@ -746,6 +769,7 @@ fn merge_frames(main: Vec<FrameSample>, rendered: Vec<render::RenderSample>) -> 
         match frames.iter_mut().find(|f| f.main.is_some() && f.render.is_none() && (f.time - sample.time).abs() < 1e-6) {
             Some(frame) => frame.render = Some(sample.phases),
             None => frames.push(FrameSample {
+                geometry: None,
                 time: sample.time,
                 main: None,
                 render: Some(sample.phases),
@@ -779,7 +803,7 @@ fn signal_clock_offset() -> f64 {
 
 /// 应用自己创建的信号（不是控件里的、不是属性绑定）
 fn app_signal(id: u64) -> bool {
-    reactive::inspect::origin(id).is_some_and(|(at, label)| label.is_none() && !in_framework(at.file()))
+    reactive::inspect::origin(id).is_some_and(|(at, label)| label.is_none() && !is_framework_source(at.file()))
 }
 
 /// 标签上的名字和代码的位置
@@ -876,6 +900,7 @@ impl Agent {
                 inspector.release_states();
                 inspector.restore_all();
                 inspector.set_tracing(false);
+                inspector.watch_layout(None);
                 inspector.set_frame_recording(false);
                 inspector.set_heat_recording(false);
                 inspector.set_change_recording(false);
@@ -898,6 +923,8 @@ impl Agent {
         let was_performance = self.wanted.performance;
         self.wanted = Wanted::default();
         self.node = None;
+        self.layout_start = None;
+        self.layout_watch = None;
         self.highlight = Highlight::default();
         self.pick_hover = None;
         self.pick_window = None;
@@ -931,7 +958,14 @@ impl Agent {
             Request::Hello { .. } => {}
             Request::SelectWindow { window } => self.select_window(window),
             Request::Subscribe { tree, signals, timeline, console, performance } => self.subscribe(Wanted { tree, signals, timeline, console, performance }),
-            Request::Select { node } => {
+            Request::WatchLayout { node } => {
+                self.layout_watch = node;
+                if self.wanted.timeline && let Some(inspector) = self.inspector() {
+                    inspector.watch_layout(node);
+                }
+            }
+            Request::Select { node, layout_start } => {
+                self.layout_start = layout_start;
                 // Picked 会收到一次同节点的 Select 回应，保留刚选中的局部点。
                 self.picked = self.picked.filter(|(w, n, _)| Some(*w) == self.window && Some(*n) == node);
                 self.node = node;
@@ -1149,6 +1183,7 @@ impl Agent {
                 let here = Some(window.id) == selected && timeline;
                 inspector.set_tracing(here);
                 inspector.set_frame_recording(here);
+                inspector.watch_layout(if here { self.layout_watch } else { None });
                 // 元素树里标最近一秒谁在重画，记属性为什么变了
                 let watching = Some(window.id) == selected && self.wanted.tree;
                 inspector.set_heat_recording(watching);
@@ -1200,6 +1235,8 @@ impl Agent {
         }
         self.window = Some(window);
         self.node = None;
+        self.layout_start = None;
+        self.layout_watch = None;
         self.highlight = Highlight::default();
         self.pick_hover = None;
         self.painted = Highlights::default();
@@ -1460,6 +1497,10 @@ impl Agent {
             .element(node)
             .map(|e| {
                 let mut d = detail(e, speed);
+                d.layout = self.layout_start.and_then(|start| inspector.layout_map(node, start)).map(|m| LayoutMap {
+                    simplified: m.simplified, size: m.size, viewport: m.viewport, scale: m.scale, mode: m.mode.to_owned(), container: m.container,
+                    ancestor: m.ancestor, total: m.total, start: m.start, children: m.children,
+                });
                 let point = self.picked.map(|(_, _, at)| at);
                 d.inspection = inspector.inspection(node, point).map(|info| inspection_info(info, point));
                 // 每个属性最近几次变化和它们从哪来的
@@ -1488,7 +1529,7 @@ impl Agent {
         let mut frames = merge_frames(main, render::take(window));
         let newest = frames.iter().map(|f| f.time).fold(f64::NEG_INFINITY, f64::max);
         let (wait, ready): (Vec<FrameSample>, Vec<FrameSample>) =
-            frames.drain(..).partition(|f| f.main.is_some() && f.render.is_none() && f.repainted_or_moving() && newest - f.time < RENDER_WAIT);
+            frames.drain(..).partition(|f| f.main.is_some() && f.render.is_none() && f.has_render_work() && newest - f.time < RENDER_WAIT);
         self.pending_frames = wait;
         if !self.pending_frames.is_empty() {
             self.schedule();
@@ -1572,7 +1613,7 @@ impl Agent {
         let internals = self.internals;
         let nodes: Vec<SignalInfo> = all
             .iter()
-            .filter(|n| internals || (n.label.is_none() && !n.location.is_some_and(|l| in_framework(l.file()))))
+            .filter(|n| internals || (n.label.is_none() && !n.location.is_some_and(|l| is_framework_source(l.file()))))
             .take(MAX_SIGNALS)
             .map(|n| self.signal_info(inspector.as_ref(), n))
             .collect();

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use crate::options::{DEFAULT_VERTICAL_TAB_WIDTH, SingleTabHeader, TabPosition};
 use crate::constraints::{DockInsets, DockLimits, keeps_size, max_size_of_for, min_size_of_for, resized_sizes};
-use crate::model::{DockRect, DockSize, FloatingGroup, LayoutNode, LayoutState, PopoutWindow, SplitDirection};
+use crate::model::{DockRect, DockSize, FloatingGroup, LayoutNode, LayoutState, PopoutWindow, Direction};
 use crate::ops::{self, is_hidden_node};
 
 /// 求解后的单个面板组几何矩形（工作台局部坐标）。
@@ -31,7 +31,7 @@ pub struct SolvedSash {
     /// 所属分割节点 ID。
     pub split_id: String,
     /// 所属分割方向（`Row` 对应竖向分隔线左右拖，`Column` 对应横向分隔线上下拖）。
-    pub direction: SplitDirection,
+    pub direction: Direction,
     /// 左侧（或上侧）子节点在 `split.children` 中的索引。
     pub left_index: usize,
     /// 右侧（或下侧）子节点在 `split.children` 中的索引。
@@ -58,7 +58,7 @@ pub struct SolvedSash {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SolvedSplit {
     /// 分割方向。
-    pub direction: SplitDirection,
+    pub direction: Direction,
     /// 扣除分隔线后的可用主轴长度。
     pub available_length: f32,
 }
@@ -289,7 +289,7 @@ fn solve_node(
             if visible_indices.is_empty() {
                 return;
             }
-            let row = split.direction == SplitDirection::Row;
+            let row = split.direction == Direction::Row;
             let total_axis = if row { rect.width } else { rect.height };
             let gaps = (visible_indices.len().saturating_sub(1)) as f32 * limits.gap;
             let available = (total_axis - gaps).max(0.0);
@@ -567,7 +567,7 @@ pub fn adapt_layout_for_resize_for(
             continue;
         }
 
-        let row = split.direction == SplitDirection::Row;
+        let row = split.direction == Direction::Row;
         let vis_shares: Vec<f32> = visible_indices.iter().map(|&i| split.sizes.get(i).copied().unwrap_or(0.0)).collect();
         let total: f32 = vis_shares.iter().sum();
         let norm = if total > 0.0 { total } else { 1.0 };

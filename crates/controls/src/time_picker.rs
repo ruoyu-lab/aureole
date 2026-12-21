@@ -99,7 +99,7 @@ type Parse = Rc<dyn Fn(&str) -> Option<Time>>;
 ///     .minute_step(5)
 ///     .range(Time::new(9, 0), Time::new(18, 0))
 ///     .on_commit(|t: Option<Time>| println!("定在 {t:?}"));
-/// TimePicker::new(at).seconds(true);
+/// TimePicker::new(at).show_seconds(true);
 /// // 十二小时制
 /// TimePicker::new(at).twelve_hour(true).texts(TimeTexts::english());
 /// ```
@@ -262,7 +262,7 @@ impl TimeState {
     }
 
     /// 能不能清除：绑定的是 `Option` 时能
-    pub fn clearable(self) -> bool {
+    pub fn is_clearable(self) -> bool {
         self.shared.get().clearable
     }
 
@@ -290,7 +290,7 @@ impl TimeState {
         self.shared.get().second_step
     }
 
-    /// 精确到秒吗（[`TimePicker::seconds`]）
+    /// 精确到秒吗（[`TimePicker::show_seconds`]）
     pub fn shows_seconds(self) -> bool {
         self.shared.get().seconds
     }
@@ -442,7 +442,7 @@ fn default_time_panel(state: TimeState, custom: &PanelParts) -> Element {
                 .on_click(move |e: &ClickEvent| state.pick_now(e.source.into())),
         );
     }
-    if state.clearable() {
+    if state.is_clearable() {
         footer = footer.child(part(button(texts.clear.clone()).name(texts.clear.clone()), &parts::calendar::ACTION.style(), &custom.action, &States::new()).on_click(move |e: &ClickEvent| state.clear(e.source.into())));
     }
     footer = footer.child(part(button(texts.done.clone()).name(texts.done.clone()), &parts::calendar::ACTION.style(), &custom.action, &States::new()).on_click(move || state.done()));
@@ -496,14 +496,14 @@ impl<V: PickerValue<Time>> TimePicker<V> {
         self
     }
 
-    /// 面板里的秒几秒一档（默认 1），和 [`TimePicker::seconds`] 一起用
+    /// 面板里的秒几秒一档（默认 1），和 [`TimePicker::show_seconds`] 一起用
     pub fn second_step(mut self, step: u8) -> Self {
         self.second_step = step.clamp(1, 59);
         self
     }
 
     /// 精确到秒（默认到分）
-    pub fn seconds(mut self, seconds: bool) -> Self {
+    pub fn show_seconds(mut self, seconds: bool) -> Self {
         self.seconds = seconds;
         self
     }
@@ -521,7 +521,7 @@ impl<V: PickerValue<Time>> TimePicker<V> {
     }
 
     /// 显示不显示"现在"按钮（默认显示）
-    pub fn now_button(mut self, show: bool) -> Self {
+    pub fn show_now_button(mut self, show: bool) -> Self {
         self.now_button = show;
         self
     }
@@ -714,7 +714,7 @@ impl<V: PickerValue<Time>> TimePicker<V> {
                     second_step,
                     seconds,
                     twelve_hour,
-                    clearable: V::clearable(),
+                    clearable: V::is_clearable(),
                     texts: texts.clone(),
                 };
                 // 没有值时从现在开始选

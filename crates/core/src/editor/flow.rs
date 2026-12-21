@@ -1,7 +1,7 @@
 //! 很长的一段（上万字不换行）的分块排版。
 //!
-//! parley 没有增量整形，一段只能整个重排，一段一万字时打一个字要约 2 ms。这里把长段的文字切成一块块（[`Block`]），
-//! 每块一份 parley 排版，打一个字只重新整形附近的几块（一般一块；靠近块边，或者字很窄、一行比一块还长时多几块），和段长无关。选择和比较见决策记录 0062。
+//! 长段文字按安全边界切成一块块（[`Block`]），
+//! 每块一份独立排版，打一个字只重新整形附近的几块（一般一块；靠近块边，或者字很窄、一行比一块还长时多几块），和段长无关。选择和比较见决策记录 0062。
 //!
 //! 结果和整段排版逐行、逐字形相同，靠这三条（`测试：chunked_paragraphs_match_whole_ones`）：
 //!
@@ -10,7 +10,7 @@
 //!   切不开组合的表情、附加符号和连字，脚本也从这里重新算起。
 //! - **一行归行首所在的块**：一行整个排在一份排版里，行内的累加和整段排版是同样的次序，插入点、点击、选区都直接问这份排版。
 //!   排版里自己的行前后还有几行别的（前面的余量排成一行，后面接着断出来的），不画也不问，只是让行首行尾的
-//!   "前一个字""后一个字"有东西可看。断行从上一块算出的行首接着断，parley 是贪心算法，只看这一行从哪里开始。
+//!   "前一个字""后一个字"有东西可看。断行从上一块算出的行首接着断，排版器按行贪心断行，只看这一行从哪里开始。
 //! - **改动后往后波及到对上为止**：一块重新断行后，下一行的行首和上次一样时后面的块都不动；不一样时下一块照新的行首重新断行
 //!   （不用重新整形，比整形快一个数量级）。中文每行字数一样，打一个字一直波及到段尾，也只是把后面的块断一遍。
 //!   行数变了时后面的块也要重新断行（行的纵坐标按全段第几行算，和整段排版的取整一样）。
@@ -23,13 +23,13 @@
 
 use std::ops::Range;
 
-use parley::{Alignment, Affinity, AlignmentOptions, BoundingBox, BreakReason, Cluster, Cursor, Layout, LineMetrics, Selection as Span};
+use crate::typeset::{Alignment, Affinity, BoundingBox, BreakReason, Cluster, Cursor, Layout, LineMetrics, Selection as Span};
 use scene::Quad;
 
 use super::motion;
 use crate::geometry::Affine;
 use crate::segmentation;
-use crate::text::{GlyphQuads, Ink, SpanId, TextStyle, TextSystem};
+use crate::text::{GlyphQuads, Ink, TextStyle, TextSystem};
 
 /// 切口前后要多带的字节数：切口的影响（字距、连字、上下文替换、断行和分词规则）只到这么远。
 /// 约 20 个汉字或 64 个英文字母；字体的上下文规则实际只看几个字形
@@ -141,15 +141,15 @@ fn after_chars(text: &str, from: usize, chars: usize) -> usize {
 struct FlowLine {
     /// 行首在段里的字节偏移
     start: u32,
-    /// 行顶、行底（相对段顶），算法和 parley 一样
+    /// 行顶、行底（相对段顶），算法和排版器一样
     top: f32,
     bottom: f32,
 }
 
-/// 一块的 parley 排版和它自己这几行的字形图元（段顶为 0）
+/// 一块的排版和它自己这几行的字形图元（段顶为 0）
 #[derive(Default)]
 struct Window {
-    layout: Layout<SpanId>,
+    layout: Layout,
     glyphs: GlyphQuads,
 }
 
@@ -160,9 +160,8 @@ struct Block {
     stale: bool,
     /// 按现在的 `first`、`starts` 和宽度断好了行
     broken: bool,
-    /// 排版在块首之前多带了几个字节、几个字
+    /// 排版在块首之前多带了几个字节
     lead: u32,
-    lead_chars: u32,
     /// 排版在块尾之后多带了几个字节
     tail: u32,
     /// 块尾之后还有几个字节和段里的文字一样（后面的字改了时变小，排版不用马上重排）
@@ -187,7 +186,6 @@ impl Block {
             stale: true,
             broken: false,
             lead: 0,
-            lead_chars: 0,
             tail: 0,
             tail_valid: 0,
             head: 0,
@@ -210,7 +208,7 @@ impl Block {
 /// 放着某一行的那份排版：整段排版的段是段自己的，分块的段是这一行所属的块
 #[derive(Clone, Copy)]
 pub(super) struct Piece<'a> {
-    pub layout: &'a Layout<SpanId>,
+    pub layout: &'a Layout,
     /// 排版的第 0 个字节在段里的位置
     pub base: usize,
 }
@@ -222,10 +220,8 @@ pub(super) struct Flow {
     lines: Vec<FlowLine>,
     wrap: f32,
     alignment: Alignment,
-    /// 每行的行高，基线在行顶下面多少、行底在基线下面多少（都一样：行高按字号的倍数算时只看整段的样式，和这一行用了哪些字体无关）
+    /// 每行的行高由整段样式决定，和这一行的回退字体无关。
     line_height: f32,
-    over: f32,
-    under: f32,
     /// 排版在块尾之后带多少字节（一行多一点）
     tail_guess: usize,
     tuning: Tuning,
@@ -263,10 +259,8 @@ impl Flow {
             blocks,
             lines: Vec::new(),
             wrap,
-            alignment: style.alignment(),
+            alignment: style.align,
             line_height: 0.0,
-            over: 0.0,
-            under: 0.0,
             tail_guess: 0,
             tuning,
             painted: 0..0,
@@ -360,12 +354,12 @@ impl Flow {
         let moved = std::mem::take(&mut self.moved).then_some((0, 0));
         let Some((j, line)) = changed.or(moved) else { return true };
         self.lines.truncate(line);
-        let (height, over, under) = (self.line_height, self.over, self.under);
+        let height = self.line_height as f64;
         for block in &self.blocks[j..] {
             for &start in &block.starts {
-                // 和 parley 算行顶、行底的次序一样：行顶按累加的高度取整，行底按基线加下面的部分取整
-                let top = (self.lines.len() as f64 * height as f64).round() as f32;
-                let bottom = (top + over + under).round();
+                // 与整段排版采用同一累计坐标，相邻行共用取整后的边缘。
+                let top = ((self.lines.len() as f64 * height) as f32).round();
+                let bottom = (((self.lines.len() + 1) as f64 * height) as f32).round();
                 self.lines.push(FlowLine { start: block.core as u32 + start, top, bottom });
             }
         }
@@ -447,7 +441,6 @@ impl Flow {
         let stop = if wanted >= content.len() { content.len() } else { cut_after(content, wanted).unwrap_or(content.len()) };
         let block = &mut self.blocks[j];
         block.lead = (core - start) as u32;
-        block.lead_chars = content[start..core].chars().count() as u32;
         block.tail = (stop - end) as u32;
         block.tail_valid = block.tail;
         block.stale = false;
@@ -460,31 +453,22 @@ impl Flow {
             if let Some(line) = layout.get(0) {
                 let m = line.metrics();
                 self.line_height = m.line_height;
-                self.over = m.baseline - m.block_min_coord;
-                self.under = m.line_height - self.over;
             }
         }
     }
 
-    /// 让 parley 从 `start`（相对块首）起断行。块首到这里的字（和前面的余量）排成一行放在第一行上面（行的纵坐标要有序，
-    /// parley 才找得到行），后面的一直断到排版的末尾，读出归自己的行
+    /// 从块首后的指定字节开始断行。前置上下文放到首行上方，维持有序的行坐标。
     fn break_lines(&mut self, j: usize, start: u32, first: usize, content: &str) {
         let (wrap, alignment, height) = (self.wrap, self.alignment, self.line_height as f64);
         let end = self.core_end(j, content.len());
         let block = &mut self.blocks[j];
-        let head_chars = block.lead_chars as usize + content[block.core..block.core + start as usize].chars().count();
+        let skip = block.lead as usize + start as usize;
         let y = first as f64 * height;
-        block.window.layout.set_alignment(alignment, AlignmentOptions::default());
-        let mut breaker = block.window.layout.break_lines();
-        if head_chars > 0 {
-            breaker.state_mut().set_line_y(y - height);
-            breaker.break_next_with_length(head_chars as u32);
-        }
-        breaker.state_mut().set_line_y(y);
-        breaker.break_remaining(wrap);
+        block.window.layout.set_alignment(alignment);
+        block.window.layout.break_window(skip, y, height, wrap);
         let window = &mut *block.window;
         window.glyphs.clear();
-        block.head = (head_chars > 0) as u32;
+        block.head = (skip > 0) as u32;
         block.first = first as u32;
         block.broken = true;
         block.starts.clear();
@@ -564,7 +548,7 @@ impl Flow {
         self.piece_of_line(self.line_of(local, affinity))
     }
 
-    /// 这个位置在第几行：自动折行处贴着前面的字时算上一行（落在行首那个簇的中间时也是，parley 会把它挪到簇首）
+    /// 这个位置在第几行：自动折行处贴着前面的字时算上一行（落在行首那个簇的中间时也是，排版器会把它挪到簇首）
     pub fn line_of(&self, local: usize, affinity: Affinity) -> usize {
         let k = self.lines.partition_point(|l| l.start as usize <= local).max(1) - 1;
         if affinity != Affinity::Upstream || k == 0 {
@@ -576,7 +560,7 @@ impl Flow {
         if at_start { k - 1 } else { k }
     }
 
-    /// 纵坐标（相对段顶）落在第几行：和 parley 同样的查找，行之间差一个像素的重叠、缝隙也判到同一行
+    /// 纵坐标（相对段顶）落在第几行：与整段排版一致，在相邻行共用的边缘选下一行
     pub fn line_at(&self, y: f32) -> usize {
         if y < 0.0 {
             return 0;
@@ -608,7 +592,7 @@ impl Flow {
         self.lines.partition_point(|l| l.bottom <= y).min(self.lines.len() - 1)
     }
 
-    // ---- 跨块的按词走：parley 的同名方法走到排版的头尾就停了，这里逐簇问，每一步都问放着它的那一块 ----
+    // ---- 跨块的按词走：排版器的同名方法走到排版的头尾就停了，这里逐簇问，每一步都问放着它的那一块 ----
 
     fn grapheme_at(&self, at: usize, len: usize) -> Option<Grapheme> {
         if at >= len {
@@ -657,6 +641,10 @@ impl Flow {
     pub fn previous_logical_word(&self, content: &str, at: usize) -> usize {
         let len = content.len();
         let Some(mut now) = self.grapheme_at(at, len).or_else(|| at.checked_sub(1).and_then(|i| self.grapheme_at(i, len))) else { return at };
+        // 段尾没有后一个字素，起点已经落在最后一个字素上。
+        if at == len && now.boundary && !is_space(content, now.start) {
+            return now.start;
+        }
         while let Some(previous) = self.previous_boundary(now, len) {
             now = previous;
             if !is_space(content, now.start) {
@@ -719,8 +707,8 @@ impl Flow {
         &self,
         at: usize,
         affinity: Affinity,
-        step: impl Fn(Cursor, &Layout<SpanId>) -> Cursor,
-        stop: impl Fn(&Cluster<'_, SpanId>, &Cluster<'_, SpanId>) -> bool,
+        step: impl Fn(Cursor, &Layout) -> Cursor,
+        stop: impl Fn(&Cluster<'_>, &Cluster<'_>) -> bool,
     ) -> (usize, Affinity) {
         let mut now = (at, affinity);
         loop {
@@ -837,7 +825,7 @@ impl Flow {
     }
 
     /// 全段第 `k` 行和它在排版里的那一行（按行首在块里的位置找：打字时后面的块还没排，行号还是上次的）
-    fn layout_line(&self, k: usize) -> Option<(&Block, parley::Line<'_, SpanId>)> {
+    fn layout_line(&self, k: usize) -> Option<(&Block, crate::typeset::Line<'_>)> {
         let start = self.lines[k].start as usize;
         let block = &self.blocks[self.block_of(start)];
         let index = block.starts.partition_point(|&s| block.core + (s as usize) < start);

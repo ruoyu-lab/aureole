@@ -11,12 +11,12 @@ use crate::parts;
 type RowsFn = Rc<dyn Fn(bool, Option<f32>, &Style, &Style) -> Element>;
 
 /// 列表，[`list`] 建：表面色的一块，行之间一条细线；按键增量更新（加、删、换顺序只动变了的行）。
-/// 数据较多时可调用 [`List::full_height`] 启用虚拟滚动，仅挂载可视窗口内的行
+/// 数据较多时可调用 [`List::virtualized`] 启用虚拟滚动，仅挂载可视窗口内的行
 pub struct List {
     rows: RowsFn,
     is_empty: Rc<dyn Fn() -> bool>,
     empty: Option<Rc<dyn Fn() -> Element>>,
-    full_height: bool,
+    virtualized: bool,
     row_height: Option<f32>,
     list_style: Style,
     row_style: Style,
@@ -34,10 +34,10 @@ where
     let (key, row) = (Rc::new(key), Rc::new(row));
     let all = items.clone();
     List {
-        rows: Rc::new(move |full_height, row_height, list_style, row_style| {
+        rows: Rc::new(move |virtualized, row_height, list_style, row_style| {
             let (items, key, row) = (items.clone(), key.clone(), row.clone());
             let row_style = row_style.clone();
-            if full_height {
+            if virtualized {
                 let m = aureole::theme::metrics();
                 let default_h = (44.0 + ((m.control_height - 26.0) / 8.0).clamp(0.0, 1.0) * 12.0).round();
                 let list_view = match row_height {
@@ -60,7 +60,7 @@ where
         }),
         is_empty: Rc::new(move || all().is_empty()),
         empty: None,
-        full_height: false,
+        virtualized: false,
         row_height: None,
         list_style: Style::new(),
         row_style: Style::new(),
@@ -76,12 +76,12 @@ impl List {
     }
 
     /// 是否占满父容器高度并启用虚拟滚动（`true` 时仅挂载可视窗口内的行，适合数千条大列表；`false` 为默认，跟随页面自然高度）
-    pub fn full_height(mut self, full: bool) -> Self {
-        self.full_height = full;
+    pub fn virtualized(mut self, virtualized: bool) -> Self {
+        self.virtualized = virtualized;
         self
     }
 
-    /// 指定虚拟滚动时的固定行高（逻辑像素）；不设时在 `full_height(true)` 下自动按内容实测行高
+    /// 指定虚拟滚动时的固定行高（逻辑像素）；不设时在 `virtualized(true)` 下自动按内容实测行高
     pub fn row_height(mut self, height: impl Number) -> Self {
         self.row_height = Some(height.to_f32().max(1.0));
         self
@@ -101,10 +101,10 @@ impl List {
 
     /// 建成元素
     pub fn build(self) -> Element {
-        let List { rows, is_empty, empty, full_height, row_height, list_style, row_style, after } = self;
+        let List { rows, is_empty, empty, virtualized, row_height, list_style, row_style, after } = self;
         let has = is_empty.clone();
-        let mut el = column().child_when(move || !has(), move || rows(full_height, row_height, &list_style, &row_style));
-        if full_height {
+        let mut el = column().child_when(move || !has(), move || rows(virtualized, row_height, &list_style, &row_style));
+        if virtualized {
             el = el.grow(1).min_height(0);
         }
         let el = match empty {

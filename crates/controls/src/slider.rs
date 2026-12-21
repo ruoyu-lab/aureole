@@ -9,7 +9,7 @@ use super::parts;
 use super::{Changes, Flag, Press, Stored, part};
 use aureole_core::{
     PointerKind,
-    Align, ChangeSource, DragEvent, Element, FieldValue, IntoChangeHandler, FocusHandle, GesturePhase, IntoProp, KeyEvent, PointerEvent, Prop, RangeValue, Rect, Role, State, Style, View, pct,
+    Align, ChangeSource, Direction, DragEvent, Element, FieldValue, IntoChangeHandler, FocusHandle, GesturePhase, IntoProp, KeyEvent, PointerEvent, Prop, RangeValue, Rect, Role, State, Style, View, pct,
     column, rect, row, without_animation,
 };
 
@@ -22,7 +22,7 @@ use aureole_core::{
 /// slider(volume);                                                     // 0..1，连续
 /// let size = signal(14.0f32);
 /// Slider::new(size).range(10.0, 32.0).step(1.0).on_commit(|v| println!("定在 {v}"));
-/// Slider::new(volume).vertical(true);                                 // 竖着放：上面是大的
+/// Slider::new(volume).direction(Direction::Column);                                 // 竖着放：上面是大的
 /// // 改样子：粗一点的轨道、方形的圆钮
 /// Slider::new(size)
 ///     .track_style(&Style::new().height(8).radius(4))
@@ -42,7 +42,7 @@ pub struct Slider {
     min: f32,
     max: f32,
     step: Option<f32>,
-    vertical: bool,
+    direction: Direction,
     disabled: Option<Prop<bool>>,
     focus: Option<FocusHandle>,
     changes: Changes<f32>,
@@ -86,7 +86,7 @@ pub struct SliderState {
     min: f32,
     max: f32,
     step: Option<f32>,
-    vertical: bool,
+    direction: Direction,
     disabled: Flag,
     focus: Option<FocusHandle>,
     changes: Stored<Changes<f32>>,
@@ -123,9 +123,9 @@ impl SliderState {
         ((self.value.get() - self.min) / (self.max - self.min).max(f32::EPSILON)).clamp(0.0, 1.0)
     }
 
-    /// 是不是竖着放（[`Slider::vertical`]）
-    pub fn is_vertical(self) -> bool {
-        self.vertical
+    /// 滑动方向（[`Slider::direction`]）。
+    pub fn direction(self) -> Direction {
+        self.direction
     }
 
     /// 是不是禁用，响应式
@@ -210,7 +210,7 @@ impl Slider {
             min: 0.0,
             max: 1.0,
             step: None,
-            vertical: false,
+            direction: Direction::Row,
             disabled: None,
             focus: None,
             changes: Changes::default(),
@@ -235,9 +235,9 @@ impl Slider {
         self
     }
 
-    /// 竖着放（默认横着）：上面是大的，默认宽 16、高 200。方向键还是 ↑ → 加、↓ ← 减
-    pub fn vertical(mut self, vertical: bool) -> Self {
-        self.vertical = vertical;
+    /// 滑动方向，默认横向。竖向时上端是最大值，默认宽 16、高 200。
+    pub fn direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
         self
     }
 
@@ -297,15 +297,16 @@ impl Slider {
     }
 
     fn construct(self) -> Element {
-        let Slider { value, min, max, step, vertical, disabled, focus, mut changes, view, style, track, fill, thumb, after: _ } = self;
+        let Slider { value, min, max, step, direction, disabled, focus, mut changes, view, style, track, fill, thumb, after: _ } = self;
         // 按 f32 最短的十进制写法换成 f64（0.51 报告成 0.51，不是 0.50999999）
         let field = changes.report(|v| FieldValue::Number(v.to_string().parse().unwrap_or(f64::from(*v))));
         let disabled = Flag::new(disabled);
-        let state = SliderState { value, min, max, step, vertical, disabled, focus, changes: Stored::new(changes) };
+        let state = SliderState { value, min, max, step, direction, disabled, focus, changes: Stored::new(changes) };
         if let Some(view) = view {
             return view(state).field_handle(field);
         }
         // 用坐标的哪一维：横着是 x，竖着是 y
+        let vertical = direction == Direction::Column;
         let axis = usize::from(vertical);
         let length = move |r: Rect| if vertical { r.height } else { r.width };
         let ratio = move || state.ratio();

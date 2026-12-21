@@ -2,7 +2,7 @@
 
 用 Aureole 写应用的人能指望什么：升级时什么不会变，变了会怎么告诉你。
 
-**现在是测试版。** 版本是 `0.0.1-beta.7`：第一个正式版之前，任何一个版本都可能有破坏性改动，改了写在[更新记录](../CHANGELOG.md)里。下面的约定从第一个正式版开始生效。
+**现在是测试版。** 版本是 `0.0.1-beta.8`：第一个正式版之前，任何一个版本都可能有破坏性改动，改了写在[更新记录](../CHANGELOG.md)里。测试版重构时直接更新公开 API，同步修改调用方、示例和文档，不保留旧名称的别名、空特性或无实际含义的占位字段。下面的约定从第一个正式版开始生效。
 
 ## 版本号
 
@@ -16,7 +16,7 @@
 
 所以写 `aureole = "0.3"` 时，`cargo update` 只会升到 `0.3.x`，不会破坏你的代码。各个 crate 的版本一起走。
 
-测试版要写全版本号（`aureole = "0.0.1-beta.7"`），`cargo add` 也要写上（`cargo add aureole@0.0.1-beta.7`）：Cargo 默认不选测试版。
+测试版要写全版本号（`aureole = "0.0.1-beta.8"`），`cargo add` 也要写上（`cargo add aureole@0.0.1-beta.8`）：Cargo 默认不选测试版。
 
 ## 约定管什么
 
@@ -25,8 +25,9 @@
 | `aureole` 这个 crate 公开的名字 | 顶层的、`prelude`、`kinds`（自定义元素）、`host`（自己的窗口宿主）、`controls`、`property`、`accessibility`、`font`、`theme`、`parts`、`performance` |
 | 打开特性才有的名字 | `testing`、`devtools`、`tokio`、`svg`、`woff2`、`menus`、`char-grid`、`cjk-words` |
 | 特性的名字和默认开哪些 | 默认开的特性变少算破坏性改动 |
+| 官方包定制 | `aureole-kit`、`aureole-theme`、`aureole-dock`、`aureole-icons` 的部位、`*_style`、内容插槽 |
 | 打包 | `[package.metadata.bundle]` 的键、`cargo bundle` 的参数 |
-| 录制文件 | 新版本读得了旧版本录的文件；格式变了版本号加一（回放） |
+| 录制文件 | 从正式版起，新版能读取以往正式版的录制。测试版只读取当前录制格式 |
 | 给用户用的环境变量 | `AUREOLE_GPU`、`AUREOLE_FRAME_CLOCK` |
 
 ## 约定不管什么
@@ -71,7 +72,7 @@
 字段都公开的结构体加字段算破坏性改动：别人可能用字面量构造它、完整地解构它。所以按用途分两种：
 
 - **开发者自己构造的值、配置、文案与输入**：比如 `Rect`、`Color`、`WideColor`、`Spring`、`Tween`、`Shadow`、`Stroke`、`FocusRing`、`Palette`、`Metrics`、`Conventions`、`ClipboardContent`、`GpuSurfaceOptions`、`KeyInput`、控件的 `*Texts`、官方包的外观与选项类型（如 `Look`、`DockOptions`）。**不标 `#[non_exhaustive]`**，支持直接用字面量或 `..Default::default()` 构造，同时也保留链式构造函数方便按需改写。
-- **框架交给你读的**：统计、信息、事件、测试快照、宿主拿到的请求。比如 `FrameStats`、`DisplayInfo`、`ScrollEvent`、`ElementInfo`、`ImeRequest`、`Capabilities`、`OpenRequest`。标 `#[non_exhaustive]`：读字段不受影响，以后加字段不算破坏。
+- **框架交给你读的**：统计、信息、事件、测试快照、宿主拿到的请求。比如 `FrameStats`、`InputLatencySample`、`ReloadStats`、`DisplayInfo`、`ScrollEvent`、`ElementInfo`、`ImeRequest`、`Capabilities`、`OpenRequest`。标 `#[non_exhaustive]`：读字段不受影响，以后加字段不算破坏。
 
 字段不公开、只有方法的结构体不受这一条管。
 
@@ -82,7 +83,6 @@
 | crate | 出现在哪 |
 |---|---|
 | `accesskit` | `accessibility` 模块（整个重新导出）、`Role`、`Live`、`Toggled`，自定义元素的无障碍（`AccessibilityProvider`、`AccessibilityAction`），宿主的无障碍树 |
-| `smol_str` | `Key::Character`、`KeyInput::text`、`PhysicalKey::new` |
 | `bitflags` | `Modifiers`、`Buttons` 这些标志类型实现的 trait |
 | `bytemuck` | `Color` 实现的 `Pod`、`Zeroable` |
 | `tokio` | `tokio` 特性里的 `Handle` |
@@ -101,7 +101,7 @@
 
 写在 `Cargo.toml` 的 `rust-version`（现在是 1.92），CI 用这个版本编译检查。提高它要加 `y`（`0.y` 和 1.0 之后都是），更新记录里写明，不算破坏性改动。
 
-## 第一个正式版之前还要做的
+## 发布检查
 
-- 公开接口的兼容性检查（`cargo-semver-checks`，和 crates.io 上最近的版本比）已经接进发布流程，测试版只报告、补进更新记录；正式版以后改成查出来就不发布。
-- 决定第一个正式版的版本号（`0.1.0`）和时机：暂时不发，继续出测试版。
+第一个正式版仍计划为 `0.1.0`，时间未定。`0.0.1-beta.n` 期间只报告接口变化并提供迁移说明。从 `0.1.0` 起，受保护组出现破坏性改动会阻止导出，试验性组只报告改动。工具失败不算比对通过。
+

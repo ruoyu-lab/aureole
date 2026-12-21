@@ -8,6 +8,7 @@ const CAPACITY: usize = 512;
 
 /// 一次实际调用窗口呈现接口的帧。所有时间来自同一单调时钟。
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct InputLatencySample {
     /// 最近一次输入的序号，可关联应用的帧标记。
     pub id: u64,

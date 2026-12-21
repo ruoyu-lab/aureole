@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use zeno::{Command, Point};
+use raster::Command;
 
 /// 一条子路径：起点，之后每段三个点（两个控制点、终点）
 #[derive(Clone, Debug, PartialEq)]
@@ -60,17 +60,15 @@ impl Shape {
             match command {
                 Command::MoveTo(p) => {
                     finish(&mut current, &mut subpaths);
-                    cursor = [p.x, p.y];
+                    cursor = p;
                     start = cursor;
                 }
-                Command::LineTo(p) => {
-                    let to = [p.x, p.y];
+                Command::LineTo(to) => {
                     open(&mut current, cursor);
                     current.as_mut().expect("刚建好").points.extend(line(cursor, to));
                     cursor = to;
                 }
-                Command::QuadTo(c, p) => {
-                    let (c, to) = ([c.x, c.y], [p.x, p.y]);
+                Command::QuadTo(c, to) => {
                     open(&mut current, cursor);
                     let c1 = [cursor[0] + (c[0] - cursor[0]) * 2.0 / 3.0, cursor[1] + (c[1] - cursor[1]) * 2.0 / 3.0];
                     let c2 = [to[0] + (c[0] - to[0]) * 2.0 / 3.0, to[1] + (c[1] - to[1]) * 2.0 / 3.0];
@@ -79,8 +77,8 @@ impl Shape {
                 }
                 Command::CurveTo(c1, c2, p) => {
                     open(&mut current, cursor);
-                    current.as_mut().expect("刚建好").points.extend([[c1.x, c1.y], [c2.x, c2.y], [p.x, p.y]]);
-                    cursor = [p.x, p.y];
+                    current.as_mut().expect("刚建好").points.extend([c1, c2, p]);
+                    cursor = p;
                 }
                 Command::Close => {
                     if let Some(sub) = current.as_mut() {
@@ -136,13 +134,12 @@ impl MorphPair {
     pub fn commands(&self, t: f32) -> Vec<Command> {
         let points = self.points(t);
         let mut commands = Vec::with_capacity(points.len() / 3 + self.layout.len() * 2);
-        let point = |p: [f32; 2]| Point::new(p[0], p[1]);
         for &(start, segments, closed) in &self.layout {
             let (start, segments) = (start as usize, segments as usize);
-            commands.push(Command::MoveTo(point(points[start])));
+            commands.push(Command::MoveTo(points[start]));
             for s in 0..segments {
                 let i = start + 1 + s * 3;
-                commands.push(Command::CurveTo(point(points[i]), point(points[i + 1]), point(points[i + 2])));
+                commands.push(Command::CurveTo(points[i], points[i + 1], points[i + 2]));
             }
             if closed {
                 commands.push(Command::Close);

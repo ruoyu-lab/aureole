@@ -1,7 +1,7 @@
 //! `.aur` 尖括号标签写法解析器（`<column class="card" gap=12>...</column>`）。
 
 use crate::ir::{
-    ComponentImport, ElementIr, ExprIr, InlineStyle, InterpPart, LiteralIr, NodeIr, StyleUse,
+    ClassIr, ComponentImport, ElementIr, ExprIr, InlineStyle, InterpPart, LiteralIr, NodeIr, StyleUse,
     SyntaxDialect, ViewIr,
 };
 use crate::lexer::is_ident_continue;
@@ -395,19 +395,29 @@ impl<'a> TagParser<'a> {
         let start = self.pos;
         let (tag, raw_attrs, self_closing) = self.parse_open_tag()?;
         let mut classes = Vec::new();
-        let mut dynamic_classes = Vec::new();
+        let mut style = Vec::new();
         let mut args = Vec::new();
         let mut attrs = Vec::new();
         let mut events = Vec::new();
 
         for (name, value, span) in raw_attrs {
-            if let Some(cls) = name.strip_prefix("class:").or_else(|| name.strip_prefix("class.")) {
+            if let Some(axis) = name.strip_prefix("variant:") {
+                if axis.is_empty() || !axis.chars().all(crate::lexer::is_class_char) {
+                    return Err(Diagnostic::new("变体缺少名称，例如 variant:tone={tone}", span));
+                }
+                classes.push(ClassIr::Variant(axis.into(), value));
+            } else if let Some(cls) = name.strip_prefix("class:") {
                 if cls.is_empty() {
                     return Err(Diagnostic::new("动态类名缺少类名，例如 `class:active={is_active}`", span));
                 }
-                dynamic_classes.push((cls.to_owned(), value, span));
+                if !cls.chars().all(crate::lexer::is_class_char) {
+                    return Err(Diagnostic::new(format!("无效的样式类名 `{cls}`"), span));
+                }
+                classes.push(ClassIr::When(cls.to_owned(), value));
+            } else if name.starts_with("class.") {
+                return Err(Diagnostic::new("标签的条件类名请写 `class:active={条件}`", span));
             } else {
-                push_attr_or_event(&name, value, span, &mut classes, &mut dynamic_classes, &mut attrs, &mut events)?;
+                push_attr_or_event(&name, value, span, &mut classes, &mut style, &mut attrs, &mut events)?;
             }
         }
 
@@ -429,7 +439,7 @@ impl<'a> TagParser<'a> {
         Ok(ElementIr {
             tag,
             classes,
-            dynamic_classes,
+            style,
             args,
             attrs,
             events,
@@ -464,7 +474,7 @@ impl<'a> TagParser<'a> {
             if self.pos >= self.src.len() {
                 return Err(Diagnostic::new(format!("标签 `<{tag}>` 未闭合"), Span::new(open_start, self.pos)));
             }
-            // 解析属性名（支持 `class:active`、`class.active`、`on_click`）
+            // 解析属性名（支持 `class:active`、`on_click`）
             let attr_start = self.pos;
             while let Some(c) = self.peek() {
                 if is_ident_continue(c) || c == ':' || c == '.' || c == '-' {

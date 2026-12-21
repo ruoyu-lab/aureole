@@ -1026,7 +1026,7 @@ fn debug_port() -> std::os::raw::c_int {
     std::env::var("AUREOLE_WEBVIEW_DEBUG_PORT").ok().and_then(|p| p.trim().parse::<u16>().ok()).map_or(0, |p| p as _)
 }
 
-#[cfg(any(target_os = "linux", all(unix)))]
+#[cfg(target_os = "linux")]
 mod linux;
 
 // ---------- macOS ----------

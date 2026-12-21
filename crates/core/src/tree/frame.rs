@@ -28,7 +28,7 @@
 //! 不用等这一帧画完（画布推迟了重画时也一样）。
 
 use std::cell::Cell;
-use std::time::Instant;
+use crate::Instant;
 
 use super::{FrameStats, Tree, TreeRef, anim, animated, interaction, kinds, measure, overlays, refresh_hover, scrolling, stylesheet, timeline};
 
@@ -61,6 +61,7 @@ fn warn_once(which: usize, message: impl FnOnce() -> String) {
 
 /// 推进一帧（窗口的显示链接和测试工具都走这里）。顺序见模块说明
 pub(crate) fn advance(tree: &TreeRef, now: f64) -> FrameStats {
+    tree.borrow_mut().measures.begin_frame();
     write_viewport(tree);
     let scrolled = scroll(tree, now);
     stylesheet::flush(tree);
@@ -86,7 +87,25 @@ pub(crate) fn advance(tree: &TreeRef, now: f64) -> FrameStats {
             laid_out: stats.laid_out || again.laid_out,
             repainted: stats.repainted || again.repainted,
             patched_quads: patched,
+            paint_visits: stats.paint_visits + again.paint_visits,
+            reused_subtrees: stats.reused_subtrees + again.reused_subtrees,
             layout_time: stats.layout_time + again.layout_time,
+            linear_layouts: stats.linear_layouts + again.linear_layouts,
+            grid_layouts: stats.grid_layouts + again.grid_layouts,
+            grid_cache_hits: stats.grid_cache_hits + again.grid_cache_hits,
+            grid_track_measures: stats.grid_track_measures + again.grid_track_measures,
+            shared_text_layouts: stats.shared_text_layouts + again.shared_text_layouts,
+            cross_frame_text_layouts: stats.cross_frame_text_layouts
+                + again.cross_frame_text_layouts,
+            flex_local_layouts: stats.flex_local_layouts + again.flex_local_layouts,
+            wrap_cache_hits: stats.wrap_cache_hits + again.wrap_cache_hits,
+            flex_reused_items: stats.flex_reused_items + again.flex_reused_items,
+            grid_single_updates: stats.grid_single_updates + again.grid_single_updates,
+            reused_grid_cells: stats.reused_grid_cells + again.reused_grid_cells,
+            grid_line_hits: stats.grid_line_hits + again.grid_line_hits,
+            translated_glyphs: stats.translated_glyphs + again.translated_glyphs,
+            text_patches: stats.text_patches + again.text_patches,
+            simple_layouts: stats.simple_layouts + again.simple_layouts,
             paint_time: stats.paint_time + again.paint_time,
             canvas_draws: stats.canvas_draws + again.canvas_draws,
             ..again
@@ -99,6 +118,9 @@ pub(crate) fn advance(tree: &TreeRef, now: f64) -> FrameStats {
     if stats.laid_out || scrolled || hover_dirty {
         refresh_hover(tree);
     }
+    stats.container_cycles = tree.borrow().measures.cycles;
+    let metrics = tree.borrow().layout.metrics();
+    if let Some(metrics) = metrics { metrics.finish_frame(); }
     stats
 }
 
@@ -106,7 +128,8 @@ pub(crate) fn advance(tree: &TreeRef, now: f64) -> FrameStats {
 fn write_viewport(tree: &TreeRef) {
     let resized = tree.borrow_mut().take_viewport_write();
     if let Some((metrics, size)) = resized {
-        metrics.set_size(size);
+        let scale = tree.borrow().scale();
+        metrics.update(size, scale);
     }
 }
 
@@ -184,6 +207,11 @@ impl Tree {
         self.place(&stats);
         self.run_reveals();
         self.paint_phase(&mut stats);
+        stats.shared_text_layouts = std::mem::take(&mut self.text.label_hits);
+        stats.cross_frame_text_layouts = std::mem::take(&mut self.text.cross_frame_hits);
+        stats.translated_glyphs = std::mem::take(&mut self.text.translated_glyphs);
+        stats.text_patches = std::mem::take(&mut self.text.text_patches);
+        self.text.finish_labels();
         self.after_paint(now, time, &stats);
         [stats.quads, stats.layers] = [self.paint.list().quads.len(), self.paint.layers().len()];
         stats.animations = self.anim.active().len() + usize::from(self.drag_drop.animating()) + timelines + self.shared.flying();
@@ -240,6 +268,7 @@ impl Tree {
         let Some(restyled) = self.layout.pending() else { return };
         // 只是窗口大小变了（`restyled` 为假）：布局位置直接跟上，不滑
         let start = Instant::now();
+        let partial = self.paint_candidate();
         self.measure_inlines();
         self.layout.compute(&mut self.text, &mut self.nodes);
         for extra in 0..EXTRA_LAYOUTS {
@@ -259,15 +288,25 @@ impl Tree {
             self.layout.compute(&mut self.text, &mut self.nodes);
         }
         self.finish_inlines();
+        self.layout.take_counts(stats);
         #[cfg(feature = "inspect")]
         self.note_layout();
-        self.layout.laid_out();
+        let redraw = self.layout.laid_out();
         if self.anim.sliding() {
             self.detect_slides(restyled);
         }
         self.accessibility.relayout();
         self.update_scroll_metrics(now);
-        self.paint.invalidate_by(None, super::paint::PaintWhy::Layout);
+        self.layout_sticky();
+        let reusable =
+            self.layout.geometry_unchanged() && !self.paint.is_dirty() && !self.paint.has_patches();
+        if redraw {
+            self.paint
+                .invalidate_by(None, super::paint::PaintWhy::Layout);
+            if reusable {
+                self.paint.branches.pending = partial;
+            }
+        }
         stats.laid_out = true;
         stats.layout_time = start.elapsed();
     }
@@ -283,7 +322,9 @@ impl Tree {
     /// 没布局时只重算静态地改了变换属性的子树
     fn place(&mut self, stats: &FrameStats) {
         if stats.laid_out {
-            self.place_nodes();
+            if !self.place_retained() {
+                self.place_nodes();
+            }
         } else {
             self.refresh_moved();
         }
@@ -321,10 +362,18 @@ impl Tree {
             }
             return;
         }
-        self.build_list();
+        let partial = self.paint_region(stats);
+        if matches!(partial, super::retained::Region::Unchanged) {
+            self.paint.painted();
+            #[cfg(feature = "inspect")]
+            let _ = self.paint.take_note(false);
+            return;
+        }
+        stats.patched_quads = self.build_list(stats, partial);
         // 图集满了：扩大再画一遍。一次用到很多路径时（一屏不同的 SVG 图标）要连着扩大几次，到最大的一页为止
         while let Some(can_grow) = self.text.grow_if_full() {
-            self.build_list();
+            stats.reused_subtrees = 0;
+            stats.patched_quads = self.build_list(stats, super::retained::Region::Full);
             if !can_grow {
                 break;
             }

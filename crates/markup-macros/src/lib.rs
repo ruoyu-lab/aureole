@@ -2,9 +2,8 @@
 //!
 //! - `#[aureole::view]` / `#[aureole::view("./panel.aur")]`：将结构体绑定到 `.aur` 文件并自动实现 `aureole::View`；
 //! - `#[aureole::view_methods]`：标注在 `impl` 块上，将 `&self` 方法暴露给 `.aur` 与调试期热重载；
-//! - `aureole::view!("./panel.aur", { a, b, on_save })`：函数内轻量局部视图宏；
-//! - `aureole::style_sheet!("./panel.aurs")`：编译期校验并生成静态 `StyleSheet`；
-//! - `aureole::live_style_sheet!("./panel.aurs")`：发布构建生成静态 `StyleSheet`，调试+开发工具模式返回热重载 `Signal<StyleSheet>`。
+//! - `aureole::aur!("./panel.aur", { a, b, on_save })`：函数内轻量局部视图宏；
+//! - `aureole::style_sheet!("./panel.aurs")`：按构建模式自动选择静态或热重载样式。
 
 mod codegen_sheet;
 mod codegen_view;
@@ -16,8 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use markup_syntax::{
-    format_diagnostics, parse_aur, parse_aurs_with_vars, scan_aurs_imports, validate_sheet,
-    validate_view_with_vars,
+    format_diagnostics, parse_aur, parse_aurs_in, scan_aurs_imports, validate_sheet,
+    validate_view_structure,
 };
 use proc_macro::TokenStream;
 
@@ -53,34 +52,23 @@ pub fn view_methods(_attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// 函数内轻量声明式视图宏：`aureole::view!("./panel.aur", { count, draft, on_save })`。
+/// 函数内轻量声明式视图宏：`aureole::aur!("./panel.aur", { count, draft, on_save })`。
 #[proc_macro]
-pub fn view_macro(input: TokenStream) -> TokenStream {
+pub fn aur(input: TokenStream) -> TokenStream {
     match expand_view_fn_macro(input) {
         Ok(ts) => ts,
         Err(msg) => compile_error(&msg),
     }
 }
 
-/// 编译期校验并展开一份 `.aurs` 样式表为静态 `aureole::StyleSheet`。
+/// 编译并校验样式表，返回可直接交给 `.stylesheet(...)` 的 `Prop<StyleSheet>`。
+/// 开发模式监视整条导入链，静态构建不读取磁盘。
 #[proc_macro]
 pub fn style_sheet(input: TokenStream) -> TokenStream {
-    match expand_style_sheet(input, false) {
-        Ok(ts) => ts,
-        Err(msg) => compile_error(&msg),
-    }
+    expand_style_sheet(input).unwrap_or_else(|msg| compile_error(&msg))
 }
 
-/// 编译期校验 `.aurs` 样式表：发布构建展开为静态 `StyleSheet`，调试+开发工具模式展开为自动热重载的 `Signal<StyleSheet>`。
-#[proc_macro]
-pub fn live_style_sheet(input: TokenStream) -> TokenStream {
-    match expand_style_sheet(input, true) {
-        Ok(ts) => ts,
-        Err(msg) => compile_error(&msg),
-    }
-}
-
-/// 为业务结构体自动派生 `From<Self> for aureole::markup::Val`，免去 `for` 循环与热重载时的手写转换样板。
+/// 为具名业务结构体和无载荷枚举自动派生 `From<Self> for aureole::markup::Val`，免去 `for` 循环与热重载时的手写转换样板。
 #[proc_macro_derive(ViewData)]
 pub fn derive_view_data(input: TokenStream) -> TokenStream {
     match expand_derive_view_data(input) {
@@ -89,7 +77,62 @@ pub fn derive_view_data(input: TokenStream) -> TokenStream {
     }
 }
 
+/// 只接受无载荷枚举，选项的身份来自 Rust 路径，不受顺序、文案或语言切换影响。
+fn derive_enum(input: TokenStream) -> Result<Option<TokenStream>, String> {
+    use proc_macro::{Delimiter, TokenTree};
+    let mut tokens = input.into_iter();
+    let Some(kind) = tokens.find(|t| matches!(t, TokenTree::Ident(i) if matches!(i.to_string().as_str(), "enum" | "struct" | "union"))) else {
+        return Ok(None);
+    };
+    if kind.to_string() != "enum" {
+        return Ok(None);
+    }
+    let Some(TokenTree::Ident(name)) = tokens.next() else { return Err("枚举缺少类型名".into()) };
+    let Some(TokenTree::Group(body)) = tokens.next() else { return Err("ViewData 的枚举不能带泛型参数".into()) };
+    let mut encode = Vec::new();
+    let mut decode = Vec::new();
+    let mut first = true;
+    let mut discriminant = false;
+    for token in body.stream() {
+        match token {
+            TokenTree::Punct(p) if p.as_char() == ',' => { first = true; discriminant = false; }
+            TokenTree::Punct(p) if p.as_char() == '=' => discriminant = true,
+            TokenTree::Ident(variant) if first => {
+                first = false;
+                let key = format!("{name}::{variant}");
+                encode.push(format!("{name}::{variant} => {key:?}"));
+                decode.push(format!("{key:?} => Some(Self::{variant})"));
+            }
+            TokenTree::Group(g) if g.delimiter() != Delimiter::Bracket && !discriminant => {
+                return Err("ViewData 选项只支持无载荷枚举，带字段的数据请用具名结构体".into());
+            }
+            _ => {}
+        }
+    }
+    if encode.is_empty() {
+        return Err("ViewData 枚举至少需要一个选项".into());
+    }
+    let code = format!(r#"
+impl ::aureole::markup::ViewChoice for {name} {{}}
+impl ::core::convert::From<{name}> for ::aureole::markup::Val {{
+    fn from(value: {name}) -> Self {{
+        Self::Str(match value {{ {} }}.to_owned())
+    }}
+}}
+impl ::aureole::markup::FromVal for {name} {{
+    fn from_val(value: &::aureole::markup::Val) -> ::core::option::Option<Self> {{
+        let ::aureole::markup::Val::Str(key) = value else {{ return None }};
+        match key.as_str() {{ {}, _ => None }}
+    }}
+}}
+"#, encode.join(","), decode.join(","));
+    code.parse().map(Some).map_err(|e| format!("无法为 {name} 生成枚举绑定，{e:?}"))
+}
+
 fn expand_derive_view_data(input: TokenStream) -> Result<TokenStream, String> {
+    if let Some(generated) = derive_enum(input.clone())? {
+        return Ok(generated);
+    }
     let info = parse_rust::parse_struct_info(input)?;
     let name = &info.name;
     let mut entries = Vec::with_capacity(info.fields.len());
@@ -123,8 +166,8 @@ pub(crate) struct CompiledComponentAsset {
 struct LoadedAssets {
     aur_abs: String,
     aur_ir: markup_syntax::ViewIr,
-    /// 顶层外部样式表：`(原始相对路径, 绝对路径, 已编译的静态 StyleSheet 代码)`（供热重载 `live_view` 监视）
-    sheets: Vec<(String, String, String)>,
+    /// 热重载初始快照，包含所有视图和样式依赖。
+    dependencies: Vec<String>,
     /// 合并外部 `.aurs` 与同文件内联 `<style>` 后的完整静态 `StyleSheet` Rust 表达式
     merged_sheet_expr: Option<String>,
     /// 顶部引入的声明式 `.aur` 子组件表
@@ -139,7 +182,7 @@ fn load_aurs_recursive(
     file_path: &Path,
     visiting: &mut Vec<PathBuf>,
     dep_paths: &mut Vec<String>,
-) -> Result<(String, HashMap<String, String>), String> {
+) -> Result<(String, markup_syntax::StyleScope), String> {
     let canon = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
     if let Some(pos) = visiting.iter().position(|p| p == &canon) {
         let chain: Vec<String> = visiting[pos..]
@@ -159,7 +202,7 @@ fn load_aurs_recursive(
     }
 
     let imports = scan_aurs_imports(&src).map_err(|d| d.format_with(&abs, &src))?;
-    let mut inherited_vars: HashMap<String, String> = HashMap::new();
+    let mut inherited_vars = markup_syntax::StyleScope::default();
     let mut sheet_exprs: Vec<String> = Vec::new();
     for imp in imports {
         let child_path = path::resolve_relative_to(file_path, &imp.path);
@@ -168,15 +211,13 @@ fn load_aurs_recursive(
         sheet_exprs.push(child_code);
     }
 
-    let ir = parse_aurs_with_vars(&src, &inherited_vars).map_err(|d| d.format_with(&abs, &src))?;
+    let ir = parse_aurs_in(&src, &inherited_vars).map_err(|d| d.format_with(&abs, &src))?;
     let errs = validate_sheet(&ir);
     if !errs.is_empty() {
         visiting.pop();
         return Err(format_diagnostics(&abs, &src, &errs));
     }
-    for v in &ir.vars {
-        inherited_vars.insert(v.name.clone(), v.value.clone());
-    }
+    inherited_vars = ir.scope.clone();
     let own_code = codegen_sheet::gen_static_sheet(&ir)?;
     sheet_exprs.push(own_code);
     visiting.pop();
@@ -198,6 +239,7 @@ fn load_and_validate_aur(explicit: Option<&str>) -> Result<LoadedAssets, String>
     for dep in &dep_paths {
         dep_includes.push_str(&format!("const _: &[u8] = ::core::include_bytes!({dep:?});"));
     }
+    loaded.dependencies = dep_paths.into_iter().filter(|path| path != &loaded.aur_abs).collect();
     loaded.dep_includes = dep_includes;
     Ok(loaded)
 }
@@ -228,11 +270,10 @@ fn load_aur_recursive(
     let aur_ir = parse_aur(&aur_src).map_err(|d| d.format_with(&aur_abs, &aur_src))?;
 
     // 1. 加载外部 `.aurs` 样式表并收集其导出的 `$var`（供同文件内联 `<style>` 继承）
-    let mut sheets = Vec::new();
-    let mut external_vars = HashMap::new();
+    let mut all_sheet_exprs = Vec::new();
+    let mut external_vars = markup_syntax::StyleScope::default();
     for s_use in &aur_ir.styles {
         let s_path: PathBuf = path::resolve_relative_to(aur_path, &s_use.path);
-        let s_abs = s_path.display().to_string();
         let mut visiting = Vec::new();
         let (mut static_sheet, vars) = load_aurs_recursive(&s_path, &mut visiting, dep_paths)
             .map_err(|e| format!("处理 `.aur` 引用的样式表 `{}` 失败：{e}", s_use.path))?;
@@ -240,18 +281,17 @@ fn load_aur_recursive(
             static_sheet = format!("({static_sheet}).scoped()");
         }
         external_vars.extend(vars);
-        sheets.push((s_use.path.clone(), s_abs, static_sheet));
+        all_sheet_exprs.push(static_sheet);
     }
 
     // 2. 结合外部样式变量严格校验 `.aur` 视图与内联样式
-    let errs = validate_view_with_vars(&aur_ir, &external_vars);
+    let errs = validate_view_structure(&aur_ir);
     if !errs.is_empty() {
         visiting_aur.pop();
         return Err(format_diagnostics(&aur_abs, &aur_src, &errs));
     }
 
     // 3. 编译全部同文件内联 `<style [scoped]>` / `style [scoped] { ... }` 块
-    let mut all_sheet_exprs: Vec<String> = sheets.iter().map(|(_, _, code)| code.clone()).collect();
     let mut acc_vars = external_vars;
     for inline in &aur_ir.inline_styles {
         let delta = inline.content_span.start;
@@ -266,16 +306,14 @@ fn load_aur_recursive(
             acc_vars.extend(child_vars);
             inline_parts.push(child_code);
         }
-        let sheet_ir = parse_aurs_with_vars(&inline.source, &acc_vars)
+        let sheet_ir = parse_aurs_in(&inline.source, &acc_vars)
             .map_err(|d| d.shift(delta).format_with(&aur_abs, &aur_src))?;
         let s_errs: Vec<_> = validate_sheet(&sheet_ir).into_iter().map(|d| d.shift(delta)).collect();
         if !s_errs.is_empty() {
             visiting_aur.pop();
             return Err(format_diagnostics(&aur_abs, &aur_src, &s_errs));
         }
-        for v in &sheet_ir.vars {
-            acc_vars.insert(v.name.clone(), v.value.clone());
-        }
+        acc_vars = sheet_ir.scope.clone();
         let own_code = codegen_sheet::gen_static_sheet(&sheet_ir)?;
         inline_parts.push(own_code);
         let mut block_code = merge_expr_list(&inline_parts).unwrap_or_else(|| "::aureole::StyleSheet::new()".to_owned());
@@ -301,6 +339,8 @@ fn load_aur_recursive(
             let child_path = path::resolve_relative_to(aur_path, &imp.source);
             let child = load_aur_recursive(&child_path, visiting_aur, dep_paths)
                 .map_err(|e| format!("加载引入的组件 `{}` (`{}`) 失败：{e}", imp.alias, imp.source))?;
+            let errors = markup_syntax::slots::validate_import(&aur_ir, &imp.alias, &child.aur_ir);
+            if !errors.is_empty() { return Err(markup_syntax::format_diagnostics(&aur_abs, &aur_src, &errors)); }
             components.insert(
                 imp.alias.clone(),
                 CompiledComponentAsset {
@@ -319,7 +359,7 @@ fn load_aur_recursive(
     Ok(LoadedAssets {
         aur_abs,
         aur_ir,
-        sheets,
+        dependencies: Vec::new(),
         merged_sheet_expr,
         components,
         rust_aliases,
@@ -336,6 +376,51 @@ fn merge_expr_list(exprs: &[String]) -> Option<String> {
     Some(acc)
 }
 
+/// 将编译期已知的简单 Rust 构造器登记到当前视图，不跨窗口共享。
+/// 只为参数形状一致的无参或文本字面量构造器生成，复杂原生参数由局部工厂接管。
+fn component_bindings(loaded: &LoadedAssets) -> String {
+    fn collect(
+        ir: &markup_syntax::ViewIr,
+        children: &HashMap<String, CompiledComponentAsset>,
+        aliases: &HashMap<String, String>,
+        signatures: &mut std::collections::BTreeMap<String, Option<usize>>,
+    ) {
+        use markup_syntax::{ExprIr, LiteralIr, schema};
+        ir.root.visit_elements(&mut |el| {
+            if !schema::is_custom_component(&el.tag) || children.contains_key(&el.tag) {
+                return;
+            }
+            let name = aliases.get(&el.tag).unwrap_or(&el.tag);
+            let simple = el.args.iter().all(|v| matches!(v, ExprIr::Literal(LiteralIr::Str(_), _)))
+                && el.attrs.iter().all(|a| schema::prop_spec(&a.name).is_some()
+                    || schema::is_shorthand_prop(&a.name) || schema::is_element_special_attr(&a.name))
+                && el.events.iter().all(|e| schema::is_event(&e.name));
+            let arity = simple.then_some(el.args.len());
+            signatures.entry(name.clone()).and_modify(|old| {
+                if *old != arity { *old = None; }
+            }).or_insert(arity);
+        });
+        for child in children.values() {
+            collect(&child.ir, &child.components, &child.rust_aliases, signatures);
+        }
+    }
+
+    let mut signatures = std::collections::BTreeMap::new();
+    collect(&loaded.aur_ir, &loaded.components, &loaded.rust_aliases, &mut signatures);
+    let mut code = String::new();
+    for (name, arity) in signatures {
+        let Some(n) = arity else { continue };
+        let values = (0..n).map(|i| format!("__args[{i}].as_str()")).collect::<Vec<_>>().join(", ");
+        code.push_str(&format!(r#"
+            __bindings = __bindings.__component({name:?}, {n}, |__props| {{
+                let __args: ::std::vec::Vec<_> = __props.args().iter().map(|v| v.to_display_string()).collect();
+                ::aureole::View::into_element({name}({values})).children(__props.into_children())
+            }});
+        "#));
+    }
+    code
+}
+
 fn expand_view_attr(attr: TokenStream, item: TokenStream) -> Result<TokenStream, String> {
     let explicit = parse_rust::parse_optional_string_arg(attr)?;
     let info = parse_rust::parse_struct_info(item.clone())?;
@@ -347,7 +432,7 @@ fn expand_view_attr(attr: TokenStream, item: TokenStream) -> Result<TokenStream,
     let env = ViewGenEnv {
         components: &loaded.components,
         rust_aliases: &loaded.rust_aliases,
-        has_default_slot: false,
+        slots: None,
     };
     let binding_checks = check_struct_bindings(&info, &loaded, &ctx)?;
     let static_body = codegen_view::gen_static_view(
@@ -359,6 +444,7 @@ fn expand_view_attr(attr: TokenStream, item: TokenStream) -> Result<TokenStream,
 
     // 热重载分支：用三级自动解引用探针接入全部可绑定字段与插槽 + 调用 `#[view_methods]` 生成的固有方法
     let mut hot_binds = String::from("let mut __bindings = ::aureole::markup::ViewBindings::new();");
+    hot_binds.push_str(&component_bindings(&loaded));
     for f in &info.fields {
         hot_binds.push_str(&format!(
             "let __probe = ::aureole::markup::BindProbe::new(self.{f}.clone());
@@ -368,10 +454,6 @@ fn expand_view_attr(attr: TokenStream, item: TokenStream) -> Result<TokenStream,
     }
     hot_binds.push_str("__bindings = self.__aureole_register_methods(__bindings);");
 
-    let mut sheet_pairs = Vec::with_capacity(loaded.sheets.len());
-    for (rel, abs, _) in &loaded.sheets {
-        sheet_pairs.push(format!("({rel:?}, ::core::include_str!({abs:?}))"));
-    }
     let aur_abs = &loaded.aur_abs;
     let dep_includes = &loaded.dep_includes;
 
@@ -399,10 +481,10 @@ impl ::aureole::View for {struct_name} {{
                 }}
                 impl __DefaultViewBindings for &{struct_name} {{}}
                 __bindings = (&self).register_view_methods(__bindings);
-                ::aureole::markup::live_view(
+                ::aureole::markup::__private::watch_view(
                     {aur_abs:?},
                     ::core::include_str!({aur_abs:?}),
-                    &[{sheets}],
+                    &[{sources}],
                     __bindings,
                 )
             }},
@@ -414,7 +496,7 @@ impl ::aureole::View for {struct_name} {{
     }}
 }}
 "#,
-        sheets = sheet_pairs.join(", ")
+        sources = embedded_sources(&loaded.dependencies)
     );
 
     let mut out = item;
@@ -433,6 +515,15 @@ fn check_struct_bindings(info: &parse_rust::StructInfo, loaded: &LoadedAssets, c
     Ok(bindings::method_checks_code(&info.name, &found.maybe_methods))
 }
 
+fn action_call(target: &str, count: usize) -> String {
+    let args = (0..count).map(|i| format!("__a{i}")).collect::<Vec<_>>();
+    let pattern = args.iter().map(|a| format!("Some({a})")).collect::<Vec<_>>().join(", ");
+    let values = (0..count).map(|i| format!("__args.get({i}).and_then(::aureole::markup::FromVal::from_val)"))
+        .collect::<Vec<_>>().join(", ");
+    let joined = args.join(", ");
+    format!("move |__args| {{ if let ({pattern},) = ({values},) {{ {target}({joined}); }} }}")
+}
+
 fn expand_view_methods(item: TokenStream) -> Result<TokenStream, String> {
     let info = parse_rust::parse_impl_info(item.clone())?;
     let mut reg_lines = String::new();
@@ -442,9 +533,14 @@ fn expand_view_methods(item: TokenStream) -> Result<TokenStream, String> {
             reg_lines.push_str(&format!(
                 "let __m_this = self.clone(); __bindings = __bindings.bind_action({mname:?}, move || {{ __m_this.{mname}(); }});"
             ));
-        } else if !m.has_return && m.param_count == 1 {
+        } else if !m.has_return && m.event_ref {
             reg_lines.push_str(&format!(
-                "let __m_this = self.clone(); __bindings = __bindings.bind_action_args({mname:?}, move |__args| {{ if let ::core::option::Option::Some(__a0) = __args.first().and_then(::aureole::markup::FromVal::from_val) {{ __m_this.{mname}(__a0); }} }});"
+                "let __m_this = self.clone(); __bindings = __bindings.bind_event({mname:?}, move |__event| __m_this.{mname}(__event));"
+            ));
+        } else if !m.has_return {
+            let call = action_call(&format!("__m_this.{mname}"), m.param_count);
+            reg_lines.push_str(&format!(
+                "let __m_this = self.clone(); __bindings = __bindings.bind_action_args({mname:?}, {call});"
             ));
         } else if m.returns_impl_view && m.param_count == 0 {
             reg_lines.push_str(&format!(
@@ -499,7 +595,7 @@ fn expand_view_fn_macro(input: TokenStream) -> Result<TokenStream, String> {
     let env = ViewGenEnv {
         components: &loaded.components,
         rust_aliases: &loaded.rust_aliases,
-        has_default_slot: false,
+        slots: None,
     };
     let static_body = codegen_view::gen_static_view(
         &loaded.aur_ir,
@@ -515,11 +611,17 @@ fn expand_view_fn_macro(input: TokenStream) -> Result<TokenStream, String> {
 
     let arg_handlers = codegen_view::collect_arg_event_handlers(&loaded.aur_ir);
     let mut hot_binds = String::from("let mut __bindings = ::aureole::markup::ViewBindings::new();");
+    hot_binds.push_str(&component_bindings(&loaded));
     for (name, expr) in &args.bindings {
-        if arg_handlers.contains(name) {
-            hot_binds.push_str(&format!(
-                "let __fn_{name} = {expr}; __bindings = __bindings.bind_action_args({name:?}, move |__args| {{ if let ::core::option::Option::Some(__a0) = __args.first().and_then(::aureole::markup::FromVal::from_val) {{ (__fn_{name})(__a0); }} }});"
-            ));
+        if let Some(kind) = arg_handlers.get(name) {
+            let bind = match kind {
+                codegen_view::Callback::Event(ty) => format!("bind_event::<::aureole::{ty}>({name:?}, __fn_{name})"),
+                codegen_view::Callback::Values(count) => {
+                    let call = action_call(&format!("(__fn_{name})"), *count);
+                    format!("bind_action_args({name:?}, {call})")
+                }
+            };
+            hot_binds.push_str(&format!("let __fn_{name} = {expr}; __bindings = __bindings.{bind};"));
         } else {
             hot_binds.push_str(&format!(
                 "let __probe = ::aureole::markup::BindProbe::new({expr});
@@ -529,10 +631,6 @@ fn expand_view_fn_macro(input: TokenStream) -> Result<TokenStream, String> {
         }
     }
 
-    let mut sheet_pairs = Vec::with_capacity(loaded.sheets.len());
-    for (rel, abs, _) in &loaded.sheets {
-        sheet_pairs.push(format!("({rel:?}, ::core::include_str!({abs:?}))"));
-    }
     let aur_abs = &loaded.aur_abs;
     let dep_includes = &loaded.dep_includes;
 
@@ -544,10 +642,10 @@ fn expand_view_fn_macro(input: TokenStream) -> Result<TokenStream, String> {
             #[allow(unused_imports)]
             use ::aureole::markup::{{BindProbeFallback as _, BindProbeHit as _, BindProbeSlot as _}};
             {hot_binds}
-            ::aureole::markup::live_view(
+            ::aureole::markup::__private::watch_view(
                 {aur_abs:?},
                 ::core::include_str!({aur_abs:?}),
-                &[{sheets}],
+                &[{sources}],
                 __bindings,
             )
         }},
@@ -557,13 +655,17 @@ fn expand_view_fn_macro(input: TokenStream) -> Result<TokenStream, String> {
         }}
     )
 }}"#,
-        sheets = sheet_pairs.join(", ")
+        sources = embedded_sources(&loaded.dependencies)
     );
 
-    generated.parse().map_err(|e| format!("`view!` 展开失败：{e:?}"))
+    generated.parse().map_err(|e| format!("`aur!` 展开失败：{e:?}"))
 }
 
-fn expand_style_sheet(input: TokenStream, live: bool) -> Result<TokenStream, String> {
+fn embedded_sources(paths: &[String]) -> String {
+    paths.iter().map(|p| format!("({p:?}, ::core::include_str!({p:?}))")).collect::<Vec<_>>().join(", ")
+}
+
+fn expand_style_sheet(input: TokenStream) -> Result<TokenStream, String> {
     let rel = parse_rust::parse_required_string_arg(input)?;
     let s_path = path::resolve_asset_path(Some(&rel), "aurs")?;
     let s_abs = s_path.display().to_string();
@@ -576,24 +678,15 @@ fn expand_style_sheet(input: TokenStream, live: bool) -> Result<TokenStream, Str
         dep_includes.push_str(&format!("const _: &[u8] = ::core::include_bytes!({dep:?});"));
     }
 
-    let generated = if live {
-        format!(
-            r#"{{
+    let generated = format!(
+        r#"{{
     {dep_includes}
     ::aureole::markup::__dispatch_backend!(
-        hot: {{ ::aureole::markup::live_style_sheet({s_abs:?}, ::core::include_str!({s_abs:?})) }},
-        static: {{ {static_sheet} }}
+        hot: {{ ::aureole::markup::__private::watch_sheet({s_abs:?}, {static_sheet}) }},
+        static: {{ ::aureole::Prop::Static({static_sheet}) }}
     )
 }}"#
-        )
-    } else {
-        format!(
-            r#"{{
-    {dep_includes}
-    {static_sheet}
-}}"#
-        )
-    };
+    );
     generated.parse().map_err(|e| format!("`style_sheet!` 展开失败：{e:?}"))
 }
 

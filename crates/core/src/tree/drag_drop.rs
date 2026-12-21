@@ -871,7 +871,7 @@ impl Tree {
         let values = ghost.values();
         let shadow_opacity = ghost.shadow();
         let center = [painted[0] + b.width * 0.5, painted[1] + b.height * 0.5];
-        let base = |key, parent, values| LayerInfo { key, parent, base: Affine::IDENTITY, base_opacity: 1.0, center, values, group: false, filter: crate::visual_effects::Filter::NONE, depth: None };
+        let base = |key, parent, values| LayerInfo { key, parent, base: Affine::IDENTITY, base_opacity: 1.0, center, values, group: false, filter: crate::visual_effects::Filter::NONE, sticky: None, depth: None };
         layers.push(base(ghost_key(id), 0, values));
         let layer = layers.len() as u32;
         let identity = LayerValues { translate: [0.0; 2], scale: 1.0, rotation: 0.0, opacity: shadow_opacity, offset: [0.0; 2], blur: 0.0 };

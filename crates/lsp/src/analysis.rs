@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use aureole_core::property::PropId;
 use markup_syntax::{
-    NodeIr, SyntaxDialect, detect_dialect, parse_aur, parse_aurs_with_vars, schema,
+    NodeIr, SyntaxDialect, detect_dialect, parse_aur, parse_aurs_in, schema,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use crate::catalog;
 use crate::diagnostics::LspDiagnostic;
 use crate::position::{Location, Position, Range, TextIndex, clamp_to_char_boundary};
 use crate::workspace::{
-    DocKind, Workspace, collect_sheet_symbols, collect_single_aur_classes_and_parts,
+    DocKind, Workspace, collect_single_aur_classes_and_parts,
     extract_aur_component_imports, file_start_location, find_inline_style_at, format_selector,
 };
 
@@ -179,6 +179,22 @@ fn complete_aur(ws: &Workspace, uri: &str, text: &str, offset: usize) -> Vec<Com
     let prefix = &text[..offset];
     let dialect = detect_dialect(text).unwrap_or(SyntaxDialect::Block);
 
+    if let Some(start) = inline_declarations_start(prefix) {
+        let body = &prefix[start..];
+        let vars = scan_local_aurs_vars(body);
+        if let Some(tok) = trailing_dollar_prefix(body) {
+            return complete_theme_tokens(tok, None, Some(&vars));
+        }
+        return match declaration_value(body) {
+            Some(prop) => complete_aurs_decl_value(prop, &vars),
+            None => style_property_items(),
+        };
+    }
+
+    if let Some(items) = complete_slot_names(ws, uri, text, prefix, dialect) {
+        return items;
+    }
+
     // 1a. 组件路径补全：`import Card from "./...` 或 `<import from="./...`
     if is_in_aur_import_path(prefix) {
         return ws
@@ -260,6 +276,61 @@ fn complete_aur(ws: &Workspace, uri: &str, text: &str, offset: usize) -> Vec<Com
     complete_aur_nodes(text, dialect)
 }
 
+// 输入中的视图可能还没有闭合。先用完整语法树找直接宿主，必要时退到最近的组件起始处。
+fn complete_slot_names(ws: &Workspace, uri: &str, text: &str, prefix: &str, dialect: SyntaxDialect) -> Option<Vec<CompletionItem>> {
+    use markup_syntax::slots;
+    let (before, raw) = match dialect {
+        SyntaxDialect::Tag => prefix.rsplit_once("<fill")?,
+        SyntaxDialect::Block => prefix.rsplit_once("fill(")?,
+    };
+    let raw = match dialect {
+        SyntaxDialect::Tag => raw.trim_start().strip_prefix("name")?.trim_start().strip_prefix('=')?,
+        SyntaxDialect::Block => raw,
+    };
+    let partial = raw.trim_start().strip_prefix('"')?;
+    if !partial.chars().all(markup_syntax::lexer::is_ident_continue) { return None; }
+    let imports = extract_aur_component_imports(text);
+    let mut parent = None;
+    let mut supplied = HashSet::new();
+    if let Ok(view) = parse_aur(text) {
+        view.root.visit_elements(&mut |el| {
+            if el.children.iter().any(|n| matches!(n, NodeIr::Element(f) if f.tag == "fill" && f.span.start == before.len())) {
+                parent = Some(el.tag.clone());
+                supplied.extend(el.attrs.iter().map(|a| a.name.clone()));
+                for n in &el.children {
+                    if let NodeIr::Element(f) = n && f.tag == "fill" && f.span.start != before.len()
+                        && let Some(name) = slots::fill_name(f)
+                    {
+                        supplied.insert(name.to_owned());
+                    }
+                }
+            }
+        });
+    }
+    let import = imports.iter().filter(|i| i.is_aur).filter_map(|i| {
+        if let Some(parent) = &parent {
+            return (parent == &i.alias).then_some((0, i));
+        }
+        let offset = match dialect {
+            SyntaxDialect::Tag => before.rfind(&format!("<{}", i.alias)),
+            SyntaxDialect::Block => before.rfind(&i.alias),
+        }?;
+        Some((offset, i))
+    }).max_by_key(|(offset, _)| *offset)?.1;
+    let (_, _, source) = ws.resolve_target(uri, &import.source)?;
+    let component = parse_aur(&source?).ok()?;
+    let mut items = Vec::new();
+    component.root.visit_elements(&mut |el| {
+        if el.tag == "slot" {
+            let name = slots::outlet(el);
+            if name != slots::DEFAULT_SLOT && name.starts_with(partial) && supplied.insert(name.to_owned()) {
+                items.push(value_item(name, &format!("{} 的具名插槽", import.alias), "0"));
+            }
+        }
+    });
+    Some(items)
+}
+
 fn complete_aur_nodes(text: &str, dialect: SyntaxDialect) -> Vec<CompletionItem> {
     let mut items = Vec::new();
     // 顶部样式/组件引入与控制流
@@ -307,6 +378,8 @@ fn complete_aur_nodes(text: &str, dialect: SyntaxDialect) -> Vec<CompletionItem>
         let spec = catalog::element_spec(el.tag);
         let allows_children = spec.is_some_and(|s| s.allows_children);
         let snippet = match (dialect, allows_children) {
+            (SyntaxDialect::Block, _) if el.tag == "fill" => "fill(\"${1:header}\") {\n    $0\n}".to_owned(),
+            (SyntaxDialect::Tag, _) if el.tag == "fill" => "fill name=\"${1:header}\">\n    $0\n</fill>".to_owned(),
             (SyntaxDialect::Block, true) => format!("{} {{\n    $0\n}}", el.tag),
             (SyntaxDialect::Block, false) if el.tag == "spacer" => "spacer".to_owned(),
             (SyntaxDialect::Block, false) => format!("{}($0)", el.tag),
@@ -386,7 +459,7 @@ fn complete_aur_attr_names(tag: Option<&str>, dialect: SyntaxDialect) -> Vec<Com
 
     // 4. 全部核心属性（从 aureole-core 读取文档与类型）
     for prop in schema::CORE_PROPS {
-        if seen.insert(prop.name) {
+        if tag.is_none_or(|name| schema::allows_core_property(name, prop.name)) && seen.insert(prop.name) {
             let detail = PropId::from_name(prop.name).map(|id| id.metadata().value_type.to_owned());
             let doc = catalog::core_prop_markdown(prop.name).map(MarkupContent::markdown);
             items.push(CompletionItem {
@@ -436,13 +509,13 @@ fn complete_aur_attr_value(
     let mut items = Vec::new();
 
     if attr == "placement" && tag == Some("overlay") {
-        for &p in catalog::OVERLAY_PLACEMENTS {
+        for &p in schema::OVERLAY_PLACEMENTS {
             items.push(value_item(p, "浮层放置方向", "0"));
         }
         return items;
     }
 
-    if schema::is_event(attr) || matches!(attr, "value" | "checked" | "open" | "of" | "target" | "focus_handle" | "when" | "each") || in_event_or_expr {
+    if schema::is_event(attr) || matches!(attr, "value" | "open" | "of" | "target" | "focus_handle" | "when" | "each") || in_event_or_expr {
         items.extend(complete_rust_bindings(ws, uri, text, offset));
     }
 
@@ -453,7 +526,7 @@ fn complete_aur_attr_value(
             items.push(value_item(c, &format!("`{attr}` 可选值"), "0"));
         }
     }
-    if matches!(attr, "full_width" | "full_height" | "full_size" | "code" | "modal" | "auto_focus" | "passthrough" | "vertical" | "horizontal" | "seconds" | "twelve_hour" | "clearable" | "droppable") {
+    if matches!(attr, "full_width" | "full_height" | "full_size" | "code" | "modal" | "auto_focus" | "passthrough") || schema::is_control_flag(attr) {
         items.push(value_item("true", "布尔值", "0"));
         items.push(value_item("false", "布尔值", "0"));
     }
@@ -512,14 +585,16 @@ fn complete_aurs_inner(
     uri: &str,
     text: &str,
     offset: usize,
-    extra_inherited_vars: Option<&HashMap<String, String>>,
+    extra_inherited_vars: Option<&markup_syntax::StyleScope>,
     override_aur_symbols: Option<(Vec<String>, Vec<String>)>,
 ) -> Vec<CompletionItem> {
     let prefix = &text[..offset];
     let resolved = ws.resolve_aurs_imports(uri, text);
-    let local_vars = scan_local_aurs_vars(text);
+    let local_vars = scan_local_aurs_vars(prefix);
     let mut base_vars = extra_inherited_vars.cloned().unwrap_or_default();
     base_vars.extend(resolved.inherited_vars);
+    let inherited = base_vars;
+    let base_vars = inherited.vars.clone();
     let aur_classes_and_parts = || {
         override_aur_symbols
             .clone()
@@ -545,8 +620,10 @@ fn complete_aurs_inner(
 
     // 2. `@media (...)` 条件补全
     if is_in_aurs_media_parens(prefix) {
+        let container = prefix.rfind("@container") > prefix.rfind("@media");
         return catalog::MEDIA_DOCS
             .iter()
+            .filter(|m| !container || !matches!(m.name, "dark" | "light" | "min_scale" | "max_scale" | "reduced_motion"))
             .map(|m| CompletionItem {
                 label: m.name.to_owned(),
                 kind: KIND_KEYWORD,
@@ -622,23 +699,35 @@ fn complete_aurs_inner(
     if let Some(prop) = detect_aurs_decl_value_prop(prefix) {
         let mut combined_vars = base_vars.clone();
         combined_vars.extend(local_vars);
-        return complete_aurs_decl_value(&prop, &combined_vars);
+        let mut items = complete_aurs_decl_value(&prop, &combined_vars);
+        if prop == "animation" {
+            for name in inherited.animations() {
+                items.push(snippet_item(name, &format!("{name} ${{1:180ms}} ${{2:ease_out}}"), "引入的关键帧", "0"));
+            }
+            for tail in text.split("@keyframes").skip(1) {
+                let name = tail.trim_start().split(|c: char| c.is_whitespace() || c == '{').next().unwrap_or_default();
+                if !name.is_empty() && name.chars().all(markup_syntax::lexer::is_ident_continue) {
+                    items.push(snippet_item(name, &format!("{name} ${{1:180ms}} ${{2:ease_out}}"), "本样式表内的关键帧", "0"));
+                }
+            }
+        }
+        return items;
     }
 
     // 6. 单冒号状态伪类补全（在选择器位置输入 `:` 如 `&:hov` 或 `button:`）
     if is_in_aurs_state_pseudo(prefix) {
-        return catalog::STATE_DOCS
-            .iter()
-            .map(|st| CompletionItem {
+        return catalog::STATE_DOCS.iter().chain(catalog::POSITION_DOCS).map(|st| {
+            let argument = st.name.starts_with("nth_");
+            CompletionItem {
                 label: st.name.to_owned(),
                 kind: KIND_ENUM,
-                detail: Some("交互状态伪类".to_owned()),
+                detail: Some("样式伪类".to_owned()),
                 documentation: Some(MarkupContent::markdown(st.summary)),
-                insert_text: None,
-                insert_text_format: None,
+                insert_text: argument.then(|| format!("{}(${{1:odd}})", st.name)),
+                insert_text_format: argument.then_some(2),
                 sort_text: Some(format!("0_{}", st.name)),
-            })
-            .collect();
+            }
+        }).collect();
     }
 
     // 7. 点号类选择器补全（`.car` -> 从同文件/同目录 `.aur` 推荐）
@@ -661,38 +750,25 @@ fn complete_aurs_inner(
     // 8. 规则块内部：推荐样式属性 + 简写 + 嵌套 `@media`
     if brace_depth_at(prefix) > 0 {
         let mut items = Vec::new();
+        items.push(snippet_item("@include", "@include ${1:panel}($2);", "应用样式组合", "00"));
+        for (name, params) in inherited.mixins() {
+            let args = params.iter().enumerate().map(|(i, s)| format!("${{{}:{s}}}", i+1)).collect::<Vec<_>>().join(", ");
+            items.push(snippet_item(name, &format!("@include {name}({args});"), "引入的样式组合", "00"));
+        }
         items.push(snippet_item("@media", "@media ($1) {\n    $0\n}", "嵌套响应式条件块", "00"));
-        for sh in catalog::SHORTHAND_DOCS {
-            items.push(CompletionItem {
-                label: sh.name.to_owned(),
-                kind: KIND_PROPERTY,
-                detail: Some(sh.value_hint.to_owned()),
-                documentation: Some(MarkupContent::markdown(sh.summary)),
-                insert_text: Some(format!("{}: $0;", sh.name)),
-                insert_text_format: Some(2),
-                sort_text: Some(format!("1_{}", sh.name)),
-            });
-        }
-        for prop in schema::CORE_PROPS.iter().filter(|p| p.styleable) {
-            let detail = PropId::from_name(prop.name).map(|id| id.metadata().value_type.to_owned());
-            let doc = catalog::core_prop_markdown(prop.name).map(MarkupContent::markdown);
-            items.push(CompletionItem {
-                label: prop.name.to_owned(),
-                kind: KIND_PROPERTY,
-                detail,
-                documentation: doc,
-                insert_text: Some(format!("{}: $0;", prop.name)),
-                insert_text_format: Some(2),
-                sort_text: Some(format!("2_{}", prop.name)),
-            });
-        }
+        items.push(snippet_item("@container", "@container ${1:panel} (${2:min_width: 400px}) {\n    $0\n}", "按祖先容器尺寸布局", "01"));
+        items.extend(style_property_items());
         return items;
     }
 
     // 9. 文件顶层：推荐 `@import`、`@media`、同文件/同目录 `.aur` 类名、内置元素/控件标签
-    let mut items = Vec::new();
-    items.push(snippet_item("@import", "@import \"./$1.aurs\";", "引入共享样式表（自动继承 `$var`）", "00"));
-    items.push(snippet_item("@media", "@media ($1) {\n    $0\n}", "响应式条件规则块", "01"));
+    let mut items = vec![
+        snippet_item("@import", "@import \"./$1.aurs\";", "引入共享样式表（自动继承 `$var`）", "00"),
+        snippet_item("@media", "@media ($1) {\n    $0\n}", "响应式条件规则块", "01"),
+        snippet_item("@mixin", "@mixin ${1:panel}(\\$pad) {\n    padding: \\$pad;\n}", "定义可复用的样式组合", "01"),
+        snippet_item("@keyframes", "@keyframes ${1:appear} {\n    0% { opacity: 0; }\n    100% { opacity: 1; }\n}", "定义关键帧", "01"),
+        snippet_item("@container", "@container ${1:panel} (${2:min_width: 400px}) {\n    $0\n}", "按祖先容器尺寸布局", "01"),
+    ];
     let (classes, _) = aur_classes_and_parts();
     for c in classes {
         items.push(CompletionItem {
@@ -719,9 +795,58 @@ fn complete_aurs_inner(
     items
 }
 
+fn style_property_items() -> Vec<CompletionItem> {
+    let mut items = Vec::new();
+    for sh in catalog::SHORTHAND_DOCS {
+        items.push(CompletionItem {
+            label: sh.name.to_owned(),
+            kind: KIND_PROPERTY,
+            detail: Some(sh.value_hint.to_owned()),
+            documentation: Some(MarkupContent::markdown(sh.summary)),
+            insert_text: Some(format!("{}: $0;", sh.name)),
+            insert_text_format: Some(2),
+            sort_text: Some(format!("1_{}", sh.name)),
+        });
+    }
+    for prop in schema::CORE_PROPS.iter().filter(|p| p.styleable) {
+        let detail = PropId::from_name(prop.name).map(|id| id.metadata().value_type.to_owned());
+        let doc = catalog::core_prop_markdown(prop.name).map(MarkupContent::markdown);
+        items.push(CompletionItem {
+            label: prop.name.to_owned(),
+            kind: KIND_PROPERTY,
+            detail,
+            documentation: doc,
+            insert_text: Some(format!("{}: $0;", prop.name)),
+            insert_text_format: Some(2),
+            sort_text: Some(format!("2_{}", prop.name)),
+        });
+    }
+    items
+}
+
 fn complete_aurs_decl_value(prop: &str, vars: &HashMap<String, String>) -> Vec<CompletionItem> {
     let mut items = Vec::new();
 
+    if prop == "animation" {
+        items.push(value_item("none", "取消动画，交还基础样式", "1"));
+        items.push(snippet_item("delay", "delay(${1:80ms})", "首轮延迟", "1"));
+        items.push(snippet_item("times", "times(${1:2})", "播放轮数", "1"));
+        items.push(value_item("forever", "一直循环", "1"));
+        items.push(value_item("alternate", "偶数轮倒放", "1"));
+        for &(curve, desc) in catalog::TRANSITION_CURVES { items.push(value_item(curve, desc, "2")); }
+        return items;
+    }
+    if matches!(prop, "columns" | "rows" | "auto_columns" | "auto_rows") {
+        if matches!(prop, "columns" | "rows") { items.push(value_item("subgrid", "沿用父网格轨道和间距", "0")); }
+        items.push(snippet_item("repeat", "repeat(${1:2}, ${2:1fr})", "重复轨道组", "0"));
+        items.push(snippet_item("min_max", "min_max(${1:0}, ${2:1fr})", "轨道上下限", "0"));
+        for group in ["auto_fit", "auto_fill"] {
+            items.push(snippet_item(group, &format!("{group}(min_max(${{1:160px}}, 1fr))"), "按可用空间重复轨道组", "0"));
+        }
+    }
+    if prop == "grid_areas" {
+        items.push(snippet_item("grid_areas", "\"heading heading\" \"nav main\"", "等宽矩形命名区域", "0"));
+    }
     if prop == "transition" {
         for p in schema::CORE_PROPS.iter().filter(|p| p.styleable) {
             if PropId::from_name(p.name).is_some_and(|id| id.metadata().animation.is_some()) {
@@ -875,7 +1000,8 @@ fn snippet_item(label: &str, snippet: &str, detail: &str, sort_prefix: &str) -> 
 pub fn hover(ws: &Workspace, uri: &str, kind: DocKind, text: &str, pos: Position) -> Option<Hover> {
     let idx = TextIndex::new(text);
     let offset = clamp_to_char_boundary(text, idx.offset_at(text, pos));
-    let in_inline_style = kind == DocKind::Aur && find_inline_style_at(text, offset).is_some();
+    let style_start = (kind == DocKind::Aur).then(|| style_body_start(text, offset)).flatten();
+    let in_inline_style = style_start.is_some();
     let style_like = kind == DocKind::Aurs || in_inline_style;
     let (word, start, end) = word_at(text, offset)?;
     let range = Some(Range::new(idx.position_at(text, start), idx.position_at(text, end)));
@@ -884,11 +1010,7 @@ pub fn hover(ws: &Workspace, uri: &str, kind: DocKind, text: &str, pos: Position
     if start > 0 && text.as_bytes()[start - 1] == b'$' {
         let full_range = Some(Range::new(idx.position_at(text, start - 1), idx.position_at(text, end)));
         if style_like {
-            let local_vars = if let Some((s, e, _)) = find_inline_style_at(text, offset) {
-                scan_local_aurs_vars(&text[s..e])
-            } else {
-                scan_local_aurs_vars(text)
-            };
+            let local_vars = scan_local_aurs_vars(&text[style_start.unwrap_or(0)..offset]);
             if let Some(val) = local_vars.get(word) {
                 return Some(Hover {
                     contents: MarkupContent::markdown(format!("```aurs\n${word}: {val};\n```\n\n当前样式块声明的样式变量。")),
@@ -932,7 +1054,7 @@ pub fn hover(ws: &Workspace, uri: &str, kind: DocKind, text: &str, pos: Position
     if style_like
         && start >= 1
         && text.as_bytes()[start - 1] == b':'
-        && let Some(st) = catalog::state_doc(word)
+        && let Some(st) = catalog::state_doc(word).or_else(|| catalog::POSITION_DOCS.iter().find(|p| p.name == word))
     {
         let full_range = Some(Range::new(idx.position_at(text, start - 1), idx.position_at(text, end)));
         return Some(Hover {
@@ -995,7 +1117,7 @@ pub fn hover(ws: &Workspace, uri: &str, kind: DocKind, text: &str, pos: Position
         });
     }
 
-    // 8. 核心 132 条属性（实时取自 aureole-core）
+    // 8. 核心属性（实时取自 aureole-core）
     if let Some(md) = catalog::core_prop_markdown(word) {
         return Some(Hover { contents: MarkupContent::markdown(md), range });
     }
@@ -1033,7 +1155,8 @@ pub fn hover(ws: &Workspace, uri: &str, kind: DocKind, text: &str, pos: Position
 pub fn goto_definition(ws: &Workspace, uri: &str, kind: DocKind, text: &str, pos: Position) -> Vec<Location> {
     let idx = TextIndex::new(text);
     let offset = clamp_to_char_boundary(text, idx.offset_at(text, pos));
-    let in_inline_style = kind == DocKind::Aur && find_inline_style_at(text, offset).is_some();
+    let style_start = (kind == DocKind::Aur).then(|| style_body_start(text, offset)).flatten();
+    let in_inline_style = style_start.is_some();
 
     // 1. 引号内路径跳转（`use` / `<style src>` / `import ... from` / `<import from>` / `@import`）
     if let Some((quoted, q_start, _q_end)) = quoted_string_at(text, offset) {
@@ -1060,26 +1183,16 @@ pub fn goto_definition(ws: &Workspace, uri: &str, kind: DocKind, text: &str, pos
 
     // 2. `.aurs` 或内联 `<style>` 中 `$var` 跳转到本文件或引入样式表的声明行
     if (kind == DocKind::Aurs || in_inline_style) && start > 0 && text.as_bytes()[start - 1] == b'$' {
-        if in_inline_style {
-            let linked = ws.collect_linked_sheet_symbols(uri, text);
-            if let Some(def) = linked.var_defs.get(word) {
-                return vec![def.location.clone()];
-            }
-            return Vec::new();
+        let delta = style_start.unwrap_or(0);
+        if let Some(var) = markup_syntax::visible_variables(&text[delta..offset]).get(word) {
+            return vec![Location { uri: uri.to_owned(), range: idx.span_to_range(text, var.span.offset(delta)) }];
         }
-        let mut inherited = HashMap::new();
-        let mut var_defs = HashMap::new();
-        let mut class_defs = HashMap::new();
-        let resolved = ws.resolve_aurs_imports(uri, text);
-        inherited.extend(resolved.inherited_vars);
-        var_defs.extend(resolved.var_defs);
-        if let Ok(sheet) = parse_aurs_with_vars(text, &inherited) {
-            collect_sheet_symbols(uri, text, &sheet, &mut inherited, &mut var_defs, &mut class_defs);
-        }
-        if let Some(def) = var_defs.get(word) {
-            return vec![def.location.clone()];
-        }
-        return Vec::new();
+        let linked = if in_inline_style {
+            ws.collect_linked_sheet_symbols(uri, text)
+        } else {
+            ws.resolve_aurs_imports(uri, text)
+        };
+        return linked.var_defs.get(word).map(|d| vec![d.location.clone()]).unwrap_or_default();
     }
 
     // 3. `.aur` 中：已引入组件名跳转到目标 `.aur` 文件、类名跳转到样式规则行、绑定名跳转到 `.rs`
@@ -1156,7 +1269,7 @@ pub fn document_symbols(kind: DocKind, text: &str) -> Vec<DocumentSymbol> {
             for inline in &ir.inline_styles {
                 let r = idx.span_to_range(text, inline.span);
                 let mut children = Vec::new();
-                if let Ok(sheet) = parse_aurs_with_vars(&inline.source, &HashMap::new()) {
+                if let Ok(sheet) = parse_aurs_in(&inline.source, &Default::default()) {
                     let delta = inline.content_span.start;
                     for rule in &sheet.rules {
                         let rr = idx.span_to_range(text, rule.span.offset(delta));
@@ -1183,7 +1296,7 @@ pub fn document_symbols(kind: DocKind, text: &str) -> Vec<DocumentSymbol> {
             out
         }
         DocKind::Aurs => {
-            let Ok(sheet) = parse_aurs_with_vars(text, &HashMap::new()) else {
+            let Ok(sheet) = parse_aurs_in(text, &Default::default()) else {
                 return Vec::new();
             };
             let mut out = Vec::new();
@@ -1252,9 +1365,11 @@ fn node_to_symbol(node: &NodeIr, text: &str, idx: &TextIndex) -> DocumentSymbol 
         NodeIr::Element(el) => {
             let r = idx.span_to_range(text, el.span);
             let mut name = el.tag.clone();
-            for c in &el.classes {
-                name.push('.');
-                name.push_str(c);
+            for class in &el.classes {
+                if let markup_syntax::ClassIr::Static(c) = class {
+                    name.push('.');
+                    name.push_str(c);
+                }
             }
             let detail = el
                 .attrs
@@ -1674,7 +1789,7 @@ fn is_in_aurs_import_path(prefix: &str) -> bool {
 }
 
 fn is_in_aurs_media_parens(prefix: &str) -> bool {
-    let Some(last_media) = prefix.rfind("@media") else {
+    let Some(last_media) = prefix.rfind("@media").max(prefix.rfind("@container")) else {
         return false;
     };
     let tail = &prefix[last_media..];
@@ -1960,23 +2075,14 @@ fn detect_aurs_decl_value_prop(prefix: &str) -> Option<String> {
     if brace_depth_at(prefix) == 0 {
         return None;
     }
-    let line = prefix.rsplit('\n').next().unwrap_or("");
-    let trimmed = line.trim_start();
-    if trimmed.starts_with('&') || trimmed.starts_with('.') || trimmed.starts_with('@') || trimmed.starts_with(':') {
-        return None;
-    }
-    let last_semi = line.rfind(';').map_or(0, |i| i + 1);
-    let seg = &line[last_semi..];
+    declaration_value(prefix).map(str::to_owned)
+}
+
+fn declaration_value(prefix: &str) -> Option<&str> {
+    let seg = prefix.rsplit([';', '{', '}']).next()?;
     let (lhs, rhs) = seg.split_once(':')?;
-    if rhs.starts_with(':') {
-        return None;
-    }
     let prop = lhs.trim();
-    if schema::is_style_prop(prop) {
-        Some(prop.to_owned())
-    } else {
-        None
-    }
+    (!rhs.starts_with(':') && schema::is_style_prop(prop)).then_some(prop)
 }
 
 fn is_in_aurs_state_pseudo(prefix: &str) -> bool {
@@ -2006,19 +2112,35 @@ fn is_after_selector_dot(prefix: &str) -> bool {
     i > 0 && bytes[i - 1] == b'.' && detect_aurs_decl_value_prop(prefix).is_none()
 }
 
-fn scan_local_aurs_vars(text: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix('$')
-            && let Some((name, val)) = rest.split_once(':')
-        {
-            let name = name.trim();
-            let val = val.trim().trim_end_matches(';').trim();
-            if !name.is_empty() && !val.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                map.insert(name.to_owned(), val.to_owned());
+fn scan_local_aurs_vars(prefix: &str) -> HashMap<String, String> {
+    markup_syntax::visible_variables(prefix).into_iter().map(|(k, v)| (k, v.value)).collect()
+}
+
+fn style_body_start(text: &str, offset: usize) -> Option<usize> {
+    find_inline_style_at(text, offset).map(|(start, _, _)| start)
+        .or_else(|| inline_declarations_start(&text[..offset]))
+}
+
+/// 容忍属性和标签尚未闭合，供输入时的补全、悬停和跳转使用。
+fn inline_declarations_start(prefix: &str) -> Option<usize> {
+    for (index, _) in prefix.rmatch_indices("style") {
+        if prefix[..index].chars().next_back().is_some_and(markup_syntax::lexer::is_ident_continue) {
+            continue;
+        }
+        let rest = prefix[index + 5..].trim_start();
+        let Some(value) = rest.strip_prefix([':', '=']) else { continue };
+        let value = value.trim_start();
+        let Some(quote @ ('"' | '\'')) = value.chars().next() else { continue };
+        let mut chars = value[1..].chars();
+        while let Some(ch) = chars.next() {
+            if ch == quote {
+                return None;
+            }
+            if ch == '\\' {
+                chars.next();
             }
         }
+        return Some(prefix.len() - value.len() + 1);
     }
-    map
+    None
 }

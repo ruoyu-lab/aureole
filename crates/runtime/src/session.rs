@@ -148,6 +148,7 @@ impl SharedGpu {
         }
         .map_err(|error| AcquireGpuError::Gpu(error.to_string()))?;
 
+        gpu.prepare_ui();
         self.gpu = Some(gpu.clone());
         // wgpu 已经拿回了提前建好的设备：放掉留着的，没选中的适配器的设备在后台线程上销毁（设备销毁前等它放完）
         if let Some(warmup) = self.gpu_warmup.take() {

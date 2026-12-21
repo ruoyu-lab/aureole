@@ -58,11 +58,86 @@ impl SizeClass {
     }
 }
 
+/// 窗口或容器按高度分档，默认分界为 480 和 900 逻辑像素。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HeightClass {
+    /// 紧凑高度。
+    Short,
+    /// 常规高度。
+    #[default]
+    Medium,
+    /// 较高。
+    Tall,
+}
+
+impl HeightClass {
+    /// 按全应用的高度分界计算档位。
+    pub fn from_height(height: f32) -> Self {
+        let [medium, tall] = heights().get();
+        if height >= tall { Self::Tall } else if height >= medium { Self::Medium } else { Self::Short }
+    }
+
+    /// 从三种高度对应的值里选择。
+    pub fn pick<T>(self, short: T, medium: T, tall: T) -> T {
+        match self { Self::Short => short, Self::Medium => medium, Self::Tall => tall }
+    }
+}
+
+/// 内容区的宽高关系，与设备旋转锁定设置无关。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WindowShape {
+    /// 宽大于高。
+    Landscape,
+    /// 宽小于高。
+    Portrait,
+    /// 宽高相同。
+    #[default]
+    Square,
+}
+
+impl WindowShape {
+    /// 按逻辑尺寸计算形状。
+    pub fn from_size([w, h]: [f32; 2]) -> Self {
+        if w > h { Self::Landscape } else if w < h { Self::Portrait } else { Self::Square }
+    }
+}
+
 thread_local! {
+    static HEIGHTS: Cell<Option<Signal<[f32; 2]>>> = const { Cell::new(None) };
     /// 分档宽度 [中等, 宽]，全应用一份
     static THRESHOLDS: Cell<Option<Signal<[f32; 2]>>> = const { Cell::new(None) };
     /// 所有窗口（和测试工具）的大小，找不到所在窗口时按当前窗口或最后一个查
     static REGISTRY: RefCell<Vec<(Option<WindowId>, Weak<Inner>)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn heights() -> Signal<[f32; 2]> {
+    HEIGHTS.with(|cell| {
+        cell.get().unwrap_or_else(|| {
+            let signal = reactive::detached(|| signal([480., 900.]));
+            cell.set(Some(signal));
+            signal
+        })
+    })
+}
+
+/// 设置全应用的窗口高度档位分界。
+pub fn set_size_class_heights(medium: f32, tall: f32) {
+    heights().set_if_changed([medium, tall.max(medium)]);
+}
+
+/// 响应式读取当前窗口的高度档位。只在跨档时通知。
+pub fn window_height_class() -> HeightClass {
+    metrics().map_or_else(HeightClass::default, |m| m.height_class.get())
+}
+
+/// 响应式读取当前窗口的宽高关系。
+pub fn window_shape() -> WindowShape {
+    metrics().map_or_else(WindowShape::default, |m| m.shape.get())
+}
+
+/// 响应式读取逻辑像素到物理像素的倍率，支持跨显示器移动。
+pub fn window_scale_factor() -> f32 {
+    metrics().map_or(1., |m| m.scale.get())
 }
 
 fn thresholds() -> Signal<[f32; 2]> {
@@ -203,10 +278,14 @@ pub fn title_bar_info() -> TitleBarInfo {
 pub(crate) struct Inner {
     size: Signal<[f32; 2]>,
     class: Memo<SizeClass>,
+    height_class: Memo<HeightClass>,
+    shape: Memo<WindowShape>,
+    scale: Signal<f32>,
     title_bar: Signal<TitleBarInfo>,
     safe_area: Signal<Insets>,
     keyboard_inset: Signal<f32>,
     breakpoints: RefCell<Vec<(u32, Memo<bool>)>>,
+    callbacks: RefCell<Vec<Box<dyn FnOnce()>>>,
     scope: Scope,
     /// 作用域释放后不能再读里面的信号
     alive: Cell<bool>,
@@ -216,9 +295,25 @@ pub(crate) struct Inner {
 #[derive(Clone)]
 pub(crate) struct WindowMetrics(Rc<Inner>);
 
+pub(crate) fn after_frame(f: impl FnOnce() + 'static) -> bool {
+    let Some(m) = metrics() else { return false; };
+    m.callbacks.borrow_mut().push(Box::new(f));
+    true
+}
+
 impl WindowMetrics {
+    pub(crate) fn finish_frame(&self) {
+        if self.0.callbacks.borrow().is_empty() { return; }
+        for f in self.0.callbacks.take() { f(); }
+    }
+
+    /// 在布局阶段重建的绑定也归所属窗口管理，读取这个窗口的尺寸和上下文。
+    pub(crate) fn child_scope(&self) -> Scope {
+        self.0.scope.run(Scope::new)
+    }
+
     /// 在当前作用域（窗口或测试工具的）里建好，提供给里面的代码，并登记（找不到所在窗口时用）
-    pub fn attach(size: [f32; 2], window: Option<WindowId>) -> Self {
+    pub fn attach(size: [f32; 2], scale: f32, window: Option<WindowId>) -> Self {
         let scope = Scope::current().unwrap_or_default();
         let size = signal(size);
         let class = memo(move || SizeClass::from_width(size.get()[0]));
@@ -228,10 +323,14 @@ impl WindowMetrics {
         let inner = Rc::new(Inner {
             size,
             class,
+            height_class: memo(move || HeightClass::from_height(size.get()[1])),
+            shape: memo(move || WindowShape::from_size(size.get())),
+            scale: signal(scale),
             title_bar,
             safe_area,
             keyboard_inset,
             breakpoints: RefCell::new(Vec::new()),
+            callbacks: RefCell::default(),
             scope,
             alive: Cell::new(true),
         });
@@ -252,9 +351,12 @@ impl WindowMetrics {
     }
 
     /// 窗口大小变了（每帧开始时，不借用元素树时调用）
-    pub fn set_size(&self, size: [f32; 2]) {
+    pub fn update(&self, size: [f32; 2], scale: f32) {
         if self.0.alive.get() {
-            self.0.size.set_if_changed(size);
+            reactive::batch(|| {
+                self.0.size.set_if_changed(size);
+                self.0.scale.set_if_changed(scale);
+            });
         }
     }
 

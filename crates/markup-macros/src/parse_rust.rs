@@ -1,5 +1,5 @@
 //! 零外部依赖的轻量 Rust 记号流扫描：提取 `#[view]` 结构体字段、`#[view_methods]` 方法签名，
-//! 以及 `view!("./foo.aur", { a, b: expr })`、`style_sheet!("./foo.aurs")` 的宏参数。
+//! 以及 `aur!("./foo.aur", { a, b: expr })`、`style_sheet!("./foo.aurs")` 的宏参数。
 
 use proc_macro::{Delimiter, TokenStream, TokenTree};
 
@@ -25,6 +25,8 @@ pub struct MethodInfo {
     pub returns_impl_view: bool,
     /// 除 `&self` 外的形参个数
     pub param_count: usize,
+    /// 单个借用事件参数。
+    pub event_ref: bool,
 }
 
 /// `impl Type { ... }` 摘要。
@@ -35,7 +37,7 @@ pub struct ImplInfo {
     pub methods: Vec<MethodInfo>,
 }
 
-/// `view!("./foo.aur", { a, b: expr })` 的参数解析结果。
+/// `aur!("./foo.aur", { a, b: expr })` 的参数解析结果。
 pub struct ViewMacroArgs {
     /// `.aur` 相对路径
     pub path: String,
@@ -63,32 +65,32 @@ pub fn parse_required_string_arg(input: TokenStream) -> Result<String, String> {
     parse_optional_string_arg(input)?.ok_or_else(|| "需要传入文件路径字符串，例如 `\"./panel.aurs\"`".to_owned())
 }
 
-/// 解析 `view!("./foo.aur")` 或 `view!("./foo.aur", { a, b: expr })`。
+/// 解析 `aur!("./foo.aur")` 或 `aur!("./foo.aur", { a, b: expr })`。
 pub fn parse_view_macro_args(input: TokenStream) -> Result<ViewMacroArgs, String> {
     let trees: Vec<TokenTree> = input.into_iter().collect();
     if trees.is_empty() {
-        return Err("`view!` 至少需要传入 `.aur` 路径，例如 `view!(\"./panel.aur\", { count })`".to_owned());
+        return Err("`aur!` 至少需要传入 `.aur` 路径，例如 `aur!(\"./panel.aur\", { count })`".to_owned());
     }
     let TokenTree::Literal(lit) = &trees[0] else {
-        return Err("`view!` 的第一个参数必须是 `.aur` 路径字符串".to_owned());
+        return Err("`aur!` 的第一个参数必须是 `.aur` 路径字符串".to_owned());
     };
     let Some(path) = unquote_string(&lit.to_string()) else {
-        return Err("`view!` 的第一个参数必须是字符串字面量".to_owned());
+        return Err("`aur!` 的第一个参数必须是字符串字面量".to_owned());
     };
     if trees.len() == 1 {
         return Ok(ViewMacroArgs { path, bindings: Vec::new() });
     }
     if !matches!(&trees[1], TokenTree::Punct(p) if p.as_char() == ',') {
-        return Err("`view!` 路径后请用 `,` 分隔绑定表 `{ ... }`".to_owned());
+        return Err("`aur!` 路径后请用 `,` 分隔绑定表 `{ ... }`".to_owned());
     }
     if trees.len() == 2 {
         return Ok(ViewMacroArgs { path, bindings: Vec::new() });
     }
     let TokenTree::Group(group) = &trees[2] else {
-        return Err("`view!` 第二个参数应为 `{ 绑定1, 绑定2: 表达式 }` 绑定表".to_owned());
+        return Err("`aur!` 第二个参数应为 `{ 绑定1, 绑定2: 表达式 }` 绑定表".to_owned());
     };
     if group.delimiter() != Delimiter::Brace {
-        return Err("`view!` 绑定表必须用花括号 `{ ... }` 包裹".to_owned());
+        return Err("`aur!` 绑定表必须用花括号 `{ ... }` 包裹".to_owned());
     }
     let bindings = parse_binding_entries(group.stream())?;
     Ok(ViewMacroArgs { path, bindings })
@@ -283,10 +285,12 @@ fn parse_impl_methods(body: TokenStream) -> Vec<MethodInfo> {
             // 参数列表 `(...)`
             let mut takes_self = false;
             let mut param_count = 0usize;
+            let mut event_ref = false;
             if let Some(TokenTree::Group(params)) = trees.get(i)
                 && params.delimiter() == Delimiter::Parenthesis
             {
-                let (has_s, cnt) = analyze_params(params.stream());
+                let (has_s, cnt, borrowed) = analyze_params(params.stream());
+                event_ref = borrowed;
                 takes_self = has_s;
                 param_count = cnt;
                 i += 1;
@@ -324,6 +328,7 @@ fn parse_impl_methods(body: TokenStream) -> Vec<MethodInfo> {
                     has_return,
                     returns_impl_view: has_return && saw_impl && saw_view,
                     param_count,
+                    event_ref,
                 });
             }
             continue;
@@ -333,10 +338,10 @@ fn parse_impl_methods(body: TokenStream) -> Vec<MethodInfo> {
     methods
 }
 
-fn analyze_params(stream: TokenStream) -> (bool, usize) {
+fn analyze_params(stream: TokenStream) -> (bool, usize, bool) {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     if trees.is_empty() {
-        return (false, 0);
+        return (false, 0, false);
     }
     // 按顶层逗号切分形参
     let mut parts: Vec<&[TokenTree]> = Vec::new();
@@ -353,7 +358,7 @@ fn analyze_params(stream: TokenStream) -> (bool, usize) {
         parts.push(&trees[start..]);
     }
     let Some(first) = parts.first() else {
-        return (false, 0);
+        return (false, 0, false);
     };
     // 检查首个形参是否为 `&self`（非 `&mut self`）
     let mut is_ref_self = false;
@@ -363,9 +368,12 @@ fn analyze_params(stream: TokenStream) -> (bool, usize) {
         is_ref_self = true;
     }
     if !is_ref_self {
-        return (false, 0);
+        return (false, 0, false);
     }
-    (true, parts.len().saturating_sub(1))
+    let event_ref = parts.len() == 2 && parts[1].windows(2).any(|pair| {
+        matches!(pair, [TokenTree::Punct(colon), TokenTree::Punct(amp)] if colon.as_char() == ':' && amp.as_char() == '&')
+    });
+    (true, parts.len().saturating_sub(1), event_ref)
 }
 
 /// 去掉 Rust 字符串字面量外层双引号并处理基础转义。

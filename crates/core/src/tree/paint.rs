@@ -25,6 +25,8 @@ use crate::shadow::Shadow;
 pub(super) struct PaintState {
     /// 显示列表：图元、裁剪、分组、特效
     list: Arc<DisplayList>,
+    pub(super) generation: u64,
+    pub(super) branches: super::retained::Branches,
     /// 显示列表里的合成层，和 `list` 一起生成
     layers: Arc<Vec<LayerInfo>>,
     /// 用到过的自定义着色器，元素用下标（+1）引用；被回收的槽位记为 `None` 供复用
@@ -144,6 +146,8 @@ impl PaintState {
     pub(super) fn new() -> Self {
         Self {
             list: Arc::default(),
+            generation: 0,
+            branches: Default::default(),
             layers: Arc::default(),
             shaders: Vec::new(),
             dirty: true,
@@ -166,11 +170,13 @@ impl PaintState {
 
     /// 要重新生成显示列表
     pub(super) fn invalidate(&mut self) {
+        self.branches.pending = None;
         self.dirty = true;
     }
 
     /// 要重新生成显示列表，记下为什么（`node` 是引起它的元素）
     pub(super) fn invalidate_by(&mut self, node: Option<NodeId>, why: PaintWhy) {
+        self.branches.pending = None;
         self.dirty = true;
         #[cfg(feature = "inspect")]
         self.notes.rebuild(node, why);
@@ -283,7 +289,14 @@ impl PaintState {
             None => Default::default(),
         };
         list.clear();
-        list.quads.reserve(self.list.quads.len());
+        // 第二份缓冲首次建立时给异步到达的图像和文字留少量余量，
+        // 避免仅多几个图元就把整个列表翻倍。已有容量的缓冲继续复用。
+        let previous = self.list.quads.len();
+        if list.quads.capacity() == 0 {
+            list.quads.reserve_exact(previous + previous.div_ceil(32));
+        } else {
+            list.quads.reserve(previous);
+        }
         layers.clear();
         layers.reserve(self.layers.len());
         let (table, epoch) = self.spans.begin(slots);
@@ -292,17 +305,44 @@ impl PaintState {
 
     /// 换上新生成的显示列表和合成层表，旧的留作下次的缓冲。`folded` 是生成之后又被改过的图元，
     /// `patchable` 为假时这一份不能原地修补
-    pub(super) fn set_list(&mut self, list: DisplayList, layers: Vec<LayerInfo>, table: Vec<Span>, folded: &[u32], patchable: bool) {
+    pub(super) fn set_list(
+        &mut self,
+        list: DisplayList,
+        layers: Vec<LayerInfo>,
+        table: Vec<Span>,
+        folded: &[u32],
+        patchable: bool,
+        stable: &[Range<u32>],
+    ) -> usize {
+        let patched = if !self.rebuilt
+            && patchable
+            && !stable.is_empty()
+            && folded.is_empty()
+            && layers.is_empty()
+            && self.layers.is_empty()
+        {
+            super::patch::layout_ranges(&self.list, &list, stable, &mut self.touched)
+        } else {
+            0
+        };
         let list = std::mem::replace(&mut self.list, Arc::new(list));
         let layers = std::mem::replace(&mut self.layers, Arc::new(layers));
         self.spare = Some((list, layers));
+        // 滤镜改写过颜色或同一节点被画过两遍时，丢弃文字的区间引用。
+        self.generation = self
+            .generation
+            .wrapping_add(if folded.is_empty() && patchable { 1 } else { 2 });
         self.spans.finish(table, folded, patchable);
-        self.rebuilt = true;
-        self.touched.clear();
+        if patched == 0 {
+            self.rebuilt = true;
+            self.touched.clear();
+        }
+        patched
     }
 
     /// 这个节点的颜色、圆角、边框、一层外投影（`property`）变了：等着原地修补（已经要整个重新生成时不用记）
     pub(super) fn patch(&mut self, id: NodeId, property: PropId) {
+        self.branches.pending = None;
         if !self.dirty {
             self.spans.request(id);
         }
@@ -311,6 +351,7 @@ impl PaintState {
 
     /// 半透明元素的透明度变了（还是半透明）：等着只改它的层的透明度（已经要整个重新生成时不用记）
     pub(super) fn patch_opacity(&mut self, id: NodeId) {
+        self.branches.pending = None;
         if !self.dirty {
             self.spans.request_opacity(id);
         }
@@ -328,6 +369,7 @@ impl PaintState {
 
     /// 只有上次绘制记下了画布的位置，且没有其他改动要求整份重建时才排队。
     pub(super) fn patch_canvas(&mut self, id: NodeId, index: usize) -> bool {
+        self.branches.pending = None;
         if self.dirty || !self.canvases.request(id, index, self.list.quads.len()) {
             return false;
         }
@@ -382,6 +424,7 @@ impl PaintState {
             self.canvases.layer_bounds(list, moved);
         }
         if resized {
+            self.generation = self.generation.wrapping_add(1);
             self.rebuilt = true;
             self.touched.clear();
             return Some((0, true));
@@ -427,6 +470,7 @@ impl PaintState {
             return false;
         }
         self.colors = colors;
+        self.branches.pending = None;
         self.dirty = true;
         true
     }

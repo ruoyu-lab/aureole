@@ -87,14 +87,20 @@ impl Affine {
     /// 先在本地做"绕 `center` 缩放旋转、再平移"，再套上本变换
     #[inline]
     pub fn then_local(&self, center: [f32; 2], translate: [f32; 2], scale: f32, rotation: f32) -> Self {
-        if translate == [0.0, 0.0] && scale == 1.0 && rotation == 0.0 {
-            return *self;
+        // 纯平移不依赖旋转中心。长列表里先加上很大的中心坐标再减掉会吃掉小位移。
+        if scale == 1.0 && rotation == 0.0 {
+            if translate == [0.0, 0.0] { return *self; }
+            return Self { linear: self.linear, offset: self.apply(translate) };
         }
         let (sin, cos) = rotation.sin_cos();
         let local = [cos * scale, sin * scale, -sin * scale, cos * scale];
-        // 本地变换：p -> local * p + (center + translate - local * center)
-        let moved = apply_linear(local, center);
-        let local_offset = [center[0] + translate[0] - moved[0], center[1] + translate[1] - moved[1]];
+        // 先算 (I - local) * center，再加平移，避免接近单位缩放时大数相减。
+        let [a, b, c, d] = local;
+        let [x, y] = center;
+        let local_offset = [
+            (1.0 - a) * x - c * y + translate[0],
+            (1.0 - d) * y - b * x + translate[1],
+        ];
         Self { linear: mul(self.linear, local), offset: self.apply(local_offset) }
     }
 }

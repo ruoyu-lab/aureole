@@ -1,0 +1,7 @@
+[
+  {"op":"click","name":"note"},
+  {"op":"type","text":"校验中文"},
+  {"op":"expect","name":"note","text":"校验中文","focused":true},
+  {"op":"click","name":"add"},
+  {"op":"expect","name":"status","text":"已完成 1 项"}
+]

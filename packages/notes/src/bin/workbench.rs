@@ -25,7 +25,7 @@ const SAMPLE_FILES: &[(&str, &str, &str)] = &[
     (
         "file:main",
         "main.rs",
-        "use aureole::prelude::*;\nuse aureole_dock::prelude::*;\nuse aureole_kit::prelude::*;\nuse aureole_theme::Look;\n\nfn main() {\n    let dock = Dock::new(DockOptions::islands());\n    dock.add_panel(PanelState::new(\"file:main\", \"editor\", \"main.rs\"), None);\n\n    App::new(move || host(dock_view(dock.clone(), render_panel)))\n        .theme(Look::floating())\n        .window(shell_window)\n        .run();\n}\n",
+        "use aureole::prelude::*;\nuse aureole_dock::prelude::*;\nuse aureole_kit::prelude::*;\nuse aureole_theme::Look;\n\nfn main() {\n    let dock = Dock::new(DockOptions::new());\n    dock.add_panel(PanelState::new(\"file:main\", \"editor\", \"main.rs\"), None);\n\n    App::new(move || host(dock_view(dock.clone(), render_panel)))\n        .theme(Look::floating())\n        .window(shell_window)\n        .run();\n}\n",
     ),
     (
         "file:solver",
@@ -72,7 +72,7 @@ impl WorkbenchStyle {
 
     fn apply_to_options(self, opts: &mut DockOptions) {
         let preset = match self {
-            Self::Islands => DockOptions::islands(),
+            Self::Islands => DockOptions::new(),
             Self::Hairline => DockOptions::hairline(),
             Self::Attached => DockOptions::attached(),
         };
@@ -121,7 +121,7 @@ fn default_code_layout() -> LayoutState {
             .param("path", "packages/dock/src/main.rs")
             .param("dirty", false)
             .min_width(240.0),
-        Some(DockPlacement::beside_panel("explorer", DockSide::Right).share(0.79)),
+        Some(DockPlacement::beside_panel("explorer", Side::Right).share(0.79)),
     );
     layout = aureole_dock::ops::add_panel(
         &layout,
@@ -140,14 +140,14 @@ fn default_code_layout() -> LayoutState {
         PanelState::new("inspector", "inspector", "检查器")
             .min_width(210.0)
             .keeps_size(true),
-        Some(DockPlacement::beside_panel("file:main", DockSide::Right).share(0.27)),
+        Some(DockPlacement::beside_panel("file:main", Side::Right).share(0.27)),
     );
     layout = aureole_dock::ops::add_panel(
         &layout,
         PanelState::new("terminal", "terminal", "输出与事件日志")
             .min_height(118.0)
             .keeps_size(true),
-        Some(DockPlacement::beside_panel("file:main", DockSide::Bottom).share(0.28)),
+        Some(DockPlacement::beside_panel("file:main", Side::Bottom).share(0.28)),
     );
     aureole_dock::ops::set_active_panel(&layout, "file:main")
 }
@@ -164,7 +164,7 @@ fn focus_reading_layout() -> LayoutState {
         PanelState::new("file:main", "editor", "main.rs")
             .param("path", "packages/dock/src/main.rs")
             .param("dirty", false),
-        Some(DockPlacement::beside_panel("file:readme", DockSide::Right).share(0.52)),
+        Some(DockPlacement::beside_panel("file:readme", Side::Right).share(0.52)),
     );
     layout
 }
@@ -184,7 +184,7 @@ fn main() {
 
 fn build_workbench_app() -> Element {
     let style = signal(WorkbenchStyle::Islands);
-    let dock = Dock::with_layout(default_code_layout(), framed(DockOptions::islands()));
+    let dock = Dock::with_layout(default_code_layout(), framed(DockOptions::new()));
     let workspaces = signal({
         let ws = Workspaces::<()>::new("代码工作台", Some(dock.layout_untracked()));
         let ws = ws.save_as("专注阅读").keep_layout(focus_reading_layout());

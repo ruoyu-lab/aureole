@@ -1070,6 +1070,10 @@ impl ImageSystem {
         }
     }
 
+    pub(crate) fn needs_prepare(&self) -> bool {
+        self.dirty
+    }
+
     /// 绘制前：给解码好的图片分配 GPU 位置（图集或单独的纹理），记下要上传的内容。
     /// 图集放不下时重新装箱（可能翻倍），所有图片的位置都可能变，所以必须在生成图元之前做
     pub fn prepare(&mut self) {

@@ -2,7 +2,7 @@
 //!
 //! 这些操作由 `DefWindowProc`、`TrackPopupMenu` 在里面转一个模态循环，松手、菜单关上才返回。窗口库的事件循环这期间不转：
 //! 窗口事件和投递的事件照常交出来，但不再报告"这一轮处理完了"（winit 的 `about_to_wait`），也不按截止时间醒来。
-//! 运行时在收到的事件里自己推进一轮（[`in_modal_loop`] 为真时），截止时间交给这里的系统计时器（[`wake_after`]）：
+//! 运行时在收到的事件里自己推进一轮（[`is_in_modal_loop`] 为真时），截止时间交给这里的系统计时器（[`wake_after`]）：
 //! 模态循环照样分发计时器的消息，到点调用交来的唤醒器。
 
 use std::cell::RefCell;
@@ -21,7 +21,7 @@ thread_local! {
     static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// 调用会转模态循环的系统函数（`DoDragDrop`）期间拿着：这期间 [`in_modal_loop`] 也是真，运行时照样自己推进一轮
+/// 调用会转模态循环的系统函数（`DoDragDrop`）期间拿着：这期间 [`is_in_modal_loop`] 也是真，运行时照样自己推进一轮
 pub(crate) struct ModalGuard(());
 
 impl ModalGuard {
@@ -39,7 +39,7 @@ impl Drop for ModalGuard {
 }
 
 /// 调用线程此刻在系统的模态循环里：窗口在移动、改大小，或者有菜单打开着，或者在平台层自己调用的模态函数里（[`ModalGuard`]）
-pub(crate) fn in_modal_loop() -> bool {
+pub(crate) fn is_in_modal_loop() -> bool {
     if DEPTH.with(std::cell::Cell::get) > 0 {
         return true;
     }

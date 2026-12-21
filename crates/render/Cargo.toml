@@ -25,7 +25,6 @@ scene.workspace = true
 wgpu.workspace = true
 tracing.workspace = true
 bytemuck.workspace = true
-pollster.workspace = true
 half.workspace = true
 
 # 测试：不开窗口，在一个 CAMetalLayer 上建表面，检查扩展范围的输出（格式、色彩空间、EDR）真的配置上了

@@ -25,6 +25,7 @@ path = "src/main.rs"
 aureole.workspace = true
 # 协议和发现文件
 devtools.workspace = true
+markup-syntax.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

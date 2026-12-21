@@ -1,0 +1,16 @@
+[package]
+name = "aureole-arena"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+description = "Aureole 带代际校验的节点存储和分页附表"
+
+[lints]
+workspace = true
+
+[dependencies]

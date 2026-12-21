@@ -25,7 +25,7 @@ use crate::encoder::{BlurParams, Encoder, Frame, Globals};
 use crate::image::Images;
 use crate::memory::{self, GpuMemory, Kind, Ledger, Tracked};
 use crate::uploads::{BindInputs, Current, FrameData, FrameSizes, Uploads};
-use crate::pipeline::{self, Pipelines, QUAD_SHADER, Sources};
+use crate::pipeline::{self, Pipelines, Sources};
 use crate::plan::{FrameInfo, ListInfo, RenderPlan, Variants};
 use crate::pool::{Pool, PoolLayouts, Target};
 use crate::{AtlasKind, AtlasUpdate, Clip, Color, DisplayList, Gpu, GpuTimer, GroupChange, LayerTransform, Quad, Viewport};
@@ -129,8 +129,7 @@ impl Resources {
         self.transparent.get_or_insert_with(|| crate::transparent::TransparentOutput::new(device, format))
     }
 
-    fn new(device: &wgpu::Device, disk: Option<std::sync::Arc<crate::disk_cache::DiskCache>>, direct: bool) -> Self {
-        let module = pipeline::shader_module(device, "quad", wgpu::ShaderSource::Wgsl(QUAD_SHADER.into()));
+    fn new(device: &wgpu::Device, gpu: Option<&crate::Gpu>, direct: bool) -> Self {
         let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -214,8 +213,7 @@ impl Resources {
             entries: &[texture_entry(0), sampler_entry(1), uniform_entry(2, wgpu::ShaderStages::FRAGMENT, size_of::<BlurParams>())],
         });
         let sources = Sources {
-            module,
-            blur_module: pipeline::blur_module(device),
+            modules: gpu.map(|g| g.modules.clone()).unwrap_or_default(),
             quad_layout: pipeline_layout,
             composite_layout: composite_pipeline_layout,
             blur_layout: device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -223,7 +221,7 @@ impl Resources {
                 bind_group_layouts: &[Some(&blur_layout)],
                 immediate_size: 0,
             }),
-            disk,
+            disk: gpu.and_then(|g| g.disk.clone()),
         };
 
         // 收到图集的 Reset 之前先用 1x1 的占位纹理
@@ -396,12 +394,12 @@ impl Renderer {
     /// 和 [`Renderer::new`] 一样，编译管线时用这个设备的管线缓存（设了目录、后端支持时，见
     /// [`crate::set_pipeline_cache_dir`]）。窗口的渲染器用它：下次启动不用从头编译
     pub fn from_gpu(gpu: &crate::Gpu, format: wgpu::TextureFormat) -> Self {
-        Self::build(&gpu.device, format, gpu.disk.clone(), crate::uploads::direct_writes(&gpu.device))
+        Self::build(&gpu.device, format, Some(gpu), crate::uploads::direct_writes(&gpu.device))
     }
 
-    fn build(device: &wgpu::Device, format: wgpu::TextureFormat, disk: Option<std::sync::Arc<crate::disk_cache::DiskCache>>, direct: bool) -> Self {
+    fn build(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: Option<&crate::Gpu>, direct: bool) -> Self {
         Self {
-            res: Resources::new(device, disk, direct),
+            res: Resources::new(device, gpu, direct),
             list: ListInfo::default(),
             cache: Cache::default(),
             budget: None,
@@ -704,11 +702,11 @@ impl Renderer {
         clear: Color,
         timer: Option<&mut GpuTimer>,
     ) -> wgpu::SubmissionIndex {
-        self.render_at(gpu, target, viewport, layers, time, clear, timer, Instant::now())
+        self.render_at(gpu, target, viewport, layers, time, clear, timer, Instant::now(), None)
     }
 
     /// 同 [`Renderer::render`]，`now` 是这一帧的时刻（离屏资源按它算空闲了多久）
-    fn render_at(
+    pub(crate) fn render_at(
         &mut self,
         gpu: &Gpu,
         target: &wgpu::Texture,
@@ -718,6 +716,7 @@ impl Renderer {
         clear: Color,
         mut timer: Option<&mut GpuTimer>,
         now: Instant,
+        readback: Option<wgpu::TexelCopyBufferInfo<'_>>,
     ) -> wgpu::SubmissionIndex {
         let device = &gpu.device;
         let extended = target.format() == crate::EXTENDED_FORMAT;
@@ -801,7 +800,11 @@ impl Renderer {
             encoder.overlay(target, [viewport.width, viewport.height], quad, features);
         }
         drop(results);
-        let (commands, frame) = encoder.finish();
+        let (mut commands, frame) = encoder.finish();
+        // 读回和绘制共用一次提交。窗口和只取纹理的调用方不传目的缓冲。
+        if let Some(dst) = readback {
+            commands.copy_texture_to_buffer(target.as_image_copy(), dst, target.size());
+        }
 
         // 3. 写入这一帧攒下的数据，提交（没有合成分组追加层时直接借用调用方的 `input_layers`，零拷贝）
         let data = FrameData { layers: frame.all_layers(), globals: &frame.globals, extras: &frame.extras, blur: &frame.blur, filters: &plan.filters };

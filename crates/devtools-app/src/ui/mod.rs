@@ -9,12 +9,14 @@
 //! 应用的窗口里只在指认的时候画框（[`crate::model::Model::highlight_wanted`]）。
 
 mod animation;
+mod author;
 mod color_picker;
 mod console;
 mod element;
 mod event;
 mod frame;
 mod inspector;
+mod layout;
 mod left;
 mod nested;
 mod palette;

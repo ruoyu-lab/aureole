@@ -18,7 +18,7 @@ pub trait PickerValue<T>: Clone + PartialEq + 'static {
     /// 选了 `value` 之后绑定的信号里放什么；`value` 是 `None`（清除）而这种值不能为空时是 `None`
     fn from_picked(value: Option<T>) -> Option<Self>;
     /// 能不能清除
-    fn clearable() -> bool {
+    fn is_clearable() -> bool {
         Self::from_picked(None).is_some()
     }
 }

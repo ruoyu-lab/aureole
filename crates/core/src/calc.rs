@@ -1,36 +1,20 @@
 //! 混合单位长度计算表达式（`calc(...)`、`min(...)`、`max(...)`、`clamp(...)` 与视口/字号单位 `vw`/`vh`/`em`/`rem`）。
 //!
 //! 表达式按规范化键驻留在全局去重表里，节点和 [`Length`](crate::Length) 只持有一个 4 字节的 [`CalcId`]：
-//! `Length` 保持 `Copy` 且体积不变；写进布局树时通过 `taffy::CalcHandle::from_bits` 零拷贝传递，
+//! `Length` 和布局样式共用同一个编号，
 //! 布局求解阶段按实时父参考尺寸、窗口视口与节点继承字号求值。
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{OnceLock, RwLock};
 
-use taffy::style::CalcHandle;
+use crate::layout_types::style::CalcHandle;
 
 use crate::layout::Length;
 
 /// 已驻留的长度计算表达式句柄（4 字节，`Copy`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CalcId(u32);
-
-impl CalcId {
-    /// 转为 taffy 布局树使用的 `CalcHandle`（低 3 位留作 taffy 标签位，零拷贝、无不安全指针）。
-    #[inline]
-    pub(crate) fn to_handle(self) -> CalcHandle {
-        CalcHandle::from_bits(u64::from(self.0) << 3)
-    }
-
-    /// 从 taffy 的 `CalcHandle` 还原为 `CalcId`（非有效句柄返回 `None`）。
-    #[inline]
-    pub(crate) fn from_handle(handle: CalcHandle) -> Option<Self> {
-        let raw = handle.to_bits() >> 3;
-        let id = u32::try_from(raw).ok()?;
-        (id > 0).then_some(Self(id))
-    }
-}
 
 /// 一个计算表达式对动态环境的依赖标记（用于窗口改大小或继承字号变化时精准标脏）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,7 +34,7 @@ impl CalcDeps {
 /// 计算表达式求值所需的实时上下文。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CalcEnv {
-    /// 百分比参照尺寸（来自 taffy `resolve_calc_value` 的 `basis`）
+    /// 百分比参照尺寸（来自当前布局输入）
     pub basis: f32,
     /// 窗口内容区宽高 `[width, height]`（逻辑像素）
     pub viewport: [f32; 2],
@@ -369,14 +353,14 @@ pub(crate) fn expr_of(id: CalcId) -> Option<CalcExpr> {
 
 /// 按句柄实时求值计算表达式。
 pub(crate) fn resolve_handle(handle: CalcHandle, env: CalcEnv) -> f32 {
-    let Some(id) = CalcId::from_handle(handle) else { return 0.0 };
+    let id = handle;
     let guard = store().read().unwrap_or_else(|e| e.into_inner());
     guard.entries.get((id.0 - 1) as usize).map_or(0.0, |e| e.expr.eval(env))
 }
 
-/// 从 taffy 的 `CalcHandle` 还原出对应的 [`Length`]。
+/// 从布局树的 `CalcHandle` 还原出对应的 [`Length`]。
 pub(crate) fn length_from_handle(handle: CalcHandle) -> Length {
-    let Some(id) = CalcId::from_handle(handle) else { return Length::Auto };
+    let id = handle;
     let guard = store().read().unwrap_or_else(|e| e.into_inner());
     match guard.entries.get((id.0 - 1) as usize) {
         Some(entry) => entry.unit.unwrap_or(Length::Calc(id)),
@@ -396,29 +380,46 @@ pub(crate) fn format_id(id: CalcId, out: &mut String) {
 
 /// 查询 `CalcHandle` 的环境依赖（是否包含 `vw`/`vh` 或 `em`/`rem`）。
 pub(crate) fn deps_of_handle(handle: CalcHandle) -> CalcDeps {
-    let Some(id) = CalcId::from_handle(handle) else { return CalcDeps::default() };
+    let id = handle;
     let guard = store().read().unwrap_or_else(|e| e.into_inner());
     guard.entries.get((id.0 - 1) as usize).map_or_else(CalcDeps::default, |e| e.deps)
 }
 
-/// 扫描一份 `taffy::Style` 上所有长度字段对视口/字号的依赖总和。
-pub(crate) fn deps_of_style(s: &taffy::Style) -> CalcDeps {
-    use taffy::style::{ExpandedDimension, ExpandedLengthPercentage, ExpandedLengthPercentageAuto};
-    let dim = |d: taffy::Dimension| match d.expand() {
+/// 扫描一份布局样式上所有长度字段对视口/字号的依赖总和。
+pub(crate) fn deps_of_style(s: &crate::layout_types::Style) -> CalcDeps {
+    use crate::layout_types::style::{ExpandedDimension, ExpandedLengthPercentage, ExpandedLengthPercentageAuto};
+    let dim = |d: crate::layout_types::Dimension| match d.expand() {
         ExpandedDimension::Calc(h) => deps_of_handle(h),
         _ => CalcDeps::default(),
     };
-    let lp = |d: taffy::LengthPercentage| match d.expand() {
+    let lp = |d: crate::layout_types::LengthPercentage| match d.expand() {
         ExpandedLengthPercentage::Calc(h) => deps_of_handle(h),
         _ => CalcDeps::default(),
     };
-    let lpa = |d: taffy::LengthPercentageAuto| match d.expand() {
+    let lpa = |d: crate::layout_types::LengthPercentageAuto| match d.expand() {
         ExpandedLengthPercentageAuto::Calc(h) => deps_of_handle(h),
         _ => CalcDeps::default(),
     };
 
-    CalcDeps::default()
-        .merge(dim(s.size.width))
+    let mut deps = CalcDeps::default();
+    if s.display == crate::layout_types::Display::Grid {
+        use crate::layout::grid::Part;
+        for list in [&s.grid_template_columns, &s.grid_template_rows, &s.grid_auto_columns, &s.grid_auto_rows] {
+            for part in &list.0 {
+                let tracks = match part {
+                    Part::Single(t) => std::slice::from_ref(t),
+                    Part::Repeat(_, group) => group.as_slice(),
+                    Part::Line(_) | Part::Subgrid => continue,
+                };
+                for t in tracks {
+                    for handle in [t.min.calc_handle(), t.max.calc_handle()].into_iter().flatten() {
+                        deps = deps.merge(deps_of_handle(handle));
+                    }
+                }
+            }
+        }
+    }
+    deps.merge(dim(s.size.width))
         .merge(dim(s.size.height))
         .merge(lpa(s.min_size.width))
         .merge(lpa(s.min_size.height))

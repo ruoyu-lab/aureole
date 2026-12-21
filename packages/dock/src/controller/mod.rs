@@ -20,7 +20,7 @@ use crate::history::History;
 use crate::interaction::{DragSnapshot, ResizeEdge};
 use crate::menus;
 use crate::model::{
-    DockPlacement, DockRect, DockSide, DockSize, GroupLocation, LayoutNode, LayoutState, PanelPatch, PanelState, ParamValue,
+    DockPlacement, DockRect, Side, DockSize, GroupLocation, LayoutNode, LayoutState, PanelPatch, PanelState,
 };
 use crate::ops;
 use crate::solver::{self, GridSolution, SolvedSash, SolvedSplit};
@@ -475,7 +475,7 @@ impl Dock {
     }
 
     /// 将浮动或弹出窗口中的组停靠回主网格边缘。
-    pub fn dock_group(&self, id: &str, side: DockSide) {
+    pub fn dock_group(&self, id: &str, side: Side) {
         let root = self.inner.root_bounds.get_untracked();
         let preferred = self.inner.options.get_untracked().dock_size;
         let share = if root.is_empty() { 0.35 } else { share_of(DockRect::new(0.0, 0.0, root.width, root.height), side, preferred) };
@@ -484,7 +484,7 @@ impl Dock {
     }
 
     /// 将整个独立窗口的分割树完整停靠回主网格边缘（保留该独立窗口内的分屏结构）。
-    pub fn dock_window(&self, window_id: &str, side: DockSide) {
+    pub fn dock_window(&self, window_id: &str, side: Side) {
         let root = self.inner.root_bounds.get_untracked();
         let preferred = self.inner.options.get_untracked().dock_size;
         let share = if root.is_empty() { 0.35 } else { share_of(DockRect::new(0.0, 0.0, root.width, root.height), side, preferred) };
@@ -571,19 +571,12 @@ impl Dock {
 
     /// 从 JSON 字符串解析并应用布局（弹出窗口默认降级为浮动窗口以免重启时突发多个系统窗）。
     pub fn load_json(&self, json: &str) -> Result<(), CodecError> {
-        let layout = codec::layout_from_json(json)?;
-        self.set_layout(layout);
-        Ok(())
+        self.load_json_with(json, true)
     }
 
-    /// 从 JSON 字符串解析并应用布局，支持旧版本迁移回调与弹出窗口恢复策略。
-    pub fn load_json_with(
-        &self,
-        json: &str,
-        popouts_as_floating: bool,
-        migrate: Option<&dyn Fn(ParamValue, u32) -> ParamValue>,
-    ) -> Result<(), CodecError> {
-        let layout = codec::layout_from_json_with(json, popouts_as_floating, migrate)?;
+    /// 从 JSON 解析并应用布局，指定是否将弹出窗口恢复为浮动窗口。
+    pub fn load_json_with(&self, json: &str, popouts_as_floating: bool) -> Result<(), CodecError> {
+        let layout = codec::layout_from_json_with(json, popouts_as_floating)?;
         self.set_layout(layout);
         Ok(())
     }

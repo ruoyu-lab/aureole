@@ -6,8 +6,8 @@
 
 use std::time::Duration;
 
-use smallvec::SmallVec;
-use smol_str::SmolStr;
+use aureole_inline::InlineVec;
+use aureole_core::KeyText;
 
 use aureole_core::{ImePurpose, InputEvent, InputKind, Key, KeyInput, Modifiers, NamedKey, PhysicalKey};
 
@@ -176,9 +176,9 @@ pub(crate) fn modifiers_from_uikit_bits(bits: isize) -> Modifiers {
 #[derive(Debug, Default)]
 pub(crate) struct IosKeyTranslator {
     /// 已在 `pressesBegan` 中交给核心的 HID 键码，用于 `pressesEnded`/`pressesCancelled` 成对发送 `KeyUp`
-    forwarded_to_core: SmallVec<[isize; 8]>,
+    forwarded_to_core: InlineVec<isize, 8>,
     /// 按着的修饰键（区分左右 HID 键码）
-    held_modifiers: SmallVec<[(isize, Modifiers); 4]>,
+    held_modifiers: InlineVec<(isize, Modifiers), 4>,
     modifiers: Modifiers,
 }
 
@@ -314,11 +314,11 @@ pub(crate) fn translate_raw_key(raw: RawIosKey<'_>, modifiers: Modifiers, repeat
         Some(n) => Key::Named(n),
         None => printable_str(raw.characters)
             .or_else(|| printable_str(raw.characters_ignoring_modifiers))
-            .map_or(Key::Unidentified, |s| Key::Character(SmolStr::new(s))),
+            .map_or(Key::Unidentified, |s| Key::Character(KeyText::new(s))),
     };
     let base = match named {
         Some(n) => Some(Key::Named(n)),
-        None => printable_str(raw.characters_ignoring_modifiers).map(|s| Key::Character(SmolStr::new(s))),
+        None => printable_str(raw.characters_ignoring_modifiers).map(|s| Key::Character(KeyText::new(s))),
     };
     let mut input = KeyInput::new(key, modifiers).repeated(repeated);
     if let Some(base) = base {

@@ -1,6 +1,6 @@
 //! `.aur` 花括号块写法解析器（`column.card(gap: 12) { ... }`）。
 
-use crate::ir::{ComponentImport, ElementIr, InlineStyle, NodeIr, StyleUse, SyntaxDialect, ViewIr};
+use crate::ir::{ClassIr, ComponentImport, ElementIr, InlineStyle, NodeIr, StyleUse, SyntaxDialect, ViewIr};
 use crate::lexer::{TokenKind, lex_aur_block};
 use crate::span::{Diagnostic, Span};
 
@@ -275,7 +275,7 @@ impl<'a> BlockParser<'a> {
             end = seg_tok.span;
         }
         let mut classes = Vec::new();
-        let mut dynamic_classes = Vec::new();
+        let mut style = Vec::new();
         let mut args = Vec::new();
         let mut attrs = Vec::new();
         let mut events = Vec::new();
@@ -285,7 +285,7 @@ impl<'a> BlockParser<'a> {
         while matches!(self.ep.peek().kind, TokenKind::Dot) {
             self.ep.bump();
             let (cls, cls_end) = self.parse_class_ident()?;
-            classes.push(cls);
+            classes.push(ClassIr::Static(cls));
             end = cls_end;
         }
 
@@ -294,13 +294,12 @@ impl<'a> BlockParser<'a> {
             if !matches!(self.ep.peek().kind, TokenKind::RParen) {
                 loop {
                     if self.is_dynamic_class_entry() {
-                        let cls_start = self.ep.bump().span; // `class`
+                        let variant = matches!(&self.ep.bump().kind, TokenKind::Ident(s) if s == "variant");
                         self.ep.bump(); // `.`
                         let (cls, _) = self.parse_class_ident()?;
                         self.ep.expect(&TokenKind::Colon, ":")?;
                         let cond = self.ep.parse_expr()?;
-                        let span = cls_start.merge(cond.span());
-                        dynamic_classes.push((cls, cond, span));
+                        classes.push(if variant { ClassIr::Variant(cls, cond) } else { ClassIr::When(cls, cond) });
                     } else if self.is_named_attr() {
                         let name_tok = self.ep.bump();
                         let TokenKind::Ident(name) = &name_tok.kind else { unreachable!() };
@@ -308,7 +307,7 @@ impl<'a> BlockParser<'a> {
                         self.ep.expect(&TokenKind::Colon, ":")?;
                         let value = self.ep.parse_expr()?;
                         let span = name_tok.span.merge(value.span());
-                        push_attr_or_event(&name, value, span, &mut classes, &mut dynamic_classes, &mut attrs, &mut events)?;
+                        push_attr_or_event(&name, value, span, &mut classes, &mut style, &mut attrs, &mut events)?;
                     } else {
                         args.push(self.ep.parse_expr()?);
                     }
@@ -333,7 +332,7 @@ impl<'a> BlockParser<'a> {
         Ok(ElementIr {
             tag,
             classes,
-            dynamic_classes,
+            style,
             args,
             attrs,
             events,
@@ -378,7 +377,7 @@ impl<'a> BlockParser<'a> {
     }
 
     fn is_dynamic_class_entry(&self) -> bool {
-        matches!(&self.ep.peek().kind, TokenKind::Ident(s) if s == "class")
+        matches!(&self.ep.peek().kind, TokenKind::Ident(s) if matches!(s.as_str(), "class" | "variant"))
             && matches!(self.ep.peek_at(1).map(|t| &t.kind), Some(TokenKind::Dot))
     }
 

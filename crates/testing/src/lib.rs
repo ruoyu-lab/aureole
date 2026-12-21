@@ -29,6 +29,9 @@ use aureole_core::{
     View, WheelDelta, theme,
 };
 
+#[cfg(feature = "agent")]
+pub mod agent;
+pub mod quality;
 mod replay;
 
 pub use aureole_core::testing::{
@@ -114,13 +117,13 @@ impl Platform {
     }
 }
 
-/// 每帧推进的时间：1/120 秒（取整到纳秒）
+/// 默认每帧推进的时间：1/120 秒（取整到纳秒）
 pub const FRAME: Duration = Duration::from_nanos(8_333_333);
 
 /// 虚拟时间每帧累加的秒数，不用取整到纳秒的 [`FRAME`]：第 60 帧正好是 0.5 秒，定时器和动画的结尾落在帧上
 const FRAME_SECONDS: f64 = 1.0 / 120.0;
 
-/// 挂载一个视图，手动推进帧、模拟鼠标。时间是虚拟的，每帧前进 [`FRAME`]。
+/// 挂载一个视图，手动推进帧、模拟鼠标。时间是虚拟的，默认每帧前进 [`FRAME`]，可用 [`Harness::set_refresh_rate`] 修改。
 /// 也模拟渲染线程那一侧的合成层：和窗口里一样，合成层动画由它独立推进
 pub struct Harness {
     /// 没有窗口的窗口宿主：输入、帧管线和真实窗口是同一份
@@ -129,6 +132,7 @@ pub struct Harness {
     probe: TreeProbe,
     scope: Scope,
     time: Cell<f64>,
+    frame_seconds: Cell<f64>,
     /// 生成输入事件时记着的指针位置、按着的键、修饰键
     source: RefCell<Source>,
 }
@@ -309,8 +313,21 @@ impl Harness {
             probe,
             scope,
             time: Cell::new(0.0),
+            frame_seconds: Cell::new(FRAME_SECONDS),
             source: RefCell::default(),
         }
+    }
+
+    /// 从下一帧开始按指定刷新率推进（默认 120 Hz）。可以在动画中途切换，不重置时间和轨道。
+    /// 设为 0 时 panic。回放、模拟卡顿、手势和空闲推进也使用这个间隔。
+    pub fn set_refresh_rate(&self, hz: u16) {
+        assert!(hz > 0, "刷新率必须大于零");
+        self.frame_seconds.set(1.0 / f64::from(hz));
+    }
+
+    /// 当前一帧的时长，取整到纳秒。内部推进保留双精度的秒数。
+    pub fn frame_interval(&self) -> Duration {
+        Duration::from_secs_f64(self.frame_seconds.get())
     }
 
     /// 推进一帧：先执行投递过来的工作、就绪的异步任务，再推进虚拟时间、执行到期的定时器、唤醒到期的 `sleep`，
@@ -318,7 +335,7 @@ impl Harness {
     /// （重新布局或滚动后按新位置刷新悬停状态）
     pub fn frame(&self) -> FrameStats {
         host::run_ready_tasks();
-        self.time.set(self.time.get() + FRAME_SECONDS);
+        self.time.set(self.time.get() + self.frame_seconds.get());
         set_virtual_time(self.time.get());
         let _ = host::run_due_timers();
         self.host.frame(self.time.get()).stats
@@ -353,7 +370,7 @@ impl Harness {
     }
 
     /// 回放录下的输入（[`Self::record`] 录的，或者真实窗口里设了 `AUREOLE_RECORD` 录的），得到快照。
-    /// 先按文件头改窗口大小和缩放；之后每次输入之前一帧一帧推进到它的时间（虚拟时间，和录制时一样每帧 [`FRAME`]），
+    /// 先按文件头改窗口大小和缩放；之后每次输入之前一帧一帧推进到它的时间（虚拟时间，使用当前虚拟刷新率），
     /// 虚拟时钟再走到它的时间戳，然后和真实窗口一样交给窗口宿主；最后推进到结束的时间再加 1 秒（动画、滚动停下来）。
     /// 每次输入、每帧之后记下调用和变了的状态（见 [`Watch`]）。
     ///
@@ -374,7 +391,7 @@ impl Harness {
         snapshot.sample(self);
         for event in recording.events {
             let time = host::clock::seconds(event.time);
-            while self.time.get() + FRAME_SECONDS <= time + EPSILON {
+            while self.time.get() + self.frame_seconds.get() <= time + EPSILON {
                 self.frame();
                 snapshot.sample(self);
             }
@@ -384,7 +401,7 @@ impl Harness {
             self.host.input(event);
             snapshot.sample(self);
         }
-        while self.time.get() + FRAME_SECONDS <= recording.end + 1.0 + EPSILON {
+        while self.time.get() + self.frame_seconds.get() <= recording.end + 1.0 + EPSILON {
             self.frame();
             snapshot.sample(self);
         }
@@ -492,10 +509,10 @@ impl Harness {
 
     /// 和 [`Self::stall`] 一样只推进渲染线程，但主线程还没恢复（不收回滚动状态）：检查卡住期间屏幕上的样子
     pub fn stall_without_resuming(&self, duration: Duration) {
-        let frames = (duration.as_secs_f64() / FRAME_SECONDS).round() as usize;
+        let frames = (duration.as_secs_f64() / self.frame_seconds.get()).round() as usize;
         let window = self.host.window();
         for _ in 0..frames {
-            self.time.set(self.time.get() + FRAME_SECONDS);
+            self.time.set(self.time.get() + self.frame_seconds.get());
             // 统一时钟照走（主线程卡住时真实时间也在走）：卡完以后改目标、发命令从此刻出发，不回到卡住之前
             set_virtual_time(self.time.get());
             let mut compositor = window.compositor.borrow_mut();
@@ -522,7 +539,7 @@ impl Harness {
         let end = self.time.get() + duration.as_secs_f64();
         let mut quiet = 0;
         let mut still: Option<Vec<LayerTransform>> = None;
-        while self.time.get() + FRAME_SECONDS <= end + 1e-9 {
+        while self.time.get() + self.frame_seconds.get() <= end + 1e-9 {
             if quiet < IDLE_FRAMES {
                 let stats = self.frame();
                 if stats.laid_out || stats.repainted || self.wants_frames() {
@@ -549,7 +566,7 @@ impl Harness {
                 NextFrame::Idle | NextFrame::Continuous => None,
             };
             if let Some(at) = at
-                && self.time.get() + FRAME_SECONDS >= at - 1e-9
+                && self.time.get() + self.frame_seconds.get() >= at - 1e-9
             {
                 self.frame();
                 if self.wants_frames() {
@@ -563,7 +580,7 @@ impl Harness {
             let mut due = next.map_or(end, |d| (self.time.get() + d.as_secs_f64() + 1e-9).min(end));
             // 下一次 `frame` 正好落在种类要的那一刻
             if let Some(at) = at {
-                due = due.min(at - FRAME_SECONDS);
+                due = due.min(at - self.frame_seconds.get());
             }
             self.time.set(due);
             set_virtual_time(due);
@@ -572,7 +589,7 @@ impl Harness {
 
     /// 连续推进 `duration` 这么久，返回最后一帧的统计
     pub fn advance(&self, duration: Duration) -> FrameStats {
-        let frames = (duration.as_secs_f64() / FRAME_SECONDS).round().max(1.0) as usize;
+        let frames = (duration.as_secs_f64() / self.frame_seconds.get()).round().max(1.0) as usize;
         (0..frames).map(|_| self.frame()).last().unwrap_or_default()
     }
 
@@ -852,6 +869,18 @@ impl Harness {
     /// 模拟用户点了第 `index` 条通知的第 `action` 个按钮（都从 0 数），同 [`Self::click_notification`]
     pub fn press_notification_action(&self, index: usize, action: usize) -> bool {
         HeadlessSystem::with(|s| s.backend.respond_to_notification(index, NotificationResponse::Action(action)))
+    }
+
+    /// 软件截图。无需 GPU，遇到不支持的效果时返回具体原因。
+    pub fn screenshot_cpu(&self) -> Result<Screenshot, cpu::Error> {
+        let size = self.probe.viewport();
+        let scale_factor = self.probe.scale();
+        let [width, height] = size.map(|v| ((v * scale_factor).round() as u32).max(1));
+        let viewport = Viewport { width, height, scale_factor };
+        let mut renderer = cpu::Renderer::default();
+        renderer.apply_atlas(&self.atlas())?;
+        let pixels = renderer.render(&self.display_list(), &self.layers(), viewport, theme::palette().background)?;
+        Ok(Screenshot { width, height, pixels })
     }
 
     /// 离屏截图：把此刻的显示列表和合成层画成像素，底色和窗口一样是调色板的窗口底色（跟着应用的外观）。
@@ -1403,7 +1432,7 @@ impl Harness {
     /// 和 macOS 一样每毫秒衰减到 0.998 倍，直到慢下来（每次之后推进一帧）。返回系统的惯性事件一共给了多少位移。
     /// 视口在惯性开始时带着松手的速度自己滑出去（减速一样），之后的惯性事件不再管
     pub fn fling(&self, x: f32, y: f32, vx: f32, vy: f32) -> [f32; 2] {
-        let step = FRAME_SECONDS as f32;
+        let step = self.frame_seconds.get() as f32;
         self.trackpad(x, y, GesturePhase::Start, 0.0, 0.0);
         for _ in 0..4 {
             self.trackpad(x, y, GesturePhase::Move, vx * step, vy * step);

@@ -2,12 +2,11 @@
 //!
 //! 布局属性本身（尺寸、内外边距、网格、换行、定位……）定义在属性表（`tree/property_table.rs`）。
 
-use std::ops::{Add, Div, Mul, Range, RangeFrom, RangeFull, Sub};
+use std::ops::{Add, Div, Mul, Sub};
 
-use taffy::{
-    Dimension, GridPlacement, GridTemplateComponent, LengthPercentage, LengthPercentageAuto, Line, MaxTrackSizingFunction, MinTrackSizingFunction,
-    RepetitionCount, Style, TrackSizingFunction,
-};
+use crate::layout_types::{Dimension, LengthPercentage, LengthPercentageAuto, Style};
+pub(crate) mod grid;
+pub use grid::{GridAreas, GridFlow, Place, Track, Tracks};
 
 use crate::calc::{self, CalcExpr};
 pub use crate::calc::CalcId;
@@ -203,13 +202,13 @@ impl Length {
         }
     }
 
-    fn calc_handle(self) -> Option<taffy::style::CalcHandle> {
+    pub(crate) fn calc_handle(self) -> Option<crate::layout_types::style::CalcHandle> {
         match self {
-            Length::Vw(v) => Some(calc::intern(CalcExpr::Vw(v)).to_handle()),
-            Length::Vh(v) => Some(calc::intern(CalcExpr::Vh(v)).to_handle()),
-            Length::Em(v) => Some(calc::intern(CalcExpr::Em(v)).to_handle()),
-            Length::Rem(v) => Some(calc::intern(CalcExpr::Rem(v)).to_handle()),
-            Length::Calc(id) => Some(id.to_handle()),
+            Length::Vw(v) => Some(calc::intern(CalcExpr::Vw(v))),
+            Length::Vh(v) => Some(calc::intern(CalcExpr::Vh(v))),
+            Length::Em(v) => Some(calc::intern(CalcExpr::Em(v))),
+            Length::Rem(v) => Some(calc::intern(CalcExpr::Rem(v))),
+            Length::Calc(id) => Some(id),
             _ => None,
         }
     }
@@ -251,267 +250,6 @@ impl Length {
         }
     }
 
-    fn min_track(self) -> MinTrackSizingFunction {
-        if let Some(h) = self.calc_handle() {
-            return MinTrackSizingFunction::from(LengthPercentage::calc(h));
-        }
-        match self {
-            Length::Px(v) => MinTrackSizingFunction::length(v),
-            Length::Pct(v) => MinTrackSizingFunction::percent(v / 100.0),
-            // 份数不能当下限
-            Length::Auto | Length::Fr(_) => MinTrackSizingFunction::auto(),
-            Length::MinContent => MinTrackSizingFunction::min_content(),
-            Length::MaxContent => MinTrackSizingFunction::max_content(),
-            Length::Vw(_) | Length::Vh(_) | Length::Em(_) | Length::Rem(_) | Length::Calc(_) => MinTrackSizingFunction::auto(),
-        }
-    }
-
-    fn max_track(self) -> MaxTrackSizingFunction {
-        if let Some(h) = self.calc_handle() {
-            return MaxTrackSizingFunction::from(LengthPercentage::calc(h));
-        }
-        match self {
-            Length::Px(v) => MaxTrackSizingFunction::length(v),
-            Length::Pct(v) => MaxTrackSizingFunction::percent(v / 100.0),
-            Length::Auto => MaxTrackSizingFunction::auto(),
-            Length::Fr(v) => MaxTrackSizingFunction::fr(v),
-            Length::MinContent => MaxTrackSizingFunction::min_content(),
-            Length::MaxContent => MaxTrackSizingFunction::max_content(),
-            Length::Vw(_) | Length::Vh(_) | Length::Em(_) | Length::Rem(_) | Length::Calc(_) => MaxTrackSizingFunction::auto(),
-        }
-    }
-}
-
-/// 网格轨道（一列或一行）的尺寸：一个 [`Length`]，或者 [`Track::min_max`]，可以 [`Tracks::repeat`]、[`auto_fill`]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Track {
-    min: Length,
-    max: Length,
-    repeat: Repeat,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Repeat {
-    Once,
-    Count(u16),
-    AutoFill,
-    AutoFit,
-}
-
-/// 单个长度当轨道：`fr(1)` 等于 `Track::min_max(auto(), fr(1))`，不会比内容的最小宽度还窄；
-/// 要严格等分（内容再长也不撑开）用 `Track::min_max(0, fr(1))`
-impl From<Length> for Track {
-    fn from(length: Length) -> Self {
-        let min = if let Length::Fr(_) = length { Length::Auto } else { length };
-        Track { min, max: length, repeat: Repeat::Once }
-    }
-}
-
-/// 按容器宽度放下尽可能多的轨道，常用来做随窗口重排的卡片网格：
-/// `.columns(auto_fill(Track::min_max(240, fr(1))))`。轨道需要有固定的下限或上限
-pub fn auto_fill(track: impl Into<Track>) -> Track {
-    Track { repeat: Repeat::AutoFill, ..track.into() }
-}
-
-/// 同 [`auto_fill`]，但空着的轨道收成 0，已有的项目把整行撑满
-pub fn auto_fit(track: impl Into<Track>) -> Track {
-    Track { repeat: Repeat::AutoFit, ..track.into() }
-}
-
-impl Track {
-    /// 不小于 `min`、不大于 `max` 的轨道
-    pub fn min_max(min: impl Into<Length>, max: impl Into<Length>) -> Track {
-        Track { min: min.into(), max: max.into(), repeat: Repeat::Once }
-    }
-
-    fn sizing(self) -> TrackSizingFunction {
-        TrackSizingFunction { min: self.min.min_track(), max: self.max.max_track() }
-    }
-
-    fn template(self) -> GridTemplateComponent<String> {
-        let count = match self.repeat {
-            Repeat::Once => return GridTemplateComponent::Single(self.sizing()),
-            Repeat::Count(n) => RepetitionCount::Count(n),
-            Repeat::AutoFill => RepetitionCount::AutoFill,
-            Repeat::AutoFit => RepetitionCount::AutoFit,
-        };
-        taffy::style_helpers::repeat(count, vec![self.sizing()])
-    }
-}
-
-/// 一组网格轨道，`columns` / `rows` 的参数。数组、`Vec`、单个轨道、元组（混用 [`Length`] 和 [`Track`]）都能直接传：
-///
-/// ```
-/// # use aureole::prelude::*;
-/// grid().columns([px(220), fr(1), fr(1)]);                     // 220px 1fr 1fr
-/// grid().columns([fr(1); 3]);                                  // Tracks::repeat(3, 1fr)
-/// grid().columns(auto_fill(Track::min_max(240, fr(1))));               // 随宽度重排
-/// grid().columns((px(220), Track::min_max(0, fr(1))));                  // 混用长度和轨道
-/// let wide = signal(true);
-/// grid().columns(move || if wide.get() { Tracks::from([fr(1); 3]) } else { Tracks::from([fr(1)]) });
-/// ```
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Tracks(Vec<Track>);
-
-impl Tracks {
-    /// 同一个轨道重复 `count` 次，`Tracks::repeat(3, fr(1))`；也可以写成数组 `[fr(1); 3]`
-    pub fn repeat(count: u16, track: impl Into<Track>) -> Track {
-        Track { repeat: Repeat::Count(count), ..track.into() }
-    }
-
-    pub(crate) fn template(&self) -> Vec<GridTemplateComponent<String>> {
-        self.0.iter().map(|track| track.template()).collect()
-    }
-
-    /// 隐式轨道（`auto_rows`）不能自动重复：固定次数的展开，auto-fill / auto-fit 当作一个
-    pub(crate) fn implicit(&self) -> Vec<TrackSizingFunction> {
-        let count = |track: &Track| if let Repeat::Count(n) = track.repeat { n as usize } else { 1 };
-        self.0.iter().flat_map(|track| std::iter::repeat_n(track.sizing(), count(track))).collect()
-    }
-}
-
-impl<T: Into<Track>, const N: usize> From<[T; N]> for Tracks {
-    fn from(tracks: [T; N]) -> Self {
-        Tracks(tracks.into_iter().map(Into::into).collect())
-    }
-}
-
-impl<T: Into<Track>> From<Vec<T>> for Tracks {
-    fn from(tracks: Vec<T>) -> Self {
-        Tracks(tracks.into_iter().map(Into::into).collect())
-    }
-}
-
-impl From<Track> for Tracks {
-    fn from(track: Track) -> Self {
-        Tracks(vec![track])
-    }
-}
-
-impl IntoProp<Tracks> for Tracks {
-    fn into_prop(self) -> Prop<Tracks> {
-        Prop::Static(self)
-    }
-}
-
-impl IntoProp<Tracks> for Track {
-    fn into_prop(self) -> Prop<Tracks> {
-        Prop::Static(self.into())
-    }
-}
-
-impl<T: Into<Track>, const N: usize> IntoProp<Tracks> for [T; N] {
-    fn into_prop(self) -> Prop<Tracks> {
-        Prop::Static(self.into())
-    }
-}
-
-impl<T: Into<Track>> IntoProp<Tracks> for Vec<T> {
-    fn into_prop(self) -> Prop<Tracks> {
-        Prop::Static(self.into())
-    }
-}
-
-macro_rules! track_tuples {
-    ($($name:ident),+) => {
-        impl<$($name: Into<Track>),+> IntoProp<Tracks> for ($($name,)+) {
-            #[allow(non_snake_case)]
-            fn into_prop(self) -> Prop<Tracks> {
-                let ($($name,)+) = self;
-                Prop::Static(Tracks(vec![$($name.into()),+]))
-            }
-        }
-    };
-}
-
-track_tuples!(A, B);
-track_tuples!(A, B, C);
-track_tuples!(A, B, C, D);
-track_tuples!(A, B, C, D, E);
-track_tuples!(A, B, C, D, E, F);
-
-/// 网格项目在一个方向上的位置，按轨道之间的分隔线算，第一条线是 1：
-/// `1..3` 占第 1、2 条轨道，`2..` 从第 2 条线一直到最后，`..` 占满整行，[`Place::span`]`(2)` 自动找位置、跨两条轨道
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Place {
-    start: Edge,
-    end: Edge,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Edge {
-    Auto,
-    Line(i16),
-    Span(u16),
-}
-
-impl Place {
-    /// 跨 `n` 条轨道，位置自动放
-    pub fn span(n: u16) -> Place {
-        Place { start: Edge::Auto, end: Edge::Span(n) }
-    }
-}
-
-fn line(v: i32) -> Edge {
-    Edge::Line(v.clamp(i16::MIN as i32, i16::MAX as i32) as i16)
-}
-
-impl From<Range<i32>> for Place {
-    fn from(range: Range<i32>) -> Self {
-        Place { start: line(range.start), end: line(range.end) }
-    }
-}
-
-/// 到最后一条线（-1 号线是显式网格的最后一条）
-impl From<RangeFrom<i32>> for Place {
-    fn from(range: RangeFrom<i32>) -> Self {
-        Place { start: line(range.start), end: Edge::Line(-1) }
-    }
-}
-
-impl From<RangeFull> for Place {
-    fn from(_: RangeFull) -> Self {
-        Place { start: Edge::Line(1), end: Edge::Line(-1) }
-    }
-}
-
-impl IntoProp<Place> for Place {
-    fn into_prop(self) -> Prop<Place> {
-        Prop::Static(self)
-    }
-}
-
-macro_rules! place_props {
-    ($($t:ty),*) => {
-        $(
-            impl IntoProp<Place> for $t {
-                fn into_prop(self) -> Prop<Place> {
-                    Prop::Static(self.into())
-                }
-            }
-        )*
-    };
-}
-
-place_props!(Range<i32>, RangeFrom<i32>, RangeFull);
-
-impl Place {
-    /// 自动放（默认）
-    pub(crate) const AUTO: Place = Place { start: Edge::Auto, end: Edge::Auto };
-
-    pub(crate) fn new(start: Edge, end: Edge) -> Self {
-        Self { start, end }
-    }
-
-    pub(crate) fn line(self) -> Line<GridPlacement<String>> {
-        let edge = |edge| match edge {
-            // 0 号线不存在，当作自动
-            Edge::Auto | Edge::Line(0) => GridPlacement::Auto,
-            Edge::Line(n) => GridPlacement::Line(n.into()),
-            Edge::Span(n) => GridPlacement::Span(n.max(1)),
-        };
-        Line { start: edge(self.start), end: edge(self.end) }
-    }
 }
 
 /// 网格容器：用 [`Element::columns`] / [`Element::rows`] 定义轨道，子元素按行自动排进格子，
@@ -521,51 +259,103 @@ pub fn grid() -> Element {
     Element { grid_layout: true, ..Default::default() }.tag_name("grid")
 }
 
+// Element 和 Style 的长度简写共用一份定义。只展开声明，不在挂载时重复设置其他轴。
+macro_rules! layout_methods {
+    ($put:ident) => {
+        /// 宽度撑满父元素。开启时为 100%，关闭时为自动宽度，支持绑定。
+        pub fn full_width(mut self, full: impl IntoProp<bool>) -> Self {
+            self.$put(PropId::WIDTH, full.into_slot($crate::layout::full_length));
+            self
+        }
+
+        /// 高度撑满父元素。开启时为 100%，关闭时为自动高度，支持绑定。
+        pub fn full_height(mut self, full: impl IntoProp<bool>) -> Self {
+            self.$put(PropId::HEIGHT, full.into_slot($crate::layout::full_length));
+            self
+        }
+
+        /// 同时设置两个轴的撑满状态，后续可单独覆盖宽或高。
+        pub fn full_size(mut self, full: impl IntoProp<bool>) -> Self {
+            let [w, h] = split(full.into_slot($crate::layout::full_length));
+            self.$put(PropId::WIDTH, w);
+            self.$put(PropId::HEIGHT, h);
+            self
+        }
+
+        /// 四边外边距。自动外边距会分配剩余空间。
+        pub fn margin<L: Into<Length> + 'static>(mut self, value: impl IntoProp<L>) -> Self {
+            let [left, right, top, bottom] = split(value.into_slot(L::into));
+            self.$put(PropId::MARGIN_LEFT, left);
+            self.$put(PropId::MARGIN_RIGHT, right);
+            self.$put(PropId::MARGIN_TOP, top);
+            self.$put(PropId::MARGIN_BOTTOM, bottom);
+            self
+        }
+
+        /// 左右外边距，`.margin_x(auto())` 水平居中。
+        pub fn margin_x<L: Into<Length> + 'static>(mut self, value: impl IntoProp<L>) -> Self {
+            let [left, right] = split(value.into_slot(L::into));
+            self.$put(PropId::MARGIN_LEFT, left);
+            self.$put(PropId::MARGIN_RIGHT, right);
+            self
+        }
+
+        /// 上下外边距。
+        pub fn margin_y<L: Into<Length> + 'static>(mut self, value: impl IntoProp<L>) -> Self {
+            let [top, bottom] = split(value.into_slot(L::into));
+            self.$put(PropId::MARGIN_TOP, top);
+            self.$put(PropId::MARGIN_BOTTOM, bottom);
+            self
+        }
+
+        /// 放进命名区域，等价于在两轴上分别指定同名的 Place，后写的单轴设置可以覆盖。
+        pub fn grid_area<S: Into<String> + 'static>(mut self, name: impl IntoProp<S>) -> Self {
+            let [column, row] = split(name.into_slot(|s| $crate::Place::named(s.into())));
+            self.$put(PropId::GRID_COLUMN, column);
+            self.$put(PropId::GRID_ROW, row);
+            self
+        }
+
+        /// 左上角放在父元素内边距框里的 (x, y)。
+        pub fn position<X: Into<Length> + 'static, Y: Into<Length> + 'static>(self, x: impl IntoProp<X>, y: impl IntoProp<Y>) -> Self {
+            self.inset_left(x).inset_top(y)
+        }
+
+        /// 四边到父元素内边距框的距离。`.inset(0)` 盖满父元素。
+        pub fn inset<L: Into<Length> + 'static>(mut self, value: impl IntoProp<L>) -> Self {
+            let [left, right, top, bottom] = split(value.into_slot(L::into));
+            self.$put(PropId::INSET_LEFT, left);
+            self.$put(PropId::INSET_RIGHT, right);
+            self.$put(PropId::INSET_TOP, top);
+            self.$put(PropId::INSET_BOTTOM, bottom);
+            self
+        }
+
+        /// 同时设置到父元素左右两边的距离。
+        pub fn inset_x<L: Into<Length> + 'static>(mut self, value: impl IntoProp<L>) -> Self {
+            let [left, right] = split(value.into_slot(L::into));
+            self.$put(PropId::INSET_LEFT, left);
+            self.$put(PropId::INSET_RIGHT, right);
+            self
+        }
+
+        /// 同时设置到父元素上下两边的距离。
+        pub fn inset_y<L: Into<Length> + 'static>(mut self, value: impl IntoProp<L>) -> Self {
+            let [top, bottom] = split(value.into_slot(L::into));
+            self.$put(PropId::INSET_TOP, top);
+            self.$put(PropId::INSET_BOTTOM, bottom);
+            self
+        }
+    };
+}
+pub(crate) use layout_methods;
+
+pub(crate) fn full_length(full: bool) -> Length {
+    if full { pct(100) } else { Length::Auto }
+}
+
 impl Element {
-    // ---- 外边距、定位的简写 ----
-    // 简写设的是各边的属性本身，所以后调用的算数：`.margin(8).margin_top(0)` 上边是 0
-
-    /// 四边相同的外边距，同 `.margin_left(m).margin_right(m).margin_top(m).margin_bottom(m)`。
-    /// [`auto`] 吃掉剩余空间：`.margin_x(auto())` 水平居中
-    pub fn margin<L: Into<Length> + 'static>(mut self, margin: impl IntoProp<L>) -> Self {
-        let [left, right, top, bottom] = split(margin.into_slot(L::into));
-        self.put(PropId::MARGIN_LEFT, left);
-        self.put(PropId::MARGIN_RIGHT, right);
-        self.put(PropId::MARGIN_TOP, top);
-        self.put(PropId::MARGIN_BOTTOM, bottom);
-        self
-    }
-
-    /// 左右外边距，同 `.margin_left(m).margin_right(m)`；`.margin_x(auto())` 水平居中
-    pub fn margin_x<L: Into<Length> + 'static>(mut self, margin: impl IntoProp<L>) -> Self {
-        let [left, right] = split(margin.into_slot(L::into));
-        self.put(PropId::MARGIN_LEFT, left);
-        self.put(PropId::MARGIN_RIGHT, right);
-        self
-    }
-
-    /// 上下外边距，同 `.margin_top(m).margin_bottom(m)`
-    pub fn margin_y<L: Into<Length> + 'static>(mut self, margin: impl IntoProp<L>) -> Self {
-        let [top, bottom] = split(margin.into_slot(L::into));
-        self.put(PropId::MARGIN_TOP, top);
-        self.put(PropId::MARGIN_BOTTOM, bottom);
-        self
-    }
-
-    /// 左上角放在父元素内边距框里的 (x, y)，同 `.inset_left(x).inset_top(y)`。用来叠放元素，后面的兄弟画在上面
-    pub fn position<X: Into<Length> + 'static, Y: Into<Length> + 'static>(self, x: impl IntoProp<X>, y: impl IntoProp<Y>) -> Self {
-        self.inset_left(x).inset_top(y)
-    }
-
-    /// 四边到父元素内边距框的距离，同四个 `inset_*`；`.inset(0)` 盖满父元素（遮罩、浮层）
-    pub fn inset<L: Into<Length> + 'static>(mut self, inset: impl IntoProp<L>) -> Self {
-        let [left, right, top, bottom] = split(inset.into_slot(L::into));
-        self.put(PropId::INSET_LEFT, left);
-        self.put(PropId::INSET_RIGHT, right);
-        self.put(PropId::INSET_TOP, top);
-        self.put(PropId::INSET_BOTTOM, bottom);
-        self
-    }
+    layout_methods!(put);
 }
 
 /// 宽高写进样式（像素值以外的，或者没有声明动画的像素值）
@@ -625,157 +415,31 @@ pub enum Justify {
     Stretch,
 }
 
-pub(crate) fn align_items(align: Align) -> taffy::AlignItems {
+pub(crate) fn align_items(align: Align) -> crate::layout_types::AlignItems {
     match align {
-        Align::Start => taffy::AlignItems::START,
-        Align::Center => taffy::AlignItems::CENTER,
-        Align::End => taffy::AlignItems::END,
-        Align::Stretch => taffy::AlignItems::STRETCH,
-        Align::Baseline => taffy::AlignItems::BASELINE,
+        Align::Start => crate::layout_types::AlignItems::START,
+        Align::Center => crate::layout_types::AlignItems::CENTER,
+        Align::End => crate::layout_types::AlignItems::END,
+        Align::Stretch => crate::layout_types::AlignItems::STRETCH,
+        Align::Baseline => crate::layout_types::AlignItems::BASELINE,
     }
 }
 
-pub(crate) fn justify_content(justify: Justify) -> taffy::JustifyContent {
+pub(crate) fn justify_content(justify: Justify) -> crate::layout_types::JustifyContent {
     match justify {
-        Justify::Start => taffy::JustifyContent::START,
-        Justify::Center => taffy::JustifyContent::CENTER,
-        Justify::End => taffy::JustifyContent::END,
-        Justify::SpaceBetween => taffy::JustifyContent::SPACE_BETWEEN,
-        Justify::SpaceAround => taffy::JustifyContent::SPACE_AROUND,
-        Justify::SpaceEvenly => taffy::JustifyContent::SPACE_EVENLY,
-        Justify::Stretch => taffy::JustifyContent::STRETCH,
+        Justify::Start => crate::layout_types::JustifyContent::START,
+        Justify::Center => crate::layout_types::JustifyContent::CENTER,
+        Justify::End => crate::layout_types::JustifyContent::END,
+        Justify::SpaceBetween => crate::layout_types::JustifyContent::SPACE_BETWEEN,
+        Justify::SpaceAround => crate::layout_types::JustifyContent::SPACE_AROUND,
+        Justify::SpaceEvenly => crate::layout_types::JustifyContent::SPACE_EVENLY,
+        Justify::Stretch => crate::layout_types::JustifyContent::STRETCH,
     }
 }
 
-pub(crate) fn flex_direction(direction: Direction) -> taffy::FlexDirection {
+pub(crate) fn flex_direction(direction: Direction) -> crate::layout_types::FlexDirection {
     match direction {
-        Direction::Row => taffy::FlexDirection::Row,
-        Direction::Column => taffy::FlexDirection::Column,
-    }
-}
-
-// ---- 网格的位置、轨道按文字写（开发工具现场改、按名字设属性） ----
-
-impl Edge {
-    fn write(self, out: &mut String) {
-        use std::fmt::Write as _;
-        let _ = match self {
-            Edge::Auto => write!(out, "auto"),
-            Edge::Line(n) => write!(out, "{n}"),
-            Edge::Span(n) => write!(out, "span {n}"),
-        };
-    }
-
-    fn read(text: &str) -> Result<Self, String> {
-        let t = text.trim();
-        if t == "auto" {
-            return Ok(Edge::Auto);
-        }
-        if let Some(n) = t.strip_prefix("span") {
-            return n.trim().parse::<u16>().ok().filter(|n| *n > 0).map(Edge::Span).ok_or_else(|| format!("“{text}”：span 后面是正整数"));
-        }
-        t.parse::<i16>().ok().filter(|n| *n != 0).map(Edge::Line).ok_or_else(|| format!("“{text}”不是网格线（1、-1、span 2、auto）"))
-    }
-}
-
-impl Place {
-    /// `2`（从第 2 条线起）、`span 2`（跨两条，位置自动）、`1 / 3`、`2 / span 3`；都自动是 `auto`
-    pub(crate) fn write_text(&self, out: &mut String) {
-        match (self.start, self.end) {
-            (Edge::Auto, Edge::Auto) => out.push_str("auto"),
-            (start, Edge::Auto) => start.write(out),
-            (Edge::Auto, end @ Edge::Span(_)) => end.write(out),
-            (start, end) => {
-                start.write(out);
-                out.push_str(" / ");
-                end.write(out);
-            }
-        }
-    }
-
-    pub(crate) fn read_text(text: &str) -> Result<Self, String> {
-        match text.split_once('/') {
-            Some((start, end)) => Ok(Place { start: Edge::read(start)?, end: Edge::read(end)? }),
-            None => match Edge::read(text)? {
-                span @ Edge::Span(_) => Ok(Place { start: Edge::Auto, end: span }),
-                start => Ok(Place { start, end: Edge::Auto }),
-            },
-        }
-    }
-}
-
-impl Track {
-    fn write(self, out: &mut String) {
-        use crate::property::registry::length_text;
-        // 单个长度当的轨道（`fr(1)` 的下限是 auto）写成那个长度，不然写成 min_max(..)
-        let single = Track::from(self.max);
-        let inner = if single.min == self.min { length_text(self.max) } else { format!("min_max({}, {})", length_text(self.min), length_text(self.max)) };
-        match self.repeat {
-            Repeat::Once => out.push_str(&inner),
-            Repeat::Count(n) => out.push_str(&format!("repeat({n}, {inner})")),
-            Repeat::AutoFill => out.push_str(&format!("auto_fill({inner})")),
-            Repeat::AutoFit => out.push_str(&format!("auto_fit({inner})")),
-        }
-    }
-
-    fn read(text: &str) -> Result<Self, String> {
-        use crate::property::registry::parse_length;
-        use crate::property::text::{call, split_top};
-        let t = text.trim();
-        let Some((name, inner)) = call(t) else { return parse_length(t).map(Track::from) };
-        let args = split_top(inner);
-        match (name, &args[..]) {
-            ("min_max", [min, max]) => Ok(Track::min_max(parse_length(min)?, parse_length(max)?)),
-            ("repeat", [n, track]) => {
-                let n = n.trim().parse::<u16>().ok().filter(|n| *n > 0).ok_or_else(|| format!("“{text}”：repeat 的次数是正整数"))?;
-                Ok(Track { repeat: Repeat::Count(n), ..Track::read(track)? })
-            }
-            ("auto_fill", [track]) => Ok(auto_fill(Track::read(track)?)),
-            ("auto_fit", [track]) => Ok(auto_fit(Track::read(track)?)),
-            _ => Err(format!("“{text}”不是轨道（220、1fr、min_max(0, 1fr)、repeat(3, 1fr)、auto_fill(..)）")),
-        }
-    }
-}
-
-impl Tracks {
-    /// 空格隔开的轨道：`220 1fr 1fr`、`repeat(3, 1fr)`；没有是 `none`
-    pub(crate) fn write_text(&self, out: &mut String) {
-        if self.0.is_empty() {
-            out.push_str("none");
-            return;
-        }
-        for (i, track) in self.0.iter().enumerate() {
-            if i > 0 {
-                out.push(' ');
-            }
-            track.write(out);
-        }
-    }
-
-    pub(crate) fn read_text(text: &str) -> Result<Self, String> {
-        let t = text.trim();
-        if t == "none" {
-            return Ok(Tracks(Vec::new()));
-        }
-        // 按最外层的空格分开（括号里的不算）
-        let mut tracks = Vec::new();
-        let (mut depth, mut start) = (0i32, 0);
-        for (i, c) in t.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                c if c.is_whitespace() && depth == 0 => {
-                    if !t[start..i].trim().is_empty() {
-                        tracks.push(Track::read(&t[start..i])?);
-                    }
-                    start = i + c.len_utf8();
-                }
-                _ => {}
-            }
-        }
-        if !t[start..].trim().is_empty() {
-            tracks.push(Track::read(&t[start..])?);
-        }
-        Ok(Tracks(tracks))
+        Direction::Row => crate::layout_types::FlexDirection::Row,
+        Direction::Column => crate::layout_types::FlexDirection::Column,
     }
 }

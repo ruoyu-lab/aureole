@@ -185,44 +185,32 @@ impl From<Spring> for Curve {
 }
 
 /// 三次贝塞尔一个坐标的多项式系数：B(t) = ((a t + b) t + c) t，端点为 0 和 1
-fn coefficients(p1: f32, p2: f32) -> (f32, f32, f32) {
+fn coefficients(p1: f32, p2: f32) -> (f64, f64, f64) {
+    let (p1, p2) = (f64::from(p1), f64::from(p2));
     let c = 3.0 * p1;
     let b = 3.0 * (p2 - p1) - c;
     (1.0 - c - b, b, c)
 }
 
-/// 求 x(t) = x 的 t（`x` 在 0..1 之间）。牛顿迭代，不收敛时退回二分
-fn solve(x1: f32, x2: f32, x: f32) -> f32 {
+/// 求 x(t) = x。在区间内做牛顿迭代，斜率太小或越界时二分。
+/// 端点或中间有水平切线时，x 误差很小也可能对应明显的进度误差，按参数 t 的精度收敛。
+fn solve(x1: f32, x2: f32, x: f32) -> f64 {
     let (ax, bx, cx) = coefficients(x1, x2);
-    let sample_x = |t: f32| ((ax * t + bx) * t + cx) * t;
-    let slope_x = |t: f32| (3.0 * ax * t + 2.0 * bx) * t + cx;
-
-    let mut t = x;
-    for _ in 0..8 {
-        let error = sample_x(t) - x;
-        if error.abs() < 1e-6 {
-            return t;
-        }
-        let slope = slope_x(t);
-        if slope.abs() < 1e-6 {
-            break;
-        }
-        t -= error / slope;
-    }
-
-    let (mut lo, mut hi) = (0.0, 1.0);
-    t = x;
+    let x = f64::from(x);
+    let (mut lo, mut hi, mut t) = (0.0, 1.0, x);
     for _ in 0..32 {
-        let value = sample_x(t);
-        if (value - x).abs() < 1e-6 {
+        let error = ((ax * t + bx) * t + cx) * t - x;
+        if error == 0.0 { break; }
+        if error < 0.0 { lo = t; } else { hi = t; }
+        let slope = (3.0 * ax * t + 2.0 * bx) * t + cx;
+        let next = if slope > 0.0 { t - error / slope } else { lo };
+        if next == t && slope > 0.0 { break; }
+        let next = if next > lo && next < hi { next } else { (lo + hi) * 0.5 };
+        if (next - t).abs() < 1e-9 {
+            t = next;
             break;
         }
-        if value < x {
-            lo = t;
-        } else {
-            hi = t;
-        }
-        t = (lo + hi) * 0.5;
+        t = next;
     }
     t
 }
@@ -237,7 +225,7 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
     }
     let t = solve(x1, x2, x);
     let (ay, by, cy) = coefficients(y1, y2);
-    ((ay * t + by) * t + cy) * t
+    (((ay * t + by) * t + cy) * t) as f32
 }
 
 /// dy/dx 在 x 处的值：y'(t) / x'(t)。x'(t) 接近 0（端点处控制点的 x 是 0 或 1）时用很小的一段差分
@@ -254,7 +242,7 @@ fn cubic_bezier_slope(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
     let dx = (3.0 * ax * t + 2.0 * bx) * t + cx;
     let dy = (3.0 * ay * t + 2.0 * by) * t + cy;
     if dx.abs() > 1e-4 {
-        return dy / dx;
+        return (dy / dx) as f32;
     }
     const H: f32 = 1e-3;
     let (a, b) = ((x - H).max(0.0), (x + H).min(1.0));

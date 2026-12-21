@@ -1,0 +1,39 @@
+use aureole::prelude::*;
+
+#[derive(Clone)]
+#[aureole::view]
+struct Counter {
+    goal: Signal<String>,
+    count: Signal<i32>,
+}
+
+#[aureole::view_methods]
+impl Counter {
+    fn add(&self) {
+        self.count.update(|n| *n = n.saturating_add(1));
+    }
+
+    fn reset(&self) {
+        self.count.set(0);
+    }
+}
+
+fn counter() -> Element {
+    let goal = signal("阅读".to_owned());
+    let count = signal(0);
+    #[cfg(all(debug_assertions, feature = "dev"))]
+    {
+        aureole::devtools::persist("goal", goal);
+        aureole::devtools::persist("count", count);
+    }
+    Counter { goal, count }.into_element()
+}
+
+fn main() {
+    let app = App::new(counter).title("今日计数").size(460, 380);
+    #[cfg(all(debug_assertions, feature = "dev"))]
+    let app = app
+        .plugin(aureole::devtools::HotReloadPlugin::new())
+        .plugin(aureole::devtools::DevtoolsPlugin);
+    app.run();
+}

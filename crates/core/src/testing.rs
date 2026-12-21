@@ -6,6 +6,10 @@ use std::time::Duration;
 
 use crate::input::{Buttons, GestureInput, InputKind, Key, KeyInput, Modifiers, MouseButton, PointerId, PointerInput, GesturePhase, WheelDelta, WheelInput};
 
+#[cfg(feature = "glyph-probe")]
+#[doc(hidden)]
+pub mod glyph_probe;
+
 mod elements;
 
 pub use elements::{AnimationInfo, Edges, ElementFlags, ElementInfo, ElementNode, ElementTree, PaintInfo};

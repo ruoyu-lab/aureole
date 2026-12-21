@@ -31,7 +31,7 @@ enum DockPreset {
 impl DockPreset {
     fn options(self) -> DockOptions {
         match self {
-            Self::Islands => DockOptions::islands(),
+            Self::Islands => DockOptions::new(),
             Self::Hairline => DockOptions::hairline(),
             Self::Attached => DockOptions::attached(),
         }
@@ -62,7 +62,7 @@ fn initial_layout() -> LayoutState {
     layout = aureole_dock::ops::add_panel(
         &layout,
         PanelState::new("intro", "intro", "开箱说明"),
-        Some(DockPlacement::beside_panel("nav", DockSide::Right).share(0.78)),
+        Some(DockPlacement::beside_panel("nav", Side::Right).share(0.78)),
     );
     layout = aureole_dock::ops::add_panel(
         &layout,
@@ -77,12 +77,12 @@ fn initial_layout() -> LayoutState {
     layout = aureole_dock::ops::add_panel(
         &layout,
         PanelState::new("controls", "controls", "开箱控制").min_width(250.0).keeps_size(true),
-        Some(DockPlacement::beside_panel("intro", DockSide::Right).share(0.32)),
+        Some(DockPlacement::beside_panel("intro", Side::Right).share(0.32)),
     );
     layout = aureole_dock::ops::add_panel(
         &layout,
         PanelState::new("log", "log", "事件日志").min_height(110.0).max_height(280.0).keeps_size(true),
-        Some(DockPlacement::beside_panel("intro", DockSide::Bottom).share(0.28)),
+        Some(DockPlacement::beside_panel("intro", Side::Bottom).share(0.28)),
     );
     layout = aureole_dock::ops::set_active_panel(&layout, "intro");
     layout
@@ -153,7 +153,7 @@ fn build_app() -> Element {
         });
     };
 
-    let dock = Dock::with_layout(initial_layout(), DockOptions::islands());
+    let dock = Dock::with_layout(initial_layout(), DockOptions::new());
     let _ = dock.on_add(move |p| push_log(format!("[新增] {} ({})", p.title, p.id)));
     let _ = dock.on_remove(move |p| push_log(format!("[关闭] {} ({})", p.title, p.id)));
     let _ = dock.on_move(move |m| push_log(format!("[移动] {} -> {:?}", m.panel, m.to_location)));
@@ -193,7 +193,7 @@ fn build_app() -> Element {
         "intro" => page("开箱说明").child(markdown(INTRO_MD)).build(),
         "draft" => page("草稿笔记")
             .note("拖拽、拆栏或浮出本标签页时，输入内容不会丢失")
-            .child(field("正文").control(text_area(draft)))
+            .child(field("正文", draft).control(text_area))
             .build(),
         "readme" => page("README.md")
             .note("三标签同组便于体验弧角标签形态与相邻非活动标签之间的细竖线")
@@ -216,11 +216,11 @@ fn build_app() -> Element {
                 .child(
                     group("外观包对比")
                         .row(
-                            field("主题")
+                            field("主题", theme_mode)
                                 .note("「裸默认」完全不装 aureole-theme")
                                 .control(
-                                    select(
-                                        theme_mode,
+                                    |v| select(
+                                        v,
                                         [
                                             (ThemeMode::Raw, "裸默认（Theme::new）"),
                                             (ThemeMode::Floating, "Look::floating（浮起）"),
@@ -232,8 +232,8 @@ fn build_app() -> Element {
                                 ),
                         )
                         .row(
-                            field("浅深色").control(
-                                segmented(appearance_mode, [("system", "自动"), ("light", "浅色"), ("dark", "深色")]).on_change(|m: &str| {
+                            field("浅深色", appearance_mode).control(
+                                |v| segmented(v, [("system", "自动"), ("light", "浅色"), ("dark", "深色")]).on_change(|m: &str| {
                                     aureole::set_appearance_mode(match m {
                                         "light" => AppearanceMode::Light,
                                         "dark" => AppearanceMode::Dark,
@@ -243,9 +243,9 @@ fn build_app() -> Element {
                             ),
                         )
                         .row(
-                            field("圆角").control(
-                                segmented(
-                                    corners,
+                            field("圆角", corners).control(
+                                |v| segmented(
+                                    v,
                                     [
                                         (Corners::None, "关闭"),
                                         (Corners::Small, "小"),
@@ -260,8 +260,8 @@ fn build_app() -> Element {
                             ),
                         )
                         .row(
-                            field("大小").control(
-                                segmented(size, [(Size::Small, "小"), (Size::Medium, "适中"), (Size::Large, "大")]).on_change(move |s: Size| {
+                            field("大小", size).control(
+                                |v| segmented(v, [(Size::Small, "小"), (Size::Medium, "适中"), (Size::Large, "大")]).on_change(move |s: Size| {
                                     apply_theme_choice(theme_mode.get_untracked(), corners.get_untracked(), s);
                                 }),
                             ),
@@ -270,9 +270,9 @@ fn build_app() -> Element {
                 .child(
                     group("停靠预设与标签")
                         .row(
-                            field("停靠预设").control(
-                                select(
-                                    preset,
+                            field("停靠预设", preset).control(
+                                |v| select(
+                                    v,
                                     [
                                         (DockPreset::Islands, "Islands（浮岛）"),
                                         (DockPreset::Hairline, "Hairline（细线）"),
@@ -292,9 +292,9 @@ fn build_app() -> Element {
                             ),
                         )
                         .row(
-                            field("标签形态").control(
-                                segmented(
-                                    tab_style,
+                            field("标签形态", tab_style).control(
+                                |v| segmented(
+                                    v,
                                     [
                                         (TabStyle::Pill, "胶囊"),
                                         (TabStyle::Underline, "下划线"),
@@ -308,8 +308,8 @@ fn build_app() -> Element {
                             ),
                         )
                         .row(
-                            field("标签栏位置").control(
-                                segmented(tab_pos, [(TabPosition::Top, "上"), (TabPosition::Bottom, "下"), (TabPosition::Left, "左"), (TabPosition::Right, "右")]).on_change(
+                            field("标签栏位置", tab_pos).control(
+                                |v| segmented(v, [(TabPosition::Top, "上"), (TabPosition::Bottom, "下"), (TabPosition::Left, "左"), (TabPosition::Right, "右")]).on_change(
                                     move |tp: TabPosition| {
                                         d_pos.update_options(|o| o.tab_position = tp);
                                     },

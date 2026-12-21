@@ -11,9 +11,7 @@ use std::sync::{Arc, Mutex};
 use crate::camera::OrbitCamera;
 use crate::extend::FrameDriver;
 use crate::math::{Quat, Transform3D, Vec3};
-use crate::renderer::Renderer3D;
 use crate::scene::{NodeId, Scene3D};
-use crate::view::Viewport3D;
 
 /// 关键帧采样插值方式（完整对应 glTF 2.0 动画规范）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -630,19 +628,5 @@ impl FrameDriver for AnimationPlayer {
     fn advance(&mut self, scene: &Scene3D, _camera: &OrbitCamera, frame: crate::FrameTime) -> bool {
         self.sample(frame, scene);
         crate::lock(&self.inner).active()
-    }
-}
-
-impl Renderer3D {
-    /// 每帧推进这个动画播放器（同 [`Renderer3D::with_driver`]）
-    pub fn with_animation(self, player: AnimationPlayer) -> Self {
-        self.with_driver(player)
-    }
-}
-
-impl Viewport3D {
-    /// 每帧推进这个动画播放器；在播时视口连续出帧，暂停或播完后不再出帧
-    pub fn animation(self, player: AnimationPlayer) -> Self {
-        self.driver(player)
     }
 }

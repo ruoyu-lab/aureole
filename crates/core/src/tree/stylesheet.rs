@@ -24,8 +24,11 @@ use crate::style::{AppliedStyle, AppliedStyles};
 
 /// 挂在节点冷存储 [`super::node::Cold`] 上的样式表状态（仅用到了类名、部位或样式表的子树节点才分配）。
 pub(crate) struct NodeSheetState {
+    #[cfg(feature = "inspect")]
+    pub(super) sources: Vec<crate::style::SourceMap>,
     /// 控件或自定义组件内部部位名（如 `"thumb"`、`"track"`、`"header"`）
     pub(crate) part: Option<std::borrow::Cow<'static, str>>,
+    container: Option<(String, Signal<crate::Rect>)>,
     static_classes: Vec<Box<str>>,
     dynamic_classes: Vec<Vec<Box<str>>>,
     toggle_classes: Vec<(Box<str>, bool)>,
@@ -41,6 +44,8 @@ pub(crate) struct NodeSheetState {
     sheet_props: PropSet,
     /// 上一次样式表绑定所属的独立作用域（下次重算或卸载时 dispose）
     scope: Option<Scope>,
+    // 节点仍在绘制退场动画，创建它的作用域已释放。
+    frozen: bool,
     /// 节点按需创建的可追踪状态信号（悬停、按下、焦点、禁用）
     pub(super) own_states: Option<OwnStates>,
     /// 元素自带的外部状态（来自 `style_with`）
@@ -53,6 +58,9 @@ impl Default for NodeSheetState {
     fn default() -> Self {
         Self {
             part: None,
+            #[cfg(feature = "inspect")]
+            sources: Vec::new(),
+            container: None,
             static_classes: Vec::new(),
             dynamic_classes: Vec::new(),
             toggle_classes: Vec::new(),
@@ -62,6 +70,7 @@ impl Default for NodeSheetState {
             default_direction: None,
             sheet_props: PropSet::EMPTY,
             scope: None,
+            frozen: false,
             own_states: None,
             extra_states: None,
             kind_mask: KindMask::CONTAINER,
@@ -70,6 +79,10 @@ impl Default for NodeSheetState {
 }
 
 impl NodeSheetState {
+    pub(super) fn container_name(&self) -> Option<&str> {
+        self.container.as_ref().map(|(name, _)| name.as_str())
+    }
+
     fn rebuild_classes(&mut self) -> bool {
         let mut next: Vec<Box<str>> = Vec::with_capacity(self.static_classes.len() + self.toggle_classes.len());
         for c in &self.static_classes {
@@ -180,7 +193,12 @@ pub(super) fn attach(
         return;
     };
 
-    let ElementSheetProps { static_classes, dynamic_classes, toggle_classes, stylesheet, extra_states } = *props;
+    let ElementSheetProps { bound_styles, container_name, static_classes, dynamic_classes, toggle_classes, stylesheet, extra_states } = *props;
+    let container = container_name.as_ref().map(|_| {
+        let bounds = signal(crate::Rect::default());
+        tree.borrow_mut().measures.add_container(id, bounds);
+        (String::new(), bounds)
+    });
     let dyn_count = dynamic_classes.len();
     let toggle_count = toggle_classes.len();
     let in_sheet = in_sheet || stylesheet.is_some();
@@ -189,7 +207,10 @@ pub(super) fn attach(
         let mut t = tree.borrow_mut();
         if let Some(cold) = t.nodes.cold_mut(id) {
             let mut state = NodeSheetState {
+                #[cfg(feature = "inspect")]
+                sources: Vec::new(),
                 part,
+                container,
                 static_classes,
                 dynamic_classes: vec![Vec::new(); dyn_count],
                 toggle_classes: Vec::with_capacity(toggle_count),
@@ -199,12 +220,16 @@ pub(super) fn attach(
                 default_direction,
                 sheet_props: PropSet::EMPTY,
                 scope: None,
+                frozen: false,
                 own_states,
                 extra_states,
                 kind_mask,
             };
             for (name, _) in &toggle_classes {
                 state.toggle_classes.push((name.clone(), false));
+            }
+            for (index, _) in &bound_styles {
+                state.base_styles.insert((*index).min(state.base_styles.len()), (Style::new(), States::new(), None));
             }
             state.rebuild_classes();
             cold.sheet = Some(Box::new(state));
@@ -214,6 +239,29 @@ pub(super) fn attach(
         }
     }
 
+    for (index, read) in bound_styles {
+        let weak = Rc::downgrade(tree);
+        Effect::new(move || {
+            let style = read();
+            if let Some(tree) = weak.upgrade() {
+                let mut t = tree.borrow_mut();
+                if let Some(slot) = t.nodes.cold_mut(id).and_then(|c| c.sheet.as_deref_mut()).and_then(|s| s.base_styles.get_mut(index)) {
+                    slot.0 = style;
+                    t.stylesheets.mark_dirty();
+                }
+            }
+        });
+    }
+    if let Some(name) = container_name {
+        mount::bind(tree, Some(name), move |tree, name: String| {
+            if let Some((old, _)) = tree.nodes.cold_mut(id).and_then(|c| c.sheet.as_deref_mut()).and_then(|s| s.container.as_mut())
+                && *old != name
+            {
+                *old = name;
+                tree.stylesheets.mark_dirty();
+            }
+        });
+    }
     for (idx, prop) in dynamic_classes.into_iter().enumerate() {
         mount::bind(tree, Some(prop), move |tree, text: String| {
             let mut parsed = Vec::new();
@@ -280,6 +328,30 @@ pub(super) fn dispose_node(tree: &mut Tree, id: NodeId) {
     }
 }
 
+/// 退场保留最后一帧的样式和动画轨道。样式表的作用域属于窗口，必须同步
+/// 停止这棵子树的订阅，后续换表也不能重新绑定已经释放的控件信号。
+pub(super) fn freeze_subtree(tree: &mut Tree, root: NodeId) {
+    if tree.stylesheets.is_empty() {
+        return;
+    }
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        let Some(node) = tree.nodes.get(id) else { continue };
+        pending.extend(node.children.iter().copied());
+        pending.extend(tree.overlays.hosts_of(id));
+        if let Some(sheet) = tree.nodes.cold_mut(id).and_then(|c| c.sheet.as_deref_mut()) {
+            sheet.frozen = true;
+            if let Some(scope) = sheet.scope.take() {
+                scope.dispose();
+            }
+        }
+    }
+}
+
+fn frozen(tree: &Tree, id: NodeId) -> bool {
+    tree.nodes.cold(id).and_then(|c| c.sheet.as_deref()).is_some_and(|s| s.frozen)
+}
+
 /// 在帧管线树外阶段增量重算所有标脏样式表子树的规则匹配与层叠绑定。
 pub(super) fn flush(tree: &TreeRef) {
     let root_list: Vec<NodeId> = {
@@ -313,7 +385,7 @@ pub(super) fn flush(tree: &TreeRef) {
         for &r in &root_list {
             stack.push(r);
             while let Some(id) = stack.pop() {
-                if !seen.insert(id) {
+                if !seen.insert(id) || frozen(&t, id) {
                     continue;
                 }
                 visited.push(id);
@@ -330,13 +402,14 @@ pub(super) fn flush(tree: &TreeRef) {
     }
 
     let mut candidates = Vec::new();
+    let mut index = MatchIndex::default();
     for id in visited {
-        recompute_node(tree, id, &mut candidates);
+        recompute_node(tree, id, &mut candidates, &mut index);
     }
 }
 
 /// 单个节点收集全部覆盖它的祖先样式表，匹配规则、层叠合并并更新节点绑定。
-fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>) {
+fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>, index: &mut MatchIndex) {
     // 1. 读出节点当前元信息、内联属性集合以及覆盖它的样式表链（由外到内，遇 scoped 隔离边界停止）
     struct MatchHit {
         sheet_depth: usize,
@@ -344,7 +417,7 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>) {
         order: u32,
         style: Style,
         condition: Option<RuleCondition>,
-        ancestor_states: Vec<(NodeId, u16)>,
+        guard: Guard,
     }
 
     let (hits, base_styles, default_direction, inline_props, prev_sheet_props, kind_mask, extra_states) = {
@@ -388,8 +461,18 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>) {
             let rules = sheet.rules();
             for &idx in candidates.iter() {
                 let rule = &rules[idx];
-                let mut ancestor_states = Vec::new();
-                if matches_selector(&t, id, &rule.selector, &mut ancestor_states) {
+                if let Some(guard) = index.selector(&t, id, &rule.selector) {
+                    let mut condition = rule.condition.clone();
+                    let mut matched = true;
+                    for (name, test) in &rule.containers {
+                        let found = std::iter::successors(logical_parent(&t, id), |&node| logical_parent(&t, node))
+                            .filter_map(|node| t.nodes.cold(node)?.sheet.as_deref()?.container.as_ref())
+                            .find(|(label, _)| name.is_empty() || label == name.as_ref());
+                        let Some((_, bounds)) = found else { matched = false; break };
+                        let (bounds, test, prior) = (*bounds, test.clone(), condition.take());
+                        condition = Some(Rc::new(move || prior.as_ref().is_none_or(|f| f()) && test(bounds.get())));
+                    }
+                    if !matched { continue }
                     let target_states = rule.selector.target().map_or(0, |seg| seg.states);
                     let style = rule.style.with_state_mask(target_states);
                     hits.push(MatchHit {
@@ -397,14 +480,21 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>) {
                         specificity: rule.selector.specificity(),
                         order: rule.order,
                         style,
-                        condition: rule.condition.clone(),
-                        ancestor_states,
+                        condition,
+                        guard,
                     });
                 }
             }
         }
         (hits, base_styles, default_direction, inline_props, prev_sheet_props, kind_mask, extra_states)
     };
+
+    #[cfg(feature = "inspect")]
+    if let Some(state) = tree.borrow_mut().nodes.cold_mut(id).and_then(|c| c.sheet.as_deref_mut()) {
+        state.sources.clear();
+        state.sources.extend(base_styles.iter().rev().filter_map(|(s, _, _)| s.source_map()));
+        state.sources.extend(hits.iter().rev().filter_map(|hit| hit.style.source_map()));
+    }
 
     if hits.is_empty() && base_styles.is_empty() && prev_sheet_props.is_empty() {
         return;
@@ -413,20 +503,6 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>) {
     // 2. 按 (样式表深度, 特异性, 书写序) 从低到高排序并层叠合并
     let mut hits = hits;
     hits.sort_by_key(|h| (h.sheet_depth, h.specificity, h.order));
-
-    // 先确保所有被引用的祖先状态都在对应祖先节点上装好状态追踪信号
-    type AncestorConds = Vec<(Signal<u16>, u16)>;
-    let mut resolved_ancestor_conds: Vec<(usize, AncestorConds)> = Vec::new();
-    for (hi, hit) in hits.iter().enumerate() {
-        if !hit.ancestor_states.is_empty() {
-            let mut pairs = Vec::with_capacity(hit.ancestor_states.len());
-            for &(anc_id, mask) in &hit.ancestor_states {
-                let bits = ensure_node_states(tree, anc_id, mask & TRACKABLE);
-                pairs.push((bits, mask));
-            }
-            resolved_ancestor_conds.push((hi, pairs));
-        }
-    }
 
     // 合并底层 Part::style / .style_with 传入的外部状态与样式表所需自身状态
     let mut states = extra_states.unwrap_or_default();
@@ -459,7 +535,8 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>) {
     //    默认方向 -> 部位样式（Part::style） -> 样式表规则 -> 实例样式（.style / *_style / .style_when），跳过内联属性与不适用属性
     let touches_direction = base_styles.iter().any(|(bs, _, _)| bs.touches(PropId::DIRECTION))
         || hits.iter().any(|h| h.style.touches(PropId::DIRECTION));
-    let scope = Scope::new();
+    // flush 在挂载作用域以外执行。重算后的媒体查询仍须订阅本节点所属的窗口。
+    let scope = tree.borrow().layout.metrics().map_or_else(Scope::new, |metrics| metrics.child_scope());
     let (new_props, new_anims) = scope.run(|| {
         let mut merged = Style::new();
         if touches_direction && let Some(dir) = default_direction {
@@ -478,39 +555,22 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>) {
         for (bs, _, on) in base_styles.iter().filter(|(bs, _, _)| bs.is_part()) {
             merge_applied(&mut merged, &mut cond_states, bs, *on);
         }
-        for (hi, hit) in hits.iter().enumerate() {
-            let anc = resolved_ancestor_conds.iter().find(|(i, _)| *i == hi).map(|(_, p)| p.clone());
-            match (anc, &hit.condition) {
-                (Some(pairs), Some(rule_cond)) => {
-                    let rule_cond = rule_cond.clone();
-                    let cond = reactive::memo(move || rule_cond() && pairs.iter().all(|(sig, mask)| sig.get() & *mask == *mask));
-                    let (next_states, cond_bit) = cond_states.with_cond_memo(cond);
-                    cond_states = next_states;
-                    merged = merged.extend_with_cond(&hit.style, cond_bit);
-                }
-                (Some(pairs), None) => {
-                    let cond = reactive::memo(move || pairs.iter().all(|(sig, mask)| sig.get() & *mask == *mask));
-                    let (next_states, cond_bit) = cond_states.with_cond_memo(cond);
-                    cond_states = next_states;
-                    merged = merged.extend_with_cond(&hit.style, cond_bit);
-                }
-                (None, Some(rule_cond)) => {
-                    let rule_cond = rule_cond.clone();
-                    let cond = reactive::memo(move || rule_cond());
-                    let (next_states, cond_bit) = cond_states.with_cond_memo(cond);
-                    cond_states = next_states;
-                    merged = merged.extend_with_cond(&hit.style, cond_bit);
-                }
-                (None, None) => {
-                    merged = merged.extend(&hit.style);
-                }
-            }
+        for hit in hits {
+            let guard = match hit.guard {
+                Guard::Always => None,
+                other => Some(other.bind(tree)),
+            };
+            let condition = hit.condition;
+            let on = (guard.is_some() || condition.is_some()).then(|| {
+                reactive::memo(move || condition.as_ref().is_none_or(|test| test()) && guard.as_ref().is_none_or(|test| test()))
+            });
+            merge_applied(&mut merged, &mut cond_states, &hit.style, on);
         }
         for (bs, _, on) in base_styles.iter().filter(|(bs, _, _)| !bs.is_part()) {
             merge_applied(&mut merged, &mut cond_states, bs, *on);
         }
-        let (props, anims) = merged.resolve_for_node(&cond_states);
-        let mut written = PropSet::EMPTY;
+        let (mut props, anims) = merged.resolve_for_node(&cond_states);
+        let mut written = mount::bind_shared_spacing(tree, id, &mut props, inline_props);
         for entry in props.into_entries() {
             if inline_props.contains(entry.id) {
                 continue;
@@ -619,9 +679,9 @@ fn node_tag(tree: &Tree, id: NodeId) -> Option<&str> {
     let layout = tree.nodes.get(id)?.layout;
     let style = tree.layout.try_style(layout)?;
     Some(match style.display {
-        taffy::Display::Grid => "grid",
+        crate::layout_types::Display::Grid => "grid",
         _ => match style.flex_direction {
-            taffy::FlexDirection::Column => "column",
+            crate::layout_types::FlexDirection::Column => "column",
             _ => "row",
         },
     })
@@ -631,88 +691,148 @@ fn node_part(tree: &Tree, id: NodeId) -> Option<&str> {
     tree.nodes.cold(id).and_then(|c| c.sheet.as_deref()).and_then(|s| s.part.as_deref())
 }
 
-fn node_matches_compound(tree: &Tree, id: NodeId, seg: &CompoundSelector) -> bool {
-    let tag = node_tag(tree, id);
-    let part = node_part(tree, id);
-    let classes: &[Box<str>] = tree.nodes.cold(id).and_then(|c| c.sheet.as_deref()).map_or(&[], |s| &s.classes);
-    seg.matches_static(tag, part, classes)
+type Prefix = Vec<(CompoundSelector, Option<Combinator>)>;
+
+/// 仅在本次样式重算内复用。首次查询某组兄弟时一次登记全组，避免逐个找下标。
+#[derive(Default)]
+struct MatchIndex {
+    positions: HashMap<NodeId, usize>,
+    // 静态 A ~ B 只需记录每个父节点下第一个 A 的位置，避免 B 多时反复扫描整段兄弟。
+    first_match: HashMap<NodeId, HashMap<Prefix, usize>>,
 }
 
-/// 从右向左递归验证完整选择器链（支持 `>` 直接子代、空格后代、`+` 相邻兄弟），并收集非目标段上的动态状态要求。
-fn matches_selector(tree: &Tree, id: NodeId, selector: &Selector, ancestor_states: &mut Vec<(NodeId, u16)>) -> bool {
-    let Some(last_idx) = selector.segments.len().checked_sub(1) else { return false };
-    if !node_matches_compound(tree, id, &selector.segments[last_idx].0) {
-        return false;
-    }
-    if last_idx == 0 {
-        return true;
-    }
-    matches_prefix(tree, id, &selector.segments, last_idx - 1, ancestor_states)
-}
-
-fn matches_prefix(
-    tree: &Tree,
-    child: NodeId,
-    segments: &[(CompoundSelector, Option<Combinator>)],
-    idx: usize,
-    ancestor_states: &mut Vec<(NodeId, u16)>,
-) -> bool {
-    let (seg, comb) = &segments[idx];
-    let Some(comb) = comb else { return false };
-    match comb {
-        Combinator::Child => {
-            let Some(parent) = tree.nodes.get(child).and_then(|n| n.parent) else { return false };
-            if !node_matches_compound(tree, parent, seg) {
-                return false;
-            }
-            let saved = ancestor_states.len();
-            if seg.states != 0 {
-                ancestor_states.push((parent, seg.states));
-            }
-            if idx == 0 || matches_prefix(tree, parent, segments, idx - 1, ancestor_states) {
-                true
-            } else {
-                ancestor_states.truncate(saved);
-                false
-            }
+impl MatchIndex {
+    fn siblings<'a>(&mut self, tree: &'a Tree, child: NodeId) -> Option<(&'a [NodeId], usize)> {
+        let parent = tree.nodes.get(child)?.parent?;
+        let children = tree.nodes.get(parent)?.children.as_slice();
+        if !self.positions.contains_key(&child) {
+            self.positions.extend(children.iter().enumerate().map(|(i, &node)| (node, i)));
         }
-        Combinator::Descendant => {
-            let mut cursor = logical_parent(tree, child);
-            while let Some(anc) = cursor {
-                if node_matches_compound(tree, anc, seg) {
-                    let saved = ancestor_states.len();
-                    if seg.states != 0 {
-                        ancestor_states.push((anc, seg.states));
-                    }
-                    if idx == 0 || matches_prefix(tree, anc, segments, idx - 1, ancestor_states) {
-                        return true;
-                    }
-                    ancestor_states.truncate(saved);
+        Some((children, *self.positions.get(&child)?))
+    }
+
+    fn matches(&mut self, tree: &Tree, id: NodeId, seg: &CompoundSelector) -> bool {
+        let classes = tree.nodes.cold(id).and_then(|c| c.sheet.as_deref()).map_or(&[][..], |s| s.classes.as_slice());
+        if frozen(tree, id) || !seg.matches_static(node_tag(tree, id), node_part(tree, id), classes) {
+            return false;
+        }
+        seg.positions.is_empty() || self.siblings(tree, id).is_some_and(|(siblings, index)| {
+            seg.positions.iter().all(|&p| p.matches(index, siblings.len()))
+        })
+    }
+
+    /// 目标状态由 Style 自己处理。其余段从右向左匹配，保留所有可能成立的状态路径。
+    fn selector(&mut self, tree: &Tree, id: NodeId, selector: &Selector) -> Option<Guard> {
+        let ((target, _), prefix) = selector.segments.split_last()?;
+        if !self.matches(tree, id, target) {
+            return None;
+        }
+        self.prefix(tree, id, prefix).map(|guard| guard.require(id, 0, target.excluded_states))
+    }
+
+    fn prefix(&mut self, tree: &Tree, child: NodeId, prefix: &[(CompoundSelector, Option<Combinator>)]) -> Option<Guard> {
+        let Some(((seg, comb), rest)) = prefix.split_last() else { return Some(Guard::Always) };
+        let candidate = |this: &mut Self, id: NodeId| {
+            if !this.matches(tree, id, seg) {
+                return None;
+            }
+            let guard = this.prefix(tree, id, rest)?;
+            Some(guard.require(id, seg.states, seg.excluded_states))
+        };
+        match (*comb)? {
+            Combinator::Child => candidate(self, tree.nodes.get(child)?.parent?),
+            Combinator::Descendant => {
+                let parents = std::iter::successors(logical_parent(tree, child), |&id| logical_parent(tree, id));
+                Guard::any(parents.filter_map(|id| candidate(self, id)))
+            }
+            Combinator::NextSibling => {
+                let (siblings, idx) = self.siblings(tree, child)?;
+                candidate(self, siblings[idx.checked_sub(1)?])
+            }
+            Combinator::FollowingSibling => {
+                let (siblings, idx) = self.siblings(tree, child)?;
+                if prefix.iter().all(|(part, _)| part.states == 0 && part.excluded_states == 0) {
+                    let parent = tree.nodes.get(child)?.parent?;
+                    let first = match self.first_match.get(&parent).and_then(|found| found.get(prefix)) {
+                        Some(&first) => first,
+                        None => {
+                            let first = siblings.iter().position(|&id| candidate(self, id).is_some()).unwrap_or(siblings.len());
+                            self.first_match.entry(parent).or_default().insert(prefix.to_vec(), first);
+                            first
+                        }
+                    };
+                    return (first < idx).then_some(Guard::Always);
                 }
-                cursor = logical_parent(tree, anc);
+                Guard::any(siblings[..idx].iter().rev().filter_map(|&id| candidate(self, id)))
             }
-            false
         }
-        Combinator::NextSibling => {
-            let Some(parent) = tree.nodes.get(child).and_then(|n| n.parent) else { return false };
-            let Some(siblings) = tree.nodes.get(parent).map(|n| &n.children) else { return false };
-            let Some(pos) = siblings.iter().position(|&c| c == child) else { return false };
-            if pos == 0 {
-                return false;
+    }
+}
+
+/// 静态匹配不分配。遇到多个同类祖先或兄弟时，其中任意一条路径成立即可。
+enum Guard {
+    Always,
+    State(NodeId, u16, u16),
+    Both(Box<(Guard, Guard)>),
+    Any(Vec<Guard>),
+}
+
+impl Guard {
+    fn require(self, id: NodeId, positive: u16, negative: u16) -> Self {
+        if positive | negative == 0 { return self; }
+        let condition = Self::State(id, positive, negative);
+        match self {
+            Self::Always => condition,
+            guard => Self::Both(Box::new((condition, guard))),
+        }
+    }
+
+    fn any(mut choices: impl Iterator<Item = Guard>) -> Option<Self> {
+        let first = choices.next()?;
+        if matches!(first, Self::Always) {
+            return Some(first);
+        }
+        let Some(second) = choices.next() else { return Some(first) };
+        let mut all = vec![first];
+        for choice in std::iter::once(second).chain(choices) {
+            if matches!(choice, Self::Always) {
+                return Some(Self::Always);
             }
-            let prev = siblings[pos - 1];
-            if !node_matches_compound(tree, prev, seg) {
-                return false;
+            all.push(choice);
+        }
+        Some(Self::Any(all))
+    }
+
+    fn bind(self, tree: &TreeRef) -> RuleCondition {
+        match self {
+            Self::Always => Rc::new(|| true),
+            Self::State(id, positive, negative) => {
+                let mask = positive | negative;
+                let mut states = {
+                    let t = tree.borrow();
+                    let node = t.nodes.cold(id).and_then(|c| c.sheet.as_deref());
+                    let mut states = node.and_then(|n| n.extra_states.clone()).unwrap_or_default();
+                    if let Some(node) = node {
+                        for (_, supplied, _) in &node.base_styles {
+                            states = states.overlay(supplied);
+                        }
+                    }
+                    states
+                };
+                let track = mask & TRACKABLE & !states.provided_bits();
+                if track != 0 {
+                    states = states.with_own_bits(ensure_node_states(tree, id, track), track);
+                }
+                Rc::new(move || states.current(mask) == positive && positive & negative == 0)
             }
-            let saved = ancestor_states.len();
-            if seg.states != 0 {
-                ancestor_states.push((prev, seg.states));
+            Self::Both(pair) => {
+                let (left, right) = *pair;
+                let (a, b) = (left.bind(tree), right.bind(tree));
+                Rc::new(move || a() && b())
             }
-            if idx == 0 || matches_prefix(tree, prev, segments, idx - 1, ancestor_states) {
-                true
-            } else {
-                ancestor_states.truncate(saved);
-                false
+            Self::Any(choices) => {
+                let tests: Vec<_> = choices.into_iter().map(|choice| choice.bind(tree)).collect();
+                Rc::new(move || tests.iter().any(|test| test()))
             }
         }
     }

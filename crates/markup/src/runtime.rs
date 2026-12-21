@@ -5,12 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
-use aureole_core::property::PropId;
+use aureole_core::property::{PropId, PropType};
 use aureole_core::theme::{self, tone};
 use aureole_core::{
-    Align, Date, Direction, Element, FocusHandle, Justify, KeyEvent, Length, Overlay, Property,
+    Align, Date, Direction, Element, Fill, FocusHandle, Justify, Length, Overlay,
     Span, StyleSheet, Time, column, flow, grid, image, path, rect, rich_text, row, scroll,
     scroll_x, scroll_y, scroll_y_fit, span, text, text_area, text_field,
 };
@@ -18,92 +17,26 @@ use controls::{
     button, calendar, checkbox, color_picker, date_picker, file_picker, label, number_field,
     progress_bar, radio_group, segmented, select, slider, switch, time_picker,
 };
+use markup_syntax::slots::{self, DEFAULT_SLOT};
 use markup_syntax::{
-    AttrIr, BinaryOp, ElementIr, EventIr, ExprIr, InterpPart, LiteralIr, NodeIr, UnaryOp, ViewIr,
+    AttrIr, BinaryOp, ClassIr, ElementIr, EventIr, ExprIr, InterpPart, LiteralIr, NodeIr, UnaryOp, ViewIr,
     schema,
 };
 use reactive::{Signal, signal};
 use scene::Color;
 
 use crate::bindings::{
-    ActionFn, Binding, ComponentProps, DEFAULT_SLOT, Val, ViewBindings, apply_exit_spec,
-    key_event_name, parse_placement,
+    ActionFn, Binding, ComponentProps, Val, ViewBindings, apply_exit_spec,
+    parse_placement,
 };
-use crate::sheet::{metric_picker, palette_picker, parse_curve, split_value_items};
+use crate::sheet::{metric_picker, palette_picker};
 
-/// 运行期已编译的声明式 `.aur` 子组件（供 `<import>` / `import` 在热重载与内存预览中递归渲染）。
-#[derive(Clone)]
-pub struct CompiledAurComponent {
-    /// 子组件视图 IR
-    pub ir: Arc<ViewIr>,
-    /// 子组件合并后的样式表（含外部 `.aurs` 与同文件内联 `<style [scoped]>`）
-    pub sheet: StyleSheet,
-    /// 该子组件自身引入的下级 `.aur` 子组件
-    pub children: Rc<HashMap<String, CompiledAurComponent>>,
-    /// 该子组件自身引入的 Rust 组件路径别名
-    pub rust_aliases: Rc<HashMap<String, String>>,
-    /// 子组件表达式里引用的自由标识符集合
-    pub used_idents: Rc<HashSet<String>>,
-    /// 子组件事件处理器里直接引用的事件回调名集合
-    pub used_events: Rc<HashSet<String>>,
-}
-
-impl CompiledAurComponent {
-    /// 从已校验的子组件 IR、样式表与下级依赖构造运行期组件描述。
-    pub fn new(
-        ir: Arc<ViewIr>,
-        sheet: StyleSheet,
-        children: HashMap<String, CompiledAurComponent>,
-        rust_aliases: HashMap<String, String>,
-    ) -> Self {
-        let (used_idents, used_events) = collect_component_usage(&ir.root);
-        Self {
-            ir,
-            sheet,
-            children: Rc::new(children),
-            rust_aliases: Rc::new(rust_aliases),
-            used_idents: Rc::new(used_idents),
-            used_events: Rc::new(used_events),
-        }
-    }
-}
-
-fn collect_component_usage(root: &NodeIr) -> (HashSet<String>, HashSet<String>) {
+pub(crate) fn collect_component_usage(root: &NodeIr) -> (HashSet<String>, HashSet<String>) {
     let mut idents = HashSet::new();
     let mut events = HashSet::new();
     let mut locals = HashSet::new();
     walk_usage(root, &mut locals, &mut idents, &mut events);
     (idents, events)
-}
-
-fn is_runtime_enum_keyword(attr: &str, kw: &str) -> bool {
-    match attr {
-        "align" | "align_self" | "justify_items" | "justify_self" => {
-            matches!(kw, "start" | "center" | "end" | "stretch" | "baseline")
-        }
-        "justify" | "align_content" => {
-            matches!(kw, "start" | "center" | "end" | "between" | "space_between" | "around" | "space_around" | "evenly" | "space_evenly")
-        }
-        "direction" => matches!(kw, "row" | "column"),
-        "placement" => matches!(
-            kw,
-            "top"
-                | "top_start"
-                | "top_end"
-                | "bottom"
-                | "bottom_start"
-                | "bottom_end"
-                | "left"
-                | "left_start"
-                | "left_end"
-                | "right"
-                | "right_start"
-                | "right_end"
-                | "window"
-                | "center"
-        ),
-        _ => false,
-    }
 }
 
 fn walk_usage(
@@ -117,12 +50,12 @@ fn walk_usage(
             for a in &el.args {
                 walk_expr_usage(a, locals, idents);
             }
-            for (_, cond, _) in &el.dynamic_classes {
-                walk_expr_usage(cond, locals, idents);
+            for expr in el.classes.iter().filter_map(ClassIr::expression) {
+                walk_expr_usage(expr, locals, idents);
             }
             for attr in &el.attrs {
                 if let ExprIr::Ident(kw, _) = &attr.value
-                    && is_runtime_enum_keyword(&attr.name, kw)
+                    && schema::is_view_keyword(&attr.name, kw)
                 {
                     continue;
                 }
@@ -292,14 +225,14 @@ pub fn render_node(node: &NodeIr, bindings: &ViewBindings) -> Element {
     }
 }
 
-fn wrap_nodes(nodes: &[NodeIr], bindings: &ViewBindings) -> Element {
+pub(crate) fn wrap_nodes(nodes: &[NodeIr], bindings: &ViewBindings) -> Element {
     match nodes {
         [] => rect(),
         [only] => render_node(only, bindings),
         many => {
             let mut c = column().align(Align::Stretch);
             for n in many {
-                c = c.child(render_node(n, bindings));
+                c = append_child(c, n, bindings);
             }
             c
         }
@@ -307,24 +240,17 @@ fn wrap_nodes(nodes: &[NodeIr], bindings: &ViewBindings) -> Element {
 }
 
 fn render_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
-    // 开放自定义/第三方组件：走局部或全局组件工厂，再应用 `.class` / `.class_when` 与核心布局属性
+    // 开放自定义/第三方组件：走当前视图的组件工厂，再应用 `.class` / `.class_when` 与核心布局属性
     if schema::is_custom_component(&el.tag) {
         return render_custom_component(el, bindings);
     }
 
-    let mut built = build_base_element(el, bindings);
+    apply_element(build_base_element(el, bindings), el, bindings)
+}
 
-    // 静态样式类名
-    for cls in &el.classes {
-        built = built.class(cls.clone());
-    }
-    // 动态条件类名
-    for (cls, cond, _) in &el.dynamic_classes {
-        let cls = cls.clone();
-        let cond = cond.clone();
-        let b = bindings.clone();
-        built = built.class_when(cls, move || eval_expr(&cond, &b).as_bool());
-    }
+pub(crate) fn apply_element(mut built: Element, el: &ElementIr, bindings: &ViewBindings) -> Element {
+
+    built = apply_appearance(built, el, bindings);
 
     // 命名属性（跳过已由控件构造函数消费的特有属性；内置控件已消费 `focus_handle` 与 `disabled`）
     let control_handles_focus_disabled = matches!(
@@ -394,6 +320,8 @@ fn render_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
 
 fn append_child(mut parent: Element, child: &NodeIr, bindings: &ViewBindings) -> Element {
     match child {
+        NodeIr::Element(e) if e.tag == "slot" && e.children.is_empty()
+            && !matches!(bindings.get(slots::outlet(e)), Some(Binding::Slot(_))) => parent,
         NodeIr::Element(e) => parent.child(render_element(e, bindings)),
         NodeIr::If { cond, then_branch, else_branch, .. } => {
             let cond_then = cond.clone();
@@ -482,33 +410,19 @@ fn render_custom_component(el: &ElementIr, bindings: &ViewBindings) -> Element {
         }
     }
     let consumed = props.consumed.clone();
-    let mut built = if let Some(factory) = bindings.lookup_component(&el.tag) {
-        factory(props)
-    } else {
-        tracing::warn!(
-            component = %el.tag,
-            "调试热重载未找到开放组件工厂：请调用 `aureole::markup::register_component` 或使用 `slot(...)` 嵌入"
-        );
-        let mut fallback = column();
-        for ch in props.into_children() {
-            fallback = fallback.child(ch);
-        }
-        fallback
+    let path = bindings.component_path(&el.tag);
+    let Some((arity, factory)) = bindings.factory(&path) else {
+        return text(format!("组件 `{path}` 缺少视图局部工厂"));
     };
-
-    for cls in &el.classes {
-        built = built.class(cls.clone());
+    if arity.is_some_and(|n| n != props.args().len()) {
+        return text(format!("组件 `{path}` 的参数发生变化，请重新编译 Rust"));
     }
-    for (cls, cond, _) in &el.dynamic_classes {
-        let cls = cls.clone();
-        let cond = cond.clone();
-        let b = bindings.clone();
-        built = built.class_when(cls, move || eval_expr(&cond, &b).as_bool());
-    }
+    let mut built = factory(props);
+    built = apply_appearance(built, el, bindings);
     // 工厂读过的属性和事件由它负责，避免重复挂载或覆盖组件的自定义行为。
     let consumed = consumed.borrow();
     for attr in &el.attrs {
-        if matches!(attr.name.as_str(), "name" | "part" | "exit")
+        if matches!(attr.name.as_str(), "name" | "part" | "container_name" | "exit")
             || (!consumed.contains(&attr.name) && common_attr(&attr.name))
         {
             built = apply_attr(built, attr, bindings);
@@ -528,21 +442,17 @@ fn common_attr(name: &str) -> bool {
 
 fn render_imported_aur_component(
     el: &ElementIr,
-    comp: &CompiledAurComponent,
+    comp: &crate::hot::PageScope,
     parent_bindings: &ViewBindings,
 ) -> Element {
-    let has_child_sheet = !comp.sheet.is_empty() || comp.sheet.is_scoped();
-    let child_sheet_sig = has_child_sheet.then(|| signal(comp.sheet.clone()));
-    let mut child_bindings = parent_bindings.fork_for_child(
-        comp.children.clone(),
-        comp.rust_aliases.clone(),
-        child_sheet_sig,
-    );
+    let (root, ir) = comp.root();
+    let (used_idents, used_events) = collect_component_usage(&ir.root);
+    let mut child_bindings = parent_bindings.fork_for_child(comp.clone());
     let mut fallthrough_attrs = Vec::new();
     let mut fallthrough_events = Vec::new();
 
     for attr in &el.attrs {
-        if comp.used_idents.contains(&attr.name) {
+        if used_idents.contains(&attr.name) {
             // 若调用方直接传入双向信号、焦点句柄或插槽绑定，原样透传以保持双向控件联动
             if let ExprIr::Ident(src_name, _) = &attr.value
                 && let Some(existing) = parent_bindings.get(src_name)
@@ -575,8 +485,12 @@ fn render_imported_aur_component(
     }
 
     for ev in &el.events {
-        if comp.used_events.contains(&ev.name) || comp.used_idents.contains(&ev.name) {
+        if used_events.contains(&ev.name) || used_idents.contains(&ev.name) {
             let handler = ev.handler.clone();
+            if let ExprIr::Ident(name, _) = &handler && let Some(Binding::Event(f)) = parent_bindings.get(name) {
+                child_bindings = child_bindings.bind(ev.name.clone(), Binding::Event(f));
+                continue;
+            }
             let pb = parent_bindings.clone();
             child_bindings = child_bindings.bind_action_args(
                 ev.name.clone(),
@@ -589,34 +503,28 @@ fn render_imported_aur_component(
 
     // 子组件声明的可选属性/事件若调用方未传入，分别绑定为 `Val::None` 与空操作，
     // 防止未传布尔属性被 `eval_expr` 按枚举字符串回退成真值，也避免触发误报日志
-    for ev_name in comp.used_events.iter() {
+    for ev_name in used_events.iter() {
         if child_bindings.get(ev_name).is_none() {
             child_bindings = child_bindings.bind_action_args(ev_name.clone(), |_| {});
         }
     }
-    for prop_name in comp.used_idents.iter() {
+    for prop_name in used_idents.iter() {
         if child_bindings.get(prop_name).is_none() {
             child_bindings = child_bindings.bind(prop_name.clone(), Binding::Value(Val::None));
         }
     }
 
-    // 默认插槽：优先使用子节点；若标签仅含纯文本（如 `<Badge>已发布</Badge>`）则自动包装为 `text`，
-    // 并延续调用方的词法作用域样式表，避免子组件的 `scoped` 阻断父级给插槽内容写的样式规则。
+    // 内容按需构建，闭包在调用方求值。命名与默认插槽保留同一份调用方样式。
     let parent_sheet = parent_bindings.active_sheet();
-    if !el.children.is_empty() {
-        let slot_nodes = el.children.clone();
+    for (name, nodes) in slots::contents(el) {
+        let slot_nodes = nodes.into_owned();
         let pb = parent_bindings.clone();
-        child_bindings = child_bindings.bind(
-            DEFAULT_SLOT,
-            Binding::Slot(Rc::new(move || {
-                let mut el = wrap_nodes(&slot_nodes, &pb);
-                if let Some(ps) = parent_sheet {
-                    el = el.stylesheet(ps);
-                }
-                el
-            })),
-        );
-    } else if let Some(first_arg) = el.args.first() {
+        child_bindings = child_bindings.bind_slot(name, move || {
+            let content = wrap_nodes(&slot_nodes, &pb);
+            if let Some(sheet) = parent_sheet { content.stylesheet(sheet) } else { content }
+        });
+    }
+    if let Some(first_arg) = el.args.first() {
         let arg = first_arg.clone();
         let pb = parent_bindings.clone();
         child_bindings = child_bindings.bind(
@@ -633,21 +541,10 @@ fn render_imported_aur_component(
         );
     }
 
-    let mut built = render_node(&comp.ir.root, &child_bindings);
-    if has_child_sheet {
-        built = built.stylesheet(comp.sheet.clone());
-    }
+    let mut built = root.render(&child_bindings).stylesheet(comp.sheet);
 
     // 外层附着在 `<MyCard class="wide" grow=1 ... />` 上的类名与透传布局属性/事件挂在子组件根节点上
-    for cls in &el.classes {
-        built = built.class(cls.clone());
-    }
-    for (cls, cond, _) in &el.dynamic_classes {
-        let cls = cls.clone();
-        let cond = cond.clone();
-        let pb = parent_bindings.clone();
-        built = built.class_when(cls, move || eval_expr(&cond, &pb).as_bool());
-    }
+    built = apply_appearance(built, el, parent_bindings);
     for attr in fallthrough_attrs {
         built = apply_attr(built, attr, parent_bindings);
     }
@@ -657,7 +554,7 @@ fn render_imported_aur_component(
     built
 }
 
-fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
+pub(crate) fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
     let attr = |name: &str| el.attrs.iter().find(|a| a.name == name).map(|a| &a.value);
     let first_arg = el.args.first();
 
@@ -669,33 +566,17 @@ fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
         "flow" => flow(),
         "spacer" => rect().grow(1.0),
         "slot" => {
-            if let Some(slot_expr) = first_arg.or_else(|| attr("of")) {
-                if let ExprIr::Ident(slot_name, _) = slot_expr
-                    && let Some(Binding::Slot(f)) = bindings.get(slot_name)
-                {
-                    return f();
-                }
-                if !el.children.is_empty() {
-                    return wrap_nodes(&el.children, bindings);
-                }
-                tracing::warn!("`slot` 未找到对应的视图插槽绑定");
-                return rect();
+            match bindings.get(slots::outlet(el)) {
+                Some(Binding::Slot(f)) => f(),
+                _ => wrap_nodes(&el.children, bindings),
             }
-            // 无参默认插槽 `<slot />` / `slot`：优先渲染调用方传入的子内容，否则渲染兜底子节点
-            if let Some(Binding::Slot(f)) = bindings.get(DEFAULT_SLOT) {
-                return f();
-            }
-            if !el.children.is_empty() {
-                return wrap_nodes(&el.children, bindings);
-            }
-            rect()
         }
         "rich_text" => {
             let mut rt = rich_text();
             for ch in &el.children {
                 match ch {
                     NodeIr::Element(se) if se.tag == "span" => {
-                        rt = rt.span(render_span(se, bindings));
+                        rt = rt.span(render_span(se, bindings, true));
                     }
                     other => {
                         rt = rt.span(Span::inline(render_node(other, bindings)));
@@ -706,7 +587,7 @@ fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
         }
         "span" => {
             // 独立书写时回退为单段 rich_text，确保容错
-            rich_text().span(render_span(el, bindings))
+            rich_text().span(render_span(el, bindings, false))
         }
         "overlay" => render_overlay(el, bindings),
         "scroll" => scroll(wrap_nodes(&el.children, bindings)),
@@ -714,7 +595,7 @@ fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
         "scroll_y" => scroll_y(wrap_nodes(&el.children, bindings)),
         "scroll_y_fit" => scroll_y_fit(wrap_nodes(&el.children, bindings)),
         "text" => {
-            if let Some(expr) = first_arg.or_else(|| attr("value")).or_else(|| attr("text")) {
+            if let Some(expr) = first_arg.or_else(|| attr("value")) {
                 let expr = expr.clone();
                 let b = bindings.clone();
                 text(move || eval_expr(&expr, &b).to_display_string())
@@ -748,16 +629,17 @@ fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
                 button("")
             }
         }
-        "text_field" => {
-            let sig = resolve_string_signal(first_arg.or_else(|| attr("value")), bindings);
-            text_field(sig)
-        }
-        "text_area" => {
-            let sig = resolve_string_signal(first_arg.or_else(|| attr("value")), bindings);
-            text_area(sig)
+        "text_field" | "text_area" => {
+            let value = resolve_string_signal(first_arg.or_else(|| attr("value")), bindings);
+            let input = if el.tag == "text_field" { text_field(value) } else { text_area(value) };
+            if let Some(ExprIr::Literal(LiteralIr::Str(name), _)) = attr("name") {
+                bindings.track_editor(input, name, value, resolve_focus_handle(attr("focus_handle"), bindings))
+            } else {
+                input
+            }
         }
         "checkbox" => {
-            let sig = resolve_bool_signal(first_arg.or_else(|| attr("value")).or_else(|| attr("checked")), bindings);
+            let sig = resolve_bool_signal(first_arg.or_else(|| attr("value")), bindings);
             let mut cb = checkbox(sig);
             if let Some(lbl) = attr("label").or_else(|| el.args.get(1)) {
                 let expr = lbl.clone();
@@ -786,7 +668,7 @@ fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
             cb.build().tag_name("checkbox")
         }
         "switch" => {
-            let sig = resolve_bool_signal(first_arg.or_else(|| attr("value")).or_else(|| attr("checked")), bindings);
+            let sig = resolve_bool_signal(first_arg.or_else(|| attr("value")), bindings);
             let mut sw = switch(sig);
             if let Some(lbl) = attr("label").or_else(|| el.args.get(1)) {
                 let expr = lbl.clone();
@@ -825,8 +707,8 @@ fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
             if let Some(step) = attr("step").and_then(|e| eval_expr(e, bindings).as_f32()) {
                 sl = sl.step(step);
             }
-            if attr("vertical").is_some_and(|e| eval_expr(e, bindings).as_bool()) {
-                sl = sl.vertical(true);
+            if let Some(direction) = attr("direction").and_then(|e| Direction::parse(&eval_expr(e, bindings).to_display_string()).ok()) {
+                sl = sl.direction(direction);
             }
             if let Some(dis) = attr("disabled") {
                 let expr = dis.clone();
@@ -892,9 +774,7 @@ fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
             }
             nf.build().tag_name("number_field")
         }
-        "select" => render_select(el, bindings),
-        "segmented" => render_segmented(el, bindings),
-        "radio_group" => render_radio_group(el, bindings),
+        "select" | "segmented" | "radio_group" => render_choice(el, bindings),
         "date_picker" => render_date_picker(el, bindings),
         "time_picker" => render_time_picker(el, bindings),
         "color_picker" => render_color_picker(el, bindings),
@@ -903,7 +783,6 @@ fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
         "image" => {
             let src = first_arg
                 .or_else(|| attr("src"))
-                .or_else(|| attr("source"))
                 .map(|e| eval_expr(e, bindings).to_display_string())
                 .unwrap_or_default();
             image(src)
@@ -911,7 +790,6 @@ fn build_base_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
         "path" => {
             let d = first_arg
                 .or_else(|| attr("d"))
-                .or_else(|| attr("path"))
                 .map(|e| eval_expr(e, bindings).to_display_string())
                 .unwrap_or_default();
             path(aureole_core::VectorPath::svg(&d))
@@ -972,15 +850,20 @@ fn resolve_focus_handle(expr: Option<&ExprIr>, bindings: &ViewBindings) -> Optio
     None
 }
 
-fn render_span(el: &ElementIr, bindings: &ViewBindings) -> Span {
+fn render_span(el: &ElementIr, bindings: &ViewBindings, inline: bool) -> Span {
     let attr = |name: &str| el.attrs.iter().find(|a| a.name == name).map(|a| &a.value);
-    let mut s = if let Some(expr) = el.args.first().or_else(|| attr("value")).or_else(|| attr("text")) {
+    let mut s = if let Some(expr) = el.args.first().or_else(|| attr("value")) {
         let expr = expr.clone();
         let b = bindings.clone();
         span(move || eval_expr(&expr, &b).to_display_string())
     } else {
         span("")
     };
+    if inline {
+        for decl in &el.style {
+            s = crate::__private::span_declaration(s, &decl.prop, &decl.value);
+        }
+    }
     for a in &el.attrs {
         match a.name.as_str() {
             "font_size" => {
@@ -1040,7 +923,7 @@ fn render_overlay(el: &ElementIr, bindings: &ViewBindings) -> Element {
     let mut ov = Overlay::new(move || wrap_nodes(&content_nodes, &b_view));
     if let Some(p_expr) = attr("placement") {
         let p_str = eval_expr(p_expr, bindings).to_display_string();
-        if matches!(p_str.trim(), "window" | "center") {
+        if p_str.trim() == "center" {
             ov = ov.centered(true);
         } else if let Some(p) = parse_placement(&p_str) {
             ov = ov.placement(p);
@@ -1077,213 +960,77 @@ fn render_overlay(el: &ElementIr, bindings: &ViewBindings) -> Element {
     }
 }
 
-fn extract_string_options(expr: Option<&ExprIr>, bindings: &ViewBindings) -> Vec<(String, String)> {
-    let Some(expr) = expr else { return Vec::new() };
-    let Val::List(items) = eval_expr(expr, bindings) else { return Vec::new() };
-    items
-        .into_iter()
-        .map(|item| match item {
-            Val::List(pair) if pair.len() >= 2 => (pair[0].to_display_string(), pair[1].to_display_string()),
-            other => {
-                let s = other.to_display_string();
-                (s.clone(), s)
-            }
-        })
-        .collect()
+/// 用同一条路径创建选择控件，保留原始信号。只在读取选项和发出回调时转换值。
+fn render_choice(el: &ElementIr, bindings: &ViewBindings) -> Element {
+    let value = el.args.first().or_else(|| el.attrs.iter().find(|a| a.name == "value").map(|a| &a.value));
+    if let Some(ExprIr::Ident(name, _)) = value
+        && let Some(Binding::Choice(choice)) = bindings.get(name)
+    {
+        return (choice.render)(el, bindings);
+    }
+    build_choice(resolve_string_signal(value, bindings), el, bindings)
 }
 
-fn extract_usize_options(expr: Option<&ExprIr>, bindings: &ViewBindings) -> Vec<(usize, String)> {
-    let Some(expr) = expr else { return Vec::new() };
-    let Val::List(items) = eval_expr(expr, bindings) else { return Vec::new() };
-    items
-        .into_iter()
-        .enumerate()
-        .map(|(idx, item)| match item {
-            Val::List(pair) if pair.len() >= 2 => {
-                let k = pair[0].as_i64().map_or(idx, |n| n.max(0) as usize);
-                (k, pair[1].to_display_string())
-            }
-            other => (idx, other.to_display_string()),
-        })
-        .collect()
-}
-
-fn render_select(el: &ElementIr, bindings: &ViewBindings) -> Element {
+pub(crate) fn build_choice<K>(sig: Signal<K>, el: &ElementIr, bindings: &ViewBindings) -> Element
+where
+    K: Clone + PartialEq + crate::FromVal + Into<Val> + 'static,
+{
     let attr = |name: &str| el.attrs.iter().find(|a| a.name == name).map(|a| &a.value);
-    let val_expr = el.args.first().or_else(|| attr("value"));
-    let opt_expr = el.args.get(1).or_else(|| attr("options"));
-    let is_usize = matches!(val_expr, Some(ExprIr::Ident(n, _)) if matches!(bindings.get(n), Some(Binding::UsizeSignal(_))));
-
-    if is_usize {
-        let sig = match val_expr {
-            Some(ExprIr::Ident(n, _)) => match bindings.get(n) {
-                Some(Binding::UsizeSignal(s)) => s,
-                _ => signal(0usize),
-            },
-            _ => signal(0usize),
+    let options = match el.args.get(1).or_else(|| attr("options")).map(|e| eval_expr(e, bindings)) {
+        Some(Val::List(items)) => items,
+        _ => Vec::new(),
+    };
+    let mut pairs = Vec::with_capacity(options.len());
+    for item in options {
+        let (key, label) = match &item {
+            Val::List(pair) if pair.len() == 2 => (&pair[0], pair[1].to_display_string()),
+            other => (other, other.to_display_string()),
         };
-        let mut s = select(sig, extract_usize_options(opt_expr, bindings));
-        if let Some(ph) = attr("placeholder") {
-            s = s.placeholder(eval_expr(ph, bindings).to_display_string());
-        }
-        if let Some(dis) = attr("disabled") {
-            let (e, b) = (dis.clone(), bindings.clone());
-            s = s.disabled(move || eval_expr(&e, &b).as_bool());
-        }
-        if let Some(handle) = resolve_focus_handle(attr("focus_handle"), bindings) {
-            s = s.focus_handle(handle);
-        }
-        for ev in &el.events {
-            if ev.name == "on_change" {
-                let (h, b) = (ev.handler.clone(), bindings.clone());
-                s = s.on_change(move |v: usize| invoke_handler(&h, &b, &[Val::Int(v as i64)]));
-            } else if ev.name == "on_commit" {
-                let (h, b) = (ev.handler.clone(), bindings.clone());
-                s = s.on_commit(move |v: usize| invoke_handler(&h, &b, &[Val::Int(v as i64)]));
-            }
-        }
-        return s.build().tag_name("select");
-    }
-
-    let sig = resolve_string_signal(val_expr, bindings);
-    let mut s = select(sig, extract_string_options(opt_expr, bindings));
-    if let Some(ph) = attr("placeholder") {
-        s = s.placeholder(eval_expr(ph, bindings).to_display_string());
-    }
-    if let Some(dis) = attr("disabled") {
-        let (e, b) = (dis.clone(), bindings.clone());
-        s = s.disabled(move || eval_expr(&e, &b).as_bool());
-    }
-    if let Some(handle) = resolve_focus_handle(attr("focus_handle"), bindings) {
-        s = s.focus_handle(handle);
-    }
-    for ev in &el.events {
-        if ev.name == "on_change" {
-            let (h, b) = (ev.handler.clone(), bindings.clone());
-            s = s.on_change(move |v: String| invoke_handler(&h, &b, &[Val::Str(v)]));
-        } else if ev.name == "on_commit" {
-            let (h, b) = (ev.handler.clone(), bindings.clone());
-            s = s.on_commit(move |v: String| invoke_handler(&h, &b, &[Val::Str(v)]));
-        }
-    }
-    s.build().tag_name("select")
-}
-
-fn render_segmented(el: &ElementIr, bindings: &ViewBindings) -> Element {
-    let attr = |name: &str| el.attrs.iter().find(|a| a.name == name).map(|a| &a.value);
-    let val_expr = el.args.first().or_else(|| attr("value"));
-    let opt_expr = el.args.get(1).or_else(|| attr("options"));
-    let is_usize = matches!(val_expr, Some(ExprIr::Ident(n, _)) if matches!(bindings.get(n), Some(Binding::UsizeSignal(_))));
-
-    if is_usize {
-        let sig = match val_expr {
-            Some(ExprIr::Ident(n, _)) => match bindings.get(n) {
-                Some(Binding::UsizeSignal(s)) => s,
-                _ => signal(0usize),
-            },
-            _ => signal(0usize),
+        let Some(key) = K::from_val(key) else {
+            return text(format!("选项 {} 不是有效的 {}", key.to_display_string(), std::any::type_name::<K>()));
         };
-        let mut s = segmented(sig, extract_usize_options(opt_expr, bindings));
-        if let Some(dis) = attr("disabled") {
-            let (e, b) = (dis.clone(), bindings.clone());
-            s = s.disabled(move || eval_expr(&e, &b).as_bool());
-        }
-        if let Some(handle) = resolve_focus_handle(attr("focus_handle"), bindings) {
-            s = s.focus_handle(handle);
-        }
-        for ev in &el.events {
-            if ev.name == "on_change" {
-                let (h, b) = (ev.handler.clone(), bindings.clone());
-                s = s.on_change(move |v: usize| invoke_handler(&h, &b, &[Val::Int(v as i64)]));
-            } else if ev.name == "on_commit" {
-                let (h, b) = (ev.handler.clone(), bindings.clone());
-                s = s.on_commit(move |v: usize| invoke_handler(&h, &b, &[Val::Int(v as i64)]));
+        pairs.push((key, label));
+    }
+    macro_rules! finish {
+        ($builder:expr, $tag:literal) => {{
+            let mut control = $builder;
+            if let Some(dis) = attr("disabled") {
+                let (expr, b) = (dis.clone(), bindings.clone());
+                control = control.disabled(move || eval_expr(&expr, &b).as_bool());
             }
-        }
-        return s.build().tag_name("segmented");
-    }
-
-    let sig = resolve_string_signal(val_expr, bindings);
-    let mut s = segmented(sig, extract_string_options(opt_expr, bindings));
-    if let Some(dis) = attr("disabled") {
-        let (e, b) = (dis.clone(), bindings.clone());
-        s = s.disabled(move || eval_expr(&e, &b).as_bool());
-    }
-    if let Some(handle) = resolve_focus_handle(attr("focus_handle"), bindings) {
-        s = s.focus_handle(handle);
-    }
-    for ev in &el.events {
-        if ev.name == "on_change" {
-            let (h, b) = (ev.handler.clone(), bindings.clone());
-            s = s.on_change(move |v: String| invoke_handler(&h, &b, &[Val::Str(v)]));
-        } else if ev.name == "on_commit" {
-            let (h, b) = (ev.handler.clone(), bindings.clone());
-            s = s.on_commit(move |v: String| invoke_handler(&h, &b, &[Val::Str(v)]));
-        }
-    }
-    s.build().tag_name("segmented")
-}
-
-fn render_radio_group(el: &ElementIr, bindings: &ViewBindings) -> Element {
-    let attr = |name: &str| el.attrs.iter().find(|a| a.name == name).map(|a| &a.value);
-    let val_expr = el.args.first().or_else(|| attr("value"));
-    let opt_expr = el.args.get(1).or_else(|| attr("options"));
-    let horiz = attr("horizontal").is_some_and(|e| eval_expr(e, bindings).as_bool());
-    let is_usize = matches!(val_expr, Some(ExprIr::Ident(n, _)) if matches!(bindings.get(n), Some(Binding::UsizeSignal(_))));
-
-    if is_usize {
-        let sig = match val_expr {
-            Some(ExprIr::Ident(n, _)) => match bindings.get(n) {
-                Some(Binding::UsizeSignal(s)) => s,
-                _ => signal(0usize),
-            },
-            _ => signal(0usize),
-        };
-        let mut rg = radio_group(sig, extract_usize_options(opt_expr, bindings));
-        if horiz {
-            rg = rg.direction(Direction::Row);
-        }
-        if let Some(dis) = attr("disabled") {
-            let (e, b) = (dis.clone(), bindings.clone());
-            rg = rg.disabled(move || eval_expr(&e, &b).as_bool());
-        }
-        if let Some(handle) = resolve_focus_handle(attr("focus_handle"), bindings) {
-            rg = rg.focus_handle(handle);
-        }
-        for ev in &el.events {
-            if ev.name == "on_change" {
-                let (h, b) = (ev.handler.clone(), bindings.clone());
-                rg = rg.on_change(move |v: usize| invoke_handler(&h, &b, &[Val::Int(v as i64)]));
-            } else if ev.name == "on_commit" {
-                let (h, b) = (ev.handler.clone(), bindings.clone());
-                rg = rg.on_commit(move |v: usize| invoke_handler(&h, &b, &[Val::Int(v as i64)]));
+            if let Some(handle) = resolve_focus_handle(attr("focus_handle"), bindings) {
+                control = control.focus_handle(handle);
             }
+            for ev in &el.events {
+                let (handler, b) = (ev.handler.clone(), bindings.clone());
+                let forward = move |v: K| invoke_handler(&handler, &b, &[v.into()]);
+                match ev.name.as_str() {
+                    "on_change" => control = control.on_change(forward),
+                    "on_commit" => control = control.on_commit(forward),
+                    _ => {}
+                }
+            }
+            control.build().tag_name($tag)
+        }};
+    }
+    match el.tag.as_str() {
+        "select" => {
+            let mut control = select(sig, pairs);
+            if let Some(ph) = attr("placeholder") {
+                control = control.placeholder(eval_expr(ph, bindings).to_display_string());
+            }
+            finish!(control, "select")
         }
-        return rg.build().tag_name("radio_group");
-    }
-
-    let sig = resolve_string_signal(val_expr, bindings);
-    let mut rg = radio_group(sig, extract_string_options(opt_expr, bindings));
-    if horiz {
-        rg = rg.direction(Direction::Row);
-    }
-    if let Some(dis) = attr("disabled") {
-        let (e, b) = (dis.clone(), bindings.clone());
-        rg = rg.disabled(move || eval_expr(&e, &b).as_bool());
-    }
-    if let Some(handle) = resolve_focus_handle(attr("focus_handle"), bindings) {
-        rg = rg.focus_handle(handle);
-    }
-    for ev in &el.events {
-        if ev.name == "on_change" {
-            let (h, b) = (ev.handler.clone(), bindings.clone());
-            rg = rg.on_change(move |v: String| invoke_handler(&h, &b, &[Val::Str(v)]));
-        } else if ev.name == "on_commit" {
-            let (h, b) = (ev.handler.clone(), bindings.clone());
-            rg = rg.on_commit(move |v: String| invoke_handler(&h, &b, &[Val::Str(v)]));
+        "segmented" => finish!(segmented(sig, pairs), "segmented"),
+        "radio_group" => {
+            let mut control = radio_group(sig, pairs);
+            if let Some(direction) = attr("direction").and_then(|e| Direction::parse(&eval_expr(e, bindings).to_display_string()).ok()) {
+                control = control.direction(direction);
+            }
+            finish!(control, "radio_group")
         }
+        _ => unreachable!("仅选择控件走选项绑定"),
     }
-    rg.build().tag_name("radio_group")
 }
 
 fn render_date_picker(el: &ElementIr, bindings: &ViewBindings) -> Element {
@@ -1293,6 +1040,9 @@ fn render_date_picker(el: &ElementIr, bindings: &ViewBindings) -> Element {
         && let Some(Binding::OptDateSignal(sig)) = bindings.get(n)
     {
         let mut dp = date_picker(sig);
+        if let Some(flag) = attr("show_today_button") {
+            dp = dp.show_today_button(eval_expr(flag, bindings).as_bool());
+        }
         if let Some(ph) = attr("placeholder") {
             dp = dp.placeholder(eval_expr(ph, bindings).to_display_string());
         }
@@ -1322,6 +1072,9 @@ fn render_date_picker(el: &ElementIr, bindings: &ViewBindings) -> Element {
         _ => signal(aureole_core::today()),
     };
     let mut dp = date_picker(sig);
+    if let Some(flag) = attr("show_today_button") {
+        dp = dp.show_today_button(eval_expr(flag, bindings).as_bool());
+    }
     if let Some(ph) = attr("placeholder") {
         dp = dp.placeholder(eval_expr(ph, bindings).to_display_string());
     }
@@ -1351,11 +1104,14 @@ fn render_time_picker(el: &ElementIr, bindings: &ViewBindings) -> Element {
         && let Some(Binding::OptTimeSignal(sig)) = bindings.get(n)
     {
         let mut tp = time_picker(sig);
+        if let Some(flag) = attr("show_now_button") {
+            tp = tp.show_now_button(eval_expr(flag, bindings).as_bool());
+        }
         if let Some(ph) = attr("placeholder") {
             tp = tp.placeholder(eval_expr(ph, bindings).to_display_string());
         }
-        if let Some(sec) = attr("seconds") {
-            tp = tp.seconds(eval_expr(sec, bindings).as_bool());
+        if let Some(sec) = attr("show_seconds") {
+            tp = tp.show_seconds(eval_expr(sec, bindings).as_bool());
         }
         if let Some(th) = attr("twelve_hour") {
             tp = tp.twelve_hour(eval_expr(th, bindings).as_bool());
@@ -1386,11 +1142,14 @@ fn render_time_picker(el: &ElementIr, bindings: &ViewBindings) -> Element {
         _ => signal(Time::new(9, 0)),
     };
     let mut tp = time_picker(sig);
+    if let Some(flag) = attr("show_now_button") {
+        tp = tp.show_now_button(eval_expr(flag, bindings).as_bool());
+    }
     if let Some(ph) = attr("placeholder") {
         tp = tp.placeholder(eval_expr(ph, bindings).to_display_string());
     }
-    if let Some(sec) = attr("seconds") {
-        tp = tp.seconds(eval_expr(sec, bindings).as_bool());
+    if let Some(sec) = attr("show_seconds") {
+        tp = tp.show_seconds(eval_expr(sec, bindings).as_bool());
     }
     if let Some(th) = attr("twelve_hour") {
         tp = tp.twelve_hour(eval_expr(th, bindings).as_bool());
@@ -1426,6 +1185,12 @@ fn render_color_picker(el: &ElementIr, bindings: &ViewBindings) -> Element {
         None => signal(Color::hex(0x2563eb)),
     };
     let mut cp = color_picker(sig);
+    if let Some(flag) = attr("alpha_enabled") {
+        cp = cp.alpha_enabled(eval_expr(flag, bindings).as_bool());
+    }
+    if let Some(flag) = attr("show_value_field") {
+        cp = cp.show_value_field(eval_expr(flag, bindings).as_bool());
+    }
     if let Some(dis) = attr("disabled") {
         let (e, b) = (dis.clone(), bindings.clone());
         cp = cp.disabled(move || eval_expr(&e, &b).as_bool());
@@ -1491,6 +1256,9 @@ fn render_calendar(el: &ElementIr, bindings: &ViewBindings) -> Element {
         && let Some(Binding::OptDateSignal(sig)) = bindings.get(n)
     {
         let mut cal = calendar(sig);
+        if let Some(flag) = attr("show_today_button") {
+            cal = cal.show_today_button(eval_expr(flag, bindings).as_bool());
+        }
         for ev in &el.events {
             if ev.name == "on_change" {
                 let (h, b) = (ev.handler.clone(), bindings.clone());
@@ -1510,6 +1278,9 @@ fn render_calendar(el: &ElementIr, bindings: &ViewBindings) -> Element {
         _ => signal(aureole_core::today()),
     };
     let mut cal = calendar(sig);
+    if let Some(flag) = attr("show_today_button") {
+        cal = cal.show_today_button(eval_expr(flag, bindings).as_bool());
+    }
     for ev in &el.events {
         if ev.name == "on_change" {
             let (h, b) = (ev.handler.clone(), bindings.clone());
@@ -1522,116 +1293,48 @@ fn render_calendar(el: &ElementIr, bindings: &ViewBindings) -> Element {
     cal.build().tag_name("calendar")
 }
 
-fn apply_attr(el: Element, attr: &AttrIr, bindings: &ViewBindings) -> Element {
-    let name = attr.name.as_str();
+fn apply_appearance(mut built: Element, el: &ElementIr, bindings: &ViewBindings) -> Element {
+    for class in &el.classes {
+        built = match class {
+            ClassIr::Variant(name, expr) => {
+                let (expr, b) = (expr.clone(), bindings.clone());
+                built.variant(name.clone(), move || eval_expr(&expr, &b).to_display_string())
+            }
+            ClassIr::Static(name) => built.class(name.clone()),
+            ClassIr::Binding(expr) => {
+                let (expr, b) = (expr.clone(), bindings.clone());
+                built.class(move || eval_expr(&expr, &b).to_display_string())
+            }
+            ClassIr::When(name, cond) => {
+                let (cond, b) = (cond.clone(), bindings.clone());
+                built.class_when(name.clone(), move || eval_expr(&cond, &b).as_bool())
+            }
+        };
+    }
+    if !el.style.is_empty() {
+        match crate::sheet::compile_style_ir(&el.style) {
+            Ok(style) => built = built.style(&style),
+            Err(err) => tracing::warn!(error = %err, "行内样式无效"),
+        }
+    }
+    built
+}
 
-    // 简写属性
+fn apply_attr(el: Element, attr: &AttrIr, bindings: &ViewBindings) -> Element {
+    match markup_syntax::values::expand_attr(attr) {
+        Ok(fields) if fields.is_empty() => apply_field(el, attr, bindings),
+        Ok(fields) => fields.iter().fold(el, |el, field| apply_field(el, field, bindings)),
+        Err(error) => {
+            tracing::warn!(prop = attr.name, %error, "无法展开视图属性");
+            el
+        }
+    }
+}
+
+fn apply_field(el: Element, attr: &AttrIr, bindings: &ViewBindings) -> Element {
+    let name = attr.name.as_str();
     match name {
-        "size" => {
-            if let ExprIr::Tuple(items, _) = &attr.value
-                && items.len() == 2
-            {
-                let (w, h) = (items[0].clone(), items[1].clone());
-                let (b1, b2) = (bindings.clone(), bindings.clone());
-                return el
-                    .width(move || eval_expr(&w, &b1).as_length().unwrap_or(Length::Auto))
-                    .height(move || eval_expr(&h, &b2).as_length().unwrap_or(Length::Auto));
-            }
-            let e1 = attr.value.clone();
-            let e2 = attr.value.clone();
-            let (b1, b2) = (bindings.clone(), bindings.clone());
-            return el
-                .width(move || eval_expr(&e1, &b1).as_length().unwrap_or(Length::Auto))
-                .height(move || eval_expr(&e2, &b2).as_length().unwrap_or(Length::Auto));
-        }
-        "full_width" => {
-            let e = attr.value.clone();
-            let b = bindings.clone();
-            return el.width(move || if eval_expr(&e, &b).as_bool() { Length::Pct(100.0) } else { Length::Auto });
-        }
-        "full_height" => {
-            let e = attr.value.clone();
-            let b = bindings.clone();
-            return el.height(move || if eval_expr(&e, &b).as_bool() { Length::Pct(100.0) } else { Length::Auto });
-        }
-        "full_size" => {
-            let (e1, e2) = (attr.value.clone(), attr.value.clone());
-            let (b1, b2) = (bindings.clone(), bindings.clone());
-            return el
-                .width(move || if eval_expr(&e1, &b1).as_bool() { Length::Pct(100.0) } else { Length::Auto })
-                .height(move || if eval_expr(&e2, &b2).as_bool() { Length::Pct(100.0) } else { Length::Auto });
-        }
-        "border" => {
-            if let ExprIr::Tuple(items, _) = &attr.value
-                && items.len() == 2
-            {
-                let (w, c) = (items[0].clone(), items[1].clone());
-                let (b1, b2) = (bindings.clone(), bindings.clone());
-                return el
-                    .border_width(move || eval_expr(&w, &b1).as_f32().unwrap_or(1.0))
-                    .border_color(move || eval_expr(&c, &b2).as_color().unwrap_or(Color::TRANSPARENT));
-            }
-            let text = eval_expr(&attr.value, bindings).to_display_string();
-            let parts: Vec<&str> = split_value_items(&text).into_iter().filter(|p| !p.eq_ignore_ascii_case("solid")).collect();
-            if parts.len() == 2 {
-                let w = parts[0].strip_suffix("px").unwrap_or(parts[0]).parse::<f32>().unwrap_or(1.0);
-                let el = el.border_width(w);
-                if let Some(tok) = parts[1].strip_prefix('$')
-                    && let Some(pick) = palette_picker(tok)
-                {
-                    return el.border_color(tone(pick));
-                }
-                if let Ok(v) = PropId::TINT.metadata().parse(parts[1])
-                    && let Some(c) = v.get::<Color>().copied()
-                {
-                    return el.border_color(c);
-                }
-                return el;
-            }
-            return el;
-        }
-        "margin" => {
-            let e = attr.value.clone();
-            let b = bindings.clone();
-            return el.margin(move || eval_expr(&e, &b).as_length().unwrap_or(Length::Px(0.0)));
-        }
-        "margin_x" => {
-            let e = attr.value.clone();
-            let b = bindings.clone();
-            return el.margin_x(move || eval_expr(&e, &b).as_length().unwrap_or(Length::Px(0.0)));
-        }
-        "margin_y" => {
-            let e = attr.value.clone();
-            let b = bindings.clone();
-            return el.margin_y(move || eval_expr(&e, &b).as_length().unwrap_or(Length::Px(0.0)));
-        }
-        "translation" => {
-            if let ExprIr::Tuple(items, _) = &attr.value
-                && items.len() == 2
-            {
-                let (x, y) = (items[0].clone(), items[1].clone());
-                let (b1, b2) = (bindings.clone(), bindings.clone());
-                return el
-                    .translation_x(move || eval_expr(&x, &b1).as_f32().unwrap_or(0.0))
-                    .translation_y(move || eval_expr(&y, &b2).as_f32().unwrap_or(0.0));
-            }
-            return el;
-        }
-        "transition" => {
-            let raw = eval_expr(&attr.value, bindings).to_display_string();
-            let mut cur = el;
-            for seg in raw.split(',') {
-                let parts: Vec<&str> = seg.split_whitespace().collect();
-                if let Some(&pname) = parts.first()
-                    && let Some(pid) = PropId::from_name(pname)
-                    && let Some(prop) = Property::from_id(pid)
-                    && let Ok(curve) = parse_curve(&parts[1..])
-                {
-                    cur = cur.transition(prop, curve);
-                }
-            }
-            return cur;
-        }
+        "transition" => return crate::apply_transition_spec(el, &eval_expr(&attr.value, bindings).to_display_string()),
         "exit" => {
             let raw = eval_expr(&attr.value, bindings).to_display_string();
             return apply_exit_spec(el, &raw);
@@ -1649,98 +1352,58 @@ fn apply_attr(el: Element, attr: &AttrIr, bindings: &ViewBindings) -> Element {
         _ => {}
     }
 
-    // 主题 `$token` 直接绑定
-    if let ExprIr::Token(tok, _) = &attr.value {
-        if let Some(pick) = palette_picker(tok) {
-            return match name {
-                "background" => el.background(tone(pick)),
-                "color" => el.color(tone(pick)),
-                "border_color" => el.border_color(tone(pick)),
-                "tint" => el.tint(tone(pick)),
-                "selection_color" => el.selection_color(tone(pick)),
-                _ => el,
-            };
-        }
-        if let Some(pick) = metric_picker(tok) {
-            return match name {
-                "radius" => el.radius(move || pick(&theme::theme().current_metrics())),
-                "font_size" => el.font_size(move || pick(&theme::theme().current_metrics())),
-                "height" => el.height(move || Length::Px(pick(&theme::theme().current_metrics()))),
-                "opacity" => el.opacity(move || pick(&theme::theme().current_metrics())),
-                _ => el,
-            };
-        }
-    }
-
-    // 常见响应式核心属性直接走类型化响应式闭包，避免仅静态求值一次
     let expr = attr.value.clone();
     let b = bindings.clone();
     match name {
-        "width" => return el.width(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Auto)),
-        "height" => return el.height(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Auto)),
-        "min_width" => return el.min_width(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Auto)),
-        "min_height" => return el.min_height(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Auto)),
-        "max_width" => return el.max_width(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Auto)),
-        "max_height" => return el.max_height(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Auto)),
-        "gap" => return el.gap(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Px(0.0))),
-        "gap_x" => return el.gap_x(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Px(0.0))),
-        "gap_y" => return el.gap_y(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Px(0.0))),
-        "padding" => return el.padding(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Px(0.0))),
-        "padding_x" => return el.padding_x(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Px(0.0))),
-        "padding_y" => return el.padding_y(move || eval_expr(&expr, &b).as_length().unwrap_or(Length::Px(0.0))),
-        "grow" => return el.grow(move || eval_expr(&expr, &b).as_f32().unwrap_or(0.0)),
-        "shrink" => return el.shrink(move || eval_expr(&expr, &b).as_f32().unwrap_or(1.0)),
-        "opacity" => return el.opacity(move || eval_expr(&expr, &b).as_f32().unwrap_or(1.0)),
-        "scale" => return el.scale(move || eval_expr(&expr, &b).as_f32().unwrap_or(1.0)),
-        "radius" => return el.radius(move || eval_expr(&expr, &b).as_f32().unwrap_or(0.0)),
-        "border_width" => return el.border_width(move || eval_expr(&expr, &b).as_f32().unwrap_or(0.0)),
-        "font_size" => return el.font_size(move || eval_expr(&expr, &b).as_f32().unwrap_or(14.0)),
-        "font_weight" => return el.font_weight(move || eval_expr(&expr, &b).as_f32().unwrap_or(400.0)),
-        "disabled" => return el.disabled(move || eval_expr(&expr, &b).as_bool()),
-        "clip" => return el.clip(move || eval_expr(&expr, &b).as_bool()),
-        "wrap" => return el.wrap(move || eval_expr(&expr, &b).as_bool()),
-        "focusable" => return el.focusable(move || eval_expr(&expr, &b).as_bool()),
-        "placeholder" => return el.placeholder(move || eval_expr(&expr, &b).to_display_string()),
-        "name" => return el.name(move || eval_expr(&expr, &b).to_display_string()),
-        "background" => {
-            return el.background(move || eval_expr(&expr, &b).as_color().unwrap_or(Color::TRANSPARENT));
-        }
-        "color" => {
-            return el.color(move || eval_expr(&expr, &b).as_color().unwrap_or(Color::BLACK));
-        }
-        "border_color" => {
-            return el.border_color(move || eval_expr(&expr, &b).as_color().unwrap_or(Color::TRANSPARENT));
-        }
-        "align" => {
-            if let Some(a) = parse_align(&eval_expr(&expr, &b).to_display_string()) {
-                return el.align(a);
-            }
-        }
-        "justify" => {
-            if let Some(j) = parse_justify(&eval_expr(&expr, &b).to_display_string()) {
-                return el.justify(j);
-            }
-        }
-        "direction" => {
-            if let Some(d) = parse_direction(&eval_expr(&expr, &b).to_display_string()) {
-                return el.direction(d);
-            }
-        }
+        "container_name" => return el.container_name(move || eval_expr(&expr, &b).to_display_string()),
+        "grid_area" => return el.grid_area(move || eval_expr(&expr, &b).to_display_string()),
+        "full_width" => return el.full_width(move || eval_expr(&expr, &b).as_bool()),
+        "full_height" => return el.full_height(move || eval_expr(&expr, &b).as_bool()),
+        "full_size" => return el.full_size(move || eval_expr(&expr, &b).as_bool()),
         _ => {}
     }
 
-    // 兜底：经属性注册表 `set_parsed` 统一处理全部 132 条核心属性
-    if let Some(id) = PropId::from_name(name) {
-        let val_str = expr_to_parse_text(&attr.value, bindings);
-        match el.set_parsed(id, &val_str) {
-            Ok(el) => return el,
-            Err(e) => {
-                tracing::warn!(prop = name, value = val_str, error = %e, "`.aur` 属性解析失败");
-                return rect();
-            }
-        }
+    // 简写拆开的边、轴和直接书写的属性都通过注册类型绑定。
+    let Some(id) = PropId::from_name(name) else { return el };
+    if let Some(key) = id.key::<String>() {
+        return el.set(key, move || eval_expr(&expr, &b).to_display_string());
     }
-    el
+    if let ExprIr::Literal(LiteralIr::Str(text), _) = &expr {
+        return crate::__private::element_parsed(el, id, markup_syntax::values::scalar(name, text), ".aur");
+    }
+    if let Some(key) = id.key::<Length>() {
+        return el.set(key, move || eval_expr(&expr, &b).as_length().unwrap_or_else(|| key.default_value()));
+    }
+    if let Some(key) = id.key::<f32>() {
+        return el.set(key, move || eval_expr(&expr, &b).as_f32().unwrap_or_else(|| key.default_value()));
+    }
+    if let Some(key) = id.key::<bool>() {
+        return el.set(key, move || eval_expr(&expr, &b).as_bool());
+    }
+    if let Some(key) = id.key::<i32>() {
+        return el.set(key, move || eval_expr(&expr, &b).as_i64().and_then(|n| i32::try_from(n).ok()).unwrap_or_else(|| key.default_value()));
+    }
+    if let Some(key) = id.key::<usize>() {
+        return el.set(key, move || eval_expr(&expr, &b).as_i64().and_then(|n| usize::try_from(n).ok()).unwrap_or_else(|| key.default_value()));
+    }
+    if let Some(key) = id.key::<Color>() {
+        return el.set(key, move || eval_expr(&expr, &b).as_color().unwrap_or_else(|| key.default_value()));
+    }
+    if let Some(key) = id.key::<Fill>() {
+        return el.set(key, move || eval_expr(&expr, &b).as_color().map(Fill::Color).unwrap_or_else(|| key.default_value()));
+    }
+    macro_rules! layout_enum {
+        ($ty:ty) => {
+            if let Some(key) = id.key::<$ty>() {
+                return el.set(key, move || <$ty>::parse(&eval_expr(&expr, &b).to_display_string()).unwrap_or_else(|_| key.default_value()));
+            }
+        };
+    }
+    layout_enum!(Align);
+    layout_enum!(Justify);
+    layout_enum!(Direction);
+    layout_enum!(aureole_core::GridFlow);
+    crate::__private::element_parsed(el, id, &expr_to_parse_text(&expr, &b), ".aur")
 }
 
 fn apply_event(el: Element, ev: &EventIr, bindings: &ViewBindings) -> Element {
@@ -1757,17 +1420,40 @@ fn apply_event(el: Element, ev: &EventIr, bindings: &ViewBindings) -> Element {
         "on_focus" => el.on_focus(move |f: bool| invoke_handler(&handler, &b, &[Val::Bool(f)])),
         "on_hover" => el.on_hover(move |h: bool| invoke_handler(&handler, &b, &[Val::Bool(h)])),
         "on_press" => el.on_press(move |p: bool| invoke_handler(&handler, &b, &[Val::Bool(p)])),
-        "on_key_down" => el.on_key_down(move |e: &KeyEvent| invoke_handler(&handler, &b, &[Val::Str(key_event_name(e))])),
-        "on_key_up" => el.on_key_up(move |e: &KeyEvent| invoke_handler(&handler, &b, &[Val::Str(key_event_name(e))])),
+        "on_keyboard_focus" => el.on_keyboard_focus(move |v: bool| invoke_handler(&handler, &b, &[Val::Bool(v)])),
         "on_mount" => el.on_mount(move || invoke_handler(&handler, &b, &[])),
-        "on_pointer_enter" => el.on_pointer_enter(move || invoke_handler(&handler, &b, &[])),
-        "on_pointer_leave" => el.on_pointer_leave(move || invoke_handler(&handler, &b, &[])),
-        other => {
-            tracing::warn!(event = other, "`.aur` 解释器暂未接入该事件");
-            el
-        }
+        _ => apply_native_event(el, &ev.name, handler, b),
     }
 }
+
+macro_rules! native_handlers {
+    ($($ty:ident => [$($name:ident),+]),+ $(,)?) => {
+        fn apply_native_event(el: Element, name: &str, handler: ExprIr, bindings: ViewBindings) -> Element {
+            // 直接引用的回调在挂载时解析一次。显式调用的参数需要等事件触发时再读。
+            let native = match &handler {
+                ExprIr::Ident(key, _) => match bindings.get(key) {
+                    Some(Binding::Event(f)) => Some(f.invoke),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match name {
+                $($(stringify!($name) => el.$name(move |event: &aureole_core::$ty| {
+                    if let Some(f) = &native {
+                        f(event);
+                    } else {
+                        invoke_handler(&handler, &bindings, &[]);
+                    }
+                }),)+)+
+                other => {
+                    tracing::warn!(event = other, "未知事件");
+                    el
+                }
+            }
+        }
+    };
+}
+markup_syntax::native_events!(native_handlers);
 
 fn invoke_handler(expr: &ExprIr, bindings: &ViewBindings, event_args: &[Val]) {
     match expr {
@@ -1940,37 +1626,3 @@ fn expr_to_parse_text(expr: &ExprIr, bindings: &ViewBindings) -> String {
         _ => eval_expr(expr, bindings).to_display_string(),
     }
 }
-
-fn parse_align(s: &str) -> Option<Align> {
-    Some(match s.trim() {
-        "start" => Align::Start,
-        "center" => Align::Center,
-        "end" => Align::End,
-        "stretch" => Align::Stretch,
-        "baseline" => Align::Baseline,
-        _ => return None,
-    })
-}
-
-fn parse_justify(s: &str) -> Option<Justify> {
-    Some(match s.trim() {
-        "start" => Justify::Start,
-        "center" => Justify::Center,
-        "end" => Justify::End,
-        "between" | "space_between" | "space-between" => Justify::SpaceBetween,
-        "around" | "space_around" | "space-around" => Justify::SpaceAround,
-        "evenly" | "space_evenly" | "space-evenly" => Justify::SpaceEvenly,
-        _ => return None,
-    })
-}
-
-fn parse_direction(s: &str) -> Option<Direction> {
-    Some(match s.trim() {
-        "row" => Direction::Row,
-        "column" => Direction::Column,
-        _ => return None,
-    })
-}
-
-/// 包装一份共享 [`ViewIr`] 的便捷别名。
-pub type SharedViewIr = Arc<ViewIr>;

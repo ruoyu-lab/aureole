@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use animation::{Curve, Track};
-use taffy::{Display, FlexDirection};
+use crate::layout_types::{Display, FlexDirection};
 
 use super::{DragOutRequest, NodeId, Tree, TreeRef};
 use crate::geometry::Rect;
@@ -198,7 +198,7 @@ impl Tree {
                         "grid"
                     } else if node.children.is_empty() {
                         "rect"
-                    } else if matches!(style.flex_direction, FlexDirection::Row | FlexDirection::RowReverse) {
+                    } else if matches!(style.flex_direction, FlexDirection::Row) {
                         "row"
                     } else {
                         "column"
@@ -242,7 +242,7 @@ impl Tree {
         let overlays: Vec<NodeId> = self.overlays.hosts().collect();
         let depth = std::iter::successors(node.parent, |&p| self.nodes.get(p)?.parent).count();
         let layout = self.layout.try_get(node.layout)?;
-        let edges = |r: taffy::Rect<f32>| Edges { top: r.top, right: r.right, bottom: r.bottom, left: r.left };
+        let edges = |r: crate::layout_types::Rect<f32>| Edges { top: r.top, right: r.right, bottom: r.bottom, left: r.left };
         let p = &node.paint;
         let font = self.nodes.kind::<TextBlock>(id).map(|block| [block.style().size, block.style().weight]);
         let scroll_offset = node.scroll.as_ref().map(|s| s.offset);

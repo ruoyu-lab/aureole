@@ -43,6 +43,8 @@ pub struct Gpu {
     /// 这个设备丢失后接班的（[`Gpu::recover`] 的结果）：几个调用方同时发现丢失时共用一个，
     /// 拿着更早设备的（窗口登记、打印）顺着它找到最新的
     successor: Mutex<Option<Result<Arc<Gpu>, GpuError>>>,
+    /// 设备内共享，恢复 GPU 时换一份，不能跨设备使用。
+    pub(crate) modules: Arc<crate::pipeline::Modules>,
     /// 这个设备的管线缓存（设了目录、后端支持时），见 `disk_cache.rs`
     pub(crate) disk: Option<Arc<crate::disk_cache::DiskCache>>,
 }
@@ -441,7 +443,7 @@ impl Gpu {
         generation: u32,
     ) -> Result<Self, GpuError> {
         let start = Instant::now();
-        let adapters: Vec<wgpu::Adapter> = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
+        let adapters: Vec<wgpu::Adapter> = crate::wait::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
             .into_iter()
             .filter(|adapter| surface.is_none_or(|surface| adapter.is_surface_supported(surface)))
             .collect();
@@ -467,7 +469,7 @@ impl Gpu {
                     compatible_surface: surface,
                     ..Default::default()
                 };
-                let Ok(adapter) = pollster::block_on(instance.request_adapter(&options)) else { continue };
+                let Ok(adapter) = crate::wait::block_on(instance.request_adapter(&options)) else { continue };
                 let info = GpuInfo::of(&adapter.get_info());
                 if tried.iter().any(|(t, _)| *t == info) || (preference == GpuPreference::Software && info.kind != GpuKind::Software) {
                     continue;
@@ -532,6 +534,7 @@ impl Gpu {
             generation,
             created: Instant::now(),
             successor: Mutex::new(None),
+            modules: Arc::default(),
             disk,
         })
     }
@@ -863,7 +866,7 @@ fn request_device(adapter: &wgpu::Adapter, requirements: &GpuRequirements) -> Re
             memory_hints: memory_hints(),
             ..Default::default()
         };
-        match pollster::block_on(adapter.request_device(&descriptor)) {
+        match crate::wait::block_on(adapter.request_device(&descriptor)) {
             Ok((device, queue)) => {
                 let full = downlevel.flags.contains(wgpu::DownlevelFlags::compliant()) && base_limits == wanted_limits(&wgpu::Limits::default());
                 if !full && let Some(reason) = probe(&device) {
@@ -893,7 +896,7 @@ fn probe(device: &wgpu::Device) -> Option<String> {
         ],
     );
     drop(renderer);
-    let error = pollster::block_on(scope.pop()).map(|e| format!("渲染器建不起来：{e}"));
+    let error = crate::wait::block_on(scope.pop()).map(|e| format!("渲染器建不起来：{e}"));
     tracing::debug!(target: STARTUP_LOG, "能力打了折扣的设备：试建一次渲染器 {:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
     error
 }

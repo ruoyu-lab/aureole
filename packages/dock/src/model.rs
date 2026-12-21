@@ -8,14 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use aureole::{Number, Rect};
 
-/// 当前库写入的布局结构版本号；读取旧版本时可通过迁移回调升级。
+/// 当前布局 JSON 的格式版本，由编解码器统一读写。
 pub const LAYOUT_VERSION: u32 = 2;
 
-/// 分割方向：`Row` 左右并排，`Column` 上下堆叠。
-pub type SplitDirection = aureole::Direction;
-
-/// 停靠方位：左、右、上、下。
-pub type DockSide = aureole::Side;
+pub use aureole::{Direction, Side};
 
 /// 面板内容的渲染与保活策略。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -589,7 +585,7 @@ pub struct SplitNode {
     /// 分割节点唯一标识。
     pub id: String,
     /// 排列方向。
-    pub direction: SplitDirection,
+    pub direction: Direction,
     /// 子节点列表（规范化后至少 2 个）。
     pub children: Vec<LayoutNode>,
     /// 对应每个子节点的比例份额（规范化后总和为 `1.0`）。
@@ -665,8 +661,6 @@ pub enum GroupLocation {
 /// 工作台完整布局快照。
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutState {
-    /// 布局格式版本号。
-    pub version: u32,
     /// 主网格分割树根节点；没有任何网格面板时为 `None`。
     pub root: Option<LayoutNode>,
     /// 浮动组列表，按叠放顺序排列（最后一个在最顶层）。
@@ -691,7 +685,6 @@ impl LayoutState {
     /// 创建一个空布局。
     pub fn empty() -> Self {
         Self {
-            version: LAYOUT_VERSION,
             root: None,
             floating: Vec::new(),
             popouts: Vec::new(),
@@ -713,7 +706,7 @@ pub enum PanelRelation {
     /// 合并到目标面板所在的同一组标签栏内。
     Within,
     /// 停靠在目标面板所在组的某一侧，拆出新组。
-    Side(DockSide),
+    Side(Side),
 }
 
 /// 面板或面板组的放置目标。
@@ -731,14 +724,14 @@ pub enum DockPlacement {
         /// 目标组 ID。
         group: String,
         /// 停靠方向。
-        side: DockSide,
+        side: Side,
         /// 新组占目标组空间的份额。
         share: Option<f32>,
     },
     /// 沿整个工作台外边缘停靠；`share` 默认 `0.5`。
     Root {
         /// 停靠方向。
-        side: DockSide,
+        side: Side,
         /// 新组占整个工作台空间的份额。
         share: Option<f32>,
     },
@@ -756,7 +749,7 @@ pub enum DockPlacement {
         /// 独立窗口 ID。
         window: String,
         /// 停靠方向。
-        side: DockSide,
+        side: Side,
         /// 新组占整个窗口空间的份额。
         share: Option<f32>,
     },
@@ -778,17 +771,17 @@ impl DockPlacement {
     }
 
     /// 停靠到指定组的一侧（默认平分）。
-    pub fn side(group: impl Into<String>, side: DockSide) -> Self {
+    pub fn side(group: impl Into<String>, side: Side) -> Self {
         Self::Side { group: group.into(), side, share: None }
     }
 
     /// 沿工作台外边缘停靠（默认平分）。
-    pub fn root(side: DockSide) -> Self {
+    pub fn root(side: Side) -> Self {
         Self::Root { side, share: None }
     }
 
     /// 沿指定独立窗口的外边缘停靠（默认平分）。
-    pub fn window_edge(window: impl Into<String>, side: DockSide) -> Self {
+    pub fn window_edge(window: impl Into<String>, side: Side) -> Self {
         Self::WindowEdge { window: window.into(), side, share: None }
     }
 
@@ -798,12 +791,12 @@ impl DockPlacement {
     }
 
     /// 停靠在指定面板所在组的一侧。
-    pub fn beside_panel(panel: impl Into<String>, side: DockSide) -> Self {
+    pub fn beside_panel(panel: impl Into<String>, side: Side) -> Self {
         Self::Panel { panel: panel.into(), relation: PanelRelation::Side(side), share: None }
     }
 
     /// 新列/新行占目标区的比例（`0.05` 到 `0.95`）。只对拆分到组边、工作台外缘、面板旁边的落点有用，
-    /// 其他落点原样返回：`DockPlacement::beside_panel("editor", DockSide::Bottom).share(0.28)`。
+    /// 其他落点原样返回：`DockPlacement::beside_panel("editor", Side::Bottom).share(0.28)`。
     pub fn share(mut self, share: f32) -> Self {
         let share = share.clamp(0.05, 0.95);
         match &mut self {

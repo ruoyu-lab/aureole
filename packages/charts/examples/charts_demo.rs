@@ -261,35 +261,35 @@ fn build_app() -> Element {
             .gap(10)
             .width(280)
             .child(
-                field("外观预设").control(
-                    segmented(
-                        preset,
+                field("外观预设", preset).control(
+                    |v| segmented(
+                        v,
                         [(LookPreset::Floating, "浮起"), (LookPreset::Clear, "通透"), (LookPreset::Tinted, "淡彩"), (LookPreset::Raw, "裸默认")],
                     )
                     .on_change(move |p: LookPreset| apply_look(p, accent.get_untracked(), corners.get_untracked(), size.get_untracked())),
                 ),
             )
             .child(
-                field("强调色（联动主系列色）").control(
-                    segmented(
-                        accent,
+                field("强调色（联动主系列色）", accent).control(
+                    |v| segmented(
+                        v,
                         [(AccentChoice::Blue, "蓝"), (AccentChoice::Teal, "青碧"), (AccentChoice::Violet, "紫"), (AccentChoice::Ink, "墨")],
                     )
                     .on_change(move |a: AccentChoice| apply_look(preset.get_untracked(), a, corners.get_untracked(), size.get_untracked())),
                 ),
             )
             .child(
-                field("圆角（联动柱头/浮卡）").control(
-                    segmented(
-                        corners,
+                field("圆角（联动柱头/浮卡）", corners).control(
+                    |v| segmented(
+                        v,
                         [(Corners::Small, "小"), (Corners::Medium, "中"), (Corners::Large, "大"), (Corners::Pill, "胶囊")],
                     )
                     .on_change(move |c: Corners| apply_look(preset.get_untracked(), accent.get_untracked(), c, size.get_untracked())),
                 ),
             )
             .child(
-                field("疏密大小").control(
-                    segmented(size, [(Size::Small, "小"), (Size::Medium, "适中"), (Size::Large, "大")]).on_change(move |s: Size| {
+                field("疏密大小", size).control(
+                    |v| segmented(v, [(Size::Small, "小"), (Size::Medium, "适中"), (Size::Large, "大")]).on_change(move |s: Size| {
                         apply_look(preset.get_untracked(), accent.get_untracked(), corners.get_untracked(), s);
                     }),
                 ),
@@ -326,14 +326,14 @@ fn build_app() -> Element {
                                         Series::bar("月度营收", [320.0, 410.0, 388.0, 495.0, 560.0, 620.0, 590.0, 680.0]).unit(" 万"),
                                         Series::bar("运营成本", [190.0, 225.0, 218.0, 260.0, 290.0, 315.0, 302.0, 335.0]).unit(" 万"),
                                         Series::line_values("毛利率", [40.6, 45.1, 43.8, 47.5, 48.2, 49.2, 48.8, 50.7])
-                                            .smooth()
+                                            .curve(CurveStyle::Smooth)
                                             .show_points(true)
                                             .y_axis(YAxisSlot::Right)
                                             .unit("%"),
                                     ])
                                     .title("营收与毛利率双轴组合图")
                                     .subtitle("柱状（左轴）+ 平滑折线（右轴）+ 目标警戒线与区间")
-                                    .categories(["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月"])
+                                    .x_axis(AxisOptions::category(["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月"]))
                                     .y_axis(AxisOptions::number().title("金额（万）").include_zero(true))
                                     .y_axis_right(AxisOptions::number().title("毛利率").range(20.0, 65.0).formatter(|v| format!("{v:.0}%")))
                                     .mark_line(MarkLine::horizontal(500.0).label("营收目标 500万"))
@@ -382,8 +382,8 @@ fn build_app() -> Element {
                             .child(
                                 chart(move || {
                                     vec![
-                                        Series::area("吞吐率", stream_data.get()).smooth().unit(" req/s"),
-                                        Series::line("队列深度", stream_data_2.get()).smooth().dashed(5.0, 3.0).unit(" 条"),
+                                        Series::area("吞吐率", stream_data.get()).curve(CurveStyle::Smooth).unit(" req/s"),
+                                        Series::line("队列深度", stream_data_2.get()).curve(CurveStyle::Smooth).dashed(5.0, 3.0).unit(" 条"),
                                     ]
                                 })
                                 .x_axis(AxisOptions::time())
@@ -412,14 +412,14 @@ fn build_app() -> Element {
                                                 DataPoint::new(7.0, 64.0),
                                             ],
                                         )
-                                        .smooth()
+                                        .curve(CurveStyle::Smooth)
                                         .show_points(true),
                                         Series::line_values("阶梯线（StepAfter）", [20.0, 35.0, 35.0, 58.0, 44.0, 44.0, 72.0, 50.0])
                                             .curve(CurveStyle::StepAfter),
                                     ])
                                     .title("曲线形态与缺失断点")
                                     .subtitle("周五大盘缺失值自动断开，平顶阶跃不出现过冲")
-                                    .categories(["周一", "周二", "周三", "周四", "周五", "周六", "周日", "次周一"])
+                                    .x_axis(AxisOptions::category(["周一", "周二", "周三", "周四", "周五", "周六", "周日", "次周一"]))
                                     .height(260),
                                 )
                                 .min_width(380),
@@ -441,12 +441,12 @@ fn build_app() -> Element {
                                                 let pct_mode = area_stack_mode.get() == 1;
                                                 let wrap = |s: Series| if pct_mode { s.stack_percent("traffic") } else { s.stack("traffic") };
                                                 vec![
-                                                    wrap(Series::area_values("华东区", [120.0, 145.0, 160.0, 178.0, 210.0, 230.0]).smooth()),
-                                                    wrap(Series::area_values("华北区", [95.0, 110.0, 108.0, 132.0, 148.0, 165.0]).smooth()),
-                                                    wrap(Series::area_values("华南区", [75.0, 88.0, 96.0, 112.0, 125.0, 138.0]).smooth()),
+                                                    wrap(Series::area_values("华东区", [120.0, 145.0, 160.0, 178.0, 210.0, 230.0]).curve(CurveStyle::Smooth)),
+                                                    wrap(Series::area_values("华北区", [95.0, 110.0, 108.0, 132.0, 148.0, 165.0]).curve(CurveStyle::Smooth)),
+                                                    wrap(Series::area_values("华南区", [75.0, 88.0, 96.0, 112.0, 125.0, 138.0]).curve(CurveStyle::Smooth)),
                                                 ]
                                             })
-                                            .categories(["Q1", "Q2", "Q3", "Q4", "Q5", "Q6"])
+                                            .x_axis(AxisOptions::category(["Q1", "Q2", "Q3", "Q4", "Q5", "Q6"]))
                                             .height(232),
                                         ),
                                 )
@@ -472,7 +472,7 @@ fn build_app() -> Element {
                                 ])
                                 .title("多系列分组柱状图")
                                 .subtitle("悬停图例突出单一对比系列，点击图例动态显隐并重算纵轴")
-                                .categories(["北京", "上海", "深圳", "杭州", "成都", "武汉"])
+                                .x_axis(AxisOptions::category(["北京", "上海", "深圳", "杭州", "成都", "武汉"]))
                                 .height(270),
                             )
                             .min_width(380),
@@ -484,7 +484,7 @@ fn build_app() -> Element {
                                 ])
                                 .title("正负双向柱状图")
                                 .subtitle("正值柱圆顶贴零轴、负值柱圆底贴零轴")
-                                .categories(["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月"])
+                                .x_axis(AxisOptions::category(["1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月"]))
                                 .mark_line(MarkLine::horizontal(0.0).dashed(false))
                                 .legend(LegendPosition::None)
                                 .height(270),
@@ -506,7 +506,7 @@ fn build_app() -> Element {
                                 ])
                                 .title("堆叠柱状图")
                                 .subtitle("仅最顶层柱段绘制圆角，中间柱段平直紧密衔接")
-                                .categories(["2022", "2023", "2024", "2025", "2026"])
+                                .x_axis(AxisOptions::category(["2022", "2023", "2024", "2025", "2026"]))
                                 .height(260),
                             )
                             .min_width(380),
@@ -518,7 +518,7 @@ fn build_app() -> Element {
                                 ])
                                 .title("横向条形排名图")
                                 .subtitle("类目在左、数值在下，内置极淡背景底轨")
-                                .categories(["Rust 渲染核心", "布局求解器", "文字排版引擎", "响应式信号", "停靠布局", "图表引擎"])
+                                .x_axis(AxisOptions::category(["Rust 渲染核心", "布局求解器", "文字排版引擎", "响应式信号", "停靠布局", "图表引擎"]))
                                 .horizontal(true)
                                 .legend(LegendPosition::None)
                                 .height(260),
@@ -638,12 +638,12 @@ fn build_app() -> Element {
                     .child(chart_card(
                         chart([
                             Series::candlestick("日 K 线", ohlc).unit(" 元"),
-                            Series::line("MA5", ma5).smooth().line_width(1.6).unit(" 元"),
-                            Series::line("MA20", ma20).smooth().line_width(1.6).unit(" 元"),
+                            Series::line("MA5", ma5).curve(CurveStyle::Smooth).line_width(1.6).unit(" 元"),
+                            Series::line("MA20", ma20).curve(CurveStyle::Smooth).line_width(1.6).unit(" 元"),
                         ])
                         .title("模拟标的日 K 线 + 均线系统")
                         .subtitle("左键拖拽框选放大 · 滚轮缩放 · 下方成交量实时联动")
-                        .categories(k_labels_top)
+                        .x_axis(AxisOptions::category(k_labels_top))
                         .y_axis(AxisOptions::number().title("价格"))
                         .state(kline_state)
                         .brush_zoom(true)
@@ -653,7 +653,7 @@ fn build_app() -> Element {
                     .child(chart_card(
                         chart([Series::bar_points("成交量", vols).unit(" 万手")])
                             .title("联动成交量")
-                            .categories(k_labels)
+                            .x_axis(AxisOptions::category(k_labels))
                             .y_axis(AxisOptions::number().title("万手").include_zero(true))
                             .sync(sync)
                             .legend(LegendPosition::None)
@@ -666,7 +666,7 @@ fn build_app() -> Element {
                         ])
                         .title("核心子系统单帧耗时分布（箱线图）")
                         .subtitle("由原始样本自动求解最小值 / Q1 / 中位数 / Q3 / 最大值与 1.5×IQR 异常离群点")
-                        .categories(["渲染管线", "布局求解", "文字排版", "信号更新"])
+                        .x_axis(AxisOptions::category(["渲染管线", "布局求解", "文字排版", "信号更新"]))
                         .y_axis(AxisOptions::number().title("耗时（ms）").include_zero(true))
                         .height(270),
                     ))
@@ -846,47 +846,47 @@ fn build_app() -> Element {
             PageId::HierarchyFlow => {
                 let rose_mode = signal(0usize);
                 let tree_data = vec![
-                    TreemapNode::group(
+                    HierarchyNode::group(
                         "核心引擎",
                         [
-                            TreemapNode::group(
+                            HierarchyNode::group(
                                 "渲染管线",
                                 [
-                                    TreemapNode::new("场景图与合成", 420.0).unit(" 万"),
-                                    TreemapNode::new("矢量光栅器", 285.0).unit(" 万"),
-                                    TreemapNode::new("字形图集", 195.0).unit(" 万"),
+                                    HierarchyNode::new("场景图与合成", 420.0).unit(" 万"),
+                                    HierarchyNode::new("矢量光栅器", 285.0).unit(" 万"),
+                                    HierarchyNode::new("字形图集", 195.0).unit(" 万"),
                                 ],
                             )
                             .unit(" 万"),
-                            TreemapNode::new("布局求解器", 310.0).unit(" 万"),
-                            TreemapNode::new("响应式内核", 240.0).unit(" 万"),
+                            HierarchyNode::new("布局求解器", 310.0).unit(" 万"),
+                            HierarchyNode::new("响应式内核", 240.0).unit(" 万"),
                         ],
                     )
                     .unit(" 万"),
-                    TreemapNode::group(
+                    HierarchyNode::group(
                         "组件与视觉",
                         [
-                            TreemapNode::new("图表引擎", 380.0).unit(" 万"),
-                            TreemapNode::new("停靠布局", 220.0).unit(" 万"),
-                            TreemapNode::new("基础控件包", 290.0).unit(" 万"),
-                            TreemapNode::new("外观主题系统", 165.0).unit(" 万"),
+                            HierarchyNode::new("图表引擎", 380.0).unit(" 万"),
+                            HierarchyNode::new("停靠布局", 220.0).unit(" 万"),
+                            HierarchyNode::new("基础控件包", 290.0).unit(" 万"),
+                            HierarchyNode::new("外观主题系统", 165.0).unit(" 万"),
                         ],
                     )
                     .unit(" 万"),
-                    TreemapNode::group(
+                    HierarchyNode::group(
                         "算力与测试",
                         [
-                            TreemapNode::new("离屏视觉回归", 210.0).unit(" 万"),
-                            TreemapNode::new("跨平台构建", 175.0).unit(" 万"),
-                            TreemapNode::new("性能剖析台", 135.0).unit(" 万"),
+                            HierarchyNode::new("离屏视觉回归", 210.0).unit(" 万"),
+                            HierarchyNode::new("跨平台构建", 175.0).unit(" 万"),
+                            HierarchyNode::new("性能剖析台", 135.0).unit(" 万"),
                         ],
                     )
                     .unit(" 万"),
-                    TreemapNode::group(
+                    HierarchyNode::group(
                         "开发者生态",
                         [
-                            TreemapNode::new("文档与示例", 148.0).unit(" 万"),
-                            TreemapNode::new("打包工具链", 122.0).unit(" 万"),
+                            HierarchyNode::new("文档与示例", 148.0).unit(" 万"),
+                            HierarchyNode::new("打包工具链", 122.0).unit(" 万"),
                         ],
                     )
                     .unit(" 万"),
@@ -1149,12 +1149,12 @@ fn build_overview_hybrid_row() -> Element {
         .child(
             chart_card(
                 chart([
-                    Series::area_values("GPU 帧时间", [3.8, 4.1, 3.6, 3.9, 3.5, 3.4, 3.7, 3.3]).smooth().unit(" ms"),
-                    Series::line_values("CPU 帧时间", [2.1, 2.3, 1.9, 2.0, 1.8, 1.7, 1.9, 1.6]).smooth().unit(" ms"),
+                    Series::area_values("GPU 帧时间", [3.8, 4.1, 3.6, 3.9, 3.5, 3.4, 3.7, 3.3]).curve(CurveStyle::Smooth).unit(" ms"),
+                    Series::line_values("CPU 帧时间", [2.1, 2.3, 1.9, 2.0, 1.8, 1.7, 1.9, 1.6]).curve(CurveStyle::Smooth).unit(" ms"),
                 ])
                 .title("同窗口 2D 性能趋势图")
                 .subtitle("2D 矢量画布与左侧 3D PBR 视口零拷贝同帧合成")
-                .categories(["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8"])
+                .x_axis(AxisOptions::category(["T1", "T2", "T3", "T4", "T5", "T6", "T7", "T8"]))
                 .y_axis(AxisOptions::number().title("毫秒").include_zero(true))
                 .height(340),
             )

@@ -4,19 +4,19 @@ use crate::DVec3;
 
 /// 固定步时钟参数。默认每秒 60 步，每帧最多追 8 步，显示时插值。
 #[derive(Clone, Copy, Debug)]
-pub struct SimulationConfig {
+pub struct SimulationOptions {
     pub(super) hz: u32,
     max_steps: u32,
     pub(super) interpolate: bool,
 }
 
-impl Default for SimulationConfig {
+impl Default for SimulationOptions {
     fn default() -> Self {
         Self::new(60)
     }
 }
 
-impl SimulationConfig {
+impl SimulationOptions {
     /// 每秒模拟的步数。零频率无意义，会触发断言。
     pub const fn new(hz: u32) -> Self {
         assert!(hz > 0);
@@ -68,7 +68,7 @@ pub struct SimulationFrame {
 }
 
 pub(super) struct Clock {
-    config: SimulationConfig,
+    config: SimulationOptions,
     last: Option<Duration>,
     phase: u128,
     tick: u64,
@@ -78,7 +78,7 @@ pub(super) struct Clock {
 const NANOS: u128 = 1_000_000_000;
 
 impl Clock {
-    pub(super) fn new(config: SimulationConfig) -> Self {
+    pub(super) fn new(config: SimulationOptions) -> Self {
         Self { config, last: None, phase: 0, tick: 0, playing: true }
     }
 

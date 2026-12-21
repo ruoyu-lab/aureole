@@ -4,8 +4,8 @@
 //! 适用于哪些元素、绑定的顺序，以及写进节点、从节点读出来的函数。宏生成类型化的键（`property::GAP`）、编号
 //! （`PropId::GAP`）、元数据表、`Element` 和样式对象 `Style` 上的链式方法、按名字的解析和格式化。
 //!
-//! **表按绑定的顺序写**（`order` 从小到大，编译时检查）：挂载时按这个顺序绑定，整体和局部是两个属性的
-//! （`padding` 和 `padding_x`、`gap` 和 `gap_x`）局部的排在后面，盖过整体的，不管调用的先后。
+//! `order` 只控制挂载时的绑定顺序。内边距和间距在声明时展开到每一边或轴，
+//! 同一优先级内最后写入的声明生效，旧绑定不会重新覆盖局部值。
 //! 一次设几个属性的简写（`size`、`border`、`margin`、`inset`、`position`、`translation`……）手写在
 //! `element/property_methods.rs`，只是依次设这几个属性。
 //!
@@ -14,8 +14,8 @@
 
 use animation::Curve;
 use scene::{Angle, Color};
-use taffy::{
-    AlignItems, Dimension, Display, FlexWrap, GridPlacement, JustifyContent, LengthPercentage, LengthPercentageAuto, Line, Position,
+use crate::layout_types::{
+    AlignItems, Dimension, Display, FlexWrap, JustifyContent, LengthPercentage, LengthPercentageAuto, Position,
 };
 
 use super::{NodeId, Tree, TreeRef};
@@ -27,7 +27,7 @@ use crate::gradient::Fill;
 use crate::image::{ImageFit, ImageSource};
 use crate::input::ImePurpose;
 use crate::interaction::{Cursor, FocusRing, HitTest};
-use crate::layout::{Align, Direction, Justify, Length, Place, Tracks, align_items, flex_direction, justify_content};
+use crate::layout::{Align, GridAreas, GridFlow, Direction, Justify, Length, Place, Tracks, align_items, flex_direction, justify_content};
 use crate::property::registry::*;
 use crate::property::{IntoProp, PropertyValue};
 use crate::shadow::Shadows;
@@ -308,7 +308,7 @@ props! {
         order: 200, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.update_style(id, |s| s.flex_direction = flex_direction(v)),
-        read: |t, id| style(t, id).map(|s| if s.flex_direction == taffy::FlexDirection::Column { Direction::Column } else { Direction::Row }),
+        read: |t, id| style(t, id).map(|s| if s.flex_direction == crate::layout_types::FlexDirection::Column { Direction::Column } else { Direction::Row }),
         reset: [],
     }
 
@@ -360,8 +360,7 @@ props! {
         reset: [],
     }
 
-    /// 四边相同的内边距，可做动画（[`Property::Padding`]）。[`Element::padding_x`]、[`Element::padding_y`]、
-    /// 单边的 [`Element::padding_left`] 这些不管先后都盖过它
+    /// 四边内边距。与后续轴向、单边设置按声明顺序合并，支持整组过渡。
     padding: Length = Length::Px(0.0) => {
         order: 260, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
@@ -370,7 +369,7 @@ props! {
         reset: [],
     }
 
-    /// 子元素之间的间距，可做动画（[`Property::Gap`]）。[`Element::gap_x`]、[`Element::gap_y`] 不管先后都盖过它的一个方向
+    /// 行列间距。与轴向设置按声明顺序合并，支持整组过渡。
     gap: Length = Length::Px(0.0) => {
         order: 270, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
@@ -379,62 +378,56 @@ props! {
         reset: [],
     }
 
-    /// 左右内边距，盖过 `padding` 的左右两边
+    /// 左右内边距，同设左、右两边。
     padding_x: Length = Length::Px(0.0) => {
-        order: 280, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        order: 280, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| {
-            s.padding.left = v.lp();
-            s.padding.right = v.lp();
-        }),
+        write: |t, id, v| t.set_spacing(id, PropId::PADDING_X, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.left)),
         reset: [],
     }
 
-    /// 上下内边距，盖过 `padding` 的上下两边
+    /// 上下内边距，同设上、下两边。
     padding_y: Length = Length::Px(0.0) => {
-        order: 290, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        order: 290, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| {
-            s.padding.top = v.lp();
-            s.padding.bottom = v.lp();
-        }),
+        write: |t, id, v| t.set_spacing(id, PropId::PADDING_Y, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.top)),
         reset: [],
     }
 
-    /// 左内边距，盖过 `padding`、`padding_x` 的左边
+    /// 左内边距。
     padding_left: Length = Length::Px(0.0) => {
-        order: 292, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        order: 292, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.padding.left = v.lp()),
+        write: |t, id, v| t.set_spacing(id, PropId::PADDING_LEFT, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.left)),
         reset: [],
     }
 
-    /// 右内边距，盖过 `padding`、`padding_x` 的右边
+    /// 右内边距。
     padding_right: Length = Length::Px(0.0) => {
-        order: 294, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        order: 294, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.padding.right = v.lp()),
+        write: |t, id, v| t.set_spacing(id, PropId::PADDING_RIGHT, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.right)),
         reset: [],
     }
 
-    /// 上内边距，盖过 `padding`、`padding_y` 的上边
+    /// 上内边距。
     padding_top: Length = Length::Px(0.0) => {
-        order: 296, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        order: 296, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.padding.top = v.lp()),
+        write: |t, id, v| t.set_spacing(id, PropId::PADDING_TOP, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.top)),
         reset: [],
     }
 
-    /// 下内边距，盖过 `padding`、`padding_y` 的下边
+    /// 下内边距。
     padding_bottom: Length = Length::Px(0.0) => {
-        order: 298, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        order: 298, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.padding.bottom = v.lp()),
+        write: |t, id, v| t.set_spacing(id, PropId::PADDING_BOTTOM, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.bottom)),
         reset: [],
     }
@@ -451,54 +444,72 @@ props! {
     /// 网格的列，见 [`Tracks`]
     columns: Tracks = Tracks::default() => {
         order: 310, storage: Layout, dirty: LAYOUT, applies: GRID, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.grid_template_columns = v.template()),
-        read: |_, _| None,
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.grid_template_columns = v),
+        read: |t, id| style(t, id).map(|s| s.grid_template_columns.clone()),
         reset: [],
     }
 
     /// 网格的行；不指定时按内容自动加行
     rows: Tracks = Tracks::default() => {
         order: 320, storage: Layout, dirty: LAYOUT, applies: GRID, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.grid_template_rows = v.template()),
-        read: |_, _| None,
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.grid_template_rows = v),
+        read: |t, id| style(t, id).map(|s| s.grid_template_rows.clone()),
         reset: [],
     }
 
     /// 自动加出来的行的尺寸，默认 auto；给几个就轮流用
     auto_rows: Tracks = Tracks::default() => {
         order: 330, storage: Layout, dirty: LAYOUT, applies: GRID, inherited: false, anim: [],
-        method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.grid_auto_rows = v.implicit()),
-        read: |_, _| None,
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.grid_auto_rows = v),
+        read: |t, id| style(t, id).map(|s| s.grid_auto_rows.clone()),
         reset: [],
     }
 
     /// 自动加出来的列的尺寸
     auto_columns: Tracks = Tracks::default() => {
         order: 340, storage: Layout, dirty: LAYOUT, applies: GRID, inherited: false, anim: [],
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.grid_auto_columns = v),
+        read: |t, id| style(t, id).map(|s| s.grid_auto_columns.clone()),
+        reset: [],
+    }
+
+    /// 自动放置的方向和回填方式。
+    grid_flow: GridFlow = GridFlow::Row => {
+        order: 345, storage: Layout, dirty: LAYOUT, applies: GRID, inherited: false, anim: [],
         method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.grid_auto_columns = v.implicit()),
-        read: |_, _| None,
+        write: |t, id, v| t.update_style(id, |s| s.grid_flow = v),
+        read: |t, id| style(t, id).map(|s| s.grid_flow),
+        reset: [],
+    }
+
+    /// 用等宽的单元格名称矩阵定义区域，见 [`GridAreas`]。
+    grid_areas: GridAreas = GridAreas::default() => {
+        order: 346, storage: Layout, dirty: LAYOUT, applies: GRID, inherited: false, anim: [],
+        method: exact, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.grid_areas = v),
+        read: |t, id| style(t, id).map(|s| s.grid_areas.clone()),
         reset: [],
     }
 
     /// 在网格里占哪几列：`.grid_column(1..3)`、`.grid_column(..)`（整行）、`.grid_column(Place::span(2))`，见 [`Place`]
-    grid_column: Place = Place::AUTO => {
+    grid_column: Place = Place::default() => {
         order: 350, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
         method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.grid_column = v.line()),
-        read: |t, id| style(t, id).map(|s| place_of(&s.grid_column)),
+        write: |t, id, v| t.update_style(id, |s| s.grid_column = v),
+        read: |t, id| style(t, id).map(|s| s.grid_column.clone()),
         reset: [],
     }
 
     /// 在网格里占哪几行，写法同 [`Element::grid_column`]
-    grid_row: Place = Place::AUTO => {
+    grid_row: Place = Place::default() => {
         order: 360, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
         method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.grid_row = v.line()),
-        read: |t, id| style(t, id).map(|s| place_of(&s.grid_row)),
+        write: |t, id, v| t.update_style(id, |s| s.grid_row = v),
+        read: |t, id| style(t, id).map(|s| s.grid_row.clone()),
         reset: [],
     }
 
@@ -556,20 +567,20 @@ props! {
         reset: [],
     }
 
-    /// 列之间（横向）的间距，不管先后都盖过 `gap` 的横向
+    /// 列间距（横向）。
     gap_x: Length = Length::Px(0.0) => {
-        order: 430, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        order: 430, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.gap.width = v.lp()),
+        write: |t, id, v| t.set_spacing(id, PropId::GAP_X, v),
         read: |t, id| style(t, id).map(|s| length_of(s.gap.width)),
         reset: [],
     }
 
-    /// 行之间（纵向）的间距，不管先后都盖过 `gap` 的纵向
+    /// 行间距（纵向）。
     gap_y: Length = Length::Px(0.0) => {
-        order: 440, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        order: 440, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_style(id, |s| s.gap.height = v.lp()),
+        write: |t, id, v| t.set_spacing(id, PropId::GAP_Y, v),
         read: |t, id| style(t, id).map(|s| length_of(s.gap.height)),
         reset: [],
     }
@@ -689,6 +700,42 @@ props! {
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.update_style(id, |s| absolute(s).bottom = v.lpa()),
         read: |t, id| style(t, id).map(|s| length_of(s.inset.bottom)),
+        reset: [],
+    }
+
+    /// 相对最近滚动视口的左边吸附，保留原布局占位。传 auto() 取消。
+    sticky_left: Length = Length::Auto => {
+        order: 571, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_sticky(id, 0, v),
+        read: |t, id| t.sticky_edge(id, 0),
+        reset: [],
+    }
+
+    /// 相对最近滚动视口的右边吸附，保留原布局占位。传 auto() 取消。
+    sticky_right: Length = Length::Auto => {
+        order: 572, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_sticky(id, 1, v),
+        read: |t, id| t.sticky_edge(id, 1),
+        reset: [],
+    }
+
+    /// 相对最近滚动视口的上边吸附，保留原布局占位。传 auto() 取消。
+    sticky_top: Length = Length::Auto => {
+        order: 573, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_sticky(id, 2, v),
+        read: |t, id| t.sticky_edge(id, 2),
+        reset: [],
+    }
+
+    /// 相对最近滚动视口的下边吸附，保留原布局占位。传 auto() 取消。
+    sticky_bottom: Length = Length::Auto => {
+        order: 574, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        method: into, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_sticky(id, 3, v),
+        read: |t, id| t.sticky_edge(id, 3),
         reset: [],
     }
 
@@ -836,6 +883,15 @@ props! {
         write: |t, id, v| t.set_playing(id, Some(v)),
         read: |t, id| image_block(t, id)?.intent,
         reset: [|t, id| t.set_playing(id, None)],
+    }
+
+    /// 随样式或信号启动的关键帧动画。用 [`crate::Animation::default()`] 取消，交还基础值。
+    animation: crate::Animation = crate::Animation::default() => {
+        order: 695, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [],
+        method: exact, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_animation(id, v),
+        read: |t, id| t.animation(id),
+        reset: [],
     }
 
     /// 透明度，会乘到所有子元素上，可做动画（[`Property::Opacity`]，合成层，由渲染线程推进）
@@ -1508,7 +1564,7 @@ props! {
 
 // ---- 读写用的小函数 ----
 
-fn style(t: &Tree, id: NodeId) -> Option<&taffy::Style> {
+fn style(t: &Tree, id: NodeId) -> Option<&crate::layout_types::Style> {
     let node = t.nodes.get(id)?;
     Some(t.layout.style(node.layout))
 }
@@ -1568,7 +1624,7 @@ fn image_block(t: &Tree, id: NodeId) -> Option<&crate::image::ImageBlock> {
 }
 
 /// 设了 `inset_*` 任何一边就是绝对定位
-fn absolute(style: &mut taffy::Style) -> &mut taffy::Rect<LengthPercentageAuto> {
+fn absolute(style: &mut crate::layout_types::Style) -> &mut crate::layout_types::Rect<LengthPercentageAuto> {
     style.position = Position::Absolute;
     &mut style.inset
 }
@@ -1584,11 +1640,11 @@ fn length_of(value: impl Into<Expanded>) -> Length {
     }
 }
 
-/// taffy 的几种长度展开以后，读回 [`Length`]
+/// 布局树的几种长度展开以后，读回 [`Length`]
 enum Expanded {
     Px(f32),
     Pct(f32),
-    Calc(taffy::style::CalcHandle),
+    Calc(crate::layout_types::style::CalcHandle),
     Auto,
     MinContent,
     MaxContent,
@@ -1596,7 +1652,7 @@ enum Expanded {
 
 impl From<Dimension> for Expanded {
     fn from(d: Dimension) -> Self {
-        use taffy::style::ExpandedDimension as E;
+        use crate::layout_types::style::ExpandedDimension as E;
         match d.expand() {
             E::Length(v) => Self::Px(v),
             E::Percent(v) => Self::Pct(v),
@@ -1610,7 +1666,7 @@ impl From<Dimension> for Expanded {
 
 impl From<LengthPercentage> for Expanded {
     fn from(d: LengthPercentage) -> Self {
-        use taffy::style::ExpandedLengthPercentage as E;
+        use crate::layout_types::style::ExpandedLengthPercentage as E;
         match d.expand() {
             E::Length(v) => Self::Px(v),
             E::Percent(v) => Self::Pct(v),
@@ -1621,7 +1677,7 @@ impl From<LengthPercentage> for Expanded {
 
 impl From<LengthPercentageAuto> for Expanded {
     fn from(d: LengthPercentageAuto) -> Self {
-        use taffy::style::ExpandedLengthPercentageAuto as E;
+        use crate::layout_types::style::ExpandedLengthPercentageAuto as E;
         match d.expand() {
             E::Length(v) => Self::Px(v),
             E::Percent(v) => Self::Pct(v),
@@ -1659,15 +1715,6 @@ fn justify_of(j: JustifyContent) -> Option<Justify> {
         (JustifyContent::STRETCH, Justify::Stretch),
     ];
     known.iter().find(|(k, _)| *k == j).map(|(_, v)| *v)
-}
-
-fn place_of(line: &Line<GridPlacement<String>>) -> Place {
-    let edge = |p: &GridPlacement<String>| match p {
-        GridPlacement::Line(n) => crate::layout::Edge::Line(n.as_i16()),
-        GridPlacement::Span(n) => crate::layout::Edge::Span(*n),
-        _ => crate::layout::Edge::Auto,
-    };
-    Place::new(edge(&line.start), edge(&line.end))
 }
 
 /// 网格容器（[`crate::grid`] 设的）：用 [`Display::Grid`] 布局子元素

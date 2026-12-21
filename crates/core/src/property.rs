@@ -318,6 +318,20 @@ pub trait IntoProp<T> {
     /// 转成属性值
     fn into_prop(self) -> Prop<T>;
 
+    /// 按需读取。直接传入的闭包和信号不需要额外装箱。
+    #[doc(hidden)]
+    fn into_reader(self) -> impl Fn() -> T + 'static
+    where
+        Self: Sized,
+        T: Clone + 'static,
+    {
+        let value = self.into_prop();
+        move || match &value {
+            Prop::Static(v) => v.clone(),
+            Prop::Dynamic(f) => f(),
+        }
+    }
+
     /// 转成建造者里的值，顺便换类型（`Color` -> `Fill`）。闭包、信号直接装一次箱（不先装成 [`Prop`] 再包一层）
     #[doc(hidden)]
     fn into_slot<U: PropType>(self, map: fn(T) -> U) -> Slot
@@ -337,6 +351,10 @@ impl<T: 'static, F: Fn() -> T + 'static> IntoProp<T> for F {
         Prop::Dynamic(Box::new(self))
     }
 
+    fn into_reader(self) -> impl Fn() -> T + 'static {
+        self
+    }
+
     fn into_slot<U: PropType>(self, map: fn(T) -> U) -> Slot {
         Slot::Bound(Box::new(move || map(self())))
     }
@@ -347,6 +365,10 @@ impl<T: Clone + 'static> IntoProp<T> for Signal<T> {
         Prop::Dynamic(Box::new(move || self.get()))
     }
 
+    fn into_reader(self) -> impl Fn() -> T + 'static {
+        move || self.get()
+    }
+
     fn into_slot<U: PropType>(self, map: fn(T) -> U) -> Slot {
         Slot::Bound(Box::new(move || map(self.get())))
     }
@@ -355,6 +377,10 @@ impl<T: Clone + 'static> IntoProp<T> for Signal<T> {
 impl<T: Clone + PartialEq + 'static> IntoProp<T> for Memo<T> {
     fn into_prop(self) -> Prop<T> {
         Prop::Dynamic(Box::new(move || self.get()))
+    }
+
+    fn into_reader(self) -> impl Fn() -> T + 'static {
+        move || self.get()
     }
 
     fn into_slot<U: PropType>(self, map: fn(T) -> U) -> Slot {

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Aureole · 绘制性能对照</title>
+<style>
+body{margin:32px auto;max-width:1350px;padding:0 20px;background:#f5f6f4;color:#132e29;font:15px/1.6 system-ui;font-variant-numeric:tabular-nums}
+h1{font-size:24px;margin:0}p{color:#485c56}button,select{font:inherit;padding:5px 12px;border:1px solid #a8bbb5;border-radius:8px}
+button{background:#007962;border-color:#007962;color:white;cursor:pointer}button:disabled{opacity:.6}
+.controls,label{display:flex;align-items:center;gap:6px}.controls{gap:10px;flex-wrap:wrap}
+label{white-space:nowrap}input{accent-color:#007962;margin:0}
+button,select{height:36px;box-sizing:border-box}#json,#csv{background:white;color:#006750;border-color:#b2c9bf}
+button:not(:disabled):hover{outline:2px solid #00796232}
+output{color:#486866}section{overflow:auto}table{width:100%;border-collapse:collapse;background:white;white-space:nowrap;margin:16px 0}
+th,td{padding:8px 6px;font-size:14px;text-align:right;border-bottom:1px solid #dce3df}th:first-child,td:first-child{text-align:left}
+canvas{display:block;width:100%;height:auto}small{color:#52675f}
+</style>
+<h1>Aureole 绘制性能对照</h1>
+<p>同一台设备、同一组交互。阅读进度场景只改变局部区域，热力图每帧切换 600 个色块。勾选图文滚动后，单独测试带双层阴影、渐变、图片、文字与圆角裁剪的列表。短测每轮 16 帧。持续换色连续运行 600 帧，每帧改变整层透明度和所有卡片的渐变。165 Hz 定时测试在 CPU Worker 中按墙钟提交，不改变屏幕刷新率。混合负载每 6 帧切换一次，依次更新标题、全屏换色、滚动、再更新标题。自动调度按帧选择路径，首帧包含按需启动子线程的开销。测试时请保持页面在前台。</p>
+<div class="controls">
+<label>1280 × 800<select><option value="1">1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2" selected>2×</option></select></label>
+<label><input type="checkbox" id="feed">图文滚动</label>
+<label>动画负载 <select id="motion"><option value="">关闭</option><option value="fade">整层淡出</option><option value="repaint">淡出并换色</option><option value="sustained">持续换色 · 600 帧</option><option value="deadline">165 Hz 定时提交</option><option value="mixed">混合负载</option></select></label>
+<label>CPU 调度 <select id="workers"><option value="auto">自动</option><option value="1">本地</option><option value="2">2</option><option value="4">4</option><option value="6">6</option><option value="8">8</option></select></label>
+<label><input type="checkbox" id="busy">模拟主线程繁忙</label>
+<button disabled>开始测试</button><button disabled id="json">导出 JSON</button> <button disabled id="csv">导出 CSV</button>
+<span><output>正在加载</output> <span id="budget"></span></span>
+</div>
+<section><table><thead><tr><th>场景</th><th>后端</th><th>线程</th><th>首帧</th><th>平均绘制</th><th>中位数</th><th>绘制 P95</th><th>队列完成</th><th>间隔</th><th>页面 P95</th><th>循环 FPS</th><th>样本</th><th>超预算</th><th>长间隔</th><th>局部 / 滚动<br>整帧 / 并行</th><th>命中 / 修补 / 重建</th></tr></thead><tbody></tbody></table></section>
+<div id="tail" hidden><strong>CPU 最慢帧</strong><span> · 按最后返回的分块拆分，时间包含调度等待</span>
+<section><table><thead><tr><th>线程</th><th>帧号</th><th>唤醒偏差</th><th>绘制总计</th><th>准备</th><th>分块</th><th>排队</th><th>光栅与编码</th><th>复制</th><th>回传</th><th>提交</th><th>场景包</th></tr></thead><tbody id="slow"></tbody></table></section></div>
+<small>持续换色按 120 和 165 Hz 分别统计绘制超时次数。长回调指相邻动画帧时间戳相差超过实测预算的 1.5 倍，最长连续为这类间隔连续出现的次数。超预算统计绘制超过单帧预算的次数，长间隔统计渲染间隔超过预算 1.5 倍的次数。常规测试预算按测试前的页面回调频率计算。耗时单位为毫秒。绘制计入所在线程的 Rust 更新和绘制提交，队列完成计到 GPU 回调。帧间隔取渲染循环中位数，循环 FPS 按平均帧间隔换算。页面间隔 P95 单独测量主线程动画回调的间隔。首帧从首次推进视图计到绘制提交，不含资源加载、建树或设备初始化。后续统计不含首帧，不能代表实际显示帧率。定时提交连续运行三轮，每轮 600 帧，总计从计划时间到提交返回，包含唤醒和输入。最长连续按超过 6.06 ms 截止时间的次数计算。勾选繁忙模式会每 100 毫秒在主线程执行约 35 毫秒同步任务。</small>
+<div id="stage"></div>
+<script type="module">
+import { benchmark } from "./benchmark.js";
+benchmark();
+</script>
+</html>

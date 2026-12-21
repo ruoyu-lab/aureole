@@ -32,8 +32,8 @@ impl Tree {
         let b = node.bounds;
         let content = match self.layout.try_get(node.layout) {
             Some(l) => Rect {
-                x: l.padding.left + l.border.left,
-                y: l.padding.top + l.border.top,
+                x: l.padding.left,
+                y: l.padding.top,
                 width: l.content_box_width(),
                 height: l.content_box_height(),
             },

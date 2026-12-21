@@ -14,6 +14,7 @@ type CellSizeSignal = Signal<Option<[f32; 2]>>;
 #[derive(Default)]
 pub(super) struct Measures {
     list: Vec<Measured>,
+    pub(super) cycles: usize,
     #[cfg(feature = "char-grid")]
     char_grids: Vec<MeasuredCell>,
 }
@@ -21,7 +22,16 @@ pub(super) struct Measures {
 impl Measures {
     /// 登记一个元素：之后每次重新布局都把它的位置和大小写进信号
     pub(super) fn add(&mut self, id: NodeId, signal: Signal<Rect>) {
-        self.list.push(Measured { id, signal, last: None });
+        self.list.push(Measured { id, signal, last: None, prior: None, query: false });
+    }
+
+    pub(super) fn add_container(&mut self, id: NodeId, signal: Signal<Rect>) {
+        self.list.push(Measured { id, signal, last: None, prior: None, query: true });
+    }
+
+    pub(super) fn begin_frame(&mut self) {
+        self.cycles = 0;
+        for item in &mut self.list { item.prior = None; }
     }
 
     /// 登记一个字符网格元素：每次重新布局后把精确的物理像素对齐格尺寸写回信号
@@ -37,6 +47,8 @@ struct Measured {
     signal: Signal<Rect>,
     /// 上次写进去的值；`None` 表示还没写过
     last: Option<Rect>,
+    prior: Option<Rect>,
+    query: bool,
 }
 
 #[cfg(feature = "char-grid")]
@@ -76,6 +88,14 @@ impl Tree {
         for m in &mut measured {
             let Some(rect) = self.layout_rect(m.id) else { continue };
             if m.last != Some(rect) {
+                // 只拦截本帧查询容器的 A→B→A 反馈，不阻止正常 resize 或普通 report_bounds。
+                if m.query && m.prior == Some(rect) {
+                    self.measures.cycles += 1;
+                    let name = self.nodes.cold(m.id).and_then(|n| n.sheet.as_deref()?.container_name()).unwrap_or("");
+                    tracing::warn!(container = name, previous = ?m.last, current = ?rect, "容器查询在同一帧反复切换，请固定查询轴的参照");
+                    continue;
+                }
+                m.prior = m.last;
                 changes.push((m.signal, rect, m.last.is_none()));
                 m.last = Some(rect);
             }

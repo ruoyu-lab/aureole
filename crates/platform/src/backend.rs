@@ -576,7 +576,7 @@ pub trait WindowService: Send + Sync {
 
     /// 现在正在处理的系统事件是不是滚轮事件。只在 macOS 的主线程上可能是 `true`：那里的窗口库处理滚轮事件时，
     /// 先按滚轮事件自己带的位置补发一个指针移动，这个位置可能是旧的，运行时要靠它认出来
-    fn handling_wheel_event(&self) -> bool;
+    fn is_handling_wheel_event(&self) -> bool;
 
     /// 开始把内容拖到应用外面，`at` 是起点（窗口里的逻辑像素）。内容和剪贴板的一样（文件、文字、带格式的文字、图片、
     /// 应用自己定的格式），接收的程序挑自己认的；可以是空的，这时只有这个进程自己的窗口认得
@@ -714,7 +714,7 @@ pub trait WindowService: Send + Sync {
     /// 主线程此刻在系统自己的模态循环里（Windows：拖动窗口、改窗口大小，菜单打开着）。这期间窗口库照常交出窗口事件和
     /// 投递的事件，但不报告"这一轮处理完了"，也不按截止时间醒来：运行时要在收到的事件里自己推进一轮，
     /// 截止时间交给 [`Self::wake_in_modal_loop`]。别的平台没有这回事，是 `false`
-    fn in_modal_loop(&self) -> bool {
+    fn is_in_modal_loop(&self) -> bool {
         false
     }
 

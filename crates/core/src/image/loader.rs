@@ -19,7 +19,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::Instant;
 
 use reactive::Signal;
 use scene::ImageData;
@@ -232,6 +233,21 @@ pub(crate) fn acquire(source: &ImageSource) -> ImageRef {
         cache.next += 1;
         let id = cache.next;
         let status = retained.as_ref().map_or(Status::Loading, |r| r.status.clone());
+        // 单线程 WASM 没有原生解码线程。已提供的 RGBA 像素直接建图，
+        // 同样进入缓存，避免永远停在 Loading 或为首帧额外投递一次任务。
+        #[cfg(target_arch = "wasm32")]
+        let status = if retained.is_none() && matches!(source.kind, SourceKind::Rgba { .. }) {
+            let start = Instant::now();
+            let status = load(source, cache.animation_cap());
+            if status.is_ready() {
+                cache.decoded += 1;
+                cache.decode_time += start.elapsed();
+            }
+            status
+        } else {
+            status
+        };
+        let pending = matches!(status, Status::Loading);
         let cancel = Arc::new(AtomicBool::new(false));
         let entry = Rc::new(Entry {
             id,
@@ -244,7 +260,7 @@ pub(crate) fn acquire(source: &ImageSource) -> ImageRef {
         });
         cache.entries.insert(key, Rc::downgrade(&entry));
         cache.by_id.insert(id, Rc::downgrade(&entry));
-        if retained.is_none() {
+        if pending {
             let cap = cache.animation_cap();
             cache.loader.get_or_insert_with(Loader::new).submit(Job { id, source: source.clone(), cancel, cap });
         }

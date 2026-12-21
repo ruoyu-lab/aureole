@@ -61,7 +61,7 @@ pub enum TokenKindSpec {
     Metric,
 }
 
-/// 全部 133 条核心注册属性（与 `aureole-core` 的 `PropId::all()` 严格保持一致）。
+/// 全部核心注册属性（与 `aureole-core` 的 `PropId::all()` 严格保持一致）。
 pub const CORE_PROPS: &[PropSpec] = &[
     // 标识与共享元素
     PropSpec { name: "name", kind: PropKind::String, styleable: false },
@@ -107,6 +107,8 @@ pub const CORE_PROPS: &[PropSpec] = &[
     PropSpec { name: "rows", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "auto_rows", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "auto_columns", kind: PropKind::Structured, styleable: true },
+    PropSpec { name: "grid_flow", kind: PropKind::Structured, styleable: true },
+    PropSpec { name: "grid_areas", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "grid_column", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "grid_row", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "justify_items", kind: PropKind::Structured, styleable: true },
@@ -126,6 +128,10 @@ pub const CORE_PROPS: &[PropSpec] = &[
     PropSpec { name: "margin_right", kind: PropKind::Length, styleable: true },
     PropSpec { name: "margin_top", kind: PropKind::Length, styleable: true },
     PropSpec { name: "margin_bottom", kind: PropKind::Length, styleable: true },
+    PropSpec { name: "sticky_left", kind: PropKind::Length, styleable: true },
+    PropSpec { name: "sticky_right", kind: PropKind::Length, styleable: true },
+    PropSpec { name: "sticky_top", kind: PropKind::Length, styleable: true },
+    PropSpec { name: "sticky_bottom", kind: PropKind::Length, styleable: true },
     PropSpec { name: "inset_left", kind: PropKind::Length, styleable: true },
     PropSpec { name: "inset_right", kind: PropKind::Length, styleable: true },
     PropSpec { name: "inset_top", kind: PropKind::Length, styleable: true },
@@ -145,6 +151,7 @@ pub const CORE_PROPS: &[PropSpec] = &[
     PropSpec { name: "tint", kind: PropKind::Color, styleable: true },
     PropSpec { name: "playing", kind: PropKind::Bool, styleable: false },
     // 合成与变换
+    PropSpec { name: "animation", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "opacity", kind: PropKind::Float, styleable: true },
     PropSpec { name: "scale", kind: PropKind::Float, styleable: true },
     PropSpec { name: "rotation", kind: PropKind::Angle, styleable: true },
@@ -222,6 +229,9 @@ pub const SHORTHAND_PROPS: &[&str] = &[
     "inset",
     "inset_x",
     "inset_y",
+    "position",
+    "grid_area",
+    "image_position",
     "translation",
     "transform_origin",
     "stroke_range",
@@ -232,6 +242,7 @@ pub const SHORTHAND_PROPS: &[&str] = &[
 pub const ELEMENT_SPECIAL_ATTRS: &[&str] = &[
     "exit",
     "focus_handle",
+    "container_name",
     "part",
 ];
 
@@ -243,6 +254,7 @@ pub const ELEMENTS: &[ElementSpec] = &[
     ElementSpec { tag: "grid", allows_children: true, text_as_arg: false, extra_attrs: &[] },
     ElementSpec { tag: "flow", allows_children: true, text_as_arg: false, extra_attrs: &[] },
     ElementSpec { tag: "spacer", allows_children: false, text_as_arg: false, extra_attrs: &[] },
+    ElementSpec { tag: "fill", allows_children: true, text_as_arg: false, extra_attrs: &[] },
     ElementSpec { tag: "slot", allows_children: true, text_as_arg: false, extra_attrs: &["of"] },
     ElementSpec { tag: "scroll", allows_children: true, text_as_arg: false, extra_attrs: &[] },
     ElementSpec { tag: "scroll_x", allows_children: true, text_as_arg: false, extra_attrs: &[] },
@@ -263,47 +275,58 @@ pub const ELEMENTS: &[ElementSpec] = &[
     ElementSpec { tag: "text_area", allows_children: false, text_as_arg: false, extra_attrs: &["value"] },
     ElementSpec { tag: "button", allows_children: true, text_as_arg: true, extra_attrs: &["label"] },
     ElementSpec { tag: "label", allows_children: false, text_as_arg: true, extra_attrs: &["value", "target"] },
-    ElementSpec { tag: "checkbox", allows_children: false, text_as_arg: false, extra_attrs: &["value", "checked", "label"] },
-    ElementSpec { tag: "switch", allows_children: false, text_as_arg: false, extra_attrs: &["value", "checked", "label"] },
-    ElementSpec { tag: "slider", allows_children: false, text_as_arg: false, extra_attrs: &["value", "min", "max", "step", "vertical"] },
+    ElementSpec { tag: "checkbox", allows_children: false, text_as_arg: false, extra_attrs: &["value", "label"] },
+    ElementSpec { tag: "switch", allows_children: false, text_as_arg: false, extra_attrs: &["value", "label"] },
+    ElementSpec { tag: "slider", allows_children: false, text_as_arg: false, extra_attrs: &["value", "min", "max", "step", "direction"] },
     ElementSpec { tag: "progress_bar", allows_children: false, text_as_arg: false, extra_attrs: &["value"] },
     ElementSpec { tag: "number_field", allows_children: false, text_as_arg: false, extra_attrs: &["value", "min", "max", "step"] },
     ElementSpec { tag: "select", allows_children: false, text_as_arg: false, extra_attrs: &["value", "options", "placeholder"] },
     ElementSpec { tag: "segmented", allows_children: false, text_as_arg: false, extra_attrs: &["value", "options"] },
-    ElementSpec { tag: "radio_group", allows_children: false, text_as_arg: false, extra_attrs: &["value", "options", "horizontal"] },
-    ElementSpec { tag: "date_picker", allows_children: false, text_as_arg: false, extra_attrs: &["value", "placeholder"] },
-    ElementSpec { tag: "time_picker", allows_children: false, text_as_arg: false, extra_attrs: &["value", "placeholder", "seconds", "twelve_hour"] },
-    ElementSpec { tag: "color_picker", allows_children: false, text_as_arg: false, extra_attrs: &["value"] },
+    ElementSpec { tag: "radio_group", allows_children: false, text_as_arg: false, extra_attrs: &["value", "options", "direction"] },
+    ElementSpec { tag: "date_picker", allows_children: false, text_as_arg: false, extra_attrs: &["value", "placeholder", "show_today_button"] },
+    ElementSpec { tag: "time_picker", allows_children: false, text_as_arg: false, extra_attrs: &["value", "placeholder", "show_seconds", "show_now_button", "twelve_hour"] },
+    ElementSpec { tag: "color_picker", allows_children: false, text_as_arg: false, extra_attrs: &["value", "alpha_enabled", "show_value_field"] },
     ElementSpec { tag: "file_picker", allows_children: false, text_as_arg: false, extra_attrs: &["value", "title", "clearable", "droppable"] },
-    ElementSpec { tag: "calendar", allows_children: false, text_as_arg: false, extra_attrs: &["value"] },
+    ElementSpec { tag: "calendar", allows_children: false, text_as_arg: false, extra_attrs: &["value", "show_today_button"] },
 ];
 
-/// 内置事件名表。
-pub const EVENTS: &[&str] = &[
-    "on_click",
-    "on_secondary_click",
-    "on_double_click",
-    "on_middle_click",
-    "on_change",
-    "on_commit",
-    "on_submit",
-    "on_dismiss",
-    "on_hover",
-    "on_press",
-    "on_pointer_down",
-    "on_pointer_up",
-    "on_pointer_move",
-    "on_pointer_enter",
-    "on_pointer_leave",
-    "on_focus",
-    "on_keyboard_focus",
-    "on_key_down",
-    "on_key_up",
-    "on_wheel",
-    "on_scroll",
-    "on_mount",
-    "on_field_change",
-];
+/// 原生借用事件的单一清单。语法、静态展开和热重载都从这里获取签名。
+#[macro_export]
+macro_rules! native_events {
+    ($emit:ident) => {
+        $emit! {
+            PointerEvent => [on_pointer_down, on_pointer_move, on_pointer_up, on_pointer_cancel, on_pointer_enter, on_pointer_leave, on_pointer_down_capture, on_pointer_move_capture, on_pointer_up_capture],
+            KeyEvent => [on_key_down, on_key_up, on_key_down_capture, on_key_up_capture],
+            WheelEvent => [on_wheel, on_wheel_capture],
+            ScrollEvent => [on_scroll],
+            FieldChangeEvent => [on_field_change, on_field_change_capture],
+            DragEvent => [on_drag, on_drag_capture],
+            PinchEvent => [on_pinch, on_pinch_capture],
+            RotateEvent => [on_rotate, on_rotate_capture],
+        }
+    };
+}
+
+macro_rules! event_schema {
+    ($($ty:ident => [$($name:ident),+]),+ $(,)?) => {
+        /// 内置事件名表。
+        pub const EVENTS: &[&str] = &[
+            "on_click", "on_secondary_click", "on_double_click", "on_middle_click",
+            "on_change", "on_commit", "on_submit", "on_dismiss", "on_mount",
+            "on_hover", "on_press", "on_focus", "on_keyboard_focus",
+            $($(stringify!($name),)+)+
+        ];
+
+        /// 原生事件参数类型。事件处理器在派发期间借用该事件。
+        pub fn native_event_type(name: &str) -> Option<&'static str> {
+            match name {
+                $($(stringify!($name))|+ => Some(stringify!($ty)),)+
+                _ => None,
+            }
+        }
+    };
+}
+native_events!(event_schema);
 
 /// 主题调色板颜色令牌（对应 `aureole_core::theme::Palette` 全部 36 个字段）。
 pub const PALETTE_TOKENS: &[&str] = &[
@@ -355,9 +378,83 @@ pub const METRIC_TOKENS: &[&str] = &[
     "disabled_opacity",
 ];
 
+/// 可声明过渡的核心属性。契约测试逐项核对核心注册表，语法层不用链接渲染引擎。
+pub fn is_animatable(name: &str) -> bool {
+    matches!(name,
+        "width" | "height" | "padding" | "padding_x" | "padding_y" | "padding_left" | "padding_right"
+        | "padding_top" | "padding_bottom" | "gap" | "gap_x" | "gap_y" | "layout_position"
+        | "background" | "radius" | "border_width" | "border_color" | "shadow" | "opacity" | "scale"
+        | "rotation" | "translation_x" | "translation_y" | "rotation_x" | "rotation_y" | "perspective"
+        | "blur" | "backdrop_blur" | "backdrop_saturation" | "path" | "stroke_start" | "stroke_end"
+        | "filter" | "color"
+    )
+}
+
 /// 按名字查找核心属性描述。
 pub fn prop_spec(name: &str) -> Option<&'static PropSpec> {
     CORE_PROPS.iter().find(|p| p.name == name)
+}
+
+/// `overlay` 的 `placement` 可选值。
+pub const OVERLAY_PLACEMENTS: &[&str] = &[
+    "top", "top_start", "top_end", "bottom", "bottom_start", "bottom_end",
+    "left", "left_start", "left_end", "right", "right_start", "right_end", "center",
+];
+
+/// 布局枚举的 Rust 类型及变体。可选值由契约测试与核心属性表逐项核对。
+pub fn layout_variant(name: &str, keyword: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "align" | "align_self" | "justify_items" | "justify_self" => Some(("Align", align_variant(keyword)?)),
+        "justify" | "align_content" => Some(("Justify", justify_variant(keyword)?)),
+        "grid_flow" => Some(("GridFlow", match keyword {
+            "row" => "Row", "column" => "Column", "row_dense" => "RowDense", "column_dense" => "ColumnDense", _ => return None,
+        })),
+        "direction" | "focus_arrows" | "drag_preview_axis" => Some(("Direction", direction_variant(keyword)?)),
+        _ => None,
+    }
+}
+
+/// 视图里的枚举关键字无需在 Rust 绑定表查找。
+pub fn is_view_keyword(name: &str, keyword: &str) -> bool {
+    layout_variant(name, keyword).is_some() || (name == "placement" && OVERLAY_PLACEMENTS.contains(&keyword))
+}
+
+fn align_variant(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "start" => "Start",
+        "center" => "Center",
+        "end" => "End",
+        "stretch" => "Stretch",
+        "baseline" => "Baseline",
+        _ => return None,
+    })
+}
+
+fn justify_variant(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "start" => "Start",
+        "center" => "Center",
+        "end" => "End",
+        "stretch" => "Stretch",
+        "space_between" => "SpaceBetween",
+        "space_around" => "SpaceAround",
+        "space_evenly" => "SpaceEvenly",
+        _ => return None,
+    })
+}
+
+fn direction_variant(s: &str) -> Option<&'static str> {
+    Some(match s {
+        "row" => "Row",
+        "column" => "Column",
+        _ => return None,
+    })
+}
+
+/// 构造控件时传入的布尔选项，值补全和静态编译共用。
+pub fn is_control_flag(name: &str) -> bool {
+    matches!(name, "show_seconds" | "show_today_button" | "show_now_button" | "show_value_field"
+        | "alpha_enabled" | "twelve_hour" | "clearable" | "droppable")
 }
 
 /// 是否是已知简写属性。
@@ -439,4 +536,9 @@ fn edit_distance(a: &str, b: &str) -> usize {
         }
     }
     rows[a.len()][b.len()]
+}
+
+/// 元素专属参数取代同义的底层属性，校验器和补全列表共用此规则。
+pub fn allows_core_property(tag: &str, name: &str) -> bool {
+    !matches!((tag, name), ("text" | "span", "text") | ("image", "source") | ("path", "path"))
 }

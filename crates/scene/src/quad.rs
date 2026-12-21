@@ -7,7 +7,7 @@ use crate::Color;
 /// 内存布局与渲染器着色器（`crates/render/src/shaders/quad.wgsl`）里的实例属性一一对应，改字段时两边要同步；
 /// 渲染器的测试核对两边的偏移。
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct Quad {
     /// x、y、宽、高，逻辑像素
     pub rect: [f32; 4],

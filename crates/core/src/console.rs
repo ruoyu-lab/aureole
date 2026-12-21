@@ -23,7 +23,8 @@ use std::fmt;
 use std::panic::Location;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::Instant;
 
 use reactive::{Effect, Signal};
 

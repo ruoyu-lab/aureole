@@ -49,15 +49,15 @@ pub struct PaintCause {
 
 impl PaintCause {
     /// 开发工具自己画的框引起的
-    pub fn by_inspector(&self) -> bool {
+    pub fn is_from_inspector(&self) -> bool {
         self.why == PaintWhy::Inspector.text()
     }
 }
 
 impl PaintReason {
     /// 只是开发工具画框、闪一下引起的整份重建（顺带画了的能补的改动不算）
-    pub fn only_inspector(&self) -> bool {
-        self.rebuilt && self.causes.iter().any(PaintCause::by_inspector) && self.causes.iter().all(|c| c.by_inspector() || c.patch)
+    pub fn is_inspector_only(&self) -> bool {
+        self.rebuilt && self.causes.iter().any(PaintCause::is_from_inspector) && self.causes.iter().all(|c| c.is_from_inspector() || c.patch)
     }
 }
 
@@ -166,7 +166,7 @@ impl Tree {
         }
         let cause = |node: Option<NodeId>, why: PaintWhy, patch: bool| PaintCause {
             node: node.filter(|&id| self.nodes.contains_key(id)).map(raw),
-            label: node.filter(|&id| self.nodes.contains_key(id)).map_or_else(String::new, |id| self.inspect_label(id)),
+            label: node.filter(|&id| self.nodes.contains_key(id)).map_or_else(String::new, |id| self.frame_label(id)),
             property: why.property().map(|p| p.metadata().name),
             why: why.text(),
             patch,

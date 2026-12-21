@@ -130,12 +130,40 @@ pub trait ElementMethods: Sized {
 
     // ---- 布局和绘制的简写 ----
 
-    lengths!(margin margin_x margin_y inset);
+    lengths!(margin margin_x margin_y inset inset_x inset_y);
+
+    /// 同 [`Element::full_width`]
+    fn full_width(self, full: impl IntoProp<bool> + 'static) -> Self {
+        self.element(move |el| el.full_width(full))
+    }
+
+    /// 同 [`Element::full_height`]
+    fn full_height(self, full: impl IntoProp<bool> + 'static) -> Self {
+        self.element(move |el| el.full_height(full))
+    }
+
+    /// 同 [`Element::full_size`]
+    fn full_size(self, full: impl IntoProp<bool> + 'static) -> Self {
+        self.element(move |el| el.full_size(full))
+    }
+
+    /// 同 [`Element::shader`]
+    fn shader(self, shader: &crate::Shader, params: impl IntoProp<[f32; 4]> + 'static) -> Self {
+        let shader = shader.clone();
+        self.element(move |el| el.shader(&shader, params))
+    }
+
+    /// 同 [`Element::image_position`]
+    fn image_position(self, x: impl IntoProp<f32> + 'static, y: impl IntoProp<f32> + 'static) -> Self {
+        self.element(move |el| el.image_position(x, y))
+    }
+
+    /// 同 [`Element::stroke_range`]
+    fn stroke_range(self, start: impl IntoProp<f32> + 'static, end: impl IntoProp<f32> + 'static) -> Self {
+        self.element(move |el| el.stroke_range(start, end))
+    }
 
     values! {
-        full_width(full: bool);
-        full_height(full: bool);
-        full_size(full: bool);
         focus_handle(handle: FocusHandle);
         field_handle(handle: FieldHandle);
         motion_handle(handle: crate::MotionHandle);
@@ -145,6 +173,11 @@ pub trait ElementMethods: Sized {
     /// 同 [`Element::size`]
     fn size<W: Into<Length> + 'static, H: Into<Length> + 'static>(self, width: impl IntoProp<W> + 'static, height: impl IntoProp<H> + 'static) -> Self {
         self.element(move |el| el.size(width, height))
+    }
+
+    /// 同 [`Element::grid_area`]
+    fn grid_area<S: Into<String> + 'static>(self, name: impl IntoProp<S> + 'static) -> Self {
+        self.element(move |el| el.grid_area(name))
     }
 
     /// 同 [`Element::position`]
@@ -213,9 +246,9 @@ pub trait ElementMethods: Sized {
     // ---- 样式类名与样式表 ----
 
     /// 同 [`Element::style`]
-    fn style(self, style: &crate::Style) -> Self {
-        let style = style.clone();
-        self.element(move |el| el.style(&style))
+    fn style(self, style: impl IntoProp<crate::Style>) -> Self {
+        let style = style.into_prop();
+        self.element(move |el| el.style(style))
     }
 
     /// 同 [`Element::style_with`]
@@ -241,9 +274,20 @@ pub trait ElementMethods: Sized {
         self.element(move |el| el.part(name))
     }
 
+    /// 同 [`Element::container_name`]
+    fn container_name<S: Into<String> + 'static>(self, name: impl IntoProp<S> + 'static) -> Self {
+        self.element(move |el| el.container_name(name))
+    }
+
     /// 同 [`Element::class`]
     fn class<S: Into<String> + 'static>(self, names: impl IntoProp<S> + 'static) -> Self {
         self.element(move |el| el.class(names))
+    }
+
+    /// 同 [`Element::variant`]
+    fn variant<S: Into<String> + 'static>(self, axis: impl Into<String>, value: impl IntoProp<S> + 'static) -> Self {
+        let axis = axis.into();
+        self.element(move |el| el.variant(axis, value))
     }
 
     /// 同 [`Element::class_when`]

@@ -1,4 +1,4 @@
-//! 矩形树图视图（[`TreemapChart`]）与共享层级树模型（[`TreemapNode`] / [`HierarchyNode`]）：
+//! 矩形树图视图（[`TreemapChart`]）与共享层级树模型（[`HierarchyNode`]）：
 //! - Squarified 黄金纵横比递归切片排版，支持任意多层树结构；
 //! - 父组顶栏标题 + 子块柔和圆角间隙 + `ColorScale::contrast_text` 自动高对比内字（小块自动隐藏文字防溢出）；
 //! - 点击分组下钻聚焦 + 顶部内置简洁面包屑路径条一键返回上层/根层级；
@@ -26,28 +26,25 @@ use crate::tooltip::{TooltipViewFn, build_tooltip_layer};
 /// 矩形树图自定义画布叠加层回调（第 3 层扩展接口）。
 pub type TreemapOverlayDrawFn = Rc<dyn Fn(&mut Canvas, &TreemapLayout)>;
 
-type HierarchySource = Rc<dyn Fn() -> Vec<TreemapNode>>;
+pub(crate) type HierarchySource = Rc<dyn Fn() -> Vec<HierarchyNode>>;
 type TreemapClickFn = Rc<dyn Fn(&TreemapTile)>;
 
 /// 层级树节点数据模型（由矩形树图 [`TreemapChart`] 与旭日图 [`crate::SunburstChart`] 共同复用）。
 #[derive(Clone, Debug, PartialEq)]
-pub struct TreemapNode {
+pub struct HierarchyNode {
     /// 节点名称。
     pub name: String,
     /// 叶子节点数值（当 `children` 非空时自动以子节点汇总值为准，若子节点全为 0 则回退本字段）。
     pub value: f64,
     /// 下级子节点列表（空表示叶子节点）。
-    pub children: Vec<TreemapNode>,
+    pub children: Vec<HierarchyNode>,
     /// 可选显式颜色（`None` 时顶层按主题色板循环分配，子层沿父色 Oklab 和谐派生）。
     pub color: Option<Color>,
     /// 可选单位后缀（如 `"万"`、`"GB"`、`"人"`）。
     pub unit: String,
 }
 
-/// 统一层级树节点类型别名（与 [`TreemapNode`] 完全等价，供矩形树图与旭日图通用）。
-pub type HierarchyNode = TreemapNode;
-
-impl TreemapNode {
+impl HierarchyNode {
     /// 创建叶子节点。
     pub fn new(name: impl Into<String>, value: f64) -> Self {
         Self {
@@ -60,7 +57,7 @@ impl TreemapNode {
     }
 
     /// 创建包含子节点的分组节点（数值自动由子树求和）。
-    pub fn group(name: impl Into<String>, children: impl IntoIterator<Item = TreemapNode>) -> Self {
+    pub fn group(name: impl Into<String>, children: impl IntoIterator<Item = HierarchyNode>) -> Self {
         Self {
             name: name.into(),
             value: 0.0,
@@ -71,7 +68,7 @@ impl TreemapNode {
     }
 
     /// 附加子节点列表。
-    pub fn children(mut self, children: impl IntoIterator<Item = TreemapNode>) -> Self {
+    pub fn children(mut self, children: impl IntoIterator<Item = HierarchyNode>) -> Self {
         self.children = children.into_iter().collect();
         self
     }
@@ -101,7 +98,7 @@ impl TreemapNode {
             return fallback(self.value);
         }
         // 使用显式栈做后序汇总，避免深层级树触发调用栈溢出
-        let mut stack: Vec<(&TreemapNode, usize, f64)> = vec![(self, 0, 0.0)];
+        let mut stack: Vec<(&HierarchyNode, usize, f64)> = vec![(self, 0, 0.0)];
         while let Some((node, next_child, acc)) = stack.pop() {
             if next_child < node.children.len() {
                 let child = &node.children[next_child];
@@ -136,7 +133,7 @@ impl TreemapNode {
     }
 }
 
-impl Drop for TreemapNode {
+impl Drop for HierarchyNode {
     fn drop(&mut self) {
         if self.children.is_empty() {
             return;
@@ -155,20 +152,20 @@ pub trait IntoHierarchySource {
     fn into_hierarchy_source(self) -> HierarchySource;
 }
 
-impl IntoHierarchySource for Vec<TreemapNode> {
+impl IntoHierarchySource for Vec<HierarchyNode> {
     fn into_hierarchy_source(self) -> HierarchySource {
         let rc = Rc::new(self);
         Rc::new(move || (*rc).clone())
     }
 }
 
-impl<const N: usize> IntoHierarchySource for [TreemapNode; N] {
+impl<const N: usize> IntoHierarchySource for [HierarchyNode; N] {
     fn into_hierarchy_source(self) -> HierarchySource {
         self.to_vec().into_hierarchy_source()
     }
 }
 
-impl<F: Fn() -> Vec<TreemapNode> + 'static> IntoHierarchySource for F {
+impl<F: Fn() -> Vec<HierarchyNode> + 'static> IntoHierarchySource for F {
     fn into_hierarchy_source(self) -> HierarchySource {
         Rc::new(self)
     }
@@ -195,7 +192,7 @@ pub(crate) fn derive_child_color(base: Color, sibling_idx: usize, sibling_count:
 
 /// 沿下钻索引路径解析当前聚焦子树、面包屑导航路径与单位继承。
 pub(crate) struct ResolvedSubtree<'a> {
-    pub nodes: &'a [TreemapNode],
+    pub nodes: &'a [HierarchyNode],
     pub base_path: Vec<usize>,
     pub breadcrumbs: Vec<(String, Vec<usize>)>,
     pub focus_total: f64,
@@ -206,12 +203,12 @@ pub(crate) struct ResolvedSubtree<'a> {
 }
 
 pub(crate) fn resolve_subtree<'a>(
-    roots: &'a [TreemapNode],
+    roots: &'a [HierarchyNode],
     drill_path: &[usize],
     root_label: &str,
     pal: &ChartPalette,
 ) -> ResolvedSubtree<'a> {
-    let global_total: f64 = roots.iter().map(TreemapNode::total_value).sum();
+    let global_total: f64 = roots.iter().map(HierarchyNode::total_value).sum();
     let mut breadcrumbs = vec![(root_label.to_owned(), Vec::new())];
     let mut cur_nodes = roots;
     let mut cur_path = Vec::new();
@@ -240,7 +237,7 @@ pub(crate) fn resolve_subtree<'a>(
         cur_nodes = &node.children;
     }
 
-    let focus_total: f64 = cur_nodes.iter().map(TreemapNode::total_value).sum();
+    let focus_total: f64 = cur_nodes.iter().map(HierarchyNode::total_value).sum();
     if inherited_unit.is_empty()
         && let Some(first_u) = cur_nodes.iter().find(|n| !n.unit.is_empty()).map(|n| n.unit.as_str())
         && cur_nodes.iter().all(|n| n.unit.is_empty() || n.unit == first_u)
@@ -372,7 +369,7 @@ impl TreemapLayout {
 /// 使用 Squarified 黄金纵横比切片算法求解矩形树图几何布局。
 pub fn solve_treemap(
     canvas_size: [f32; 2],
-    roots: &[TreemapNode],
+    roots: &[HierarchyNode],
     drill_path: &[usize],
     root_label: &str,
     max_depth: usize,
@@ -437,14 +434,14 @@ pub fn solve_treemap(
 
 struct TreemapPending<'a> {
     tile: TreemapTile,
-    children: &'a [TreemapNode],
+    children: &'a [HierarchyNode],
     inner_bounds: [f32; 4],
     child_gap: f32,
     child_header_height: f32,
 }
 
 fn prepare_treemap_level<'a>(
-    nodes: &'a [TreemapNode],
+    nodes: &'a [HierarchyNode],
     parent_path: &[usize],
     bounds: [f32; 4],
     depth: usize,
@@ -458,7 +455,7 @@ fn prepare_treemap_level<'a>(
     pal: &ChartPalette,
     dark: bool,
 ) -> Vec<TreemapPending<'a>> {
-    let mut items: Vec<(usize, &TreemapNode, f64)> = nodes
+    let mut items: Vec<(usize, &HierarchyNode, f64)> = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| (i, n, n.total_value()))
@@ -539,7 +536,7 @@ fn prepare_treemap_level<'a>(
 
 fn layout_level(
     out: &mut Vec<TreemapTile>,
-    nodes: &[TreemapNode],
+    nodes: &[HierarchyNode],
     parent_path: &[usize],
     bounds: [f32; 4],
     depth: usize,

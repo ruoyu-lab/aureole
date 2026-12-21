@@ -24,8 +24,7 @@ use crate::input::{Buttons, GestureInput, Ime, InputEvent, InputKind, Key, KeyIn
 
 /// 文件头里的格式名
 const FORMAT: &str = "aureole-input";
-/// 格式的版本：字段的含义变了时加一。第 3 版多了手指：`pointer` 是 `touch` 的指针事件是一根手指，`id` 是它的编号
-/// （旧代码读不出 `id`，会把几根手指当成一个指针，所以不认新版本的文件）
+/// 录制文件只接受本版本。旋转量使用弧度，触控指针带编号。
 pub(crate) const VERSION: u64 = 3;
 
 /// 写录制文件
@@ -108,8 +107,8 @@ impl Recording {
             return Err("第 1 行不是录制文件的文件头".into());
         }
         let version = header["version"].as_u64().ok_or("文件头没有版本号")?;
-        if version > VERSION {
-            return Err(format!("录制文件的版本 {version} 比这里认得的（{VERSION}）新"));
+        if version != VERSION {
+            return Err(format!("不支持录制格式版本 {version}，当前版本为 {VERSION}"));
         }
         let size = point(&header["size"]).ok_or("文件头没有窗口大小")?;
         let scale = header["scale"].as_f64().unwrap_or(1.0) as f32;
@@ -122,12 +121,7 @@ impl Recording {
                 end = value["t"].as_f64();
                 break;
             }
-            let mut event = from_json(&value).map_err(|e| format!("第 {} 行：{e}", i + 1))?;
-            // 第 1 版的旋转是角度（第 2 版起和窗口换算出来的一样是弧度）
-            if let (1, InputKind::Rotate(g)) = (version, &mut event.kind) {
-                g.delta = g.delta.to_radians();
-            }
-            events.push(event);
+            events.push(from_json(&value).map_err(|e| format!("第 {} 行：{e}", i + 1))?);
         }
         let end = end.or_else(|| events.last().map(|e| crate::timer::seconds(e.time))).unwrap_or(0.0);
         Ok(Self { size, scale, platform, events, end })

@@ -1,5 +1,5 @@
 //! 旭日图视图（[`SunburstChart`]）：
-//! - 与 [`crate::TreemapChart`] 共享同一套 [`TreemapNode`] / [`crate::HierarchyNode`] 树形数据模型，零冗余；
+//! - 与 [`crate::TreemapChart`] 共享同一套 [`crate::HierarchyNode`] 树形数据模型，零冗余；
 //! - 多层同心环形扇区展开，120Hz 径向 + 角度双维度绽放入场；
 //! - 点击任意有子节点的扇区下钻为新根层级，点击中心圆盘一键返回上一级；
 //! - 扇区弧长或径向空间充足时自动渲染正向清晰内字，悬停同路径双向高亮 + 无边框滑行浮卡 + 矢量 SVG 导出。
@@ -23,12 +23,11 @@ use crate::parts::{self, ChartPalette};
 use crate::scale::{format_compact_number, format_precise_number};
 use crate::state::{ChartHover, ChartHoverItem, SunburstState};
 use crate::tooltip::{TooltipViewFn, build_tooltip_layer};
-use crate::treemap::{IntoHierarchySource, TreemapNode, derive_child_color, resolve_subtree};
+use crate::treemap::{HierarchySource, IntoHierarchySource, HierarchyNode, derive_child_color, resolve_subtree};
 
 /// 旭日图自定义画布叠加层回调（第 3 层扩展接口）。
 pub type SunburstOverlayDrawFn = Rc<dyn Fn(&mut Canvas, &SunburstLayout)>;
 
-type HierarchySource = Rc<dyn Fn() -> Vec<TreemapNode>>;
 type SunburstClickFn = Rc<dyn Fn(&SunburstSector)>;
 
 /// 旭日图中单个环形扇区的已求解几何与层级信息。
@@ -161,7 +160,7 @@ impl SunburstLayout {
 /// 求解旭日图多层同心扇区几何布局。
 pub fn solve_sunburst(
     canvas_size: [f32; 2],
-    roots: &[TreemapNode],
+    roots: &[HierarchyNode],
     drill_path: &[usize],
     root_label: &str,
     max_depth: usize,
@@ -236,12 +235,12 @@ pub fn solve_sunburst(
     }
 }
 
-fn measure_tree_depth(nodes: &[TreemapNode], cap: usize) -> usize {
+fn measure_tree_depth(nodes: &[HierarchyNode], cap: usize) -> usize {
     if nodes.is_empty() || cap == 0 {
         return 0;
     }
     let mut best = 1usize;
-    let mut stack: Vec<(&[TreemapNode], usize)> = vec![(nodes, 1)];
+    let mut stack: Vec<(&[HierarchyNode], usize)> = vec![(nodes, 1)];
     while let Some((level, depth)) = stack.pop() {
         best = best.max(depth);
         if best >= cap {
@@ -258,12 +257,12 @@ fn measure_tree_depth(nodes: &[TreemapNode], cap: usize) -> usize {
 
 struct SunburstPending<'a> {
     sector: SunburstSector,
-    children: &'a [TreemapNode],
+    children: &'a [HierarchyNode],
     child_pad_angle: f32,
 }
 
 fn prepare_sunburst_ring<'a>(
-    nodes: &'a [TreemapNode],
+    nodes: &'a [HierarchyNode],
     parent_path: &[usize],
     parent_sector: Option<usize>,
     depth: usize,
@@ -279,7 +278,7 @@ fn prepare_sunburst_ring<'a>(
     pal: &ChartPalette,
     dark: bool,
 ) -> Vec<SunburstPending<'a>> {
-    let active: Vec<(usize, &TreemapNode, f64)> = nodes
+    let active: Vec<(usize, &HierarchyNode, f64)> = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| (i, n, n.total_value()))
@@ -346,7 +345,7 @@ fn prepare_sunburst_ring<'a>(
 
 fn build_sunburst_ring(
     out: &mut Vec<SunburstSector>,
-    nodes: &[TreemapNode],
+    nodes: &[HierarchyNode],
     parent_path: &[usize],
     parent_sector: Option<usize>,
     depth: usize,
@@ -450,7 +449,7 @@ pub fn export_sunburst_svg(layout: &SunburstLayout, pal: &ChartPalette) -> Strin
     svg.finish()
 }
 
-/// 创建旭日图构建器（直接接收 [`TreemapNode`] / [`crate::HierarchyNode`] 树形数据）。
+/// 创建旭日图构建器（直接接收 [`crate::HierarchyNode`] 树形数据）。
 pub fn sunburst_chart(nodes: impl IntoHierarchySource) -> SunburstChart {
     SunburstChart::new(nodes)
 }

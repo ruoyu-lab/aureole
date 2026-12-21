@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use animation::{CurveTrack, MAX_COMPONENTS};
 use scene::{AtlasUpdate, DisplayList};
-use taffy::{Dimension, LengthPercentage, Size, Style};
+use crate::layout_types::{Dimension, LengthPercentage, Style};
 
 use crate::property::{PropId, PropertyValue};
 use crate::compositor::{FLIGHT_IDENTITY, Handback, LayerInfo, LayerUpdates, LayerValues, compose, is_compositor};
@@ -57,6 +57,7 @@ mod node;
 mod overlays;
 mod paint;
 mod patch;
+mod retained;
 mod place;
 mod walk;
 mod probe;
@@ -67,7 +68,7 @@ mod inspect;
 pub use inspect::{
     AnimationCurve, EventCategory, FramePhases, GroupInfo, HighlightBox, HighlightStyle, HighlightTag, Highlights, LayoutPart, Sides, InspectedAnimation, InspectedElement, InspectedHandler,
     InspectedNode, InspectedDeclaration, InspectedProp, InspectedState, InspectedStateEdit, InspectedStyle, InspectedStyleTransition, InspectedTransition, LayoutCause, LayoutReason, NodeFlags, PaintCause, PaintReason, SourceLine, TraceStop, CauseStep, CauseWrite, ChangeCause, InspectedChange, TracedEvent, TracedHandler, TracedNode, TracedStep, TreeInspector,
-    in_framework, register_value_formats,
+    is_framework_source, register_value_formats,
 };
 pub(crate) mod property_table;
 pub use property_table::ElementProps;
@@ -219,12 +220,48 @@ pub struct FrameStats {
     pub repainted: bool,
     /// 布局耗时
     pub layout_time: Duration,
+    /// 本帧由线性布局求解器完成的容器放置次数，不含仅测量和缓存命中。
+    pub linear_layouts: usize,
+    /// 本帧由自研 Grid 求解器完成的容器放置次数，统计口径同 linear_layouts。
+    pub grid_layouts: usize,
+    /// Grid 放置中直接复用既有行列占位的次数，包含单项更新。
+    pub grid_cache_hits: usize,
+    /// 增量网格实际查询的行高或列宽贡献次数，首选宽度与最小宽度分开计数。
+    pub grid_track_measures: usize,
+    /// Grid 只需重新放置一个内容变化的叶子、其余子项完全复用的次数。
+    pub grid_single_updates: usize,
+    /// 网格直接沿用单行文字的溢出与基线的项目数。
+    pub grid_line_hits: usize,
+    /// 两轴轨道位置不变而跳过正式放置的网格项。
+    pub reused_grid_cells: usize,
+    /// 位置改变后复用的字形图元数。
+    pub translated_glyphs: usize,
+    /// 直接更新原有绘制指令的文字区间数。
+    pub text_patches: usize,
+    /// 本帧复用相同内容、排版样式和宽度的短标签排版次数。
+    pub shared_text_layouts: usize,
+    /// 共享文字排版中，本帧首次复用此前帧结果的次数。
+    pub cross_frame_text_layouts: usize,
+    /// 已有单行弹性分配或定高列表上完成的局部重排次数。
+    pub flex_local_layouts: usize,
+    /// 复用换行项目尺寸的放置次数。
+    pub wrap_cache_hits: usize,
+    /// 弹性布局中直接复用已有尺寸和子树的项目数。
+    pub flex_reused_items: usize,
+    /// 本帧按简化规则放置的容器数。
+    pub simple_layouts: usize,
+    /// 本帧检测并截断的容器尺寸反馈环路次数。
+    pub container_cycles: usize,
     /// 生成显示列表耗时
     pub paint_time: Duration,
     /// 显示列表里的图元数
     pub quads: usize,
-    /// 局部提交时修补的图元数，包括形状属性和画布内容的更新。没有绘制或整份提交时为 0
+    /// 局部提交时修补的图元数，包括形状属性、画布和布局引起的更新。没有绘制或整份提交时为 0
     pub patched_quads: usize,
+    /// 进入绘制遍历的节点次数，包含图集扩容时的重试。
+    pub paint_visits: usize,
+    /// 本帧沿用上一份绘制指令的根级子树数。
+    pub reused_subtrees: usize,
     /// 合成层数
     pub layers: usize,
     /// 本帧结束后仍在运动的动画数（含交给渲染线程的合成层动画）
@@ -243,6 +280,8 @@ pub(crate) struct Tree {
     images: animated::Images,
     /// 节点（冷热分开存，内容另存）、用户的根元素、结构版本
     nodes: NodeStore,
+    /// 展开子元素时暂存布局编号，跨节点和帧复用
+    child_layouts: Vec<crate::layout_types::NodeId>,
     /// 绕排容器（见 `tree/flow.rs`）
     flows: flow::Flows,
     /// 带行内元素的富文本（见 `tree/inline.rs`）
@@ -300,6 +339,7 @@ impl Tree {
             text: TextSystem::new(),
             images: animated::Images::default(),
             nodes: NodeStore::new(),
+            child_layouts: Vec::new(),
             flows: flow::Flows::default(),
             inlines: inline::Inlines::default(),
             selection_roots: selection::SelectionRoots::default(),
@@ -359,6 +399,7 @@ impl Tree {
     /// 窗口缩放（逻辑像素 -> 物理像素），决定字形栅格化的分辨率
     pub(crate) fn set_scale(&mut self, scale: f32) {
         if self.text.set_scale(scale) {
+            self.layout.scale_changed();
             self.paint.invalidate();
             self.accessibility.touch_root();
             // 声明了要知道缩放的种类（字符网格的格子按物理像素取整），缩放变了大小也变
@@ -559,6 +600,9 @@ impl Tree {
         // 变换、透明度会动（包括退场动画）、布局位置要滑动的元素做成合成层
         let animated = || animations.iter().map(|slot| slot.property).chain(element.exit.iter().map(|(p, ..)| *p));
         let sliding = animations.iter().any(|slot| slot.property == PropId::LAYOUT_POSITION);
+        for property in animated() {
+            self.layout.motion(layout, property, false, true);
+        }
         let layer = sliding || animated().any(is_compositor);
         // 绕 x、y 轴的旋转、透视会动：一直带着 3D 设置，渲染线程才能推进它们
         let extra = animated().any(PropId::is_depth).then(|| Box::new(NodeExtra { animated: true, ..Default::default() }));
@@ -567,7 +611,7 @@ impl Tree {
             layout,
             paint: Paint::default(),
             animations,
-            children: Vec::new(),
+            children: node::Children::new(),
             text: TextOverrides::default(),
             bounds: Rect::default(),
             world: Affine::IDENTITY,
@@ -600,6 +644,9 @@ impl Tree {
         #[cfg(feature = "inspect")]
         self.paint.mounted(id);
         if let Some(kind) = kind {
+            if kind.downcast_ref::<TextBlock>().is_some() {
+                self.text.ensure_fonts();
+            }
             self.nodes.set_kind(id, kind);
             self.layout.set_measured(layout, id);
         }
@@ -617,13 +664,6 @@ impl Tree {
         self.layout.invalidate();
         self.layout.restyle();
         id
-    }
-
-    /// 设置节点的全部子元素位置
-    fn set_slots(&mut self, id: NodeId, slots: Vec<ChildSlot>) {
-        let Some(cold) = self.nodes.cold_mut(id) else { return };
-        cold.slots = slots;
-        self.rebuild_children(id);
     }
 
     /// 动态位置的子元素变了（增删或重排）。还在退场的旧子元素留在原来的位置附近
@@ -653,14 +693,20 @@ impl Tree {
     /// 展开所有位置，同步到布局树
     fn rebuild_children(&mut self, id: NodeId) {
         let mut children = mem::take(&mut self.nodes[id].children);
-        children.clear();
-        for slot in self.nodes.cold(id).map_or(&[][..], |cold| &cold.slots[..]) {
+        let slots = self.nodes.cold(id).map_or(&[][..], |cold| &cold.slots[..]);
+        // 静态容器只有一份顺序。遮罩等变化需要重建布局关系时沿用它。
+        if !slots.is_empty() {
+            children.clear();
+            children.reserve_exact(slots.len());
+        }
+        for slot in slots {
             match slot {
                 ChildSlot::Static(child) => children.push(*child),
-                ChildSlot::Dynamic(dynamic) => children.extend(dynamic),
+                ChildSlot::Dynamic(dynamic) => children.extend_from_slice(dynamic),
             }
         }
-        let mut layouts: Vec<taffy::NodeId> = children.iter().map(|&c| self.nodes[c].layout).collect();
+        let mut layouts = mem::take(&mut self.child_layouts);
+        layouts.extend(children.iter().map(|&c| self.nodes[c].layout));
         for &child in &children {
             self.nodes[child].parent = Some(id);
         }
@@ -675,6 +721,8 @@ impl Tree {
         }
         self.nodes[id].children = children;
         self.layout.set_children(layout, &layouts);
+        layouts.clear();
+        self.child_layouts = layouts;
         self.sort_children(id);
         self.nodes.restructured();
         self.stylesheets.mark_dirty();
@@ -691,6 +739,7 @@ impl Tree {
         let mut stack = vec![id];
         while let Some(id) = stack.pop() {
             stylesheet::dispose_node(self, id);
+            if !self.scrolls.sticky.is_empty() { self.scrolls.sticky.remove(&id); }
             let content = self.nodes.take_kind(id);
             let Some(node) = self.nodes.remove(id) else { continue };
             stack.extend(node.mask());
@@ -748,6 +797,7 @@ impl Tree {
     /// 为已挂载节点写入或更新样式表规则声明的过渡曲线
     pub(super) fn set_sheet_transition(&mut self, id: NodeId, property: PropId, curve: animation::Curve) {
         let Some(node) = self.nodes.get_mut(id) else { return };
+        self.layout.motion(node.layout, property, false, true);
         if let Some(slot) = node.animations.iter_mut().find(|s| s.property == property) {
             slot.curve = curve;
         } else {
@@ -834,16 +884,20 @@ impl Tree {
 
     fn write(&mut self, id: NodeId, property: PropId, value: PropertyValue) {
         match (property, value) {
-            (PropId::WIDTH, PropertyValue::Float(v)) => self.update_style(id, |s| s.size.width = Dimension::length(v)),
-            (PropId::HEIGHT, PropertyValue::Float(v)) => self.update_style(id, |s| s.size.height = Dimension::length(v)),
+            (PropId::WIDTH | PropId::HEIGHT, PropertyValue::Float(v)) => {
+                if let Some(node) = self.nodes.get(id) {
+                    self.layout.set_pixels(node.layout, property == PropId::HEIGHT, Dimension::length(v));
+                }
+            }
             (PropId::COLOR, value @ (PropertyValue::Color(_) | PropertyValue::Gradient(_))) => {
                 let Some(node) = self.nodes.get_mut(id) else { return };
                 node.text.color = value.clone().into_fill();
-                if node.paint.set(PropId::COLOR, value) {
+                let changed = node.paint.set(PropId::COLOR, value);
+                if changed {
                     self.paint.invalidate_by(Some(id), paint::PaintWhy::Property(PropId::COLOR));
                 }
-                // 有子元素时它们继承这个颜色
-                if !node.children.is_empty() {
+                // 相邻高刷帧可能量化成同一个颜色，子元素不必重复继承。
+                if changed && !node.children.is_empty() {
                     self.layout.restyle();
                 }
             }
@@ -861,12 +915,8 @@ impl Tree {
                     self.text.release_slot(slot);
                 }
             }
-            (PropId::PADDING, PropertyValue::Float(v)) => self.update_style(id, |s| {
-                let v = LengthPercentage::length(v);
-                s.padding = taffy::Rect { left: v, right: v, top: v, bottom: v };
-            }),
-            (PropId::GAP, PropertyValue::Float(v)) => {
-                self.update_style(id, |s| s.gap = Size { width: LengthPercentage::length(v), height: LengthPercentage::length(v) })
+            (property, PropertyValue::Float(v)) if property.is_spacing() => {
+                self.write_spacing(id, property, LengthPercentage::length(v));
             }
             (property, value) => {
                 let Some(node) = self.nodes.get_mut(id) else { return };
@@ -902,10 +952,10 @@ impl Tree {
     }
 
     fn update_content(&mut self, id: NodeId, content: String) {
-        let changed = self.nodes.kind_mut::<TextBlock>(id).is_some_and(|block| block.update(|text, _| *text = content));
+        let changed = self.nodes.kind_mut::<TextBlock>(id).is_some_and(|block| block.update(|text, _| *text = content.into()));
         if changed {
             let layout = self.nodes[id].layout;
-            self.layout.mark_dirty(layout);
+            self.layout.mark_label(layout, id);
             self.accessibility.touch(id);
         }
     }

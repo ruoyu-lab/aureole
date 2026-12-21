@@ -42,7 +42,7 @@ use std::time::Duration;
 use animation::{Curve, Spring, Tween};
 use reactive::{Signal, signal};
 use scene::Color;
-use smallvec::SmallVec;
+use aureole_inline::InlineVec;
 
 use crate::shadow::Shadow;
 use crate::style::Style;
@@ -328,7 +328,7 @@ impl Part {
         }
         let (metrics, restyles) = reactive::untracked(|| {
             current().with(|theme| {
-                let restyles: SmallVec<[Restyle; 2]> = theme.data.parts.iter().filter(|(part, _)| *part == key).map(|(_, f)| f.clone()).collect();
+                let restyles: InlineVec<Restyle, 2> = theme.data.parts.iter().filter(|(part, _)| *part == key).map(|(_, f)| f.clone()).collect();
                 (theme.data.metrics, restyles)
             })
         });

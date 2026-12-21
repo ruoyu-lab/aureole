@@ -30,7 +30,7 @@ use scene::{DisplayList, FilterChange, GroupChange, LayerTransform};
 use crate::property::PropId;
 use crate::visual_effects::{Filter, FilterMix, combined_blur};
 use crate::geometry::{Affine, DEFAULT_PERSPECTIVE, Local, Transform, inverse_distance};
-use crate::scroll::{Physics, snap};
+use crate::scroll::Physics;
 
 /// 由渲染线程执行的属性（属性表里标了 `compositor` 的那些）：只影响变换、透明度和分组的模糊，不影响布局和图元内容。
 /// 这里定的是每层动画槽位的排法：前 [`FLAT`] 个是平面的，后面是 3D 的（只有用到的层才分配它们的位置）。
@@ -170,13 +170,30 @@ pub(crate) fn fly(world: Transform, middle: [f32; 2], [dx, dy, sx, sy, _]: [f32;
         return world;
     }
     let [x, y] = world.apply(middle);
-    let shift = Affine { linear: [sx, 0.0, 0.0, sy], offset: [x + dx - sx * x, y + dy - sy * y] };
+    let shift = Affine { linear: [sx, 0.0, 0.0, sy], offset: [(1.0 - sx) * x + dx, (1.0 - sy) * y + dy] };
     Transform::from(shift).compose(&world)
+}
+
+/// 相对于滚动内容的吸附约束，近端在冲突时优先。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StickyLink {
+    pub viewport: u64,
+    pub near: [f32; 2],
+    pub far: [f32; 2],
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+}
+
+impl StickyLink {
+    pub(crate) fn offset(self, shown: [f32; 2]) -> [f32; 2] {
+        std::array::from_fn(|i| 0_f32.min(shown[i] + self.far[i]).max(shown[i] + self.near[i]).clamp(self.min[i], self.max[i]))
+    }
 }
 
 /// 显示列表里的一个层（层号从 1 开始，0 是根层）
 #[derive(Clone, Debug)]
 pub struct LayerInfo {
+    pub(crate) sticky: Option<Box<StickyLink>>,
     /// 稳定的标识（元素节点），渲染线程用它关联动画
     pub(crate) key: u64,
     /// 父层的层号
@@ -286,7 +303,7 @@ pub struct ScrollState {
 }
 
 /// 一个节点除了自己的层（键就是节点的键）以外，还可能同时有的几种层。键是节点的键加上最高四位的标记
-/// （slotmap 的版本号到不了这么大）：标记只在这里取，别处不另外取位，一个节点的几个层的键才不会撞
+/// （节点编号为图层预留了高四位）：标记只在这里取，别处不另外取位，一个节点的几个层的键才不会撞
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DerivedLayer {
     /// 拖放影子的投影
@@ -984,6 +1001,11 @@ impl Compositor {
                 }
             }
         }
+        if let Some(link) = &layer.sticky && let Some(scroll) = self.scrolls.get(&link.viewport) {
+            let shift = link.offset(scroll.physics.snapped());
+            values.offset[0] += shift[0];
+            values.offset[1] += shift[1];
+        }
         match bound.scroll {
             ScrollLink::None => {}
             ScrollLink::Content(viewport) => {
@@ -995,8 +1017,7 @@ impl Compositor {
             ScrollLink::Thumb(viewport, axis) => {
                 if let Some(scroll) = self.scrolls.get(&viewport) {
                     let physics = &scroll.physics;
-                    if let Some(position) = physics.thumb_position(axis) {
-                        let p = snap(position, physics.scale);
+                    if let Some(p) = physics.thumb_position(axis) {
                         values.offset = if axis == 0 { [p, 0.0] } else { [0.0, p] };
                     }
                     values.opacity = physics.bar_opacity();

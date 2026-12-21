@@ -21,7 +21,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use parley::fontique::{Blob, Collection, CollectionOptions};
+use fontique::{Blob, Collection, CollectionOptions};
 
 /// 加载过的字体数据，按加载顺序
 static LOADED: Mutex<Vec<Blob<u8>>> = Mutex::new(Vec::new());

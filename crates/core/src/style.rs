@@ -12,11 +12,11 @@ use std::rc::Rc;
 use animation::Curve;
 use reactive::{Memo, Signal, signal};
 use scene::Color;
-use smallvec::SmallVec;
+use aureole_inline::InlineVec;
 
 use crate::element::Element;
 use crate::gradient::Fill;
-use crate::layout::{Length, pct};
+use crate::layout::Length;
 use crate::property::registry::{Eval, FromPropValue, PropKey, PropId, PropSet, PropType, Props, Slot, Stored, eval, split};
 use crate::property::{IntoProp, Prop, Property};
 
@@ -24,7 +24,7 @@ use crate::property::{IntoProp, Prop, Property};
 pub(crate) type AppliedStyle = (Style, States, Option<Memo<bool>>);
 
 /// 元素用上的样式对象，按用的顺序（一个以内不分配）
-pub(crate) type AppliedStyles = SmallVec<[AppliedStyle; 1]>;
+pub(crate) type AppliedStyles = InlineVec<AppliedStyle, 1>;
 
 // ---- 状态 ----
 
@@ -102,9 +102,9 @@ struct StatesInner {
     /// 一直成立的
     always: u16,
     /// 一般只有悬停、按下、焦点、勾选这几个：放在里面，建状态、给每个部位复制一份时不另外分配
-    readers: SmallVec<[Reader; 4]>,
+    readers: InlineVec<Reader, 4>,
     /// `style_when` 的条件，第 `i` 个是条件位 `1 << i`。一个条件一个派生值，用它的各个属性都读这一个
-    conditions: SmallVec<[Memo<bool>; 1]>,
+    conditions: InlineVec<Memo<bool>, 1>,
 }
 
 /// `style_when` 的条件位：一个元素上第几次 `style_when` 就是第几位
@@ -288,7 +288,7 @@ impl States {
     }
 
     /// 此刻成立的状态（只读 `needed` 里的，响应式）。悬停、按下在禁用时不算
-    fn current(&self, needed: u16) -> u16 {
+    pub(crate) fn current(&self, needed: u16) -> u16 {
         let Some(s) = &self.0 else { return 0 };
         let feedback = needed & (HOVERED | PRESSED) != 0;
         let needed = if feedback { needed | (DISABLED & s.provided) } else { needed };
@@ -426,7 +426,7 @@ impl Eval for Layered {
 
 /// 有状态的属性设到元素上：平时的值是样式对象给的，没给时是元素上原来的，元素上也没有时是注册表里的默认值。
 /// 返回用的平时的值和建出来的绑定的身份
-fn combine(id: PropId, base: Option<&Decl>, layers: &[(Gate, &Decl)], el: &mut Element, states: &States) -> (Decl, Option<*const ()>) {
+fn combine(id: PropId, base: Option<&Decl>, layers: &[(Gate, &Decl)], el: &mut Element, states: &States, inline: bool) -> (Decl, Option<*const ()>) {
     let base = match base {
         Some(d) => d.value.clone(),
         None => match el.props.take(id) {
@@ -437,7 +437,7 @@ fn combine(id: PropId, base: Option<&Decl>, layers: &[(Gate, &Decl)], el: &mut E
     let layers: Box<[(Gate, Value)]> = layers.iter().map(|(g, d)| (*g, d.value.clone())).collect();
     let slot = bind_layers(id, base.clone(), layers, states);
     let identity = slot.identity();
-    el.props.put(id, slot, true);
+    el.props.put(id, slot, !inline);
     (Decl { id, value: base }, identity)
 }
 
@@ -498,8 +498,35 @@ fn holds(el: &Element, id: PropId, identity: *const ()) -> bool {
 #[derive(Clone, Default)]
 pub struct Style(Option<Rc<Inner>>);
 
+/// 声明式样式或视图元素在一份源文件快照里的位置。
+#[cfg(feature = "inspect")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyleOrigin {
+    /// 源文件路径。
+    pub file: Rc<str>,
+    /// 属性名，空字符串标记元素本身。
+    pub property: String,
+    /// 属性值的 UTF-8 字节范围，末端不含。
+    pub range: [usize; 2],
+    /// 从 1 开始的行号。
+    pub line: u32,
+    /// 从 1 开始的字符列。
+    pub column: u32,
+    /// 文件快照标识。
+    pub stamp: u64,
+    /// 是否为可直接替换的声明值。
+    pub writable: bool,
+    /// 直接写在元素上的属性，组合值需要用引号包围。
+    pub attribute: bool,
+}
+
+#[cfg(feature = "inspect")]
+pub(crate) type SourceMap = Rc<dyn Fn() -> Vec<StyleOrigin>>;
+
 #[derive(Clone, Default)]
 struct Inner {
+    #[cfg(feature = "inspect")]
+    sources: Option<SourceMap>,
     /// 在源码哪一行建的：`Style::new()` 的那一行；`a + &b` 是 `a` 的
     #[cfg(feature = "inspect")]
     origin: Option<&'static std::panic::Location<'static>>,
@@ -639,14 +666,31 @@ impl Style {
         self.0.as_ref().is_none_or(|s| s.base.is_empty() && s.layers.is_empty() && s.animations.is_empty() && s.extras.is_empty())
     }
 
+    /// 给调试器提供声明范围。只在查看该节点时读取。
+    #[cfg(feature = "inspect")]
+    pub fn with_source_map(mut self, read: impl Fn() -> Vec<StyleOrigin> + 'static) -> Self {
+        self.inner().sources = Some(Rc::new(read));
+        self
+    }
+
+    #[cfg(feature = "inspect")]
+    pub(crate) fn source_map(&self) -> Option<SourceMap> {
+        self.0.as_ref()?.sources.clone()
+    }
+
     fn inner(&mut self) -> &mut Inner {
         let inner = Rc::make_mut(self.0.get_or_insert_with(Default::default));
         inner.part_name = None;
         inner
     }
 
+    fn put_slot(&mut self, id: PropId, slot: Slot) {
+        let base = &mut self.inner().base;
+        id.assign(slot, |id, slot| put(base, Decl { id, value: Value::from_slot(slot) }));
+    }
+
     fn decl(mut self, id: PropId, slot: Slot) -> Self {
-        put(&mut self.inner().base, Decl { id, value: Value::from_slot(slot) });
+        self.put_slot(id, slot);
         self
     }
 
@@ -772,6 +816,8 @@ impl Style {
             return self.clone();
         }
         let mut out = Inner::default();
+        #[cfg(feature = "inspect")]
+        { out.sources = inner.sources.clone(); }
         if !inner.base.is_empty() || !inner.animations.is_empty() {
             out.merge_layer(Gate::of(mask), &inner.base, &inner.animations);
         }
@@ -803,7 +849,7 @@ impl Style {
             scratch = self.apply_plain(scratch);
         } else {
             let mut applied = Vec::new();
-            scratch = inner.apply_layers(scratch, states, &mut applied);
+            scratch = inner.apply_layers(scratch, states, &mut applied, &[]);
         }
         (scratch.props, scratch.animations)
     }
@@ -827,7 +873,7 @@ impl Inner {
     fn merge(&mut self, other: &Inner, cond: Conds) {
         for decl in &other.base {
             // 这里悬停、按下时换底色，后面只换了平时的底色：配着旧底色的反馈让掉，换成按新底色算出来的（后面自己写了的再盖过它）
-            let derived = if decl.id == PropId::BACKGROUND { self.feedback_gates(decl.id) } else { SmallVec::new() };
+            let derived = if decl.id == PropId::BACKGROUND { self.feedback_gates(decl.id) } else { InlineVec::new() };
             self.yield_layers(decl.id, 0, cond);
             for gate in derived {
                 if let Some(value) = derived_background(&decl.value, if gate.mask == PRESSED { PRESSED_SHIFT } else { HOVER_SHIFT }) {
@@ -866,8 +912,8 @@ impl Inner {
 
     /// 平时的样子上只有悬停、按下（可以带焦点）的层里设了 `id` 的：按它们的悬停、按下各补一层算出来的底色，
     /// 补的层带着原来那层的条件
-    fn feedback_gates(&self, id: PropId) -> SmallVec<[Gate; 2]> {
-        let mut gates = SmallVec::new();
+    fn feedback_gates(&self, id: PropId) -> InlineVec<Gate, 2> {
+        let mut gates = InlineVec::new();
         for l in self.layers.iter().filter(|l| l.gate.mask & !FEEDBACK == 0 && l.decls.iter().any(|d| d.id == id)) {
             for mask in [HOVERED, PRESSED].into_iter().filter(|m| l.gate.mask & m != 0) {
                 let gate = Gate { mask, ..l.gate };
@@ -883,7 +929,7 @@ impl Inner {
     /// （空了的层也去掉）。多出勾选、选中、展开、禁用的组合是别的样子，留着。
     /// `cond` 不是 0 时（`style_when`）不去掉，挪到"这个条件不成立时"的层里
     fn yield_layers(&mut self, id: PropId, mask: u16, cond: Conds) {
-        let mut moved: SmallVec<[(Gate, Decl); 2]> = SmallVec::new();
+        let mut moved: InlineVec<(Gate, Decl), 2> = InlineVec::new();
         for layer in &mut self.layers {
             if layer.gate.mask & mask == mask
                 && layer.gate.mask & !mask & !FEEDBACK == 0
@@ -940,7 +986,7 @@ impl Inner {
 
     /// 有状态的样式：只看可能成立的状态（不会出现的状态不建绑定），有状态的属性各一个绑定，其余照常设。
     /// 返回建了绑定的属性
-    fn apply_layers(&self, mut el: Element, states: &States, applied: &mut Vec<Applied>) -> Element {
+    fn apply_layers(&self, mut el: Element, states: &States, applied: &mut Vec<Applied>, replaced: &[Decl]) -> Element {
         let live = states.live();
         let layers = || self.layers.iter().filter(move |l| l.gate.mask & !live == 0);
         let mut keyed = PropSet::EMPTY;
@@ -969,7 +1015,10 @@ impl Inner {
                 picked.clear();
                 picked.extend(layers().filter_map(|l| l.decls.iter().find(|d| d.id == key).map(|d| (l.gate, d))));
                 let base = self.base.iter().find(|d| d.id == key);
-                let (base, id) = combine(key, base, &picked, &mut el, states);
+                // 只有无条件声明才替换行内基值。条件和状态层沿用它时，挂载阶段
+                // 必须保留整个绑定，避免样式表重算时丢掉原来的行内值。
+                let inline = el.props.get(key).is_some_and(|e| !e.span) && !replaced.iter().any(|d| d.id == key);
+                let (base, id) = combine(key, base, &picked, &mut el, states, inline);
                 if let Some(id) = id {
                     let layers = picked.iter().map(|(g, d)| (*g, (*d).clone())).collect();
                     applied.push(Applied { key, base, layers, id });
@@ -1035,25 +1084,31 @@ impl Style {
         self.width(width).height(height)
     }
 
-    /// 宽度撑满父元素，同 [`Element::full_width`]
-    pub fn full_width(self, full: bool) -> Self {
-        self.width(if full { pct(100) } else { Length::Auto })
+    crate::layout::layout_methods!(put_slot);
+
+    /// 缩放和旋转的中心，同 [`Element::transform_origin`]。
+    pub fn transform_origin(self, x: impl IntoProp<f32>, y: impl IntoProp<f32>) -> Self {
+        self.transform_origin_x(x).transform_origin_y(y)
     }
 
-    /// 高度撑满父元素，同 [`Element::full_height`]
-    pub fn full_height(self, full: bool) -> Self {
-        self.height(if full { pct(100) } else { Length::Auto })
+    /// 兄弟元素之间的叠放次序，同 [`Element::stack_order`]。
+    pub fn stack_order(self, order: impl crate::IntoStackOrder) -> Self {
+        self.set(crate::property::STACK_ORDER, order.into_stack_order())
     }
 
-    /// 宽高都撑满父元素
-    pub fn full_size(self, full: bool) -> Self {
-        self.full_width(full).full_height(full)
+    /// 同时指定着色器和参数，同 [`Element::shader`]。
+    pub fn shader(self, shader: &crate::Shader, params: impl IntoProp<[f32; 4]>) -> Self {
+        self.set(crate::property::SHADER, shader.clone()).shader_params(params)
     }
 
-    /// 四边相同的外边距，同 [`Element::margin`]
-    pub fn margin<L: Into<Length> + 'static>(self, margin: impl IntoProp<L>) -> Self {
-        let [left, right, top, bottom] = split(margin.into_slot(L::into));
-        self.decl(PropId::MARGIN_LEFT, left).decl(PropId::MARGIN_RIGHT, right).decl(PropId::MARGIN_TOP, top).decl(PropId::MARGIN_BOTTOM, bottom)
+    /// 图片在内容区中的对齐位置，同 [`Element::image_position`]。
+    pub fn image_position(self, x: impl IntoProp<f32>, y: impl IntoProp<f32>) -> Self {
+        self.image_position_x(x).image_position_y(y)
+    }
+
+    /// 路径描边的起止比例，同 [`Element::stroke_range`]。
+    pub fn stroke_range(self, start: impl IntoProp<f32>, end: impl IntoProp<f32>) -> Self {
+        self.stroke_start(start).stroke_end(end)
     }
 
     /// 边框：宽度和颜色（纯色或渐变）
@@ -1078,7 +1133,11 @@ impl Style {
     ///     .hovered(|s| s.background(Color::hex(0xf0f2f5)));
     /// ```
     pub fn transition(mut self, property: Property, curve: impl Into<Curve>) -> Self {
-        put_animation(&mut self.inner().animations, property, curve.into());
+        let curve = curve.into();
+        let animations = &mut self.inner().animations;
+        for &id in property.id().targets() {
+            put_animation(animations, Property::from_id(id).expect("过渡目标可动画"), curve);
+        }
         self
     }
 }
@@ -1116,8 +1175,17 @@ impl Element {
     /// column().style(&card).child(text("卡片")).on_click(|| println!("点了"));
     /// column().style(&card).background(Color::hex(0xf6f7f9));   // 这一张换个底色，悬停照样变描边
     /// ```
-    pub fn style(self, style: &Style) -> Self {
-        self.style_with(style, &States::new())
+    /// 可以直接绑定样式信号或闭包。切换样式时保留节点，移除的属性回到下一层。
+    pub fn style(mut self, style: impl IntoProp<Style>) -> Self {
+        match style.into_prop() {
+            Prop::Static(style) => self.style_with(&style, &States::new()),
+            Prop::Dynamic(read) => {
+                let sheet = self.sheet.get_or_insert_with(Default::default);
+                let index = self.applied_styles.len() + sheet.bound_styles.len();
+                sheet.bound_styles.push((index, read));
+                self
+            }
+        }
     }
 
     /// 按给出的状态用样式对象：自己的元素有"选中""勾选""展开"时交给它（见 [`States`]）。
@@ -1208,7 +1276,8 @@ impl Element {
         if !other.base.is_empty() || !other.layers.is_empty() || !other.animations.is_empty() {
             el.applied_styles.push((style.clone(), external_states.clone(), on));
         }
-        let mut el = inner.apply_layers(el, &states, &mut applied);
+        let replaced = if cond == 0 { other.base.as_slice() } else { &[] };
+        let mut el = inner.apply_layers(el, &states, &mut applied, replaced);
         // 记下用的状态（控件给的勾选、选中这些）：构建出来的元素上后面再用样式对象时照样有
         el.interaction().memo = Some(Box::new(StyleMemo { applied, states }));
         el
@@ -1281,4 +1350,8 @@ fn wire(f: Rc<dyn Eval>, write: impl Fn(bool) + 'static) -> Slot {
         }
     });
     Slot::Shared(f)
+}
+
+impl IntoProp<Style> for &Style {
+    fn into_prop(self) -> Prop<Style> { Prop::Static(self.clone()) }
 }

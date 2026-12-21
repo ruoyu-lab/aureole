@@ -438,7 +438,7 @@ pub fn is_low_power_mode() -> bool {
     });
     // 开发工具在模拟低电量
     #[cfg(feature = "devtools")]
-    if devtools::perf::low_power() {
+    if devtools::perf::is_low_power_mode() {
         return true;
     }
     forced.unwrap_or_else(|| platform::with_backend(|backend| backend.environment().is_low_power_mode()))

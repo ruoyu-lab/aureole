@@ -10,7 +10,7 @@ use aureole_kit::{Menu, menu};
 
 use crate::options::DockMenuContext;
 use crate::controller::Dock;
-use crate::model::{DockPlacement, DockSide, GroupLocation};
+use crate::model::{DockPlacement, Side, GroupLocation};
 use crate::ops;
 
 /// 宿主自定义菜单钩子：收到触发上下文和默认菜单，返回最终要显示的菜单（`None` 表示不弹出）。
@@ -96,12 +96,12 @@ pub(crate) fn build_tab_menu(dock: &Dock, panel_id: &str, hook: Option<&DockMenu
 
     m = m
         .item(texts.split_right.clone(), move || {
-            d5.move_panel(&pid5, DockPlacement::side(&gid5, DockSide::Right));
+            d5.move_panel(&pid5, DockPlacement::side(&gid5, Side::Right));
         })
         .icon(icons::columns_2)
         .disabled(!can_split)
         .item(texts.split_down.clone(), move || {
-            d6.move_panel(&pid6, DockPlacement::side(&gid6, DockSide::Bottom));
+            d6.move_panel(&pid6, DockPlacement::side(&gid6, Side::Bottom));
         })
         .icon(icons::rows_2)
         .disabled(!can_split)
@@ -117,7 +117,7 @@ pub(crate) fn build_tab_menu(dock: &Dock, panel_id: &str, hook: Option<&DockMenu
     } else {
         let d = dock.clone();
         let gid = group_id.clone();
-        m = m.item(texts.dock.clone(), move || d.dock_group(&gid, DockSide::Right)).icon(icons::panel_right);
+        m = m.item(texts.dock.clone(), move || d.dock_group(&gid, Side::Right)).icon(icons::panel_right);
     }
 
     if can_popout {
@@ -183,7 +183,7 @@ pub(crate) fn build_group_menu(dock: &Dock, group_id: &str, hook: Option<&DockMe
     } else {
         let d = dock.clone();
         let gid = group_id.to_owned();
-        m = m.item(texts.dock.clone(), move || d.dock_group(&gid, DockSide::Right)).icon(icons::panel_right);
+        m = m.item(texts.dock.clone(), move || d.dock_group(&gid, Side::Right)).icon(icons::panel_right);
     }
 
     let sole_popout = ops::is_sole_popout_group(&layout, group_id);

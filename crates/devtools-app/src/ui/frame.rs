@@ -2,6 +2,8 @@
 //! 编码和提交、呈现），竖线是预算；为什么重画（整份重建还是只补了几块、谁引起的）、此刻的合成层和分组的纹理用了几次缓存；
 //! 为什么布局（哪个元素、什么变了）。指着一行，应用的窗口里框出那个元素，点了选中它。
 
+mod geometry;
+
 use aureole::prelude::*;
 use devtools::protocol::{FrameSample, PaintCauseInfo};
 
@@ -58,7 +60,7 @@ pub fn view(model: Model, n: u64) -> Element {
         summary = summary.child(dot()).child(text("只有渲染线程画了（主线程卡着，或者只有合成层在动）"));
     }
     summary = summary.child(dot()).child(match &frame.paint {
-        Some(p) if p.only_inspector() => chip("开发工具画框", false),
+        Some(p) if p.is_inspector_only() => chip("开发工具画框", false),
         Some(p) if p.rebuilt => chip("整份重建", true),
         Some(p) => chip(format!("只补了 {} 处", p.causes.iter().filter(|c| c.patch).count().max(1)), false),
         None => chip("主线程没重画", false),
@@ -71,6 +73,7 @@ pub fn view(model: Model, n: u64) -> Element {
     column()
         .name("frame-view")
         .child(Header { path: None, title: Box::new(move || format!("第 {n} 帧")), rest: Box::new(move || format!("{total:.1} ms")), line: summary, actions }.view())
+        .child(geometry::view(model, n, frame.geometry.clone()))
         .child(section("主线程", format!("竖线是 {budget:.1} ms 的预算"), phases(&main, frame.main.map(|m| m.total + m.input), budget, "这一帧主线程没出帧")))
         .child(section("渲染线程", "", phases(&render_pieces(&frame), frame.render.map(|r| r.total), budget, "画面没变，没交给渲染线程")))
         .child(section(repaint_title(&frame), "指着一行，应用里框出它", repaints(model, &frame)))
@@ -109,7 +112,7 @@ fn phases(pieces: &[Piece], total: Option<f32>, budget: f32, missing: &'static s
 
 fn repaint_title(frame: &FrameSample) -> &'static str {
     match &frame.paint {
-        Some(p) if p.rebuilt && !p.only_inspector() => "为什么整份重建",
+        Some(p) if p.rebuilt && !p.is_inspector_only() => "为什么整份重建",
         Some(p) if !p.rebuilt => "补了谁",
         _ => "重画",
     }
@@ -150,7 +153,7 @@ fn repaints(model: Model, frame: &FrameSample) -> Element {
         let note = if frame.main.is_none() { "主线程没参与：只有合成层上的动画在渲染线程上走" } else { "显示列表没变：只有合成层上的动画、滚动在渲染线程上走，或者什么都没变" };
         return column().child(theme::empty(note));
     };
-    if paint.only_inspector() {
+    if paint.is_inspector_only() {
         return column().child(theme::empty("只是开发工具在应用里画框、闪一下引起的（不是应用的）"));
     }
     let shown: Vec<&PaintCauseInfo> = paint.causes.iter().filter(|c| !c.inspector).collect();

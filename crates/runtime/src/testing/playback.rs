@@ -7,7 +7,7 @@ use aureole_core::host::{self, FrameReport, HostWindow, WindowHost};
 use aureole_core::kinds::NextFrame;
 use aureole_core::testing::Source;
 use aureole_core::{GesturePhase, InputEvent, InputKind, MouseButton, WheelDelta};
-use smallvec::SmallVec;
+use aureole_inline::InlineVec;
 
 use crate::window::{self, WindowHandle};
 
@@ -95,7 +95,7 @@ pub fn replay_frame(window: WindowHandle, inputs: impl IntoIterator<Item = Windo
     true
 }
 
-type Batch = SmallVec<[WindowInput; 2]>;
+type Batch = InlineVec<WindowInput, 2>;
 
 #[derive(Default)]
 pub(crate) struct Playback {

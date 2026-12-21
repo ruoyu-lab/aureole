@@ -14,9 +14,9 @@
 //!
 //! 没有行内元素的应用只多几次"表是空的"判断。
 
-use smallvec::SmallVec;
+use aureole_inline::InlineVec;
 
-use slotmap::SecondaryMap;
+use arena::Table;
 
 use super::{FocusCallbacks, NodeId, Tree, TreeRef};
 use crate::geometry::Affine;
@@ -31,7 +31,7 @@ pub(super) struct Inlines {
     /// 排好 `hosts` 时树的结构版本
     sorted: Option<u64>,
     /// 设了 [`crate::Element::inline_align`] 的元素
-    aligns: SecondaryMap<NodeId, InlineAlign>,
+    aligns: Table<NodeId, InlineAlign>,
 }
 
 impl Inlines {
@@ -66,9 +66,9 @@ pub(super) fn attach(tree: &TreeRef, id: NodeId, children: &[(usize, NodeId)]) {
 }
 
 /// 文字卸载时：被截掉的行内元素不在子元素里，要另外卸载
-pub(super) fn hidden_children(kind: Option<&dyn ElementKind>) -> SmallVec<[NodeId; 4]> {
+pub(super) fn hidden_children(kind: Option<&dyn ElementKind>) -> InlineVec<NodeId, 4> {
     let rich = kind.and_then(|kind| kind.downcast_ref::<TextBlock>()).and_then(TextBlock::rich);
-    rich.map_or_else(SmallVec::new, |rich| rich.inlines().iter().filter(|slot| !slot.shown).map(|slot| slot.node).collect())
+    rich.map_or_else(InlineVec::new, |rich| rich.inlines().iter().filter(|slot| !slot.shown).map(|slot| slot.node).collect())
 }
 
 /// Tab 在又有链接又有能拿焦点的行内元素的文字里停留的地方
@@ -109,7 +109,7 @@ impl Tree {
     fn measure_host(&mut self, host: NodeId, force: bool) -> bool {
         let Some(rich) = self.rich_of(host) else { return false };
         let width = rich.inline_available();
-        let children: SmallVec<[NodeId; 4]> = rich.inlines().iter().map(|slot| slot.node).collect();
+        let children: InlineVec<NodeId, 4> = rich.inlines().iter().map(|slot| slot.node).collect();
         let mut changed = false;
         for (k, child) in children.into_iter().enumerate() {
             let Some(layout) = self.nodes.get(child).map(|node| node.layout) else { continue };
@@ -147,7 +147,7 @@ impl Tree {
                 y += layout.location.y;
             }
             if let Some((first, _)) = self.nodes.element_kind(current).and_then(|kind| kind.baselines()) {
-                return Some(y + layout.padding.top + layout.border.top + first);
+                return Some(y + layout.padding.top + first);
             }
             current = *node.children.first()?;
         }
@@ -199,8 +199,8 @@ impl Tree {
     /// 焦点在被截掉的元素上时交出去
     fn update_shown_inlines(&mut self, host: NodeId) {
         self.rebuild_children(host);
-        let hidden: SmallVec<[NodeId; 4]> =
-            self.rich_of(host).map_or_else(SmallVec::new, |rich| rich.inlines().iter().filter(|slot| !slot.shown).map(|slot| slot.node).collect());
+        let hidden: InlineVec<NodeId, 4> =
+            self.rich_of(host).map_or_else(InlineVec::new, |rich| rich.inlines().iter().filter(|slot| !slot.shown).map(|slot| slot.node).collect());
         if let Some(focused) = self.router.focused()
             && hidden.iter().any(|&child| self.nodes.is_within(focused, child))
         {
@@ -210,7 +210,7 @@ impl Tree {
     }
 
     /// 展开文字的子元素时（`rebuild_children`）：行内元素不进布局树，截掉的不算子元素
-    pub(super) fn filter_inline_children(&self, id: NodeId, children: &mut Vec<NodeId>, layouts: &mut Vec<taffy::NodeId>) {
+    pub(super) fn filter_inline_children(&self, id: NodeId, children: &mut super::node::Children, layouts: &mut Vec<crate::layout_types::NodeId>) {
         if !self.inlines.is_host(id) {
             return;
         }
@@ -226,8 +226,8 @@ impl Tree {
     }
 
     /// 显示着的行内元素和它们的外边距盒左上角（布局坐标）
-    pub(super) fn inline_origins(&self, host: NodeId) -> SmallVec<[(NodeId, [f32; 2]); 4]> {
-        let (Some(node), Some(rich)) = (self.nodes.get(host), self.rich_of(host)) else { return SmallVec::new() };
+    pub(super) fn inline_origins(&self, host: NodeId) -> InlineVec<(NodeId, [f32; 2]), 4> {
+        let (Some(node), Some(rich)) = (self.nodes.get(host), self.rich_of(host)) else { return InlineVec::new() };
         let [left, top, ..] = self.nodes.insets(host);
         let origin = [node.bounds.x + left, node.bounds.y + top];
         rich.inlines().iter().filter(|slot| slot.shown).map(|slot| (slot.node, [origin[0] + slot.at[0], origin[1] + slot.at[1]])).collect()
@@ -290,7 +290,7 @@ impl Tree {
     pub(super) fn refresh_inline_copy(&mut self) {
         for host in self.inlines.hosts.clone() {
             let Some(rich) = self.rich_of(host) else { continue };
-            let copies: SmallVec<[String; 4]> = rich.inlines().iter().map(|slot| self.inline_copy_text(slot.node)).collect();
+            let copies: InlineVec<String, 4> = rich.inlines().iter().map(|slot| self.inline_copy_text(slot.node)).collect();
             let Some(rich) = self.text_block_mut(host).and_then(TextBlock::rich_mut) else { continue };
             for (k, copy) in copies.into_iter().enumerate() {
                 rich.set_inline_copy(k, copy);
@@ -316,7 +316,7 @@ impl Tree {
         let [left, top, ..] = self.nodes.insets(id);
         let origin = [node.bounds.x + left, node.bounds.y + top];
         for column in block.selected_inline_columns() {
-            let rect = parley::BoundingBox::new(column.x as f64, column.y as f64, (column.x + column.width) as f64, (column.y + column.height) as f64);
+            let rect = crate::typeset::BoundingBox::new(column.x as f64, column.y as f64, (column.x + column.width) as f64, (column.y + column.height) as f64);
             let mut quad = crate::editor::selection_quad(origin, rect, local, fill, opacity);
             quad.layer = layer;
             quad.clip = clip;

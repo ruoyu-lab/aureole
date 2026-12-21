@@ -562,7 +562,7 @@ impl Dialog {
             } else {
                 el.width(move || width.min((window_size()[0] - 32.0).max(240.0)))
             };
-            el = el.child(header).child(scroll_y(body).max_height(limit).min_height(0));
+            el = el.child(header).child(scroll_y_fit(body).max_height(limit).min_height(0));
             if let Some(note) = &note {
                 el = el.accessibility_description(note.clone());
             }

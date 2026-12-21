@@ -1,4 +1,4 @@
-//! 字形栅格化：skrifa（和 parley 用的是同一版）读轮廓、彩色图层和位图，zeno 把轮廓画成遮罩。
+//! 字形栅格化：Skrifa 和 read-fonts 读轮廓、彩色图层和位图，aureole-raster 把轮廓画成遮罩。
 //!
 //! 一个字形依次试三种来源，第一种有这个字形的就用：COLRv0 的彩色图层（Windows 的 Segoe UI Emoji），
 //! sbix、CBDT 里的 PNG 位图（macOS 的 Apple Color Emoji、Linux 上常见的 Noto Color Emoji），普通轮廓。COLRv1 的渐变不画：
@@ -11,14 +11,16 @@
 use std::io::Cursor;
 use std::ops::Range;
 
-use skrifa::instance::{LocationRef, NormalizedCoord, Size};
-use skrifa::outline::{DrawSettings, OutlineGlyphCollection, OutlinePen};
-use skrifa::raw::tables::bitmap::{BitmapContent, BitmapDataFormat, BitmapMetrics};
-use skrifa::raw::tables::sbix;
-use skrifa::raw::{FontRef, TableProvider};
-use skrifa::string::StringId;
-use skrifa::{GlyphId, MetadataProvider, Tag};
-use zeno::{Angle, Bounds, Format, Mask, Origin, Placement, Point, Scratch, Transform, Vector, Verb};
+use read_fonts::{
+    TableProvider,
+    model::glyph::{
+        bitmap::{BitmapSource, Pixels},
+        outline::{DrawMemory, DrawOptions, PathSink},
+    },
+    types::NameId,
+};
+use skrifa::{Font, GlyphId};
+use raster::{Command, Fill, Mask, Placement, Point, Target};
 
 /// 彩色图层里用文字本身颜色的那层画成的颜色（不知道文字的颜色，用灰色）
 const FOREGROUND: [u8; 4] = [128, 128, 128, 255];
@@ -45,15 +47,38 @@ fn checked_side(value: f32) -> Option<u32> {
     (px > 0 && px <= MAX_COLOR_GLYPH_SIDE).then_some(px)
 }
 
-/// 栅格化一个字形要的：字形号、字号（物理像素）、可变字体的坐标（F2Dot14 的位）、横向的亚像素偏移（物理像素），
+/// 栅格化一个字形要的：字形号、字号（物理像素）、横向的亚像素偏移（物理像素），
 /// 合成的粗体和斜体（倾斜的角度，0 是不倾斜）
-pub(super) struct GlyphRequest<'a> {
+pub(super) struct GlyphRequest {
     pub glyph: u32,
     pub size: f32,
-    pub coords: &'a [i16],
     pub offset: f32,
     pub embolden: bool,
+    #[cfg(target_os = "macos")]
+    pub smooth: bool,
     pub skew: i8,
+}
+
+enum Weight {
+    Original,
+    Synthetic(f32),
+    #[cfg(target_os = "macos")]
+    Smooth(f32),
+}
+
+impl GlyphRequest {
+    fn weight(&self) -> Weight {
+        #[cfg(target_os = "macos")]
+        if self.smooth {
+            #[cfg(feature = "glyph-probe")]
+            if crate::testing::glyph_probe::original() {
+                return Weight::Original;
+            }
+            // 对齐 CoreText 的字体平滑。按物理字号增长，大字号封顶，见 font_calibration。
+            return Weight::Smooth((self.size * 0.01).min(0.23));
+        }
+        Weight::Original
+    }
 }
 
 /// 画好的字形：遮罩（每像素一个字节）或者彩色图（RGBA），位置相对笔的位置（`top` 朝上）。
@@ -69,9 +94,9 @@ pub(super) struct GlyphImage<'a> {
 
 /// 栅格化用的缓冲，每个 [`super::TextSystem`] 一份，反复用不再分配
 pub(super) struct Rasterizer {
-    scratch: Scratch,
+    scratch: raster::Rasterizer,
     outline: Outline,
-    coords: Vec<NormalizedCoord>,
+    work: Vec<u8>,
     /// 画好的图
     image: Vec<u8>,
     /// 彩色字形一层的遮罩；位图要缩放时是解出来的原图
@@ -83,41 +108,37 @@ pub(super) struct Rasterizer {
 impl Rasterizer {
     pub fn new() -> Self {
         Self {
-            scratch: Scratch::new(),
+            scratch: raster::Rasterizer::default(),
             outline: Outline::default(),
-            coords: Vec::new(),
+            work: Vec::new(),
             image: Vec::new(),
             layer: Vec::new(),
             resized: Vec::new(),
         }
     }
 
-    /// 画字体 `data`（字体集里第 `index` 个）里的一个字形。哪种来源都没有这个字形、或者画出来是空的（空格）时是 `None`
-    pub fn render(&mut self, data: &[u8], index: u32, request: &GlyphRequest) -> Option<GlyphImage<'_>> {
-        let font = FontRef::from_index(data, index).ok()?;
-        let outlines = font.outline_glyphs();
-        let has_outlines = outlines.format().is_some();
-        let has_layers = font.table_data(Tag::new(b"COLR")).is_some() && font.table_data(Tag::new(b"CPAL")).is_some();
-        let bitmaps = Bitmaps::of(&font);
+    /// 复用排版选中的字体实例。没有这个字形或只含空轮廓时返回 None。
+    pub fn render(&mut self, font: &Font, request: &GlyphRequest) -> Option<GlyphImage<'_>> {
+        let has_outlines = font.outline_glyphs().source().is_some();
+        let has_layers = !font.color_glyphs().is_empty() && !font.palettes().is_empty();
+        let bitmaps = font.bitmap_strikes().source();
         let glyph = GlyphId::new(request.glyph);
-        let size = if request.size > 0.0 { Size::new(request.size) } else { Size::unscaled() };
-        self.coords.clear();
-        self.coords.extend(request.coords.iter().map(|&c| NormalizedCoord::from_bits(c)));
+        let size = (request.size > 0.0).then_some(request.size);
         // 轮廓坐标 y 朝上：x 加上 y·tan(角度)，上端往右倒
-        let skew = (request.skew != 0).then(|| Transform::skew(Angle::from_degrees(request.skew as f32), Angle::from_degrees(0.0)));
-        let offset = Vector::new(request.offset, 0.0);
+        let skew = (request.skew as f32).to_radians().tan();
+        let offset = request.offset;
 
         // 合成粗体只对普通的轮廓有意义：字体带着彩色字形、位图时不加粗
         let (color, placement) = if request.embolden && has_outlines && !has_layers && bitmaps.is_none() {
-            (false, self.outline_mask(&outlines, glyph, size, Some(request.size / 40.0), skew, offset)?)
-        } else if has_layers && let Some(placement) = self.color_layers(&font, &outlines, glyph, size, skew, offset) {
+            (false, self.outline_mask(font, glyph, size, Weight::Synthetic(request.size / 40.0), skew, offset)?)
+        } else if has_layers && let Some(placement) = self.color_layers(font, glyph, size, skew, offset) {
             (true, placement)
         } else if let Some(bitmaps) = bitmaps
-            && let Some(placement) = self.color_bitmap(&font, bitmaps, glyph, request.size)
+            && let Some(placement) = self.color_bitmap(font, bitmaps, glyph, request.size)
         {
             (true, placement)
         } else if has_outlines {
-            (false, self.outline_mask(&outlines, glyph, size, None, skew, offset)?)
+            (false, self.outline_mask(font, glyph, size, request.weight(), skew, offset)?)
         } else {
             return None;
         };
@@ -128,62 +149,72 @@ impl Rasterizer {
         Some(GlyphImage { color, left, top, width, height, data: &self.image })
     }
 
-    /// 普通轮廓画成遮罩，`bold` 是加粗的强度。字体里没有这个字形的轮廓时是 `None`
+    /// 普通轮廓画成遮罩。字体里没有这个字形的轮廓时是 `None`
     fn outline_mask(
         &mut self,
-        outlines: &OutlineGlyphCollection,
+        font: &Font,
         glyph: GlyphId,
-        size: Size,
-        bold: Option<f32>,
-        skew: Option<Transform>,
-        offset: Vector,
+        size: Option<f32>,
+        weight: Weight,
+        skew: f32,
+        offset: f32,
     ) -> Option<Placement> {
         let outline = &mut self.outline;
         outline.clear();
-        if !outline.draw(outlines, glyph, size, &self.coords, None) {
+        if !outline.draw(font, glyph, size, &mut self.work, None) {
             return None;
         }
-        if let Some(strength) = bold {
-            embolden(&mut outline.points, &outline.verbs, strength);
+        match weight {
+            Weight::Original => {}
+            Weight::Synthetic(strength) => embolden(&mut outline.points, &outline.verbs, strength, strength),
+            #[cfg(target_os = "macos")]
+            Weight::Smooth(strength) => embolden(&mut outline.points, &outline.verbs, strength, 0.0),
         }
-        outline.transform(skew);
-        Some(mask(&outline.points, &outline.verbs, offset, &mut self.scratch, &mut self.image))
+        outline.skew(skew);
+        mask(&outline.points, &outline.verbs, offset, &mut self.scratch, &mut self.image)
     }
 
     /// COLRv0 的彩色图层：每层一个字形的轮廓、一个调色板（第一个）里的颜色，从下往上叠成 RGBA。
     /// 这个字形没有 COLRv0 的图层（包括只有 COLRv1 的）、或者有一层画不出时是 `None`
     fn color_layers(
         &mut self,
-        font: &FontRef,
-        outlines: &OutlineGlyphCollection,
+        font: &Font,
         glyph: GlyphId,
-        size: Size,
-        skew: Option<Transform>,
-        offset: Vector,
+        size: Option<f32>,
+        skew: f32,
+        offset: f32,
     ) -> Option<Placement> {
-        let glyph = u16::try_from(glyph.to_u32()).ok()?;
-        let colr = font.colr().ok()?;
+        let gid = u16::try_from(glyph.to_u32()).ok()?;
+        let colr = font.tables().colr().ok()?;
         let bases = colr.base_glyph_records()?.ok()?;
-        let base = &bases[bases.binary_search_by_key(&glyph, |base| base.glyph_id().to_u16()).ok()?];
+        let base = &bases[bases.binary_search_by_key(&gid, |g| g.glyph_id().to_u16()).ok()?];
         let first = base.first_layer_index() as usize;
         let layers = colr.layer_records()?.ok()?.get(first..first + base.num_layers() as usize)?;
         let outline = &mut self.outline;
         outline.clear();
         for layer in layers {
-            let color = (layer.palette_index() != 0xFFFF).then_some(layer.palette_index());
-            if !outline.draw(outlines, layer.glyph_id().into(), size, &self.coords, color) {
+            let index = layer.palette_index();
+            let color = (index != 0xFFFF).then_some(index);
+            if !outline.draw(font, layer.glyph_id().into(), size, &mut self.work, color) {
                 return None;
             }
         }
-        outline.transform(skew);
-        let palette = Palette::first(font);
+        outline.skew(skew);
+        let palette = font.palettes().get(0);
 
         // 整张图的范围按所有层的点（包括控制点）算
-        let bounds = Bounds::from_points(&outline.points);
-        let x = (bounds.min.x + offset.x).floor() as i32;
-        let y = (bounds.min.y + offset.y).ceil() as i32;
-        let width = checked_side(bounds.width().ceil())?;
-        let height = checked_side(bounds.height().ceil())?;
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for &[x, y] in &outline.points {
+            min[0] = min[0].min(x + offset);
+            min[1] = min[1].min(y);
+            max[0] = max[0].max(x + offset);
+            max[1] = max[1].max(y);
+        }
+        let x = min[0].floor() as i32;
+        let top = max[1].ceil() as i32;
+        let width = checked_side(max[0].ceil() - min[0].floor())?;
+        let height = checked_side(max[1].ceil() - min[1].floor())?;
         let bytes = checked_rgba_bytes(width, height)?;
         self.image.clear();
         self.image.resize(bytes, 0);
@@ -191,49 +222,53 @@ impl Rasterizer {
         for &(points, verbs, color) in &outline.layers {
             let path = (&outline.points[start.0..points], &outline.verbs[start.1..verbs]);
             start = (points, verbs);
-            let placement = mask(path.0, path.1, offset, &mut self.scratch, &mut self.layer);
+            let placement = mask(path.0, path.1, offset, &mut self.scratch, &mut self.layer)?;
             let color = match (color, &palette) {
-                (Some(index), Some(palette)) => palette.color(index),
+                (Some(index), Some(palette)) => palette.colors().get(index as usize)
+                    .map_or([0; 4], |c| [c.red, c.green, c.blue, c.alpha]),
                 _ => FOREGROUND,
             };
-            let at = [placement.left.wrapping_sub(x), (height as i32 + y).wrapping_sub(placement.top)];
+            let at = [placement.left.checked_sub(x)?, top.checked_sub(placement.top)?];
             blit(&self.layer, [placement.width, placement.height], at, color, &mut self.image, [width, height]);
         }
-        Some(Placement { left: x, top: height as i32 + y, width, height })
+        Some(Placement { left: x, top, width, height })
     }
 
     /// sbix 或者 CBDT 里的 PNG 位图，按字号缩放（Mitchell 滤波）。没有这个字形、或者 PNG 解不开时是 `None`；
     /// iOS 上 `Apple Color Emoji` 的 `sbix` 使用私有压缩格式 `emjc`，回退交给系统 CoreText 光栅化
-    fn color_bitmap(&mut self, font: &FontRef, bitmaps: Bitmaps, glyph: GlyphId, size: f32) -> Option<Placement> {
+    fn color_bitmap(&mut self, font: &Font, source: BitmapSource, glyph: GlyphId, size: f32) -> Option<Placement> {
         if !size.is_finite() || size <= 0.0 {
             return None;
         }
-        let bitmap = match bitmaps {
-            Bitmaps::Sbix => match sbix_bitmap(font, glyph, size as u16) {
-                Some(b) => b,
-                None => {
-                    #[cfg(target_os = "ios")]
-                    {
-                        return ios_sbix_coretext(font, glyph, size, &mut self.image);
-                    }
-                    #[cfg(not(target_os = "ios"))]
-                    return None;
-                }
-            },
-            Bitmaps::Cbdt => cbdt_bitmap(font, glyph, size as u16)?,
-        };
-        if bitmap.ppem == 0 {
+        let Some(bitmap) = font.bitmap_strikes().select_bitmap(glyph, Some(size.trunc())) else {
+            #[cfg(target_os = "ios")]
+            if source == BitmapSource::Sbix {
+                return ios_sbix_coretext(font, glyph, size, &mut self.image);
+            }
             return None;
-        }
-        let png = bitmap.png;
+        };
+        let Pixels::Png(png) = bitmap.pixels() else { return None };
+        let ppem = f32::from(bitmap.ppem_y());
+        if ppem == 0.0 { return None; }
+        let left = bitmap.inner_x_bearing();
+        let mut top = bitmap.inner_y_bearing();
         let width = u32::from_be_bytes(png.get(16..20)?.try_into().ok()?);
         let height = u32::from_be_bytes(png.get(20..24)?.try_into().ok()?);
         checked_rgba_bytes(width, height)?;
-        let top = bitmap.top + if bitmap.bottom_up { height as i32 } else { 0 };
-        let scale = size / bitmap.ppem as f32;
+        if source == BitmapSource::Sbix {
+            // Apple Color Emoji 以基线下 100 设计单位为图像下缘。
+            if top == 0 && font.names().get(NameId::FAMILY_NAME)
+                .and_then(|name| name.english_or_first())
+                .is_some_and(|name| name.name().chars().eq("Apple Color Emoji".chars()))
+            {
+                top = (-100.0 * (ppem / f32::from(font.units_per_em()))).round() as i32;
+            }
+            top += height as i32;
+        }
+        let scale = size / ppem;
         if scale == 1.0 {
             decode_png(png, [width, height], &mut self.image)?;
-            return Some(Placement { left: bitmap.left, top, width, height });
+            return Some(Placement { left, top, width, height });
         }
         let w = checked_side(width as f32 * scale)?;
         let h = checked_side(height as f32 * scale)?;
@@ -243,26 +278,37 @@ impl Rasterizer {
         self.image.clear();
         self.image.resize(target_bytes, 0);
         resize(&self.layer, [width, height], &mut self.image, [w, h], &mut self.resized)?;
-        let (left, top) = ((bitmap.left as f32 * scale) as i32, (top as f32 * scale) as i32);
+        let (left, top) = ((left as f32 * scale) as i32, (top as f32 * scale) as i32);
         Some(Placement { left, top, width: w, height: h })
     }
 }
 
-/// 轮廓画成遮罩：非零环绕填充，`offset` 是亚像素偏移
-fn mask(points: &[Point], verbs: &[Verb], offset: Vector, scratch: &mut Scratch, into: &mut Vec<u8>) -> Placement {
-    Mask::with_scratch((points, verbs), scratch)
-        .format(Format::Alpha)
-        .origin(Origin::BottomLeft)
-        .offset(offset)
-        .render_offset(offset)
-        .inspect(|format, width, height| {
-            into.clear();
-            into.resize(format.buffer_size(width, height), 0);
-        })
-        .render_into(into, None)
+/// 字体轮廓 y 朝上，转成遮罩坐标时翻转一次，图集放置时再换回基线距离。
+/// 横向的亚像素相位同时参与边界取整和覆盖率计算。
+fn mask(points: &[Point], verbs: &[Verb], offset: f32, scratch: &mut raster::Rasterizer, into: &mut Vec<u8>) -> Option<Placement> {
+    let mut points = points.iter();
+    let mut next = || {
+        let &[x, y] = points.next().expect("轮廓笔的指令与点数一一对应");
+        [x + offset, -y]
+    };
+    let commands = verbs.iter().map(|v| match v {
+        Verb::MoveTo => Command::MoveTo(next()),
+        Verb::LineTo => Command::LineTo(next()),
+        Verb::QuadTo => Command::QuadTo(next(), next()),
+        Verb::CurveTo => Command::CurveTo(next(), next(), next()),
+        Verb::Close => Command::Close,
+    });
+    let mut mask = Mask { pixels: std::mem::take(into), ..Default::default() };
+    let result = scratch.fill_into(commands, Fill::NonZero, Target::Bounds(MAX_COLOR_GLYPH_SIDE), &mut mask);
+    *into = mask.pixels;
+    result.ok()?;
+    Some(Placement { left: mask.left, top: mask.top.checked_neg()?, width: mask.width, height: mask.height })
 }
 
-/// 画出来的轮廓：zeno 的点和动作，分成几层（彩色字形一层一个颜色，普通字形只有一层）
+#[derive(Clone, Copy, PartialEq)]
+enum Verb { MoveTo, LineTo, QuadTo, CurveTo, Close }
+
+/// 画出来的轮廓：点与绘制动作，分成几层（彩色字形一层一个颜色，普通字形只有一层）
 #[derive(Default)]
 struct Outline {
     points: Vec<Point>,
@@ -279,9 +325,17 @@ impl Outline {
     }
 
     /// 画一个字形的轮廓，成为新的一层。字体里没有这个字形的轮廓、或者读不出来时返回 false
-    fn draw(&mut self, outlines: &OutlineGlyphCollection, glyph: GlyphId, size: Size, coords: &[NormalizedCoord], color: Option<u16>) -> bool {
-        let Some(glyph) = outlines.get(glyph) else { return false };
-        if glyph.draw(DrawSettings::unhinted(size, LocationRef::new(coords)), self).is_err() {
+    fn draw(&mut self, font: &Font, glyph: GlyphId, size: Option<f32>, work: &mut Vec<u8>, color: Option<u16>) -> bool {
+        let Some(glyph) = font.outline_glyphs().get(glyph) else { return false };
+        let required = glyph.required_memory_size();
+        // 常规轮廓共用缓冲，超大字形交给上游按次申请临时内存。
+        let memory = if required > 256 * 1024 {
+            DrawMemory::Scratch
+        } else {
+            if work.len() < required { work.resize(required, 0); }
+            DrawMemory::Buffer(work)
+        };
+        if glyph.draw(&DrawOptions::new().with_ppem(size), memory, self).is_err() {
             return false;
         }
         self.finish_contour();
@@ -296,34 +350,34 @@ impl Outline {
         }
     }
 
-    fn transform(&mut self, transform: Option<Transform>) {
-        if let Some(transform) = transform {
-            for point in &mut self.points {
-                *point = transform.transform_point(*point);
+    fn skew(&mut self, slope: f32) {
+        if slope != 0. {
+            for [x, y] in &mut self.points {
+                *x += *y * slope;
             }
         }
     }
 }
 
-impl OutlinePen for Outline {
+impl PathSink for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
         self.finish_contour();
-        self.points.push(Point::new(x, y));
+        self.points.push([x, y]);
         self.verbs.push(Verb::MoveTo);
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
-        self.points.push(Point::new(x, y));
+        self.points.push([x, y]);
         self.verbs.push(Verb::LineTo);
     }
 
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.points.extend([Point::new(cx0, cy0), Point::new(x, y)]);
+        self.points.extend([[cx0, cy0], [x, y]]);
         self.verbs.push(Verb::QuadTo);
     }
 
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.points.extend([Point::new(cx0, cy0), Point::new(cx1, cy1), Point::new(x, y)]);
+        self.points.extend([[cx0, cy0], [cx1, cy1], [x, y]]);
         self.verbs.push(Verb::CurveTo);
     }
 
@@ -359,14 +413,14 @@ fn contours(verbs: &[Verb]) -> impl Iterator<Item = Range<usize>> + '_ {
     })
 }
 
-/// 轮廓往外扩 `strength`（每个点沿两条邻边的角平分线往外挪，再整体往右上挪一个强度）。往外是哪边要看轮廓的方向：
+/// 轮廓往外扩 `strength`（每个点沿两条邻边的角平分线往外挪，再整体往右上挪 `shift`，平滑补偿时不挪）。往外是哪边要看轮廓的方向：
 /// 每条轮廓各算各的面积，加起来的正负就是字的外圈的方向，里面的洞方向相反，跟着往里缩。不能把所有轮廓的点连成一个
 /// 多边形算面积：笔画分开的字（i、j、冒号）两条轮廓之间的连线围出的面积可能比笔画还大，方向算反，字反而变细变淡
-fn embolden(points: &mut [Point], verbs: &[Verb], strength: f32) {
+fn embolden(points: &mut [Point], verbs: &[Verb], strength: f32, shift: f32) {
     let area: f32 = contours(verbs).map(|contour| signed_area(&points[contour])).sum();
     let counterclockwise = area > 0.0;
     for contour in contours(verbs) {
-        embolden_contour(&mut points[contour], counterclockwise, strength);
+        embolden_contour(&mut points[contour], counterclockwise, strength, shift);
     }
 }
 
@@ -376,30 +430,30 @@ fn signed_area(points: &[Point]) -> f32 {
     let mut previous = last;
     let mut area = 0.0;
     for &point in points {
-        area += (point.y - previous.y) * (point.x + previous.x);
+        area += (point[1] - previous[1]) * (point[0] + previous[0]);
         previous = point;
     }
     area
 }
 
 /// 一条轮廓往外扩。重合的点跳过；拐角太尖（两条边夹角小于 20°）的点不沿角平分线挪，只整体平移，免得挪出去太远
-fn embolden_contour(points: &mut [Point], counterclockwise: bool, strength: f32) {
+fn embolden_contour(points: &mut [Point], counterclockwise: bool, strength: f32, translate: f32) {
     let Some(last) = points.len().checked_sub(1) else { return };
     let next = |i: usize| if i < last { i + 1 } else { 0 };
     let (mut i, mut j, mut k) = (last, 0, usize::MAX);
     let (mut in_len, mut anchor_len) = (0.0, 0.0);
-    let (mut incoming, mut anchor) = (Point::ZERO, Point::ZERO);
+    let (mut incoming, mut anchor) = ([0.; 2], [0.; 2]);
     while j != i && i != k {
         let (out, out_len) = if j != k {
-            let mut out = points[j] - points[i];
-            let len = out.length();
+            let mut out = [points[j][0] - points[i][0], points[j][1] - points[i][1]];
+            let len = (out[0] * out[0] + out[1] * out[1]).sqrt();
             if len == 0.0 {
                 j = next(j);
                 continue;
             }
             let s = 1.0 / len;
-            out.x *= s;
-            out.y *= s;
+            out[0] *= s;
+            out[1] *= s;
             (out, len)
         } else {
             (anchor, anchor_len)
@@ -410,11 +464,11 @@ fn embolden_contour(points: &mut [Point], counterclockwise: bool, strength: f32)
                 anchor = incoming;
                 anchor_len = in_len;
             }
-            let mut d = incoming.x * out.x + incoming.y * out.y;
+            let mut d = incoming[0] * out[0] + incoming[1] * out[1];
             let shift = if d > -0.9396 {
                 d += 1.0;
-                let (mut sx, mut sy) = (incoming.y + out.y, incoming.x + out.x);
-                let mut q = out.x * incoming.y - out.y * incoming.x;
+                let (mut sx, mut sy) = (incoming[1] + out[1], incoming[0] + out[0]);
+                let mut q = out[0] * incoming[1] - out[1] * incoming[0];
                 if counterclockwise {
                     sy = -sy;
                 } else {
@@ -429,13 +483,13 @@ fn embolden_contour(points: &mut [Point], counterclockwise: bool, strength: f32)
                     sx = sx * l / q;
                     sy = sy * l / q;
                 }
-                Point::new(sx, sy)
+                [sx, sy]
             } else {
-                Point::ZERO
+                [0.; 2]
             };
             while i != j {
-                points[i].x += strength + shift.x;
-                points[i].y += strength + shift.y;
+                points[i][0] += translate + shift[0];
+                points[i][1] += translate + shift[1];
                 i = next(i);
             }
         } else {
@@ -444,33 +498,6 @@ fn embolden_contour(points: &mut [Point], counterclockwise: bool, strength: f32)
         incoming = out;
         in_len = out_len;
         j = next(j);
-    }
-}
-
-/// 调色板里的颜色
-struct Palette<'a> {
-    colors: &'a [skrifa::raw::tables::cpal::ColorRecord],
-    entries: u16,
-}
-
-impl<'a> Palette<'a> {
-    /// 第一个调色板
-    fn first(font: &FontRef<'a>) -> Option<Self> {
-        let cpal = font.cpal().ok()?;
-        if cpal.num_palettes() == 0 {
-            return None;
-        }
-        let first = cpal.color_record_indices().first()?.get() as usize;
-        let colors = cpal.color_records_array()?.ok()?;
-        Some(Self { colors: colors.get(first..).unwrap_or_default(), entries: cpal.num_palette_entries() })
-    }
-
-    /// RGBA；超出调色板的是透明的
-    fn color(&self, index: u16) -> [u8; 4] {
-        match self.colors.get(index as usize) {
-            Some(c) if index < self.entries => [c.red(), c.green(), c.blue(), c.alpha()],
-            _ => [0; 4],
-        }
     }
 }
 
@@ -512,85 +539,10 @@ fn blit(mask: &[u8], [mask_width, mask_height]: [u32; 2], [x, y]: [i32; 2], colo
     }
 }
 
-/// 字体里放彩色位图的表：有 sbix 就只用 sbix
-#[derive(Clone, Copy)]
-enum Bitmaps {
-    Sbix,
-    Cbdt,
-}
-
-impl Bitmaps {
-    fn of(font: &FontRef) -> Option<Self> {
-        if font.table_data(Tag::new(b"sbix")).is_some() {
-            Some(Self::Sbix)
-        } else if font.table_data(Tag::new(b"CBLC")).is_some() && font.table_data(Tag::new(b"CBDT")).is_some() {
-            Some(Self::Cbdt)
-        } else {
-            None
-        }
-    }
-}
-
-/// 位图里的一个字形：PNG 数据、这一档的字号，左边和上边相对笔的位置（像素，按这一档的字号）
-struct Bitmap<'a> {
-    png: &'a [u8],
-    ppem: u16,
-    left: i32,
-    top: i32,
-    /// `top` 量的是图的下边（sbix），要加上图的高
-    bottom_up: bool,
-}
-
-/// 挑哪一档：按字体里的顺序，第一档不小于 `ppem`、有这个字形的；都比它小时用最后一档有这个字形的
-fn pick<T>(strikes: impl Iterator<Item = (u16, T)>, ppem: u16) -> Option<(u16, T)> {
-    let mut last = None;
-    for (size, glyph) in strikes {
-        if size >= ppem {
-            return Some((size, glyph));
-        }
-        last = Some((size, glyph));
-    }
-    last
-}
-
-/// sbix 里的位图（macOS 的 Apple Color Emoji）
-fn sbix_bitmap<'a>(font: &FontRef<'a>, glyph: GlyphId, ppem: u16) -> Option<Bitmap<'a>> {
-    let sbix = font.sbix().ok()?;
-    let strikes = sbix.strikes();
-    let strikes = strikes.iter().flatten().filter_map(|strike| Some((strike.ppem(), sbix_glyph(&strike, glyph, true)?)));
-    let (size, data) = pick(strikes, ppem)?;
-    let (left, mut top) = (data.origin_offset_x() as i32, data.origin_offset_y() as i32);
-    // Apple Color Emoji 的偏移都写的 0：按字体的设计，图的下边在基线下面 100 个字体单位（换算成这一档的像素）
-    if top == 0 && is_apple_color_emoji(font) {
-        let upem = font.head().map_or(1, |head| head.units_per_em());
-        top = (-100.0 * (size as f32 / upem as f32)).round() as i32;
-    }
-    Some(Bitmap { png: data.data(), ppem: size, left, top, bottom_up: true })
-}
-
-/// sbix 一档里的字形，只认 PNG；`dupe` 指向的另一个字形跟过去一次
-fn sbix_glyph<'a>(strike: &sbix::Strike<'a>, glyph: GlyphId, follow: bool) -> Option<sbix::GlyphData<'a>> {
-    let data = strike.glyph_data(glyph).ok()??;
-    let kind = data.graphic_type();
-    if kind == Tag::new(b"png ") {
-        Some(data)
-    } else if kind == Tag::new(b"dupe") && follow {
-        let target = u16::from_be_bytes(data.data().get(..2)?.try_into().ok()?);
-        sbix_glyph(strike, GlyphId::from(target), false)
-    } else {
-        None
-    }
-}
-
-fn is_apple_color_emoji(font: &FontRef) -> bool {
-    let family = font.localized_strings(StringId::FAMILY_NAME).english_or_first();
-    family.is_some_and(|name| name.chars().eq("Apple Color Emoji".chars()))
-}
-
 /// iOS 上的 `Apple Color Emoji` 在 `sbix` 中存放 Apple 私有压缩格式（`emjc`）而非 PNG，
 /// 无法由纯 Rust PNG 解码器读取；这里交给系统 CoreText 在 sRGB RGBA8 位图上下文里光栅化，再反预乘成直通 RGBA
 #[cfg(target_os = "ios")]
-fn ios_sbix_coretext(font: &FontRef, glyph: GlyphId, size: f32, into: &mut Vec<u8>) -> Option<Placement> {
+fn ios_sbix_coretext(font: &Font, glyph: GlyphId, size: f32, into: &mut Vec<u8>) -> Option<Placement> {
     use std::ptr::NonNull;
 
     use objc2_core_foundation::{CFString, CGPoint};
@@ -598,20 +550,16 @@ fn ios_sbix_coretext(font: &FontRef, glyph: GlyphId, size: f32, into: &mut Vec<u
     use objc2_core_text::{CTFont, CTFontOrientation};
 
     // 确认该字形在 sbix 里确实有位图（emjc 等），否则让调用方回退到轮廓
-    let sbix = font.sbix().ok()?;
-    let has_bitmap = sbix.strikes().iter().flatten().any(|strike| {
-        strike.glyph_data(glyph).ok().flatten().is_some_and(|data| !data.data().is_empty())
-    });
-    if !has_bitmap {
+    let sbix = font.tables().sbix().ok()?;
+    if !sbix.strikes().iter().flatten().any(|s| {
+        s.glyph_data(glyph).ok().flatten().is_some_and(|image| !image.data().is_empty())
+    }) {
         return None;
     }
-
     let glyph_id = u16::try_from(glyph.to_u32()).ok()?;
-    let font_name: String = font
-        .localized_strings(StringId::POSTSCRIPT_NAME)
-        .english_or_first()
-        .or_else(|| font.localized_strings(StringId::FAMILY_NAME).english_or_first())
-        .map(|s| s.chars().collect())?;
+    let names = font.names();
+    let font_name = names.get(NameId::POSTSCRIPT_NAME).or_else(|| names.get(NameId::FAMILY_NAME))?
+        .english_or_first()?.name().to_string();
     if font_name.is_empty() {
         return None;
     }
@@ -667,22 +615,6 @@ fn ios_sbix_coretext(font: &FontRef, glyph: GlyphId, size: f32, into: &mut Vec<u
     }
 
     Some(Placement { left, top, width, height })
-}
-
-/// CBDT 里的位图（Noto Color Emoji 的 CBDT 版），只认 PNG
-fn cbdt_bitmap<'a>(font: &FontRef<'a>, glyph: GlyphId, ppem: u16) -> Option<Bitmap<'a>> {
-    let (cblc, cbdt) = (font.cblc().ok()?, font.cbdt().ok()?);
-    let strikes = cblc.bitmap_sizes().iter().filter_map(|size| Some((size.ppem_y() as u16, (size, size.location(cblc.offset_data(), glyph).ok()?))));
-    let (ppem, (size, location)) = pick(strikes, ppem)?;
-    let data = cbdt.data(&location).ok()?;
-    let BitmapContent::Data(BitmapDataFormat::Png, png) = data.content else { return None };
-    let (left, top) = match data.metrics {
-        // 小的字形度量只有一个方向：标着是竖排用的时候横排没有偏移
-        BitmapMetrics::Small(_) if size.flags().bits() & 2 != 0 => (0, 0),
-        BitmapMetrics::Small(metrics) => (metrics.bearing_x() as i32, metrics.bearing_y() as i32),
-        BitmapMetrics::Big(metrics) => (metrics.hori_bearing_x() as i32, metrics.hori_bearing_y() as i32),
-    };
-    Some(Bitmap { png, ppem, left, top, bottom_up: false })
 }
 
 /// 解 PNG 成 RGBA（每通道 8 位），大小要和 PNG 头里的一样

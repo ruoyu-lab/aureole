@@ -452,8 +452,8 @@ impl ColorState {
         self.alpha
     }
 
-    /// 能不能调透明度（[`ColorPanel::alpha`]）
-    pub fn alpha_enabled(self) -> bool {
+    /// 能不能调透明度（[`ColorPanel::alpha_enabled`]）
+    pub fn is_alpha_enabled(self) -> bool {
         self.shared().alpha_enabled
     }
 
@@ -486,7 +486,7 @@ impl ColorState {
 
     /// 改透明度（0..=1，超出的夹回来），调用 `on_change`。不能调透明度时什么都不做
     pub fn set_alpha(self, alpha: f32, source: ChangeSource) {
-        if self.alpha_enabled() {
+        if self.is_alpha_enabled() {
             self.alpha.set(alpha.clamp(0.0, 1.0));
             self.apply(source);
         }
@@ -494,7 +494,7 @@ impl ColorState {
 
     /// 选了一个完整的颜色（点常用颜色、打字），`on_change` 和 `on_commit` 都调用。不能调透明度时总是不透明的。变了才调用
     pub fn set_color(self, color: Color, source: ChangeSource) {
-        let color = if self.alpha_enabled() { color } else { color.with_alpha(1.0) };
+        let color = if self.is_alpha_enabled() { color } else { color.with_alpha(1.0) };
         if self.value.get_untracked() != color {
             self.value.set(color);
             let shared = self.shared();
@@ -667,14 +667,14 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
 
     // 色板的右边是透明度，竖着放，上面是不透明的
     let mut top = row().gap(8).child(area);
-    if state.alpha_enabled() {
+    if state.is_alpha_enabled() {
         let fade = move || {
             let solid = Color::hsv(deg(state.hue()), state.saturation(), state.brightness());
             Gradient::linear(deg(0.0), [(0.0, solid.with_alpha(0.0)), (1.0, solid)]).color_space(ColorSpace::Srgb)
         };
         let below = row().clip(true).child(layer(checkerboard(), 0.0)).child(layer(rect().background(fade), 0.0));
         let slider = Slider::new(state.alpha_signal())
-            .vertical(true)
+            .direction(Direction::Column)
             .range(0.0, 1.0)
             .step(0.01)
             .on_change(move |e: &ChangeEvent<f32>| state.apply(e.source))
@@ -764,8 +764,8 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
 macro_rules! panel_options {
     () => {
         /// 能不能调透明度（默认能，色板的右边有一个竖着的滑块）。不能时值总是不透明的
-        pub fn alpha(mut self, alpha: bool) -> Self {
-            self.options.alpha = alpha;
+        pub fn alpha_enabled(mut self, enabled: bool) -> Self {
+            self.options.alpha = enabled;
             self
         }
 
@@ -803,7 +803,7 @@ macro_rules! panel_options {
         }
 
         /// 显示不显示下面的输入框、预览和编码类型（默认显示）
-        pub fn value_field(mut self, show: bool) -> Self {
+        pub fn show_value_field(mut self, show: bool) -> Self {
             self.options.value_field = show;
             self
         }
@@ -890,7 +890,7 @@ macro_rules! panel_options {
 /// let color = signal(Color::hex(0x2563eb));
 /// ColorPanel::new(color).swatches([Color::hex(0xef4444), Color::hex(0x22c55e)]).on_change(|c: Color| println!("{c:?}"));
 /// // 不要透明度，只用 RGB
-/// ColorPanel::new(color).alpha(false).formats([ColorFormat::Rgb]);
+/// ColorPanel::new(color).alpha_enabled(false).formats([ColorFormat::Rgb]);
 /// ```
 ///
 /// 部位：整个面板（`.style`）、色板（[`ColorPanel::area_style`]）、色板上的圆钮（[`ColorPanel::thumb_style`]）、色相滑块的外壳

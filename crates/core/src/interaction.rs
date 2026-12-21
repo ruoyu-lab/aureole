@@ -116,6 +116,12 @@ pub trait IntoStackOrder {
     fn into_stack_order(self) -> Prop<i32>;
 }
 
+impl IntoStackOrder for Prop<i32> {
+    fn into_stack_order(self) -> Prop<i32> {
+        self
+    }
+}
+
 impl IntoStackOrder for i32 {
     fn into_stack_order(self) -> Prop<i32> {
         Prop::Static(self)
@@ -685,7 +691,7 @@ pub fn is_key_down(name: &str) -> bool {
         h.borrow().iter().any(|(w, key)| {
             (window.is_none() || *w == window)
                 && match (&chord, modifier) {
-                    (Some(chord), _) => chord.same_key(key),
+                    (Some(chord), _) => chord.matches_key(key),
                     // macOS 上 Command 是 Super，平台也可能报成 Meta
                     (None, Some(NamedKey::Super)) => matches!(key, Key::Named(NamedKey::Super | NamedKey::Meta)),
                     (None, Some(m)) => *key == Key::Named(m),
@@ -783,11 +789,11 @@ impl Chord {
         if modifiers & mask != self.modifiers() {
             return false;
         }
-        self.same_key(key) || self.same_key(base)
+        self.matches_key(key) || self.matches_key(base)
     }
 
     /// 只比较按键，不管修饰键
-    pub fn same_key(&self, key: &Key) -> bool {
+    pub fn matches_key(&self, key: &Key) -> bool {
         match (&self.key, key) {
             (ChordKey::Named(a), Key::Named(b)) => a == b,
             (ChordKey::Named(NamedKey::Space), Key::Character(c)) => c.as_str() == " ",

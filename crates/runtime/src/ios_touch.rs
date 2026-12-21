@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use smallvec::SmallVec;
+use aureole_inline::InlineVec;
 
 use aureole_core::{Buttons, InputEvent, InputKind, MouseButton, PointerId, PointerInput};
 
@@ -33,7 +33,7 @@ struct ActiveTouch {
 #[derive(Debug, Default)]
 pub(crate) struct TouchTracker {
     next_id: u64,
-    active: SmallVec<[ActiveTouch; 8]>,
+    active: InlineVec<ActiveTouch, 8>,
 }
 
 impl TouchTracker {
@@ -82,13 +82,14 @@ impl TouchTracker {
 
     /// 取消所有正在进行的触摸（应用进入后台或失去活跃状态时调用）
     pub(crate) fn cancel_all(&mut self, time: Duration) -> Vec<InputEvent> {
-        self.active
-            .drain(..)
+        let cancelled = self.active.iter()
             .map(|entry| {
                 let finger = PointerInput::touch(PointerId(entry.id), entry.position);
                 InputEvent::new(time, InputKind::PointerCancel(finger.buttons(Buttons::empty())))
             })
-            .collect()
+            .collect();
+        self.active.clear();
+        cancelled
     }
 
 }

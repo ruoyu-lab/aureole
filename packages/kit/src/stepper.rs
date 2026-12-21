@@ -1,4 +1,4 @@
-//! 步骤条：指示多步流程的当前进度（横向或 `.vertical()` 纵向），支持已完成/当前/待进行/出错状态，以及点击已走过的步骤回退。
+//! 步骤条：指示多步流程的当前进度（横向或 `.direction(Direction::Column)` 纵向），支持已完成/当前/待进行/出错状态，以及点击已走过的步骤回退。
 //!
 //! 只负责步骤指示与导航，每一步的表单校验和「上一步 / 下一步」按钮直接配合 [`crate::form`] 与 [`crate::actions`] 拼出来。
 
@@ -269,7 +269,7 @@ pub struct Stepper {
 
 /// 当前步骤绑定到 `current`（从 0 起；等于总步数时全部步骤显示为已完成）。
 ///
-/// 默认横向排布，点已走过的步骤可以回退；调用 `.vertical()` 切为纵向，`.allow_jump(true)` 允许跳到任意一步。
+/// 默认横向排布，点已走过的步骤可以回退；调用 `.direction(Direction::Column)` 切为纵向，`.allow_jump(true)` 允许跳到任意一步。
 ///
 /// ```no_run
 /// # use aureole::prelude::*;
@@ -303,12 +303,6 @@ impl Stepper {
     /// 加一步（可直接传 `"标题"`，或用 [`step`]`("标题").note(..).error(..)` 定制）
     pub fn step(mut self, step: impl Into<Step>) -> Self {
         self.steps.push(step.into());
-        self
-    }
-
-    /// 纵向排列（默认横向）
-    pub fn vertical(mut self) -> Self {
-        self.direction = Direction::Column;
         self
     }
 

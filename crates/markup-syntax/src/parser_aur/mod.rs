@@ -5,7 +5,7 @@ mod block;
 mod expr;
 mod tag;
 
-use crate::ir::{AttrIr, EventIr, ExprIr, LiteralIr, NodeIr, SyntaxDialect, ViewIr};
+use crate::ir::{AttrIr, ClassIr, DeclIr, EventIr, ExprIr, LiteralIr, NodeIr, SyntaxDialect, ViewIr};
 use crate::lexer::is_class_char;
 use crate::span::{Diagnostic, Span};
 
@@ -62,8 +62,8 @@ pub(super) fn push_attr_or_event(
     name: &str,
     value: ExprIr,
     span: Span,
-    classes: &mut Vec<String>,
-    dynamic_classes: &mut Vec<(String, ExprIr, Span)>,
+    classes: &mut Vec<ClassIr>,
+    style: &mut Vec<DeclIr>,
     attrs: &mut Vec<AttrIr>,
     events: &mut Vec<EventIr>,
 ) -> Result<(), Diagnostic> {
@@ -74,28 +74,27 @@ pub(super) fn push_attr_or_event(
                     if !cls.chars().all(is_class_char) {
                         return Err(Diagnostic::new(format!("无效的样式类名 `{cls}`"), span));
                     }
-                    classes.push(cls.to_owned());
+                    classes.push(ClassIr::Static(cls.to_owned()));
                 }
                 return Ok(());
             }
-            _ => {
-                return Err(Diagnostic::new("`class` 需要类名字符串字面量", span)
-                    .with_hint("动态切换类名请用 `class.active: cond`（块语法）或 `class:active={cond}`（标签语法）"));
+            ExprIr::Literal(_, _) | ExprIr::Tuple(_, _) | ExprIr::List(_, _) => {
+                return Err(Diagnostic::new("`class` 需要类名字符串或返回字符串的表达式", span));
             }
+            expr => classes.push(ClassIr::Binding(expr)),
         }
+        return Ok(());
+    }
+    if name == "style" {
+        let ExprIr::Literal(LiteralIr::Str(text), range) = value else {
+            return Err(Diagnostic::new("`style` 需要样式声明字符串", span)
+                .with_hint("动态值直接绑定属性，或用条件类名切换样式"));
+        };
+        style.extend(crate::parser_aurs::parse_declarations(&text, range.start + 1)?);
+        return Ok(());
     }
     if name == "class_when" {
-        if let ExprIr::Tuple(mut items, _) = value
-            && items.len() == 2
-        {
-            let cond = items.pop().unwrap();
-            let cls_expr = items.pop().unwrap();
-            if let ExprIr::Literal(LiteralIr::Str(cls), _) = cls_expr {
-                dynamic_classes.push((cls, cond, span));
-                return Ok(());
-            }
-        }
-        return Err(Diagnostic::new("`class_when` 需要 `(\"类名\", 条件表达式)` 二元组", span));
+        return Err(Diagnostic::new("条件类名请写 `class.active: 条件` 或 `class:active={条件}`", span));
     }
     if name.starts_with("on_") {
         events.push(EventIr { name: name.to_owned(), handler: value, span });

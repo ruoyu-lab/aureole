@@ -401,6 +401,12 @@ impl SpringTrack {
             // 停稳了（或者从没动过）：就在目标上
             _ => return self.rest(position, velocity),
         };
+        // 同一时刻连续改目标时直接传递锚点，避免先减去大目标再加回去丢失亚像素。
+        if t <= start && t < self.quiet {
+            position[..len].copy_from_slice(&self.from[..len]);
+            velocity[..len].copy_from_slice(&self.velocity[..len]);
+            return TrackState::Moving;
+        }
         let step = self.modes.step((t - start).max(0.0) as f32);
         for i in 0..len {
             let (x, v) = step.apply(self.from[i] - self.target[i], self.velocity[i]);
@@ -615,6 +621,11 @@ impl Track for TweenTrack {
         }
         let mut current = [0.0; MAX_COMPONENTS];
         self.sample(t, &mut current);
+        // 尚未离开原位就反向，单次补间无需再空跑一个周期。
+        if self.tween.repeat == Repeat::Once && current[..self.len()] == *target {
+            self.jump(target);
+            return;
+        }
         self.from = current;
         self.target = components(target);
         self.start = Some(t);

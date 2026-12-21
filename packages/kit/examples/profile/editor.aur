@@ -1,0 +1,29 @@
+<column class="editor" container_name="editor">
+    <row class="heading" justify=space_between>
+        <slot of={heading} />
+        <slot of={status} />
+    </row>
+    <slot />
+    <row class="footer" align=center justify=end>
+        <slot of={actions} />
+    </row>
+</column>
+
+<style scoped>
+.editor {
+    full_width: true;
+    max_width: 460px;
+    background: $surface;
+    border: 1px $line;
+    radius: $panel_radius;
+    padding: 20px;
+    gap: 18px;
+
+    @media (max_width: 400px) { padding: 14px; gap: 14px; }
+}
+.heading { gap: 8px; align: center; }
+.footer { gap: 8px; }
+@container editor (max_width: 300px) {
+    .heading { direction: column; align: start; }
+}
+</style>

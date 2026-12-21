@@ -23,14 +23,14 @@ impl SyntaxStyle {
     }
 
     /// 设置粗体。
-    pub const fn bold(mut self) -> Self {
-        self.bold = true;
+    pub const fn bold(mut self, enabled: bool) -> Self {
+        self.bold = enabled;
         self
     }
 
     /// 设置斜体。
-    pub const fn italic(mut self) -> Self {
-        self.italic = true;
+    pub const fn italic(mut self, enabled: bool) -> Self {
+        self.italic = enabled;
         self
     }
 }
@@ -87,10 +87,10 @@ impl SyntaxTheme {
     pub fn dark() -> Self {
         Self {
             plain: SyntaxStyle::new(Color::hex(0xdce3ec)),
-            comment: SyntaxStyle::new(Color::hex(0x7c8a9e)).italic(),
-            doc_comment: SyntaxStyle::new(Color::hex(0x8ea3ba)).italic(),
-            keyword: SyntaxStyle::new(Color::hex(0xc792ea)).bold(),
-            control_keyword: SyntaxStyle::new(Color::hex(0xf07178)).bold(),
+            comment: SyntaxStyle::new(Color::hex(0x7c8a9e)).italic(true),
+            doc_comment: SyntaxStyle::new(Color::hex(0x8ea3ba)).italic(true),
+            keyword: SyntaxStyle::new(Color::hex(0xc792ea)).bold(true),
+            control_keyword: SyntaxStyle::new(Color::hex(0xf07178)).bold(true),
             ty: SyntaxStyle::new(Color::hex(0xffcb6b)),
             function: SyntaxStyle::new(Color::hex(0x82aaff)),
             string: SyntaxStyle::new(Color::hex(0x98d88a)),
@@ -100,8 +100,8 @@ impl SyntaxTheme {
             constant: SyntaxStyle::new(Color::hex(0xff9cac)),
             operator: SyntaxStyle::new(Color::hex(0x89ddff)),
             punctuation: SyntaxStyle::new(Color::hex(0x9aa7b8)),
-            heading: SyntaxStyle::new(Color::hex(0x82aaff)).bold(),
-            section: SyntaxStyle::new(Color::hex(0xffcb6b)).bold(),
+            heading: SyntaxStyle::new(Color::hex(0x82aaff)).bold(true),
+            section: SyntaxStyle::new(Color::hex(0xffcb6b)).bold(true),
             added: SyntaxStyle::new(Color::hex(0x7ee787)),
             removed: SyntaxStyle::new(Color::hex(0xff7b72)),
         }
@@ -111,10 +111,10 @@ impl SyntaxTheme {
     pub fn light() -> Self {
         Self {
             plain: SyntaxStyle::new(Color::hex(0x1e2530)),
-            comment: SyntaxStyle::new(Color::hex(0x6c7788)).italic(),
-            doc_comment: SyntaxStyle::new(Color::hex(0x52657c)).italic(),
-            keyword: SyntaxStyle::new(Color::hex(0x8b2fc9)).bold(),
-            control_keyword: SyntaxStyle::new(Color::hex(0xc42847)).bold(),
+            comment: SyntaxStyle::new(Color::hex(0x6c7788)).italic(true),
+            doc_comment: SyntaxStyle::new(Color::hex(0x52657c)).italic(true),
+            keyword: SyntaxStyle::new(Color::hex(0x8b2fc9)).bold(true),
+            control_keyword: SyntaxStyle::new(Color::hex(0xc42847)).bold(true),
             ty: SyntaxStyle::new(Color::hex(0x9a5b00)),
             function: SyntaxStyle::new(Color::hex(0x1659c7)),
             string: SyntaxStyle::new(Color::hex(0x1b7a43)),
@@ -124,8 +124,8 @@ impl SyntaxTheme {
             constant: SyntaxStyle::new(Color::hex(0xb03a5b)),
             operator: SyntaxStyle::new(Color::hex(0x0e6b8a)),
             punctuation: SyntaxStyle::new(Color::hex(0x5a6577)),
-            heading: SyntaxStyle::new(Color::hex(0x1659c7)).bold(),
-            section: SyntaxStyle::new(Color::hex(0x8b2fc9)).bold(),
+            heading: SyntaxStyle::new(Color::hex(0x1659c7)).bold(true),
+            section: SyntaxStyle::new(Color::hex(0x8b2fc9)).bold(true),
             added: SyntaxStyle::new(Color::hex(0x1a7f37)),
             removed: SyntaxStyle::new(Color::hex(0xcf222e)),
         }
@@ -139,8 +139,8 @@ impl SyntaxTheme {
         let mut theme = if dark { Self::dark() } else { Self::light() };
         theme.plain = SyntaxStyle::new(p.text);
         theme.punctuation = SyntaxStyle::new(p.text.mix(p.muted, 0.55));
-        theme.comment = SyntaxStyle::new(p.muted.mix(p.text, if dark { 0.14 } else { 0.08 })).italic();
-        theme.doc_comment = SyntaxStyle::new(p.muted.mix(theme.function.color, 0.28)).italic();
+        theme.comment = SyntaxStyle::new(p.muted.mix(p.text, if dark { 0.14 } else { 0.08 })).italic(true);
+        theme.doc_comment = SyntaxStyle::new(p.muted.mix(theme.function.color, 0.28)).italic(true);
         theme
     }
 

@@ -414,7 +414,7 @@ fn draw(cx: &mut Canvas, model: Model, w: f32, h: f32, hovered: Option<usize>, m
             let chosen = selection == Selection::Frame(*n);
             let width = if over || chosen { 3.0 } else { 2.0 };
             let (color, painted) = match &f.paint {
-                Some(p) if p.only_inspector() => (ink3, " · 开发工具画框"),
+                Some(p) if p.is_inspector_only() => (ink3, " · 开发工具画框"),
                 Some(p) if p.rebuilt => (warn, " · 整份重建"),
                 Some(_) => (live, " · 只补了几块"),
                 None => (ink3, ""),

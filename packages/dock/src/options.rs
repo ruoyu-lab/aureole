@@ -544,13 +544,8 @@ impl Default for DockOptions {
 }
 
 impl DockOptions {
-    /// 创建默认配置（紧凑浮岛卡纸预设，等价于 [`DockOptions::islands`]）。
+    /// 创建默认的浮岛预设，使用紧凑的间距、跟随主题的圆角和胶囊标签。
     pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 浮岛卡纸预设：紧凑 `2px` 呼吸缝、无描边圆角卡片（圆角随当前主题圆弧联动）与轻量胶囊标签。
-    pub fn islands() -> Self {
         Self::default()
     }
 

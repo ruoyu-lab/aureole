@@ -1,44 +1,81 @@
 //! `.aurs` 完整样式表解析器：支持元素、通配 `*`、类名、7 种交互状态、嵌套规则、`&` 父引用、
-//! 关系组合子（空格、`>`、`+`）、主题令牌 `$token`、顶层局部变量与混合单位 `calc(...)`。
+//! 关系组合子（空格、`>`、`+`、`~`）、主题令牌 `$token`、词法作用域变量与混合单位 `calc(...)`。
 
 use std::collections::HashMap;
 
 use crate::ir::{
-    CombinatorIr, CompoundSelectorIr, DeclIr, MediaCondIr, RuleIr, SelectorIr, SheetIr, StateIr,
+    ChildPositionIr, CombinatorIr, CompoundSelectorIr, ContainerIr, DeclIr, MediaCondIr, RuleIr, SelectorIr, SheetIr, StateIr,
     StyleUse, VarDeclIr,
 };
 use crate::lexer::{is_class_char, is_ident_continue, is_ident_start};
 use crate::span::{Diagnostic, Span};
 
-/// 解析一份 `.aurs` 源码为展平后的 [`SheetIr`]。
-pub fn parse_aurs(src: &str) -> Result<SheetIr, Diagnostic> {
-    parse_aurs_with_vars(src, &HashMap::new())
+/// 同一条导入链上可复用的样式定义。不同入口各自拥有作用域。
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct StyleScope {
+    /// 已经展开的词法变量。
+    pub vars: HashMap<String, String>,
+    mixins: HashMap<String, std::sync::Arc<Mixin>>,
+    keyframes: HashMap<String, std::sync::Arc<[crate::values::FrameTrack]>>,
 }
 
-/// 带跨文件继承 `$var` 变量表解析一份 `.aurs` 源码（供 `@import` 链传递局部变量）。
-pub fn parse_aurs_with_vars(src: &str, inherited_vars: &HashMap<String, String>) -> Result<SheetIr, Diagnostic> {
-    let mut p = SheetParser {
-        src,
-        pos: 0,
-        imports: Vec::new(),
-        vars: Vec::new(),
-        var_map: inherited_vars.clone(),
-        rules: Vec::new(),
-    };
+impl StyleScope {
+    /// 按导入顺序合并定义。
+    pub fn extend(&mut self, other: Self) {
+        self.vars.extend(other.vars);
+        self.mixins.extend(other.mixins);
+        self.keyframes.extend(other.keyframes);
+    }
+
+    /// 可用于编辑器补全的样式组合与形式参数。
+    pub fn mixins(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.mixins.iter().map(|(k,v)| (k.as_str(), v.params.as_slice()))
+    }
+
+    /// 可用的关键帧名。
+    pub fn animations(&self) -> impl Iterator<Item = &str> { self.keyframes.keys().map(String::as_str) }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Mixin {
+    params: Vec<String>,
+    decls: Vec<DeclIr>,
+}
+
+fn invocation(raw: &str, span: Span) -> Result<(&str, Vec<&str>), Diagnostic> {
+    let (name, args) = raw.strip_suffix(')').and_then(|s| s.split_once('('))
+        .ok_or_else(|| Diagnostic::new("需要组合名和括号，例如 panel($pad)", span))?;
+    if !valid_name(name.trim()) { return Err(Diagnostic::new("无效的样式组合名", span)); }
+    let parts = crate::values::motion_segments(args).collect::<Vec<_>>();
+    if args.trim().starts_with(',') || args.trim().ends_with(',') || args.contains(",,") {
+        return Err(Diagnostic::new("样式组合不能包含空参数", span));
+    }
+    Ok((name.trim(), parts))
+}
+
+/// 解析一份 `.aurs` 源码为展平后的 [`SheetIr`]。
+pub fn parse_aurs(src: &str) -> Result<SheetIr, Diagnostic> {
+    parse_aurs_in(src, &StyleScope::default())
+}
+
+/// 在给定作用域内解析一份样式表，跨文件继承变量、样式组合与关键帧。
+pub fn parse_aurs_in(src: &str, inherited: &StyleScope) -> Result<SheetIr, Diagnostic> {
+    let mut p = SheetParser { src, var_map: inherited.vars.clone(), mixins: inherited.mixins.clone(),
+        keyframes: inherited.keyframes.clone(), ..Default::default() };
     p.parse_root()?;
-    Ok(SheetIr { imports: p.imports, vars: p.vars, rules: p.rules })
+    for decl in p.rules.iter_mut().flat_map(|r| &mut r.decls) {
+        if decl.prop == "animation" && decl.value != "none" {
+            let spec = crate::values::AnimationIr::link(&decl.value, &p.keyframes).map_err(|msg| Diagnostic::new(msg, decl.span))?;
+            decl.animation = Some(Box::new(spec));
+        }
+    }
+    let scope = StyleScope { vars: p.var_map, mixins: p.mixins, keyframes: p.keyframes };
+    Ok(SheetIr { scope, imports: p.imports, vars: p.vars, rules: p.rules })
 }
 
 /// 扫描 `.aurs` 顶层的全部 `@import "..."` 声明，供调用方在展开 `$var` 前先递归加载依赖文件。
 pub fn scan_aurs_imports(src: &str) -> Result<Vec<StyleUse>, Diagnostic> {
-    let mut p = SheetParser {
-        src,
-        pos: 0,
-        imports: Vec::new(),
-        vars: Vec::new(),
-        var_map: HashMap::new(),
-        rules: Vec::new(),
-    };
+    let mut p = SheetParser { src, ..Default::default() };
     loop {
         p.skip_ws_and_comments()?;
         if p.pos >= p.src.len() {
@@ -55,13 +92,81 @@ pub fn scan_aurs_imports(src: &str) -> Result<Vec<StyleUse>, Diagnostic> {
     Ok(p.imports)
 }
 
+/// 编辑器光标前仍可见的变量。允许最后一条声明和外层块尚未写完。
+pub fn visible_variables(prefix: &str) -> HashMap<String, VarDeclIr> {
+    let mut p = SheetParser { src: prefix, ..Default::default() };
+    let mut visible = HashMap::new();
+    let mut undo = Vec::new();
+    let mut scopes = Vec::new();
+    while p.skip_ws_and_comments().is_ok() {
+        if p.peek() == Some('$') {
+            let Ok(var) = p.parse_var_decl() else { break };
+            if !prefix[..p.pos].ends_with(';') {
+                break;
+            }
+            let name = var.name.clone();
+            p.var_map.insert(name.clone(), var.value.clone());
+            let previous = visible.insert(name.clone(), var);
+            undo.push((name, previous));
+            continue;
+        }
+        if p.read_value_until(&['{', ';', '}']).is_err() {
+            break;
+        }
+        match p.bump() {
+            Some('{') => scopes.push(undo.len()),
+            Some('}') => {
+                let Some(start) = scopes.pop() else { continue };
+                for (name, old) in undo.drain(start..).rev() {
+                    if let Some(var) = old {
+                        p.var_map.insert(name.clone(), var.value.clone());
+                        visible.insert(name, var);
+                    } else {
+                        p.var_map.remove(&name);
+                        visible.remove(&name);
+                    }
+                }
+            }
+            None => break,
+            _ => {}
+        }
+    }
+    visible
+}
+
+/// 行内 style 只包含声明，和规则内部共用分词、变量与值解析。
+pub(crate) fn parse_declarations(src: &str, offset: usize) -> Result<Vec<DeclIr>, Diagnostic> {
+    let mut p = SheetParser { src, ..Default::default() };
+    let mut decls = Vec::new();
+    loop {
+        p.skip_ws_and_comments().map_err(|e| e.shift(offset))?;
+        match p.peek() {
+            None => return Ok(decls),
+            Some('$') => {
+                let var = p.parse_var_decl().map_err(|e| e.shift(offset))?;
+                p.var_map.insert(var.name, var.value);
+            }
+            Some(';') => { p.bump(); }
+            _ => {
+                let mut decl = p.parse_decl().map_err(|e| e.shift(offset))?;
+                decl.span = decl.span.offset(offset);
+                decls.push(decl);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct SheetParser<'a> {
     src: &'a str,
     pos: usize,
     imports: Vec<StyleUse>,
     vars: Vec<VarDeclIr>,
     var_map: HashMap<String, String>,
+    mixins: HashMap<String, std::sync::Arc<Mixin>>,
     rules: Vec<RuleIr>,
+    containers: Vec<ContainerIr>,
+    keyframes: HashMap<String, std::sync::Arc<[crate::values::FrameTrack]>>,
 }
 
 impl<'a> SheetParser<'a> {
@@ -111,20 +216,32 @@ impl<'a> SheetParser<'a> {
     }
 
     fn parse_root(&mut self) -> Result<(), Diagnostic> {
+        let mut imports_open = true;
         loop {
             self.skip_ws_and_comments()?;
             if self.pos >= self.src.len() {
                 break;
             }
             if self.peek() == Some('$') {
-                self.parse_var_decl()?;
+                imports_open = false;
+                let var = self.parse_var_decl()?;
+                self.var_map.insert(var.name.clone(), var.value.clone());
+                self.vars.push(var);
             } else if self.rest().starts_with("@import")
                 && self.rest()[7..].chars().next().is_none_or(|c| !is_ident_continue(c))
             {
+                if !imports_open {
+                    return Err(Diagnostic::new("`@import` 请写在变量和样式规则之前", Span::new(self.pos, self.pos + 7)));
+                }
                 self.parse_import()?;
-            } else if self.rest().starts_with("@media")
-                && self.rest()[6..].chars().next().is_none_or(|c| !is_ident_continue(c))
-            {
+            } else if self.directive("@mixin") {
+                imports_open = false;
+                self.parse_mixin()?;
+            } else if self.directive("@keyframes") {
+                imports_open = false;
+                self.parse_keyframes()?;
+            } else if self.is_query() {
+                imports_open = false;
                 self.parse_media(None, &[])?;
             } else if self.peek() == Some('@') {
                 let start = self.pos;
@@ -136,8 +253,9 @@ impl<'a> SheetParser<'a> {
                     format!("未知的样式表指令 `{kw}`"),
                     Span::new(start, end),
                 )
-                .with_hint("支持的样式表指令有 `@import \"./tokens.aurs\";` 与 `@media (...) { ... }`"));
+                .with_hint("支持的样式表指令有 `@import \"./tokens.aurs\";` 、`@media`、`@container`、`@mixin` 和 `@keyframes`"));
             } else {
+                imports_open = false;
                 self.parse_rule(None, &[])?;
             }
         }
@@ -183,99 +301,180 @@ impl<'a> SheetParser<'a> {
         Ok(())
     }
 
-    fn parse_media(&mut self, parents: Option<&[SelectorIr]>, outer_media: &[MediaCondIr]) -> Result<(), Diagnostic> {
+    fn parse_mixin(&mut self) -> Result<(), Diagnostic> {
         let start = self.pos;
-        self.pos += "@media".len();
-        self.skip_ws_and_comments()?;
-        let header_end = self.find_rule_brace()?;
-        let cond_str = self.src[self.pos..header_end].trim();
-        let mut conds = outer_media.to_vec();
-        let parsed = parse_media_query(cond_str, self.pos)?;
-        conds.extend(parsed);
-        self.pos = header_end + 1; // 跳过 `{`
-
-        if let Some(parent_sels) = parents {
-            let mut decls = Vec::new();
-            let mut own_emitted = false;
-            loop {
-                self.skip_ws_and_comments()?;
-                if self.pos >= self.src.len() {
-                    return Err(Diagnostic::new("`@media` 块缺少闭合的 `}`", Span::new(start, self.pos)));
-                }
-                if self.peek() == Some('}') {
-                    self.bump();
-                    break;
-                }
-                if self.rest().starts_with("@media")
-                    && self.rest()[6..].chars().next().is_none_or(|c| !is_ident_continue(c))
-                {
-                    if !own_emitted && !decls.is_empty() {
-                        own_emitted = true;
-                        self.rules.push(RuleIr {
-                            selectors: parent_sels.to_vec(),
-                            media: conds.clone(),
-                            decls: std::mem::take(&mut decls),
-                            span: Span::new(start, self.pos),
-                        });
-                    }
-                    self.parse_media(Some(parent_sels), &conds)?;
-                } else if self.looks_like_nested_rule()? {
-                    if !own_emitted && !decls.is_empty() {
-                        own_emitted = true;
-                        self.rules.push(RuleIr {
-                            selectors: parent_sels.to_vec(),
-                            media: conds.clone(),
-                            decls: std::mem::take(&mut decls),
-                            span: Span::new(start, self.pos),
-                        });
-                    }
-                    self.parse_rule(Some(parent_sels), &conds)?;
-                } else {
-                    let decl = self.parse_decl()?;
-                    if own_emitted {
-                        self.rules.push(RuleIr {
-                            selectors: parent_sels.to_vec(),
-                            media: conds.clone(),
-                            decls: vec![decl],
-                            span: Span::new(start, self.pos),
-                        });
-                    } else {
-                        decls.push(decl);
-                    }
-                }
-            }
-            if !decls.is_empty() {
-                self.rules.push(RuleIr {
-                    selectors: parent_sels.to_vec(),
-                    media: conds,
-                    decls,
-                    span: Span::new(start, self.pos),
-                });
-            }
-            return Ok(());
+        self.pos += "@mixin".len();
+        let brace = self.find_rule_brace()?;
+        let span = Span::new(start, brace);
+        let (name, args) = invocation(self.src[self.pos..brace].trim(), span)?;
+        if self.mixins.contains_key(name) {
+            return Err(Diagnostic::new(format!("重复定义样式组合 `{name}`"), span));
         }
-
+        let mut params = Vec::new();
+        let mut captured = self.var_map.clone();
+        for param in args {
+            let Some(key) = param.strip_prefix('$').filter(|s| valid_name(s)) else {
+                return Err(Diagnostic::new("样式组合参数请写为 $name", span));
+            };
+            if params.iter().any(|k| k == key) {
+                return Err(Diagnostic::new(format!("重复参数 `{param}`"), span));
+            }
+            params.push(key.to_owned());
+            captured.remove(key);
+        }
+        self.pos = brace + 1;
+        let outer = std::mem::replace(&mut self.var_map, captured);
+        let mut decls = Vec::new();
         loop {
             self.skip_ws_and_comments()?;
-            if self.pos >= self.src.len() {
-                return Err(Diagnostic::new("`@media` 块缺少闭合的 `}`", Span::new(start, self.pos)));
-            }
-            if self.peek() == Some('}') {
-                self.bump();
-                break;
-            }
-            if self.rest().starts_with("@media")
-                && self.rest()[6..].chars().next().is_none_or(|c| !is_ident_continue(c))
-            {
-                self.parse_media(None, &conds)?;
+            if self.peek() == Some('}') { self.bump(); break; }
+            if self.peek().is_none() { return Err(Diagnostic::new("样式组合缺少闭合的 }", span)); }
+            if self.directive("@include") {
+                self.include(&mut decls)?;
             } else {
-                self.parse_rule(None, &conds)?;
+                let decl = self.parse_decl()?;
+                if !crate::schema::is_style_prop(&decl.prop) {
+                    return Err(Diagnostic::new(format!("未知样式属性 `{}`", decl.prop), decl.span));
+                }
+                decls.push(decl);
             }
+        }
+        self.var_map = outer;
+        self.mixins.insert(name.to_owned(), std::sync::Arc::new(Mixin { params, decls }));
+        Ok(())
+    }
+
+    fn include(&mut self, target: &mut Vec<DeclIr>) -> Result<(), Diagnostic> {
+        let start = self.pos;
+        self.pos += "@include".len();
+        let raw = self.read_value_until(&[';', '}'])?;
+        if self.peek() == Some(';') { self.bump(); }
+        let span = Span::new(start, self.pos);
+        let (name, args) = invocation(raw.trim(), span)?;
+        let Some(group) = self.mixins.get(name) else {
+            return Err(Diagnostic::new(format!("未定义样式组合 `{name}`，请先声明或引入"), span));
+        };
+        if args.len() != group.params.len() {
+            return Err(Diagnostic::new(format!("`{name}` 需要 {} 个参数，实际有 {} 个", group.params.len(), args.len()), span));
+        }
+        if target.len() + group.decls.len() > 4096 {
+            return Err(Diagnostic::new("单个样式块展开后超过 4096 条声明", span));
+        }
+        let values = args.into_iter().map(|a| self.expand_local_vars(a)).collect::<Vec<_>>();
+        for decl in &group.decls {
+            let mut value = String::new();
+            let mut last = 0;
+            for (range, key) in crate::values::tokens(&decl.value) {
+                if value.len() > 1_048_576 { return Err(Diagnostic::new("样式组合的单个值展开后过长", span)); }
+                value.push_str(&decl.value[last..range.start]);
+                if let Some(index) = group.params.iter().position(|p| p == key) {
+                    value.push_str(&values[index]);
+                } else {
+                    value.push_str(&decl.value[range.clone()]);
+                }
+                last = range.end;
+            }
+            value.push_str(&decl.value[last..]);
+            target.push(DeclIr { value, span, ..decl.clone() });
         }
         Ok(())
     }
 
-    fn parse_var_decl(&mut self) -> Result<(), Diagnostic> {
+    fn parse_keyframes(&mut self) -> Result<(), Diagnostic> {
+        use crate::values::{FrameTrack, check_frame_value, expand_text};
+        let start = self.pos;
+        self.pos += "@keyframes".len();
+        self.skip_ws_and_comments()?;
+        let end = self.find_rule_brace()?;
+        let name = self.src[self.pos..end].trim();
+        if !valid_name(name) || name == "none" || self.keyframes.contains_key(name) {
+            return Err(Diagnostic::new("关键帧需要唯一的标识符，不能叫 none", Span::new(start, end)));
+        }
+        self.pos = end + 1;
+        let mut tracks = Vec::<FrameTrack>::new();
+        loop {
+            self.skip_ws_and_comments()?;
+            if self.peek() == Some('}') { self.bump(); break; }
+            let brace = self.find_rule_brace()?;
+            let at = self.src[self.pos..brace].trim().strip_suffix('%').and_then(|v| v.parse::<f32>().ok())
+                .filter(|n| (0.0..=100.0).contains(n))
+                .ok_or_else(|| Diagnostic::new("关键帧位置需要 0% 到 100%", Span::new(self.pos, brace)))? / 100.0;
+            self.pos = brace + 1;
+            let mut empty = true;
+            loop {
+                self.skip_ws_and_comments()?;
+                if self.peek() == Some('}') {
+                    if empty { return Err(Diagnostic::new("关键帧需要至少一个属性", Span::new(brace, self.pos + 1))); }
+                    self.bump();
+                    break;
+                }
+                empty = false;
+                let decl = self.parse_decl()?;
+                let error = |msg| Diagnostic::new(msg, decl.span);
+                let mut add = |field: &str, value: &str| -> Result<(), Diagnostic> {
+                    check_frame_value(field, value).map_err(error)?;
+                    if let Some(track) = tracks.iter_mut().find(|t| t.property == field) {
+                        if track.keys.last().is_some_and(|(prev, _)| *prev >= at) {
+                            return Err(error(format!("`{field}` 的关键帧位置需要严格递增")));
+                        }
+                        track.keys.push((at, value.to_owned()));
+                    } else {
+                        tracks.push(FrameTrack { property: field.to_owned(), keys: vec![(at, value.to_owned())] });
+                    }
+                    Ok(())
+                };
+                let fields = expand_text(&decl.prop, &decl.value).map_err(error)?;
+                if fields.is_empty() { add(&decl.prop, &decl.value)?; }
+                for (field, value) in fields { add(field, value)?; }
+            }
+        }
+        if tracks.is_empty() || tracks.iter().any(|t| t.keys[0].0 != 0.0 || t.keys.last().unwrap().0 != 1.0) {
+            return Err(Diagnostic::new("每条属性轨道都需要 0% 与 100% 两端的值", Span::new(start, self.pos)));
+        }
+        self.keyframes.insert(name.to_owned(), tracks.into());
+        Ok(())
+    }
+
+    fn directive(&self, keyword: &str) -> bool {
+        self.rest().strip_prefix(keyword).is_some_and(|s| s.chars().next().is_none_or(|c| !is_ident_continue(c)))
+    }
+
+    fn is_query(&self) -> bool {
+        self.directive("@media") || self.directive("@container")
+    }
+
+    fn parse_media(&mut self, parents: Option<&[SelectorIr]>, media: &[MediaCondIr]) -> Result<(), Diagnostic> {
+        let start = self.pos;
+        let container = self.directive("@container");
+        self.pos += if container { "@container" } else { "@media" }.len();
+        self.skip_ws_and_comments()?;
+        let end = self.find_rule_brace()?;
+        let header = self.expand_local_vars(self.src[self.pos..end].trim());
+        let offset = self.pos;
+        self.pos = end + 1;
+        if !container {
+            let mut conditions = media.to_vec();
+            conditions.extend(parse_media_query(&header, offset)?);
+            return self.parse_body(parents, &conditions, start);
+        }
+        let span = Span::new(start, end);
+        let open = header.find('(').ok_or_else(|| Diagnostic::new("容器查询需要括号条件", span))?;
+        let name = header[..open].trim();
+        if !name.is_empty() && !valid_name(name) {
+            return Err(Diagnostic::new("容器名需要一个标识符", span));
+        }
+        let conditions = parse_media_query(&header[open..], offset + open)?;
+        use MediaCondIr::*;
+        if conditions.iter().any(|c| matches!(c, Dark | Light | ReducedMotion | MinScale(_) | MaxScale(_))) {
+            return Err(Diagnostic::new("容器只支持尺寸、方向和宽高比条件，窗口条件可在外层用 `@media`", span));
+        }
+        self.containers.push(ContainerIr { name: name.to_owned(), conditions });
+        let result = self.parse_body(parents, media, start);
+        self.containers.pop();
+        result
+    }
+
+    fn parse_var_decl(&mut self) -> Result<VarDeclIr, Diagnostic> {
         let start = self.pos;
         self.bump(); // `$`
         let name_start = self.pos;
@@ -300,9 +499,10 @@ impl<'a> SheetParser<'a> {
         }
         let expanded = self.expand_local_vars(raw_value.trim());
         let span = Span::new(start, self.pos);
-        self.var_map.insert(name.clone(), expanded.clone());
-        self.vars.push(VarDeclIr { name, value: expanded, span });
-        Ok(())
+        if expanded.is_empty() {
+            return Err(Diagnostic::new(format!("变量 `${name}` 缺少值"), span));
+        }
+        Ok(VarDeclIr { name, value: expanded, span })
     }
 
     fn parse_rule(&mut self, parents: Option<&[SelectorIr]>, media: &[MediaCondIr]) -> Result<(), Diagnostic> {
@@ -316,67 +516,60 @@ impl<'a> SheetParser<'a> {
         let selectors = parse_selector_list(header, rule_start, parents)?;
         self.pos = header_end + 1; // 跳过 `{`
 
-        let mut decls = Vec::new();
-        let mut emitted_own_rule = false;
+        self.parse_body(Some(&selectors), media, rule_start)
+    }
 
+    /// 普通选择器与媒体查询使用同一套块规则。遇到嵌套块先提交前面的声明，
+    /// 离开块时只撤销本层改过的变量，子规则和相邻规则不会互相污染。
+    fn parse_body(&mut self, parents: Option<&[SelectorIr]>, media: &[MediaCondIr], start: usize) -> Result<(), Diagnostic> {
+        let mut locals = Vec::new();
+        let mut decls = Vec::new();
         loop {
             self.skip_ws_and_comments()?;
             if self.pos >= self.src.len() {
-                return Err(Diagnostic::new("样式规则缺少闭合的 `}`", Span::new(rule_start, self.pos)));
+                let block = if self.src[start..].starts_with("@media") { "`@media` 块" } else { "样式规则" };
+                return Err(Diagnostic::new(format!("{block}缺少闭合的 `}}`"), Span::new(start, self.pos)));
             }
-            if self.peek() == Some('}') {
+            if self.peek() == Some('$') {
+                let var = self.parse_var_decl()?;
+                let old = self.var_map.insert(var.name.clone(), var.value);
+                locals.push((var.name, old));
+                continue;
+            }
+            let end = self.peek() == Some('}');
+            if parents.is_some() && self.directive("@include") {
+                self.include(&mut decls)?;
+                continue;
+            }
+            let nested_media = self.is_query();
+            if !end && !nested_media && parents.is_some() && !self.looks_like_nested_rule()? {
+                decls.push(self.parse_decl()?);
+                continue;
+            }
+            if !decls.is_empty() {
+                self.rules.push(RuleIr {
+                    selectors: parents.expect("声明必须在选择器内").to_vec(),
+                    media: media.to_vec(),
+                    containers: self.containers.clone(),
+                    decls: std::mem::take(&mut decls),
+                    span: Span::new(start, self.pos + usize::from(end)),
+                });
+            }
+            if end {
                 self.bump();
                 break;
             }
-
-            if self.rest().starts_with("@media")
-                && self.rest()[6..].chars().next().is_none_or(|c| !is_ident_continue(c))
-            {
-                if !emitted_own_rule && !decls.is_empty() {
-                    emitted_own_rule = true;
-                    self.rules.push(RuleIr {
-                        selectors: selectors.clone(),
-                        media: media.to_vec(),
-                        decls: std::mem::take(&mut decls),
-                        span: Span::new(rule_start, self.pos),
-                    });
-                }
-                self.parse_media(Some(&selectors), media)?;
-            } else if self.looks_like_nested_rule()? {
-                // 先在当前书写顺序处把父规则自己的声明落位，确保父规则声明排在嵌套子规则之前
-                if !emitted_own_rule && !decls.is_empty() {
-                    emitted_own_rule = true;
-                    self.rules.push(RuleIr {
-                        selectors: selectors.clone(),
-                        media: media.to_vec(),
-                        decls: std::mem::take(&mut decls),
-                        span: Span::new(rule_start, self.pos),
-                    });
-                }
-                self.parse_rule(Some(&selectors), media)?;
+            if nested_media {
+                self.parse_media(parents, media)?;
             } else {
-                let decl = self.parse_decl()?;
-                if emitted_own_rule {
-                    // 若父规则声明写在嵌套块之后，另起一条以保持严格书写顺序
-                    self.rules.push(RuleIr {
-                        selectors: selectors.clone(),
-                        media: media.to_vec(),
-                        decls: vec![decl],
-                        span: Span::new(rule_start, self.pos),
-                    });
-                } else {
-                    decls.push(decl);
-                }
+                self.parse_rule(parents, media)?;
             }
         }
-
-        if !decls.is_empty() {
-            self.rules.push(RuleIr {
-                selectors,
-                media: media.to_vec(),
-                decls,
-                span: Span::new(rule_start, self.pos),
-            });
+        for (name, old) in locals.into_iter().rev() {
+            match old {
+                Some(value) => { self.var_map.insert(name, value); }
+                None => { self.var_map.remove(&name); }
+            }
         }
         Ok(())
     }
@@ -434,6 +627,7 @@ impl<'a> SheetParser<'a> {
             || rest.starts_with('.')
             || rest.starts_with('>')
             || rest.starts_with('+')
+            || rest.starts_with('~')
             || rest.starts_with('*')
             || rest.starts_with(':')
         {
@@ -508,7 +702,7 @@ impl<'a> SheetParser<'a> {
         if value.is_empty() {
             return Err(Diagnostic::new(format!("属性 `{prop}` 缺少值"), Span::new(start, self.pos)));
         }
-        Ok(DeclIr { prop, value, span: Span::new(start, self.pos) })
+        Ok(DeclIr { animation: None, prop, value, span: Span::new(start, self.pos) })
     }
 
     fn read_value_until(&mut self, stops: &[char]) -> Result<String, Diagnostic> {
@@ -565,6 +759,9 @@ impl<'a> SheetParser<'a> {
             self.bump();
             out.push(c);
         }
+        if in_quote.is_some() {
+            return Err(Diagnostic::new("属性值的引号未闭合", Span::new(start, self.pos)));
+        }
         if paren_depth > 0 {
             return Err(Diagnostic::new("属性值中括号未闭合", Span::new(start, self.pos)));
         }
@@ -573,54 +770,17 @@ impl<'a> SheetParser<'a> {
 
     /// 展开文件中声明的局部 `$var` 变量，同时原样保留内置主题令牌 `$surface`、`$accent` 等。
     fn expand_local_vars(&self, input: &str) -> String {
-        let mut out = String::with_capacity(input.len());
-        let bytes = input.as_bytes();
-        let mut i = 0;
-        let mut in_quote: Option<u8> = None;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if let Some(q) = in_quote {
-                out.push(b as char);
-                if b == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    out.push(bytes[i] as char);
-                } else if b == q {
-                    in_quote = None;
-                }
-                i += 1;
-                continue;
-            }
-            if b == b'"' || b == b'\'' {
-                in_quote = Some(b);
-                out.push(b as char);
-                i += 1;
-                continue;
-            }
-            if b == b'$' {
-                let start = i + 1;
-                let mut end = start;
-                while end < bytes.len() {
-                    let ch = input[end..].chars().next().unwrap();
-                    if is_ident_continue(ch) {
-                        end += ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                let name = &input[start..end];
-                if let Some(val) = self.var_map.get(name) {
-                    out.push_str(val);
-                } else {
-                    out.push('$');
-                    out.push_str(name);
-                }
-                i = end;
-                continue;
-            }
-            let ch = input[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+        if !input.contains('$') {
+            return input.to_owned();
         }
+        let mut start = 0;
+        let mut out = String::with_capacity(input.len());
+        for (range, name) in crate::values::tokens(input) {
+            out.push_str(&input[start..range.start]);
+            start = range.end;
+            out.push_str(self.var_map.get(name).map_or(&input[range], String::as_str));
+        }
+        out.push_str(&input[start..]);
         out
     }
 }
@@ -629,6 +789,11 @@ impl<'a> SheetParser<'a> {
 // `@media` 条件解析
 // =========================================================================
 
+fn valid_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(is_ident_start) && chars.all(is_ident_continue)
+}
+
 fn parse_media_query(raw: &str, base_offset: usize) -> Result<Vec<MediaCondIr>, Diagnostic> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -636,7 +801,7 @@ fn parse_media_query(raw: &str, base_offset: usize) -> Result<Vec<MediaCondIr>, 
 
     while pos < bytes.len() {
         while pos < bytes.len() && raw[pos..].chars().next().is_some_and(char::is_whitespace) {
-            pos += 1;
+            pos += raw[pos..].chars().next().unwrap().len_utf8();
         }
         if pos >= bytes.len() {
             break;
@@ -648,7 +813,7 @@ fn parse_media_query(raw: &str, base_offset: usize) -> Result<Vec<MediaCondIr>, 
             {
                 pos += 3;
                 while pos < bytes.len() && raw[pos..].chars().next().is_some_and(char::is_whitespace) {
-                    pos += 1;
+                    pos += raw[pos..].chars().next().unwrap().len_utf8();
                 }
             } else {
                 return Err(Diagnostic::new(
@@ -694,26 +859,50 @@ fn parse_media_query(raw: &str, base_offset: usize) -> Result<Vec<MediaCondIr>, 
 fn parse_media_atom(atom: &str, span: Span) -> Result<MediaCondIr, Diagnostic> {
     if let Some((key, val)) = atom.split_once(':') {
         let k = key.trim();
+        if matches!(k, "min_aspect_ratio" | "max_aspect_ratio" | "min_scale" | "max_scale") {
+            let positive = |s: &str| s.trim().parse::<f32>().ok().filter(|x| x.is_finite() && *x > 0.0);
+            let number = match val.split_once('/') {
+                Some((w, h)) if k.ends_with("aspect_ratio") => positive(w).zip(positive(h)).map(|(w, h)| w / h),
+                _ => positive(val),
+            };
+            let n = number.filter(|n| n.is_finite() && *n > 0.0)
+                .ok_or_else(|| Diagnostic::new(format!("`{k}` 需要正数，宽高比也可写为 16/9"), span))?;
+            return Ok(match k {
+                "min_scale" => MediaCondIr::MinScale(n),
+                "max_scale" => MediaCondIr::MaxScale(n),
+                "min_aspect_ratio" => MediaCondIr::MinAspectRatio(n),
+                _ => MediaCondIr::MaxAspectRatio(n),
+            });
+        }
         let v_str = val.trim().strip_suffix("px").unwrap_or(val.trim()).trim();
         let num = v_str.parse::<f32>().map_err(|_| {
             Diagnostic::new(format!("`@media` 条件 `{k}` 需要像素数值，实际为 `{}`", val.trim()), span)
         })?;
+        if !num.is_finite() || num < 0.0 {
+            return Err(Diagnostic::new("媒体查询尺寸需要非负有限值", span));
+        }
         return match k {
-            "min_width" | "min-width" => Ok(MediaCondIr::MinWidth(num)),
-            "max_width" | "max-width" => Ok(MediaCondIr::MaxWidth(num)),
-            "min_height" | "min-height" => Ok(MediaCondIr::MinHeight(num)),
-            "max_height" | "max-height" => Ok(MediaCondIr::MaxHeight(num)),
+            "min_width" => Ok(MediaCondIr::MinWidth(num)),
+            "max_width" => Ok(MediaCondIr::MaxWidth(num)),
+            "min_height" => Ok(MediaCondIr::MinHeight(num)),
+            "max_height" => Ok(MediaCondIr::MaxHeight(num)),
             _ => Err(Diagnostic::new(format!("不支持的 `@media` 条件 `{k}`"), span)
-                .with_hint("支持 min_width、max_width、min_height、max_height、compact、medium、expanded、dark、light、reduced_motion")),
+                .with_hint("支持 min_width、max_width、min_height、max_height、compact、regular、wide、dark、light、reduced_motion")),
         };
     }
     match atom.trim() {
         "compact" => Ok(MediaCondIr::Compact),
-        "regular" | "medium" => Ok(MediaCondIr::Regular),
-        "wide" | "expanded" => Ok(MediaCondIr::Wide),
+        "regular" => Ok(MediaCondIr::Regular),
+        "wide" => Ok(MediaCondIr::Wide),
+        "short" => Ok(MediaCondIr::Short),
+        "medium_height" => Ok(MediaCondIr::MediumHeight),
+        "tall" => Ok(MediaCondIr::Tall),
+        "portrait" => Ok(MediaCondIr::Portrait),
+        "square" => Ok(MediaCondIr::Square),
+        "landscape" => Ok(MediaCondIr::Landscape),
         "dark" => Ok(MediaCondIr::Dark),
         "light" => Ok(MediaCondIr::Light),
-        "reduced_motion" | "reduced-motion" => Ok(MediaCondIr::ReducedMotion),
+        "reduced_motion" => Ok(MediaCondIr::ReducedMotion),
         other => Err(Diagnostic::new(format!("未知的 `@media` 条件 `{other}`"), span)
             .with_hint("支持 min_width、max_width、min_height、max_height、compact、regular、wide、dark、light、reduced_motion")),
     }
@@ -729,18 +918,15 @@ fn parse_selector_list(
     parents: Option<&[SelectorIr]>,
 ) -> Result<Vec<SelectorIr>, Diagnostic> {
     let mut out = Vec::new();
-    let mut part_start = 0usize;
-    for (idx, ch) in header.char_indices() {
-        if ch == ',' {
-            let piece = header[part_start..idx].trim();
-            let piece_offset = base_offset + part_start;
-            append_flattened_selector(piece, piece_offset, parents, &mut out)?;
-            part_start = idx + 1;
+    let mut start = 0;
+    for segment in header.split(',') {
+        let piece = segment.trim();
+        let offset = base_offset + start + segment.len() - segment.trim_start().len();
+        if piece.is_empty() {
+            return Err(Diagnostic::new("逗号前后必须有选择器", Span::new(offset, offset)));
         }
-    }
-    let last = header[part_start..].trim();
-    if !last.is_empty() {
-        append_flattened_selector(last, base_offset + part_start, parents, &mut out)?;
+        append_flattened_selector(piece, offset, parents, &mut out)?;
+        start += segment.len() + 1;
     }
     if out.is_empty() {
         return Err(Diagnostic::new("选择器列表为空", Span::new(base_offset, base_offset + header.len())));
@@ -758,7 +944,7 @@ fn append_flattened_selector(
     let Some(parents) = parents else {
         if parsed.starts_with_amp || parsed.leading_combinator.is_some() {
             return Err(Diagnostic::new(
-                "顶层选择器不能以 `&`、`>` 或 `+` 开头",
+                "顶层选择器不能以 `&`、`>`、`+` 或 `~` 开头",
                 Span::new(offset, offset + raw.len()),
             ));
         }
@@ -789,65 +975,92 @@ struct ParsedSelector {
 }
 
 fn parse_nested_selector(raw: &str, offset: usize) -> Result<ParsedSelector, Diagnostic> {
-    let mut s = raw.trim();
-    let mut cur_off = offset;
-    let mut starts_with_amp = false;
-    let mut leading_combinator = None;
-
-    if let Some(after) = s.strip_prefix('&') {
-        starts_with_amp = true;
-        s = after;
-        cur_off += 1;
-        // `&:hover` 或 `&.active` 直接附加到当前复合段；`& > .title` 或 `& .title` 则有组合子
-        let trimmed = s.trim_start();
-        let had_ws = trimmed.len() != s.len();
-        if trimmed.is_empty() {
-            return Ok(ParsedSelector {
-                starts_with_amp: true,
-                leading_combinator: None,
-                selector: SelectorIr::simple(CompoundSelectorIr::default()),
-            });
-        }
-        if let Some(after_comb) = trimmed.strip_prefix('>') {
-            let rest_sel = parse_selector_chain(after_comb.trim_start(), cur_off + 1)?;
-            let mut full = SelectorIr::simple(CompoundSelectorIr::default());
-            full.rest.push((CombinatorIr::Child, rest_sel.head));
-            full.rest.extend(rest_sel.rest);
-            return Ok(ParsedSelector { starts_with_amp: true, leading_combinator: None, selector: full });
-        }
-        if let Some(after_comb) = trimmed.strip_prefix('+') {
-            let rest_sel = parse_selector_chain(after_comb.trim_start(), cur_off + 1)?;
-            let mut full = SelectorIr::simple(CompoundSelectorIr::default());
-            full.rest.push((CombinatorIr::NextSibling, rest_sel.head));
-            full.rest.extend(rest_sel.rest);
-            return Ok(ParsedSelector { starts_with_amp: true, leading_combinator: None, selector: full });
-        }
-        if had_ws {
-            let rest_sel = parse_selector_chain(trimmed, cur_off)?;
-            let mut full = SelectorIr::simple(CompoundSelectorIr::default());
-            full.rest.push((CombinatorIr::Descendant, rest_sel.head));
-            full.rest.extend(rest_sel.rest);
-            return Ok(ParsedSelector { starts_with_amp: true, leading_combinator: None, selector: full });
-        }
-        if trimmed.starts_with("::") {
-            let rest_sel = parse_selector_chain(trimmed, cur_off)?;
-            let mut full = SelectorIr::simple(CompoundSelectorIr::default());
-            full.rest.push((CombinatorIr::Descendant, rest_sel.head));
-            full.rest.extend(rest_sel.rest);
-            return Ok(ParsedSelector { starts_with_amp: true, leading_combinator: None, selector: full });
-        }
-    } else if let Some(after) = s.strip_prefix('>') {
-        leading_combinator = Some(CombinatorIr::Child);
-        s = after.trim_start();
-        cur_off += 1;
-    } else if let Some(after) = s.strip_prefix('+') {
-        leading_combinator = Some(CombinatorIr::NextSibling);
-        s = after.trim_start();
-        cur_off += 1;
+    let amp = raw.starts_with('&');
+    let after = raw.strip_prefix('&').unwrap_or(raw);
+    let trimmed = after.trim_start();
+    if amp && trimmed.is_empty() {
+        return Ok(ParsedSelector {
+            starts_with_amp: true,
+            leading_combinator: None,
+            selector: SelectorIr::simple(CompoundSelectorIr::default()),
+        });
     }
+    let explicit = combinator(trimmed);
+    let detached = trimmed.len() != after.len() || trimmed.starts_with("::") || explicit.is_some();
+    let merge = amp && !detached;
+    let body = if explicit.is_some() { trimmed[1..].trim_start() } else { trimmed };
+    let cur_off = offset + raw.len() - body.len();
+    if merge && !body.starts_with(['.', ':']) {
+        return Err(Diagnostic::new("`&` 后应接类名、伪类或关系组合子", Span::new(cur_off, offset + raw.len())));
+    }
+    let selector = parse_selector_chain(body, cur_off)?;
+    Ok(ParsedSelector {
+        starts_with_amp: merge,
+        leading_combinator: explicit.or_else(|| (amp && detached).then_some(CombinatorIr::Descendant)),
+        selector,
+    })
+}
 
-    let selector = parse_selector_chain(s, cur_off)?;
-    Ok(ParsedSelector { starts_with_amp, leading_combinator, selector })
+fn combinator(s: &str) -> Option<CombinatorIr> {
+    match s.as_bytes().first()? {
+        b'>' => Some(CombinatorIr::Child),
+        b'+' => Some(CombinatorIr::NextSibling),
+        b'~' => Some(CombinatorIr::FollowingSibling),
+        _ => None,
+    }
+}
+
+fn parse_formula(raw: &str) -> Option<(i32, i32)> {
+    let raw = raw.trim();
+    match raw {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    let Some((a, b)) = raw.split_once('n') else { return Some((0, raw.parse().ok()?)) };
+    let step = match a {
+        "" | "+" => 1,
+        "-" => -1,
+        _ => a.parse().ok()?,
+    };
+    let b = b.trim_start();
+    let offset = if b.is_empty() {
+        0
+    } else {
+        if !b.starts_with(['+', '-']) {
+            return None;
+        }
+        let digits = b[1..].trim_start();
+        if !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        format!("{}{digits}", &b[..1]).parse().ok()?
+    };
+    Some((step, offset))
+}
+
+fn parse_position(name: &str, s: &str, pos: &mut usize, base: usize) -> Result<Option<ChildPositionIr>, Diagnostic> {
+    Ok(Some(match name {
+        "first_child" => ChildPositionIr::First,
+        "last_child" => ChildPositionIr::Last,
+        "only_child" => ChildPositionIr::Only,
+        "nth_child" | "nth_last_child" => {
+            let error = || Diagnostic::new(
+                format!("`:{name}` 需要序号、odd、even 或 An+B 公式，例如 `:{name}(2n + 1)`"),
+                Span::new(base + *pos - name.len() - 1, base + s.len()),
+            );
+            let args = s[*pos..].strip_prefix('(').ok_or_else(error)?;
+            let (raw, _) = args.split_once(')').ok_or_else(error)?;
+            let (step, offset) = parse_formula(raw).ok_or_else(error)?;
+            *pos += raw.len() + 2;
+            if name == "nth_child" {
+                ChildPositionIr::Nth { step, offset }
+            } else {
+                ChildPositionIr::NthLast { step, offset }
+            }
+        }
+        _ => return Ok(None),
+    }))
 }
 
 fn parse_selector_chain(s: &str, base_offset: usize) -> Result<SelectorIr, Diagnostic> {
@@ -866,23 +1079,15 @@ fn parse_selector_chain(s: &str, base_offset: usize) -> Result<SelectorIr, Diagn
         if pos >= s.len() {
             break;
         }
-        let comb = if s[pos..].starts_with('>') {
+        let comb = if let Some(comb) = combinator(&s[pos..]) {
             pos += 1;
-            while pos < s.len() && s[pos..].chars().next().is_some_and(char::is_whitespace) {
-                pos += s[pos..].chars().next().unwrap().len_utf8();
-            }
-            CombinatorIr::Child
-        } else if s[pos..].starts_with('+') {
-            pos += 1;
-            while pos < s.len() && s[pos..].chars().next().is_some_and(char::is_whitespace) {
-                pos += s[pos..].chars().next().unwrap().len_utf8();
-            }
-            CombinatorIr::NextSibling
+            pos = s.len() - s[pos..].trim_start().len();
+            comb
         } else if pos > ws_start {
             CombinatorIr::Descendant
         } else {
             return Err(Diagnostic::new(
-                format!("选择器中出现无法识别的字符 `{}`", &s[pos..pos + 1]),
+                format!("选择器中出现无法识别的字符 `{}`", s[pos..].chars().next().unwrap()),
                 Span::new(base_offset + pos, base_offset + pos + 1),
             ));
         };
@@ -963,12 +1168,36 @@ fn parse_compound_segments(s: &str, pos: &mut usize, base_offset: usize) -> Resu
                 *pos += s[*pos..].chars().next().unwrap().len_utf8();
             }
             let st_name = &s[sstart..*pos];
+            if st_name == "not" {
+                let at = *pos;
+                let Some((inner, _)) = s[at..].strip_prefix('(').and_then(|v| v.split_once(')')) else {
+                    return Err(Diagnostic::new("请使用 :not(.class) 或 :not(:state)", Span::new(base_offset + sstart, base_offset + at)));
+                };
+                *pos += inner.len() + 2;
+                let inner = inner.trim();
+                if let Some(cls) = inner.strip_prefix('.').filter(|s| !s.is_empty() && s.chars().all(is_class_char)) {
+                    compound.excluded_classes.push(cls.to_owned());
+                } else if let Some(state) = inner.strip_prefix(':').and_then(StateIr::from_name) {
+                    compound.excluded_states.push(state);
+                } else {
+                    return Err(Diagnostic::new("not 每次只排除一个类或交互状态", Span::new(base_offset+sstart, base_offset+*pos)));
+                }
+                matched_any = true;
+                continue;
+            }
+            if let Some(position) = parse_position(st_name, s, pos, base_offset)? {
+                if !compound.positions.contains(&position) {
+                    compound.positions.push(position);
+                }
+                matched_any = true;
+                continue;
+            }
             let Some(state) = StateIr::from_name(st_name) else {
                 return Err(Diagnostic::new(
                     format!("未知的状态选择器 `:{st_name}`"),
                     Span::new(base_offset + sstart.saturating_sub(1), base_offset + *pos),
                 )
-                .with_hint("支持的状态有 :hover、:focused、:pressed、:selected、:checked、:open、:disabled；部位选择器请用双冒号 `::部位名`"));
+                .with_hint("支持的状态有 :hover、:focus、:pressed、:selected、:checked、:open、:disabled 和 :first_child、:last_child、:only_child、:nth_child、:nth_last_child。部位选择器请用双冒号 `::部位名`"));
             };
             if !compound.states.contains(&state) {
                 compound.states.push(state);

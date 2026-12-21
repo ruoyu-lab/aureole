@@ -9,7 +9,8 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use crate::Instant;
 
 /// 一段活在哪干的
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

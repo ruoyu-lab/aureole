@@ -1,7 +1,7 @@
 //! 选择根（[`crate::Element::selection_root`]）：里面的文字按树的顺序连成一串，拖动可以从一段选到另一段，
 //! Shift+点击扩展、⌘A 选中里面的全部、⌘C 复制连起来的文字（段与段之间换行，并排的用制表符隔开）。
 //!
-//! 选区记成两端（文字元素、显示出来的文字里的字节偏移）。每段文字照旧存自己那一截的 parley 选区：
+//! 选区记成两端（文字元素、显示出来的文字里的字节偏移）。每段文字照旧存自己那一截的排版器选区：
 //! 第一段从起点到段尾，中间的整段，最后一段从段首到终点，所以画选区、没焦点时的颜色都和单段文字一样。
 //! 焦点在按下的那段上；选择根里的文字有焦点时，这个选择根的选区都画成有焦点的颜色。
 //!
@@ -17,13 +17,13 @@
 use std::mem;
 use std::ops::Range;
 
-use parley::{Affinity, Cursor, Layout};
+use crate::typeset::{Affinity, Cursor, Layout};
 
 use super::{NodeId, Tree, layer_key};
 use crate::editor::PointerAction;
 use crate::editor::motion::{self, Motion};
 use crate::geometry::Rect;
-use crate::text::{SpanId, TextBlock};
+use crate::text::{TextBlock};
 
 /// 双击、三击之后拖动：按词、按段扩展
 #[derive(Clone, Copy, PartialEq)]
@@ -196,7 +196,7 @@ impl Tree {
     }
 
     /// 拖到哪段文字的哪里：在某段上就是它；否则找同一高度上最近的一段，再没有就找上下最近的一段
-    /// （段落之间的空白、选择根的边上）。在那段文字上面算段首，下面算段尾；同一高度、在左右两边的由 parley 夹到行首行尾
+    /// （段落之间的空白、选择根的边上）。在那段文字上面算段首，下面算段尾；同一高度、在左右两边的由排版器夹到行首行尾
     fn selection_root_target(&self, ri: usize, window: [f32; 2]) -> Option<(NodeId, Spot)> {
         let mut best: Option<(NodeId, (f32, f32), f32)> = None;
         for &id in &self.selection_roots.list[ri].members {
@@ -671,12 +671,12 @@ fn ahead(index: usize, len: usize, forward: bool) -> impl Iterator<Item = usize>
 }
 
 /// 一段文字的开头、末尾
-fn edge_of(layout: &Layout<SpanId>, end: bool) -> Cursor {
+fn edge_of(layout: &Layout, end: bool) -> Cursor {
     if end { Cursor::from_byte_index(layout, usize::MAX, Affinity::Upstream) } else { Cursor::from_byte_index(layout, 0, Affinity::Downstream) }
 }
 
 /// 段首、段尾的位置
-fn paragraph_edge(layout: &Layout<SpanId>, offset: usize, end: bool) -> Cursor {
+fn paragraph_edge(layout: &Layout, offset: usize, end: bool) -> Cursor {
     Cursor::from_byte_index(layout, offset, if end { Affinity::Upstream } else { Affinity::Downstream })
 }
 
@@ -723,7 +723,7 @@ impl LineBox {
 
 /// 一段文字排好的行。行从上到下，找行用二分（一段上万行时按一下也不用逐行看）
 struct ShownLines<'a> {
-    layout: &'a Layout<SpanId>,
+    layout: &'a Layout,
     /// 显示出来有几行（行内元素后面多出来的空行不算）
     count: usize,
     origin: [f32; 2],
