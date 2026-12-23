@@ -1,6 +1,35 @@
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::{AtlasUpdate, Color, DisplayList, EXTENDED_FORMAT, Gpu, LayerTransform, RenderStats, Renderer, Viewport};
+
+// 所有默认离屏入口共用设备，也共用设备上的着色器和图集资源所属的编号。
+// 查询只取一次引用。慢速创建设备时不持有缓存锁，不阻塞单纯的查询。
+static HEADLESS: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
+
+/// 取得已经创建且仍可用的默认离屏设备，不触发设备初始化。
+pub fn current_headless_gpu() -> Option<Arc<Gpu>> {
+    HEADLESS.lock().unwrap_or_else(PoisonError::into_inner).as_ref().filter(|gpu| !gpu.is_lost()).cloned()
+}
+
+/// 截图、无窗口视口和测试使用同一设备。首次使用按 `AUREOLE_GPU` 选择，失败可重试。
+/// 有特定能力要求或需要独立资源生命周期时，显式调用 [`Gpu::request_with_requirements`]。
+pub fn headless_gpu() -> Result<Arc<Gpu>, crate::GpuError> {
+    if let Some(gpu) = current_headless_gpu() {
+        return Ok(gpu);
+    }
+    static INITIALIZING: Mutex<()> = Mutex::new(());
+    let init = INITIALIZING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(gpu) = current_headless_gpu() {
+        return Ok(gpu);
+    }
+    let preference = crate::GpuPreference::from_env().unwrap_or_default();
+    let gpu = Arc::new(Gpu::request(&crate::instance(), None, preference)?);
+    let old = HEADLESS.lock().unwrap_or_else(PoisonError::into_inner).replace(Arc::clone(&gpu));
+    drop(init);
+    drop(old);
+    Ok(gpu)
+}
 
 /// 平时的目标：8 位 sRGB
 const SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -18,6 +47,9 @@ pub fn render_to_image(
     clear: Color,
     time: Duration,
 ) -> Vec<u8> {
+    if gpu.check_readback().is_err() {
+        return vec![0; viewport.width as usize * viewport.height as usize * 4];
+    }
     let mut offscreen = Offscreen::with_format(gpu, viewport, SRGB, 1.0);
     offscreen.apply_atlas(gpu, atlas);
     offscreen.set_display_list(gpu, list);
@@ -37,6 +69,9 @@ pub fn render_to_extended_image(
     time: Duration,
     headroom: f32,
 ) -> Vec<f32> {
+    if gpu.check_readback().is_err() {
+        return vec![0.; viewport.width as usize * viewport.height as usize * 4];
+    }
     let mut offscreen = Offscreen::with_format(gpu, viewport, EXTENDED_FORMAT, headroom);
     offscreen.apply_atlas(gpu, atlas);
     offscreen.set_display_list(gpu, list);
@@ -152,7 +187,7 @@ pub(crate) fn read_pixels(gpu: &Gpu, texture: &wgpu::Texture, viewport: Viewport
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let size = wgpu::Extent3d { width: viewport.width, height: viewport.height, depth_or_array_layers: 1 };
         encoder.copy_texture_to_buffer(texture.as_image_copy(), dst, size);
-        gpu.queue.submit([encoder.finish()]);
+        gpu.submit(encoder.finish());
     })
 }
 
@@ -169,7 +204,9 @@ fn read_pixels_cached(
     let row = width * pixel;
     let len = row as usize * height as usize;
     let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let readback = slot.take().unwrap_or_else(|| {
+    let cached = slot.take();
+    gpu.check_readback().map_err(|e| (e.to_owned(), len))?;
+    let readback = cached.unwrap_or_else(|| {
         gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("offscreen readback"),
             size: u64::from(padded_row) * u64::from(height),
@@ -191,6 +228,7 @@ fn read_pixels_cached(
         let _ = sender.send(result);
     });
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).map_err(|e| (format!("等待 GPU 失败：{e}"), len))?;
+    gpu.check_readback().map_err(|e| (e.to_owned(), len))?;
     // 等完 GPU 映射就做好了，但回调不一定已经调用：几条线程共用一个设备时，回调由正在轮询的那条线程调用，
     // 可能稍后才轮到。所以只在回调已经报了错时算失败；没有结果就照样去读，读不到才算失败
     if let Ok(Err(e)) = mapped.try_recv() {

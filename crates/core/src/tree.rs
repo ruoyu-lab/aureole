@@ -60,6 +60,8 @@ mod patch;
 mod retained;
 mod place;
 mod walk;
+#[cfg(feature = "inspect")]
+mod development;
 mod probe;
 pub use probe::TreeProbe;
 #[cfg(feature = "inspect")]

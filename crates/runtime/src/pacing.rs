@@ -139,20 +139,20 @@ impl FramePacer {
 
     /// 窗口看不见了（被完全挡住）/ 又露出来了，见[模块说明](self)。看不见时暂停时钟，在出帧的话隔 [`HIDDEN_INTERVAL`] 再出一帧，
     /// 停着时留着要的时刻（到点按看不见的节奏出）。露出来时恢复时钟；调用方接着马上出一帧（[`FramePacer::frame_now_handle`]），
-    /// 不等下一次刷新
+    /// 不等下一次刷新。返回可见性有没有变化。
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    pub(crate) fn set_hidden(&self, hidden: bool) {
+    pub(crate) fn set_hidden(&self, hidden: bool) -> bool {
         let state = &self.state;
         if state.hidden.replace(hidden) == hidden {
-            return;
+            return false;
         }
-        let Some(clock) = &self.clock else { return };
         if !hidden {
             self.wake_up();
-        } else if !clock.is_paused() {
+        } else if let Some(clock) = &self.clock && !clock.is_paused() {
             clock.set_paused(true);
             state.wake_at.set(Some(state.next_hidden_frame()));
         }
+        true
     }
 
     /// 应用进入后台彻底挂起 / 回到前台恢复（iOS）：挂起期间立即暂停帧时钟且绝不按定时补帧，恢复后重新启动
@@ -194,6 +194,12 @@ impl FramePacer {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub(crate) fn is_paused(&self) -> bool {
         self.clock.as_ref().is_none_or(|clock| clock.is_paused())
+    }
+
+    /// 画面静止但仍可见时才需要单独轮询亮度。看不见时不为显示器查询设置唤醒。
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub(crate) fn should_poll_display(&self) -> bool {
+        !self.state.hidden.get() && self.is_paused()
     }
 
     /// 把已经送到、已经到期的帧交给回调，返回交了几帧。暂停着、要的那个时刻到了时先恢复时钟（下一次刷新出帧）；

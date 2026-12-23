@@ -298,7 +298,7 @@ impl Graph {
 #[derive(Clone)]
 pub(crate) struct PageScope {
     graph: Signal<Rc<Graph>>,
-    path: Rc<str>,
+    pub(crate) path: Rc<str>,
     pub sheet: Signal<StyleSheet>,
 }
 
@@ -447,7 +447,8 @@ impl HotSession {
                     page.sheet = previous.sheet.clone();
                 }
             }
-            let spans_stable = !cfg!(feature = "devtools") || next.pages.keys().all(|key| old.files.get(key) == next.files.get(key));
+            // 视图文本仅改了注释时，源码定位仍需跟随。纯样式表更新复用原计划。
+            let spans_stable = next.pages.keys().all(|key| old.files.get(key) == next.files.get(key));
             next.plan = if change == Reload::Styles && spans_stable { old.plan.clone() }
                 else { Rc::new(live::Plan::build(&next, Some(old.plan.as_ref()))) };
             next.timing = Some((timer, watch));
@@ -496,6 +497,11 @@ impl HotSession {
         self.revision.get()
     }
 
+    /// 在挂载前检查所有引用的字段、动作、组件和插槽。不会调用应用处理器。
+    pub fn validate(&self, bindings: &ViewBindings) -> Result<(), String> {
+        self.graph.with_untracked(|g| g.check_bindings(&self.entry, bindings))
+    }
+
     /// 用给定的 Rust 状态挂载。结构变化时复用绑定，样式更新不触碰输入框、滚动和焦点。
     pub fn into_element(self, bindings: ViewBindings) -> Element {
         let bindings = self.attach(bindings);
@@ -505,7 +511,7 @@ impl HotSession {
     fn attach(&self, bindings: ViewBindings) -> Rc<ViewBindings> {
         let bindings = Rc::new(bindings.for_preview());
         self.instances.borrow_mut().push(Rc::downgrade(&bindings));
-        if let Err(message) = self.graph.with_untracked(|g| g.check_bindings(&self.entry, &bindings)) {
+        if let Err(message) = self.validate(&bindings) {
             self.error.set(Some(message));
         }
         bindings

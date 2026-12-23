@@ -1,0 +1,42 @@
+{
+  "scopeName": "source.aureole-style",
+  "patterns": [
+    {
+      "name": "comment.block.aureole-style",
+      "begin": "/\\*",
+      "end": "\\*/"
+    },
+    {
+      "name": "comment.line.aureole-style",
+      "match": "//.*$"
+    },
+    {
+      "name": "string.quoted.double.aureole-style",
+      "match": "\"(?:[^\"\\\\]|\\\\.)*\""
+    },
+    {
+      "name": "keyword.control.aureole-style",
+      "match": "\\b(?:if|else|for|in|key|import|use|as|from|scoped|let|true|false)\\b|@(?:import|media|keyframes)\\b"
+    },
+    {
+      "name": "constant.numeric.aureole-style",
+      "match": "#[\\da-fA-F]{3,8}\\b|\\b\\d+(?:\\.\\d+)?(?:px|ms|s|em|rem|vw|vh|fr|%)?"
+    },
+    {
+      "name": "variable.other.aureole-style",
+      "match": "\\$[a-zA-Z_][\\w_]*"
+    },
+    {
+      "name": "entity.other.attribute-name.aureole-style",
+      "match": "\\b[a-z_][\\w_]*(?=\\s*:)"
+    },
+    {
+      "name": "entity.name.class.aureole-style",
+      "match": "\\.[_\\w-]+"
+    },
+    {
+      "name": "entity.name.tag.aureole-style",
+      "match": "(?:</?)?\\b[A-Za-z_][\\w_]*(?=\\s*[(.{>])"
+    }
+  ]
+}

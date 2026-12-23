@@ -58,6 +58,8 @@ impl From<accesskit_winit::Event> for UserEvent {
 ///     .open();
 /// ```
 pub struct Window {
+    #[cfg(all(feature = "devtools", not(any(target_os = "android", target_os = "ios"))))]
+    pub(crate) restore_id: Option<String>,
     pub(crate) build: Box<dyn FnOnce() -> Element>,
     pub(crate) title: Prop<String>,
     pub(crate) size: [f32; 2],
@@ -104,6 +106,8 @@ impl Window {
     /// `build` 在窗口创建后调用一次，返回根视图；这时 [`current_window`] 就是这个窗口
     pub fn new<V: View>(build: impl FnOnce() -> V + 'static) -> Self {
         Self {
+            #[cfg(all(feature = "devtools", not(any(target_os = "android", target_os = "ios"))))]
+            restore_id: None,
             build: Box::new(move || build().into_element()),
             title: Prop::Static("Aureole".into()),
             size: [960.0, 640.0],
@@ -278,6 +282,15 @@ impl Window {
     /// `prevent_builtin(Builtin::CLOSE)`。返回 `bool` 的旧写法编译不过，不会被悄悄丢掉
     pub fn on_close_request(mut self, handler: impl Fn(&CloseRequest) + 'static) -> Self {
         self.on_close_request = Some(IntoHandler::<CloseRequest, fn(&CloseRequest)>::into_handler(handler));
+        self
+    }
+
+    /// 开发重启时，按稳定标识恢复这个窗口的几何、具名焦点和滚动位置。
+    /// 主窗口已有默认标识。子窗口需由应用重新打开，并给每个窗口不同的标识。
+    #[cfg(all(feature = "devtools", not(any(target_os = "android", target_os = "ios"))))]
+    pub fn restore_id(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        self.restore_id = (!id.trim().is_empty()).then(|| format!("child:{id}"));
         self
     }
 

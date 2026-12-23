@@ -40,6 +40,7 @@ override SPRITES: bool = false;
 // 显示列表里有扩展范围的内容（广色域、HDR 的渐变和浮点纹理）：把它们放进目标能显示的范围的那几段
 // 只编译进这种管线（只有 sRGB 内容时没有它，渐变不多占寄存器）
 override EXTENDED_COLORS: bool = false;
+override UNORM_COVERAGE: bool = false;
 
 // 这一层有透视（第三行不是 (0, 0, 1)）
 fn is_projective(layer: Layer) -> bool {
@@ -378,6 +379,13 @@ fn vs_main(@builtin(vertex_index) vertex: u32, quad: QuadIn) -> VsOut {
     out.lightness = pow(luminance, 1.0 / 3.0);
     out.clip = quad.clip;
     out.extra = quad.uv;
+    // 仅平移的形状直接从片元物理坐标还原局部位置。插值的微小误差可能把
+    // 恰好贴着像素边的形状扩到相邻像素，在线性颜色转码后变成可见的灰边。
+    // 形状只占用 extra.x 存边框渐变，其余三个分量按图元传递，无需额外插值器。
+    if quad.kind == SHAPE {
+        let direct = !projected && all(m[0] == vec2(1.0, 0.0)) && all(m[1] == vec2(0.0, 1.0));
+        out.extra = vec4(quad.uv.x, select(0.0, 1.0, direct), center * globals.scale - globals.origin);
+    }
     out.color = quad.fill;
     if image {
         image_vertex(quad, local, half_size, stretch, &out);
@@ -545,13 +553,22 @@ fn local_gradient(header: u32, p: vec2<f32>, pixel: vec2<f32>) -> vec4<f32> {
     return gradient_color(header, mat2x2<f32>(g.xy, g.zw) * p + o.xy, pixel);
 }
 
+// 只规整几何覆盖率，不量化线性颜色、图层透明度或渐变色标。
+// 外轮廓和内轮廓使用同一单调函数，极细边框的覆盖率仍然非负。
+fn edge_coverage(value: f32) -> f32 {
+    if UNORM_COVERAGE {
+        return round(value * 255.0) / 255.0;
+    }
+    return value;
+}
+
 // 在线性空间混合时，深色字看起来偏细、浅色字偏粗。按文字明度做伽马校正，
 // 粗细接近设计稿里看到的样子（按 sRGB 混合的效果）
 fn text_coverage(coverage: f32, lightness: f32) -> f32 {
     let gamma = 1.8;
     let dark = 1.0 - pow(1.0 - coverage, gamma);
     let light = pow(coverage, gamma);
-    return mix(dark, light, lightness);
+    return edge_coverage(mix(dark, light, lightness));
 }
 
 const INV_TAU: f32 = 0.15915494;
@@ -646,7 +663,8 @@ fn dither(c: vec4<f32>, pixel: vec2<f32>) -> vec4<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 导数必须在统一控制流里计算，所以放在按种类分支之前
-    let p = in.local;
+    let p = select(in.local, (in.position.xy - in.extra.zw) / globals.scale,
+                   in.kind == SHAPE && in.extra.y == 1.0);
     let d = sd_rounded_rect(p, in.half_size, corner_radius(p, in.radii));
     // 用距离场自身的屏幕空间导数做抗锯齿，旋转、缩放后依然正确
     // 精细的导数：只说 dpdx 时驱动可以按 2×2 的像素块算一个（DX12、Intel 的 Vulkan 这样做），距离场在角上分段变化，
@@ -758,11 +776,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return c * coverage * in.opacity * clip;
     }
 
-    let coverage = clamp(0.5 - d / aa, 0.0, 1.0);
+    let coverage = edge_coverage(clamp(0.5 - d / aa, 0.0, 1.0));
     var color: vec4<f32>;
     let border_width = in.params.w;
     if border_width > 0.0 {
-        let inner = clamp(0.5 - (d + border_width) / aa, 0.0, 1.0);
+        let inner = edge_coverage(clamp(0.5 - (d + border_width) / aa, 0.0, 1.0));
         var border = in.border_color;
         // 渐变边框：下标在 uv.x 里（形状不用 uv）
         if RICH_SHAPES && in.extra.x > 0.0 {

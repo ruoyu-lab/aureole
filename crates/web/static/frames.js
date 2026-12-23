@@ -78,7 +78,7 @@ export function surface(canvas, gpu, workers = "auto") {
 }
 
 // 失去 GPU 时只换画布。等待新画布期间保留原窗口、动画时钟和输入队列。
-export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers }) {
+export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers, dom }) {
     // 只开启分析时读计时器和帧统计。连续动画分批回传，静止前交出尾批。
     if (onFrames) view.set_profiling(true);
     let previous, inputTime, batch = [], sent = 0;
@@ -132,6 +132,10 @@ export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers
                     sent = start;
                 }
             }
+            if (dom) {
+                const update = view.take_dom_update();
+                if (update) dom(update);
+            }
             const value = view.cursor();
             if (lastCursor !== value) {
                 lastCursor = value;
@@ -158,6 +162,7 @@ export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers
     return {
         attach(canvas) {
             try {
+                if (dom) view.attach_dom();
                 draw = surface(canvas, gpu, workers);
                 wake();
             } catch (e) {

@@ -528,7 +528,7 @@ pub(crate) fn sync_resources(
             }
             let est_bytes = estimate_upload_texture_bytes(&change.data, max_side);
             if set.pending_textures.is_empty() && remaining_budget(uploaded_bytes) >= est_bytes && uploads.try_start() {
-                set.textures.insert(change.id, upload_texture(cx.device, cx.queue, &mut gpu.mipmaps, &change.data, change.version, max_side));
+                set.textures.insert(change.id, upload_texture(cx, &mut gpu.mipmaps, &change.data, change.version, max_side));
                 uploaded_bytes = uploaded_bytes.saturating_add(est_bytes);
                 textures_changed = true;
             } else {
@@ -555,7 +555,7 @@ pub(crate) fn sync_resources(
         if job.data.compressed.is_some() {
             let need = estimate_upload_texture_bytes(&job.data, max_side);
             if (need <= avail || (grant.first && uploaded_bytes == 0)) && uploads.try_start() {
-                let uploaded = upload_texture(cx.device, cx.queue, &mut gpu.mipmaps, &job.data, job.version, max_side);
+                let uploaded = upload_texture(cx, &mut gpu.mipmaps, &job.data, job.version, max_side);
                 uploaded_bytes = uploaded_bytes.saturating_add(need);
                 gpu.textures.insert(job.id, uploaded.clone());
                 set.textures.insert(job.id, uploaded);
@@ -622,7 +622,7 @@ pub(crate) fn sync_resources(
             if st.mip_level_count > 1 {
                 let mut encoder = cx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene3d.mipmaps") });
                 gpu.mipmaps.generate(cx.device, &mut encoder, &st.tex, st.format, st.mip_level_count);
-                cx.queue.submit([encoder.finish()]);
+                cx.submit(encoder.finish());
             }
             let gpu_bytes = (0..st.mip_level_count)
                 .map(|l| u64::from((st.width >> l).max(1)) * u64::from((st.height >> l).max(1)) * 4)
@@ -901,15 +901,15 @@ pub(super) fn build_wireframe_index_buffer(device: &wgpu::Device, queue: &wgpu::
 /// - KTX2 预压缩纹理在设备开启对应压缩特性时直接上传压缩块与各级多级纹理；
 ///   设备未开启特性时 BC1–5/BC7 在 CPU 解码成 RGBA8、BC6H 解码成半精度浮点 `Rgba16Float` 后上传，ASTC/ETC2 记警告退回白图。
 pub(crate) fn upload_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    cx: &GpuFrameContext<'_>,
     mipmaps: &mut MipGenerator,
     data: &TextureData,
     version: u64,
     max_side: u32,
 ) -> GpuTexture {
+    let (device, queue) = (cx.device, cx.queue);
     if let Some(comp) = &data.compressed {
-        return upload_compressed_texture(device, queue, mipmaps, data, comp, version, max_side.max(1));
+        return upload_compressed_texture(cx, mipmaps, data, comp, version, max_side.max(1));
     }
     let (w, h, pixels) = fit_texture(data, max_side.max(1));
     let mip_level_count = w.max(h).ilog2() + 1;
@@ -934,7 +934,7 @@ pub(crate) fn upload_texture(
         // 单独提交：几个视口共用这张贴图，不能等某个视口这一帧的命令才生成
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene3d.mipmaps") });
         mipmaps.generate(device, &mut encoder, &tex, format, mip_level_count);
-        queue.submit([encoder.finish()]);
+        cx.submit(encoder.finish());
     }
     let gpu_bytes = (0..mip_level_count)
         .map(|l| u64::from((w >> l).max(1)) * u64::from((h >> l).max(1)) * 4)
@@ -944,14 +944,14 @@ pub(crate) fn upload_texture(
 }
 
 fn upload_compressed_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    cx: &GpuFrameContext<'_>,
     mipmaps: &mut MipGenerator,
     data: &TextureData,
     comp: &crate::ktx2::CompressedTexturePayload,
     version: u64,
     max_side: u32,
 ) -> GpuTexture {
+    let (device, queue) = (cx.device, cx.queue);
     let fmt = comp.format;
     let (bw, bh) = fmt.block_dimensions();
     let bsize = fmt.block_byte_size();
@@ -1043,7 +1043,7 @@ fn upload_compressed_texture(
         if gen_mips {
             if let Ok(rgba) = crate::ktx2::decode_bc_level_rgba8(fmt, base_w, base_h, &levels[0]) {
                 let decoded = TextureData::new(base_w, base_h, rgba, fmt.is_srgb());
-                return upload_texture(device, queue, mipmaps, &decoded, version, max_side);
+                return upload_texture(cx, mipmaps, &decoded, version, max_side);
             }
         } else {
             let mip_count = levels.len().max(1) as u32;
@@ -1088,7 +1088,7 @@ fn upload_compressed_texture(
         fmt
     );
     let fallback = TextureData::new(1, 1, vec![255, 255, 255, 255], fmt.is_srgb());
-    upload_texture(device, queue, mipmaps, &fallback, version, max_side)
+    upload_texture(cx, mipmaps, &fallback, version, max_side)
 }
 
 /// 估算一张贴图本次直接上传到 GPU 需要写入的字节数

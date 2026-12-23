@@ -31,8 +31,6 @@ pub use crate::ui_texture::UiTexture;
 
 /// 窗口共用的 GPU 设备（任何线程都能取；不拉住它，设备归事件循环）
 static WINDOW_GPU: Mutex<std::sync::Weak<Gpu>> = Mutex::new(std::sync::Weak::new());
-/// 没有窗口时离屏画用的设备（第一次用时建，丢了重建）
-static HEADLESS_GPU: Mutex<Option<Arc<Gpu>>> = Mutex::new(None);
 
 /// 窗口选好、换了 GPU 设备时记下来，离屏画时优先用它
 pub(crate) fn remember_window_gpu(gpu: &Arc<Gpu>) {
@@ -46,14 +44,7 @@ pub fn offscreen_gpu() -> Result<Arc<Gpu>, render::GpuError> {
     if let Some(gpu) = WINDOW_GPU.lock().unwrap_or_else(PoisonError::into_inner).upgrade().filter(|g| !g.is_lost()) {
         return Ok(gpu);
     }
-    let mut headless = HEADLESS_GPU.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(gpu) = headless.as_ref().filter(|g| !g.is_lost()) {
-        return Ok(Arc::clone(gpu));
-    }
-    let preference = render::GpuPreference::from_env().unwrap_or_default();
-    let gpu = Arc::new(Gpu::request(&render::instance(), None, preference)?);
-    *headless = Some(Arc::clone(&gpu));
-    Ok(gpu)
+    render::headless_gpu()
 }
 
 /// 已经有的共用 GPU 设备：开着窗口时是窗口的，没有窗口时是之前离屏画建过的那个；都没有时返回 `None`，不新建。
@@ -62,7 +53,7 @@ pub fn current_gpu() -> Option<Arc<Gpu>> {
     if let Some(gpu) = WINDOW_GPU.lock().unwrap_or_else(PoisonError::into_inner).upgrade().filter(|g| !g.is_lost()) {
         return Some(gpu);
     }
-    HEADLESS_GPU.lock().unwrap_or_else(PoisonError::into_inner).as_ref().filter(|g| !g.is_lost()).cloned()
+    render::current_headless_gpu()
 }
 
 /// 按指定的能力要求（[`GpuRequirements`]）创建一个独立的离屏 GPU 设备（例如离屏测试压缩纹理直传、自定义限额或时间戳查询）

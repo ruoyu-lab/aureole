@@ -110,7 +110,7 @@ pub use rich_text::{IntoInline, Span, SpanInfo, rich_text, span};
 pub use flow::flow;
 #[cfg(feature = "char-grid")]
 pub use char_grid::{CaretShape, CharCell, CharCellContent, CharCellStyle, CharGrid, CharGridCaret, CharGridPosition, CharGridStats, char_grid};
-pub use layout::{CalcId, Length, Number, GridAreas, GridFlow, Place, Track, Tracks, auto, calc, em, fr, grid, max_content, min_content, pct, px, rem, vh, vw};
+pub use layout::{CalcId, Length, Number, GridAreas, GridFlow, ReadingDirection, Place, Track, Tracks, auto, calc, em, fr, grid, max_content, min_content, pct, px, rem, vh, vw};
 pub use image::{ImageCacheStats, ImageFit, PlaybackHandle, ImageSource, ImageState, RgbaImage, image, image_cache_stats, set_image_cache_budget};
 pub use gradient::{Fill, Gradient, StopColor};
 pub use scene::ColorSpace;
@@ -240,7 +240,7 @@ pub mod prelude {
     // 拖放
     pub use crate::{DragOut, DragPreview, DropEvent, Reorderable, reorderable};
     // 布局：长度、网格
-    pub use crate::{CalcId, Length, GridAreas, GridFlow, Place, Track, Tracks, auto, calc, em, fr, grid, pct, px, rem, vh, vw};
+    pub use crate::{CalcId, Length, GridAreas, GridFlow, ReadingDirection, Place, Track, Tracks, auto, calc, em, fr, grid, pct, px, rem, vh, vw};
     // 角度
     pub use crate::{Angle, deg, rad, turns};
     // 时长

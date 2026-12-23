@@ -247,9 +247,32 @@ const RESIZE_GPU_WAIT: Duration = Duration::from_millis(20);
 /// 主线程两帧之间的间隔，开始时按 60Hz 估计，之后按实际测量
 const INITIAL_INTERVAL: Duration = Duration::from_micros(16_667);
 
+/// DX12 交换链绑定在创建设备的队列上。换设备后要为同一个窗口重新建表面。
+#[cfg(target_os = "windows")]
+pub(crate) struct SurfaceTarget {
+    pub instance: wgpu::Instance,
+    pub window: Arc<winit::window::Window>,
+    pub visual: Option<usize>,
+}
+
+#[cfg(target_os = "windows")]
+impl SurfaceTarget {
+    fn create(&self) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError> {
+        if let Some(visual) = self.visual {
+            // SAFETY: 原表面持有这个 IDCompositionVisual 的引用，直到新表面取得自己的引用后才释放。
+            // 窗口关闭时先等渲染线程退出再放掉合成目标。提交仍由主线程在补交完整内容时执行。
+            unsafe { self.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual as *mut _)) }
+        } else {
+            self.instance.create_surface(self.window.clone())
+        }
+    }
+}
+
 pub(crate) struct RenderThread {
     /// 窗口表面；进入后台挂起期间（iOS）释放为 `None`，回到前台后重建装回
     surface: Option<wgpu::Surface<'static>>,
+    #[cfg(target_os = "windows")]
+    target: SurfaceTarget,
     /// 表面支持的格式和色彩空间：换输出方式时从里面选
     caps: wgpu::SurfaceCapabilities,
     gpu: Arc<Gpu>,
@@ -345,6 +368,7 @@ impl RenderThread {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         surface: wgpu::Surface<'static>,
+        #[cfg(target_os = "windows")] target: SurfaceTarget,
         caps: wgpu::SurfaceCapabilities,
         gpu: Arc<Gpu>,
         viewport: Viewport,
@@ -370,6 +394,8 @@ impl RenderThread {
         Ok(Self {
             renderer: window_renderer(&gpu, format, transparent),
             surface: Some(surface),
+            #[cfg(target_os = "windows")]
+            target,
             caps,
             gpu,
             config,
@@ -853,9 +879,8 @@ impl RenderThread {
         let Some(surface) = &self.surface else { return };
         self.caps = surface.get_capabilities(&self.gpu.adapter);
         apply_rebuild_capabilities(&mut self.config, &self.caps, self.extended, self.transparent, self.present_mode);
-        // 换了设备时，第一次配置还想在旧设备的交换链上改大小（DX12），失败后丢掉它；再配置一次才在新设备上建交换链
         configure(surface, &self.gpu.device, &self.config);
-        configure(surface, &self.gpu.device, &self.config);
+        render::keep_surface_contents_unscaled(surface);
         self.renderer = window_renderer(&self.gpu, self.config.format, self.transparent);
         self.renderer.set_headroom(self.headroom);
         self.awaiting_refill = true;
@@ -883,7 +908,7 @@ impl RenderThread {
 
     /// 这一轮上传了（显示列表、图集、图片）却没有画出一帧时，把上传的单独提交给 GPU。
     /// wgpu 的每次上传都先放进一块新的暂存缓冲区，跟着下一次提交交给 GPU、做完才回收；窗口被挡住时主线程还在出帧（macOS、X11 上每秒一帧，
-    /// Windows、Wayland 上照样跟着显示器）、渲染线程照样上传，表面却一直给不出纹理、一直不提交，暂存区就一直攒（显存和内存一起涨）。
+    /// Windows 最小化时每秒一帧，Wayland 上照样跟着显示器）、渲染线程照样上传，表面却一直给不出纹理、一直不提交，暂存区就一直攒（显存和内存一起涨）。
     /// 显示列表照样上传完就放手（主线程原地修补要它放手，见模块说明），不留到露出来再传
     fn submit_uploads(&mut self) {
         if self.renderer.has_unsubmitted_uploads() {
@@ -897,14 +922,16 @@ impl RenderThread {
     fn recover(&mut self) -> bool {
         let gpu = match self.gpu.recover(self.surface.as_ref()) {
             Ok(gpu) => gpu,
-            Err(error) => {
-                tracing::error!(window = %self.label, "{error}");
-                if !self.main.send(move || crate::app::gpu_failed(&error)) {
-                    std::process::exit(1);
-                }
-                return false;
-            }
+            Err(error) => return self.recovery_failed(error.to_string()),
         };
+        #[cfg(target_os = "windows")]
+        if self.gpu.adapter.get_info().backend == wgpu::Backend::Dx12 && self.surface.is_some() {
+            // ResizeBuffers 成功也不会换队列。原表面要在新表面配置交换链之前放掉。
+            match self.target.create() {
+                Ok(surface) => self.surface = Some(surface),
+                Err(error) => return self.recovery_failed(format!("换设备后重建窗口表面失败：{error}")),
+            }
+        }
         tracing::info!(window = %self.label, gpu = %gpu.info, "换用新的 GPU 设备");
         self.gpu = gpu;
         self.rebuild_renderer();
@@ -912,6 +939,14 @@ impl RenderThread {
         // 主线程可能停着（画面静止时不出帧）：叫醒它，所有窗口恢复帧时钟，下一帧交来图集
         self.main.send(|| {});
         true
+    }
+
+    fn recovery_failed(&self, message: String) -> bool {
+        tracing::error!(window = %self.label, "{message}");
+        if !self.main.send(move || crate::app::gpu_failed(&message)) {
+            std::process::exit(1);
+        }
+        false
     }
 
     /// `work`：这一轮的工作开始的时刻（记录每帧耗时用）

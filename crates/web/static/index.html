@@ -15,6 +15,14 @@ import { mountApp } from "./host.js";
 
 const options = new URLSearchParams(location.search);
 const canvas = document.querySelector("canvas");
+if (options.get("scene") === "grid") {
+    document.title = "Stock · Aureole";
+    canvas.setAttribute("aria-label", "Stock");
+}
+if (options.get("scene") === "editing") {
+    document.title = "Text input · Aureole";
+    canvas.setAttribute("aria-label", "Text input");
+}
 if (["journal", "fade", "repaint", "mixed"].includes(options.get("scene"))) {
     document.title = "Field notes · Aureole";
     canvas.setAttribute("aria-label", "Field notes");

@@ -19,3 +19,6 @@ path = "src/main.rs"
 
 [dependencies]
 notify.workspace = true
+serde_json.workspace = true
+fluent-syntax.workspace = true
+syn = { version = "2", features = ["full", "visit"] }

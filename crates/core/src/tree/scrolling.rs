@@ -639,7 +639,7 @@ impl Tree {
     }
 
     /// 视口里的程序化滚动；第一次布局之前不知道能滚多远，先存着
-    fn scroll_request(&mut self, id: NodeId, request: Request) {
+    pub(super) fn scroll_request(&mut self, id: NodeId, request: Request) {
         let Some(s) = self.scroller_mut(id) else { return };
         if !s.laid_out {
             s.pending.push(request);

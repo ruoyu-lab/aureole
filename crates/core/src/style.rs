@@ -666,6 +666,86 @@ impl Style {
         self.0.as_ref().is_none_or(|s| s.base.is_empty() && s.layers.is_empty() && s.animations.is_empty() && s.extras.is_empty())
     }
 
+    /// 按属性谓词拆分样式对象：返回 `(保留的部分, 抽出的部分)`。
+    /// 供浮层滚动封装把排布属性（内边距、间距、对齐、方向、网格）移交给内层滚动容器，避免样式表挂载时在外层重复叠算。
+    pub(crate) fn partition_props(&self, moved: impl Fn(PropId) -> bool) -> (Self, Self) {
+        let Some(inner) = &self.0 else { return (Self(None), Self(None)) };
+        let has_moved = inner.base.iter().any(|d| moved(d.id))
+            || inner.animations.iter().any(|(p, _)| moved(p.id()))
+            || inner.layers.iter().any(|l| l.decls.iter().any(|d| moved(d.id)) || l.animations.iter().any(|(p, _)| moved(p.id())));
+        if !has_moved {
+            return (self.clone(), Self(None));
+        }
+        let mut kept = Inner {
+            #[cfg(feature = "inspect")]
+            sources: inner.sources.clone(),
+            #[cfg(feature = "inspect")]
+            origin: inner.origin,
+            part_name: inner.part_name,
+            base: Vec::new(),
+            layers: Vec::new(),
+            animations: Vec::new(),
+            extras: inner.extras.clone(),
+        };
+        let mut extracted = Inner {
+            #[cfg(feature = "inspect")]
+            sources: inner.sources.clone(),
+            #[cfg(feature = "inspect")]
+            origin: inner.origin,
+            part_name: None,
+            base: Vec::new(),
+            layers: Vec::new(),
+            animations: Vec::new(),
+            extras: Vec::new(),
+        };
+        for decl in &inner.base {
+            if moved(decl.id) {
+                extracted.base.push(decl.clone());
+            } else {
+                kept.base.push(decl.clone());
+            }
+        }
+        for &(prop, curve) in &inner.animations {
+            if moved(prop.id()) {
+                extracted.animations.push((prop, curve));
+            } else {
+                kept.animations.push((prop, curve));
+            }
+        }
+        for layer in &inner.layers {
+            let (mut k_decls, mut e_decls) = (Vec::new(), Vec::new());
+            for decl in &layer.decls {
+                if moved(decl.id) {
+                    e_decls.push(decl.clone());
+                } else {
+                    k_decls.push(decl.clone());
+                }
+            }
+            let (mut k_anims, mut e_anims) = (Vec::new(), Vec::new());
+            for &(prop, curve) in &layer.animations {
+                if moved(prop.id()) {
+                    e_anims.push((prop, curve));
+                } else {
+                    k_anims.push((prop, curve));
+                }
+            }
+            if !k_decls.is_empty() || !k_anims.is_empty() {
+                kept.layers.push(Layer { gate: layer.gate, decls: k_decls, animations: k_anims });
+            }
+            if !e_decls.is_empty() || !e_anims.is_empty() {
+                extracted.layers.push(Layer { gate: layer.gate, decls: e_decls, animations: e_anims });
+            }
+        }
+        let wrap = |s: Inner| {
+            if s.base.is_empty() && s.layers.is_empty() && s.animations.is_empty() && s.extras.is_empty() {
+                Self(None)
+            } else {
+                Self(Some(Rc::new(s)))
+            }
+        };
+        (wrap(kept), wrap(extracted))
+    }
+
     /// 给调试器提供声明范围。只在查看该节点时读取。
     #[cfg(feature = "inspect")]
     pub fn with_source_map(mut self, read: impl Fn() -> Vec<StyleOrigin> + 'static) -> Self {

@@ -1,14 +1,12 @@
-//! 数字输入：中间能直接输入的数字，两边减号、加号按钮，↑ ↓ 加减，有范围、步长、小数位数。
-
-use std::rc::Rc;
+//! 数字输入：文本占满可编辑区域，右侧上下箭头与键盘共用步进、范围和精度。
 
 use reactive::{Effect, Signal, signal, untracked};
 
 use super::parts;
 use super::{Changes, Flag, Press, Stored, on_activate, on_key_capture, part};
 use aureole_core::{
-    ChangeSource, Element, FieldChangeEvent, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, KeyEvent, VectorPath, PropagationPhase, Prop, RangeValue, Role, State, States,
-    Stroke, Style, TextAlign, View, path, row, text_field,
+    Align, Builtin, ChangeSource, Element, FieldChangeEvent, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, KeyEvent, PointerEvent, Prop,
+    PropagationPhase, RangeValue, Role, State, States, Style, VectorPath, View, grid, path, row, text_field,
 };
 
 /// 数字输入的构建器；[`number_field`] 是整数的简写。
@@ -19,22 +17,22 @@ use aureole_core::{
 /// NumberField::new(copies).range(1.0, 99.0);
 /// let ratio = signal(1.5);
 /// NumberField::new(ratio).range(0.5, 3.0).step(0.25).precision(2).on_commit(|v| println!("比例 {v}"));
-/// // 改样子：圆一点，两边的按钮浅灰底
+/// // 改样子：圆一点，步进按钮浅灰底
 /// NumberField::new(copies).style(&Style::new().radius(15)).button_style(&Style::new().background(Color::hex(0xf0f2f5)));
 /// ```
 ///
-/// 部位：外框（`.style`）、中间的输入框（[`NumberField::field_style`]）、两边的按钮（[`NumberField::button_style`]）。
-/// 默认：和输入框一样的白底灰色细线框（高 30、圆角 4），输入时描边变强调色；两边是 28 见方的按钮，悬停时浅灰底，
-/// 到头时那一边禁用（文字变淡）。没有动画。外框的状态：悬停、焦点（中间的输入框有焦点）、禁用；
+/// 部位：外框（`.style`）、输入框（[`NumberField::field_style`]）、步进按钮（[`NumberField::button_style`]）。
+/// 默认：和输入框一样的白底灰色细线框（高 30、圆角 4），输入时描边变强调色；右侧上增下减，悬停时浅灰底，
+/// 到达边界时对应的按钮禁用（箭头变淡）。没有动画。外框的状态：悬停、焦点（输入框有焦点）、禁用；
 /// 按钮的状态：悬停、按下、禁用（到头了或整个禁用）。
 ///
 /// 输入：只收数字、小数点和负号；回车或失去焦点时换成数字（夹在范围里，按小数位数取整），不是数字时恢复原来的值。
-/// 键盘：输入框里 ↑ ↓ 加减一步，Page Up / Page Down 十步（先按已经打的数字算）。两边的按钮不在 Tab 的顺序里。
+/// 键盘：输入框里 ↑ ↓ 加减一步，Page Up / Page Down 十步（先按已经打的数字算）。步进按钮不在 Tab 的顺序里。
 ///
 /// 值只在这几个时候变：回车、失去焦点、点按钮、按 ↑ ↓。变了时先调用 [`NumberField::on_change`] 再调用
 /// [`NumberField::on_commit`]（夹进范围之后的值）；代码里改绑定的信号时都不调用。
 ///
-/// 对辅助技术：中间的输入框是数值输入（数值、范围、步长，能增大减小），两边是"减少""增加"按钮。
+/// 对辅助技术：输入框是数值输入（数值、范围、步长，能增大减小），右侧是“增加”“减少”按钮。
 pub struct NumberField {
     value: Signal<f64>,
     min: f64,
@@ -178,14 +176,6 @@ impl NumberState {
     }
 }
 
-fn minus() -> VectorPath {
-    VectorPath::svg("M6 12 H18").view_box(0.0, 0.0, 24.0, 24.0)
-}
-
-fn plus() -> VectorPath {
-    VectorPath::svg("M6 12 H18 M12 6 V18").view_box(0.0, 0.0, 24.0, 24.0)
-}
-
 /// 输入框里收的字
 fn numeric(c: char) -> bool {
     c.is_ascii_digit() || matches!(c, '.' | '-')
@@ -213,7 +203,7 @@ impl NumberField {
         }
     }
 
-    /// 取值范围（到头时那边的按钮禁用）
+    /// 取值范围（到达边界时相应的按钮禁用）
     pub fn range(mut self, min: f64, max: f64) -> Self {
         self.min = min;
         self.max = max.max(min);
@@ -238,7 +228,7 @@ impl NumberField {
         self
     }
 
-    /// 用句柄控制中间输入框的焦点；[`super::Label::target`] 用同一个句柄时点标签就让它获得焦点
+    /// 用句柄控制输入框的焦点；[`super::Label::target`] 用同一个句柄时点标签就让它获得焦点
     pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
         self.focus = Some(handle);
         self
@@ -263,19 +253,19 @@ impl NumberField {
         self
     }
 
-    /// 改外框的样子：焦点状态是中间的输入框有焦点
+    /// 改外框的样子：焦点状态是输入框有焦点
     pub fn style(mut self, style: &Style) -> Self {
         self.style = self.style.extend(style);
         self
     }
 
-    /// 改中间输入框的样子（默认宽 56、没有自己的框）
+    /// 改输入框的样子（自然宽度随字号变化，自动占满余宽）
     pub fn field_style(mut self, style: &Style) -> Self {
         self.input = self.input.extend(style);
         self
     }
 
-    /// 改两边按钮的样子
+    /// 改两个步进按钮的样子
     pub fn button_style(mut self, style: &Style) -> Self {
         self.button = self.button.extend(style);
         self
@@ -299,19 +289,27 @@ impl NumberField {
         if let Some(view) = view {
             return view(state).field_handle(report);
         }
-        let side = |shape: VectorPath, name: &'static str, blocked: Rc<dyn Fn() -> bool>, steps: f64| {
+        let step_button = |area: &'static str, name: &'static str, icon: &'static parts::Part, steps: f64| {
             let press = Press::new();
-            let off = blocked.clone();
-            let states = press.pointer_states().disabled(move || off());
-            let el = on_activate(press.attach_pointer(row()).accessibility_role(Role::Button).accessibility_name(name).name(name).disabled(move || blocked()), move |source| state.step_by(steps, source));
-            part(el, &parts::number::BUTTON.style(), &button, &states).child(path(shape).size(14, 14).stroke(Stroke::new(1.8).round()))
+            let blocked = move || if steps > 0. { !state.can_increase() } else { !state.can_decrease() };
+            let states = press.pointer_states().disabled(blocked);
+            let el = press.attach_pointer(row())
+                .grid_area(area)
+                .accessibility_role(Role::Button)
+                .accessibility_name(name)
+                .name(name)
+                .disabled(blocked)
+                .on_pointer_down(move |e: &PointerEvent| {
+                    // 直接按草稿步进，避免失焦先提交一次、点击再提交一次。
+                    if focus.is_focused() { e.prevent_builtin(Builtin::FOCUS); }
+                });
+            let el = on_activate(el, move |source| state.step_by(steps, source));
+            let mark = path(VectorPath::svg("")).style(&icon.style());
+            part(el, &parts::number::BUTTON.style(), &button, &states).child(mark)
         };
-        let can_down: Rc<dyn Fn() -> bool> = Rc::new(move || !state.can_decrease());
-        let can_up: Rc<dyn Fn() -> bool> = Rc::new(move || !state.can_increase());
         let field = {
             let el = text_field(draft)
                 .accepted_chars(numeric)
-                .text_align(TextAlign::Center)
                 .tabular_numbers(true)
                 .focus_handle(focus)
                 .accessibility_role(Role::SpinButton)
@@ -324,14 +322,16 @@ impl NumberField {
                 })
                 .on_submit(move |_| state.commit_text(ChangeSource::Keyboard));
             let el = disabled.apply(el);
-            part(el, &parts::number::FIELD_TEXT.style(), &input, &States::new())
+            // 网格负责分配可用宽度，内层行让文字框的自然宽度只参与内容测量。
+            row().grid_area("field").min_width(0).align(Align::Stretch)
+                .child(part(el, &parts::number::FIELD_TEXT.style(), &input, &States::new()))
         };
-        let (down, up) = (side(minus(), "减少", can_down, -1.0), side(plus(), "增加", can_up, 1.0));
+        let up = step_button("increase", "增加", &parts::number::INCREASE_ICON, 1.);
+        let down = step_button("decrease", "减少", &parts::number::DECREASE_ICON, -1.);
         let states = disabled.state(States::new().focused(move || focus.is_focused()), State::Disabled);
-        // 表单级的改值汇总：只报告数字输入自己的值（夹进范围之后），中间的输入框打的每个字在捕获阶段截下来
+        // 表单级的改值汇总：只报告数字输入自己的值（夹进范围之后），输入框打的每个字在捕获阶段截下来
         let el = part(disabled.apply(row()), &parts::number::ROOT.style(), &style, &states)
             .tag_name("number_field")
-            .clip(true)
             .field_handle(report)
             .on_field_change_capture(|e: &FieldChangeEvent| {
                 if e.phase() == PropagationPhase::Capture {
@@ -339,7 +339,8 @@ impl NumberField {
                 }
             });
         // ↑ ↓、翻页键在捕获阶段截下来加减：里面的输入框收不到（不当成移动插入点）
-        on_key_capture(el, move |e: &KeyEvent| state.handle_key(e)).child(down).child(field).child(up)
+        let layout = grid().style(&parts::number::LAYOUT.style()).child(field).child(up).child(down);
+        on_key_capture(el, move |e: &KeyEvent| state.handle_key(e)).child(layout)
     }
 }
 

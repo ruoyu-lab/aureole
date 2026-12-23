@@ -23,7 +23,7 @@
 | 内容 | 范围 |
 |---|---|
 | `aureole` 这个 crate 公开的名字 | 顶层的、`prelude`、`kinds`（自定义元素）、`host`（自己的窗口宿主）、`controls`、`property`、`accessibility`、`font`、`theme`、`parts`、`performance` |
-| 打开特性才有的名字 | `testing`、`devtools`、`tokio`、`svg`、`woff2`、`menus`、`char-grid`、`cjk-words` |
+| 打开特性才有的名字 | `testing`、`devtools`、`tokio`、`svg`、`woff2`、`native`、`menus`、`char-grid`、`cjk-words` |
 | 特性的名字和默认开哪些 | 默认开的特性变少算破坏性改动 |
 | 官方包定制 | `aureole-kit`、`aureole-theme`、`aureole-dock`、`aureole-icons` 的部位、`*_style`、内容插槽 |
 | 打包 | `[package.metadata.bundle]` 的键、`cargo bundle` 的参数 |
@@ -31,6 +31,8 @@
 | 给用户用的环境变量 | `AUREOLE_GPU`、`AUREOLE_FRAME_CLOCK` |
 
 ## 约定不管什么
+
+- 可选的 `i18n` 区域文案模块仍在试验期。
 
 - **试验性的 crate**：`aureole-webview`（CEF 视图）每个版本都可能改，正式版之前也不保证跟着下面的规矩走。
 - **试验性的特性**：门面的 `markup`和 `gpu`刚做出第一版，1.0 之前每个版本都可能改，改了写进更新记录。核心里给样式表用的 `class`、`part`、`stylesheet`、`StyleSheet` 和 `calc()` 跟着 `markup` 一起算试验性的。同样作为试验性接口并在 1.0 前可能调整的还有 GPU 能力定制与窗口呈现扩展：`GpuRequirements`、`App::gpu_requirements`、`aureole::gpu::{granted_features, granted_limits, offscreen_gpu_with_requirements}`、`PresentMode`、`Window::present_mode`、`Window::max_frame_latency`、`App::present_mode`、`App::max_frame_latency`、`GpuSurfaceView::uncapped`、`GpuSurfaceHandle::set_uncapped`，以及 `aureole-3d` 里的 `recommended_gpu_requirements`、`RenderStats3D::pass_timings`、`PassTimerHelper`、`CustomPassStage::{AfterDepthPrepass, AfterOpaque, AfterTransparent, BeforeTonemap}`、`CustomPassContext` 的渲染目标视图/计时帮手和自定义顶点着色器 `vertex(input, v)`。

@@ -327,8 +327,8 @@ fn time_column(state: TimeState, custom: &PanelParts, name: String, items: Vec<I
         let time = state.current();
         tests.iter().position(|test| test(time)).unwrap_or(0)
     });
-    // 左右留一点：焦点环不被滚动的范围裁掉
-    let mut list = column().padding_x(3).focus_arrows(Direction::Column).accessibility_role(Role::ListBox).accessibility_name(name.clone());
+    // 列内不再叠加左右内边距，使时/分列外沿与面板四边统一保持 panel(m) 的等距留白
+    let mut list = column().focus_arrows(Direction::Column).accessibility_role(Role::ListBox).accessibility_name(name.clone());
     for (i, entry) in items.into_iter().enumerate() {
         let press = Press::new();
         let handle = handles[i];
@@ -366,7 +366,7 @@ fn time_column(state: TimeState, custom: &PanelParts, name: String, items: Vec<I
     // 打开时每一列都露出当前的那项（放在从上往下第四行左右，前后的都看得到）
     let scroll = ScrollHandle::new();
     let at = selected.clone();
-    let scroller = part(scroll_y(list).scroll_handle(scroll), &parts::time::COLUMN.style(), &custom.column, &States::new()).on_mount(move || scroll.jump_to_index(at().saturating_sub(3)));
+    let scroller = part(scroll_y(list).scroll_handle(scroll).scrollbar_size(0.0), &parts::time::COLUMN.style(), &custom.column, &States::new()).on_mount(move || scroll.jump_to_index(at().saturating_sub(3)));
     (scroller, (handles, selected))
 }
 
@@ -413,7 +413,7 @@ fn default_time_panel(state: TimeState, custom: &PanelParts) -> Element {
             }
         }
     };
-    let mut line = row().gap(2);
+    let mut line = row().gap(4);
     for (element, _) in columns {
         line = line.child(element);
     }

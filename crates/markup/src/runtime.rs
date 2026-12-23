@@ -250,6 +250,10 @@ fn render_element(el: &ElementIr, bindings: &ViewBindings) -> Element {
 
 pub(crate) fn apply_element(mut built: Element, el: &ElementIr, bindings: &ViewBindings) -> Element {
 
+    let span = el.span;
+    if span.end > span.start {
+        built = bindings.track_source(built, move || Some(span));
+    }
     built = apply_appearance(built, el, bindings);
 
     // 命名属性（跳过已由控件构造函数消费的特有属性；内置控件已消费 `focus_handle` 与 `disabled`）
@@ -1403,6 +1407,7 @@ fn apply_field(el: Element, attr: &AttrIr, bindings: &ViewBindings) -> Element {
     layout_enum!(Justify);
     layout_enum!(Direction);
     layout_enum!(aureole_core::GridFlow);
+    layout_enum!(aureole_core::ReadingDirection);
     crate::__private::element_parsed(el, id, &expr_to_parse_text(&expr, &b), ".aur")
 }
 

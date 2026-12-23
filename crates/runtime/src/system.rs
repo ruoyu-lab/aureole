@@ -426,7 +426,13 @@ pub fn is_motion_reduced() -> bool {
     aureole_core::is_motion_reduced()
 }
 
-/// 系统开着低电量模式（macOS：系统设置 → 电池；Windows：节电模式；Linux 总是 `false`）。每次调用问一次系统，不是响应式的。
+/// 操作系统首选的界面语言。没有设置时返回 `None`，应用可选用自己的默认文案。
+pub fn preferred_language() -> Option<String> {
+    platform::with_backend(|backend| backend.environment().preferred_language())
+}
+
+/// 系统开着低电量模式。Linux 读取桌面门户的节能状态，未提供该接口时为 `false`。非响应式。
+/// Windows 11 24H2 起，应用运行中读取系统最近一次的节能通知。还没收到时查询电池状态。
 /// macOS 上开着时系统只把窗口画面显示到每秒 60 帧，框架的帧时钟跟着降到 60，不白画另一半；
 /// 应用可以照着少做些动画、少轮询。环境变量 `AUREOLE_LOW_POWER=1`（或 `0`）当作开着（关着），排查、测试用
 pub fn is_low_power_mode() -> bool {

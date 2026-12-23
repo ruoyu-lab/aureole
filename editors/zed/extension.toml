@@ -1,0 +1,11 @@
+id = "aureole"
+name = "Aureole"
+version = "0.0.1"
+schema_version = 1
+authors = ["Ruoyu Lab"]
+description = "Aureole view and stylesheet language support"
+repository = "https://github.com/ruoyu-lab/aureole"
+
+[language_servers.aureole-lsp]
+name = "Aureole"
+languages = ["Aureole", "Aureole Style"]

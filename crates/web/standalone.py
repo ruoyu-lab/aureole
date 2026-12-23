@@ -49,6 +49,27 @@ async function loadAssets() {{
 """
 
 
+def studio():
+    page = (folder / "index.html").read_text()
+    page = page.replace('./mark.svg', 'data:image/svg+xml;base64,' + data('mark.svg'))
+    page = page.replace('<link rel="stylesheet" href="./studio.css">', '<style>' + (folder / 'studio.css').read_text() + '</style>')
+    sources = [module, shader, init]
+    for name in ("gpu.js", "bands.js", "frames.js", "scenes.js", "dom.js", "host.js", "preview.js", "catalog.js", "studio.js"):
+        js = inline((folder / name).read_text())
+        if name == "preview.js":
+            js = js.replace('new URL("./PreviewSC.ttf", import.meta.url)', '"data:font/ttf;base64,' + data("PreviewSC.ttf") + '"')
+        sources.append(js)
+    page = page.replace('<script type="module" src="./studio.js"></script>', '<script type="module">' + "\n".join(sources) + '</script>')
+    sc_license = html.escape((folder / "PreviewSC-LICENSE.txt").read_text())
+    page = page.replace("</body>", f'<template id="font-licenses">{license_text}\n{sc_license}</template></body>')
+    (folder.parent / "Aureole-Studio.html").write_text(page)
+
+
+if "--studio" in sys.argv[2:]:
+    studio()
+    sys.exit(0)
+
+
 def bundle(entry, target, script):
     prefix, body = (folder / entry).read_text().split('<script type="module">', 1)
     band_module = module + "\n" + inline((folder / "band-worker.js").read_text())
@@ -64,7 +85,7 @@ function spawnBand() {
 }
 """
     sources = [module, shader, init, band_spawn]
-    for name in ("gpu.js", "bands.js", "frames.js", "scenes.js", "measure.js", "metrics.js", script):
+    for name in ("gpu.js", "bands.js", "frames.js", "scenes.js", "measure.js", "metrics.js", "dom.js", script):
         sources.append(inline((folder / name).read_text()))
     worker = inline((folder / "worker.js").read_text())
     sources.extend(['if (typeof document === "undefined") {', worker, '} else {',

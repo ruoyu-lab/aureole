@@ -34,7 +34,7 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
@@ -120,10 +120,14 @@ impl Inbox {
         self.changed.notify_all();
     }
 
-    fn post(&self, job: Job) {
+    fn post(&self, job: Job, delivered: Option<&AtomicUsize>) {
         let mut state = lock(&self.state);
         state.wake_if_idle();
         state.posted.push(job);
+        // wait_until 在同一把锁下判断结束。计数必须在入队后、通知前发布。
+        if let Some(count) = delivered {
+            count.fetch_add(1, Ordering::Release);
+        }
         drop(state);
         self.changed.notify_all();
     }
@@ -378,13 +382,13 @@ pub struct MainThreadSender {
 impl MainThreadSender {
     /// 投递 `job`，在主线程上执行。主线程已经退出时直接丢掉，返回 `false`
     pub fn send(&self, job: impl FnOnce() + Send + 'static) -> bool {
-        match self.inbox.upgrade() {
-            Some(inbox) => {
-                inbox.post(Box::new(job));
-                true
-            }
-            None => false,
-        }
+        self.post(job, None)
+    }
+
+    pub(crate) fn post(&self, job: impl FnOnce() + Send + 'static, delivered: Option<&AtomicUsize>) -> bool {
+        let Some(inbox) = self.inbox.upgrade() else { return false };
+        inbox.post(Box::new(job), delivered);
+        true
     }
 }
 

@@ -398,10 +398,9 @@ struct Results {
 impl Results {
     fn deliver(&self, done: Done) {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner).retain(|(id, _)| *id != done.id);
-        // 先记数再投递：测试工具看到数目够了的时候，结果一定已经在收件箱里
-        self.finished.fetch_add(1, Ordering::Release);
+        // 池进度供超时诊断使用，当前线程的完成数则和结果一起交给收件箱。
         DELIVERED.fetch_add(1, Ordering::Release);
-        self.sender.send(move || apply(done));
+        self.sender.post(move || apply(done), Some(&self.finished));
     }
 }
 

@@ -139,6 +139,44 @@ const stop = mountApp(canvas, { backend: "cpu", workers: "auto" });
 2. 浏览器不扫描系统字体。示例用 `font::load` 登记随包提供的 Fira Sans，然后在根元素设置字体族。字体原文件来自 freetype-rs 0.36.0 的示例资源，附有 SIL Open Font License 1.1。显示中文时请随应用提供有相应字形且允许分发的字体。
 3. 在 `static/host.js` 与 `static/worker.js` 共用相同的 `start(font, width, height, scale)` 入口，用 `mountApp(canvas)` 启动。已有主线程窗口继续使用 `mount(canvas, view)`。两者均返回清理函数，用来解除事件监听、停止调度并释放主线程窗口或终止 Worker。每份 WASM 实例只挂一个窗口。转移过控制权的画布重新挂载时需要换成新元素。
 
-鼠标与主指针、滚轮、键盘和已提交的组合文字可进入宿主。Canvas 没有系统输入框的完整输入法桥接、读屏语义树或多窗口能力。不要在此宿主依赖文件系统、原生插件、后台线程解码或阻塞任务。异步网络和外部唤醒需要应用另行接入。支持的绘制效果见[软件截图](20-测试.md#软件截图)。
+鼠标与主指针、滚轮、键盘和已提交的组合文字可进入宿主。文档代理提供组合输入与读屏语义树，宿主仍限单窗口。不要在此宿主依赖文件系统、原生插件、后台线程解码或阻塞任务。异步网络和外部唤醒需要应用另行接入。支持的绘制效果见[软件截图](20-测试.md#软件截图)。
 
 [目录](README.md)
+
+## 文字输入和无障碍
+
+用 `?scene=editing&thread=main` 或 `?scene=editing&thread=worker` 打开输入验证窗口。焦点进入编辑区后，原生编辑代理跟随插入点。组字期间只更新预编辑串，确认后提交一次，取消和失焦清除预编辑。复制、剪切和粘贴使用系统事件里的纯文本，密码选区不提供给剪贴板。辅助树按变化更新名称、角色、勾选、禁用、选中、范围和展开状态。可从辅助节点发出聚焦、点击和调值操作。
+
+用 `?scene=grid` 测试虚拟表格。文档树用从一开始的行列位置，包含表头行。窗口各自分配节点标识，选区移动时更新当前格和选中状态。运行 `playwright-cli run-code --filename crates/web/grid-smoke.js` 检查两种线程模式。
+
+从已打开的本地示例页运行 `playwright-cli run-code --filename crates/web/input-smoke.js`。检查返回的实际线程。环境缺少子线程动画能力时会明确报告回退。测试使用合成组字和内存剪贴板，不能代替实体键盘上的系统候选窗、移动软键盘与读屏软件验收。
+
+## 组件目录与 Playground
+
+使用本章开头的 Rust 目标和 wasm-bindgen CLI，从仓库根目录执行以下命令。
+
+```sh
+sh crates/web/studio.sh
+python3 -m http.server 8080 --bind 127.0.0.1 --directory target/aureole-studio
+```
+
+打开 `http://127.0.0.1:8080/`。也可以直接双击 `target/Aureole-Studio.html` 离线使用。部署时复制整个 `target/aureole-studio` 目录，服务器需要以 `application/wasm` 提供模块。所有资源均使用相对路径，允许部署在子目录。预览启用 `studio` 特性，使用单线程 CPU 画布，不需要编译服务。
+
+1. 在组件目录搜索中文或控件名。修改右侧初始参数，点击画布中的控件，切换深浅色和设备宽度。Alt 点击跳回声明。
+2. 在下方编辑 `main.aur`、`main.aurs` 或 `main.preview.json`。按 Ctrl 或 Command 加回车立即刷新。示例动作与[编辑器预览](31-声明式视图与样式表.md#编辑器扩展与交互预览)一致。状态栏时间从提交源码计到预览窗口接收更新，不包含下一帧显示时间。
+3. 「在 Playground 打开」将示例复制到本机草稿。导出文件可以在其他设备导入。站点的复制链接功能把源码和初值编码在地址片段中，拿到链接的人都能读到，请勿填入密钥。离线时使用导出文件分享。
+
+随包提供 Fira Sans 及 [Noto Sans SC](https://github.com/google/fonts/tree/main/ofl/notosanssc) 常规字重的简体中文子集 Aureole Preview SC。两份字体的许可证随站点、离线文件和编辑器扩展分发。缺字时可在使用说明里载入本地字体。
+
+### 制作编辑器安装包
+
+先构建组件站，再用 Node.js 22 或更高版本打包 VS Code 扩展。产物为 `target/aureole.vsix`。
+
+```sh
+cd editors/vscode
+npm ci
+npm test
+npm run package
+```
+
+扩展宿主回归可在仓库根目录运行 `sh editors/vscode/test/run.sh`，用 `AUREOLE_EDITOR` 指定编辑器启动命令。测试使用临时项目和隔离的用户目录。目录中的 `crates/web/studio-smoke.js` 是可在独立 Playwright 页面执行的交互回归，起始页为运行中的组件站。

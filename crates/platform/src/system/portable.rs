@@ -615,8 +615,25 @@ pub fn language_from_env(get: impl Fn(&str) -> Option<String>) -> Option<String>
         let value = get(key)?;
         // LANGUAGE 可以是用冒号隔开的列表；去掉编码和修饰（zh_CN.UTF-8@xxx）
         value.split(':').find_map(|item| {
-            let tag = item.split(['.', '@']).next()?.trim().replace('_', "-");
-            (!tag.is_empty() && tag != "C" && tag != "POSIX").then_some(tag)
+            let (base, modifier) = item.split_once('@').unwrap_or((item, ""));
+            let mut tag = base.split('.').next()?.trim().replace('_', "-");
+            let language = tag.split('-').next()?;
+            if !(2..=8).contains(&language.len()) || !language.bytes().all(|b| b.is_ascii_alphabetic())
+                || language.eq_ignore_ascii_case("posix") || tag.split('-').skip(1).any(|s| s.is_empty() || s.len() > 8 || !s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                return None;
+            }
+            // 文字系统影响阅读方向和选用哪一份文案，显式语言脚本优先。
+            let script = match modifier.to_ascii_lowercase().as_str() {
+                "latin" => "-Latn",
+                "cyrillic" => "-Cyrl",
+                "arabic" => "-Arab",
+                _ => "",
+            };
+            if !script.is_empty() && !tag.split('-').nth(1).is_some_and(|s| s.len() == 4) {
+                tag.insert_str(language.len(), script);
+            }
+            Some(tag)
         })
     })
 }

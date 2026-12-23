@@ -53,10 +53,11 @@ fn motion_axes(bits: u16) -> u8 {
 struct LayoutNode {
     #[cfg(feature = "inspect")]
     simplified: bool,
+    scroll_x_holder: bool,
     style: styles::Shared,
     unrounded_layout: Layout,
     final_layout: Layout,
-    rounded_at: Option<([f32; 2], u8)>,
+    rounded_at: Option<rounding::Stamp>,
     motion: u16,
     // 主轴上子项尺寸变化也会推动兄弟节点。仅在子项或动画声明变化时重算。
     child_motion: Option<u8>,
@@ -95,6 +96,7 @@ impl LayoutNode {
             calc_deps,
             #[cfg(feature = "inspect")]
             simplified: false,
+            scroll_x_holder: false,
             font_size: 14.0,
         }
     }
@@ -618,6 +620,14 @@ impl LayoutState {
         self.tree.nodes.get(node).map(|n| &*n.style)
     }
 
+    /// 标记横向滚动视口的零宽托架：RTL 镜像时托架本身停在视口起点，内部内容按视口内宽与实际内容宽取大值对齐
+    pub(super) fn set_scroll_x_holder(&mut self, node: crate::layout_types::NodeId) {
+        if let Some(entry) = self.tree.nodes.get_mut(node) {
+            entry.scroll_x_holder = true;
+            entry.rounded_at = None;
+        }
+    }
+
     /// 登记会变的布局轴。外部根节点下的独立浮层不互相影响。
     pub(super) fn motion(&mut self, id: crate::layout_types::NodeId, prop: PropId, timeline: bool, enable: bool) {
         let bit: u16 = match prop {
@@ -838,7 +848,7 @@ impl TreeView<'_, '_> {
         self.tree.nodes.get_mut(id).expect("布局节点丢失")
     }
 
-    fn finish_geometry(&mut self, node_id: crate::layout_types::NodeId, layout: &Layout, axes: u8) {
+    fn finish_geometry(&mut self, node_id: crate::layout_types::NodeId, layout: &Layout, axes: u8, x: f32) {
         // 按父先子后的顺序写最终布局。子节点在同一帧一起接管时间线时，
         // 每个容器只扫描一次；绝对定位和隐藏的子项不会推动兄弟元素。
         if self.node(node_id).child_motion.is_none() {
@@ -858,7 +868,7 @@ impl TreeView<'_, '_> {
         // 这样最小/最大尺寸、伸缩、网格和百分比约束仍然有效。
         let raw = &node.unrounded_layout;
         if axes & X != 0 {
-            result.location.x = raw.location.x;
+            result.location.x = x;
             result.size.width = raw.size.width;
             result.padding.left = raw.padding.left;
             result.padding.right = raw.padding.right;

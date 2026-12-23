@@ -631,6 +631,7 @@ fn particles_and_split_view() -> Element {
 
 1. **直接构建在 `aureole::gpu::gpu_surface` 之上**（无需依赖 `aureole-3d`）：
    - 渲染闭包接收 `&mut GpuFrameContext<'_>`，包含共用的 `adapter`、`device`、`queue`、渲染线程当帧的 `encoder`、`target` / `target_view`、物理像素尺寸 `size`、`scale_factor`、宿主时间 `time`（`Duration`）、表面帧间隔 `dt`（浮点秒），以及 `resized` / `device_changed` 重建标志（用于按需重建深度缓冲、MSAA 纹理或管线）；
+   - 通常直接向 `cx.encoder` 编码。若要单独提交跨视口的贴图生成或提前回读的命令，使用 `cx.submit(encoder.finish())`。直接向原始队列提交会绕过 Windows 软件设备的并发保护。
    - 主线程通过 `.prepare(move || ...)` 追踪 `Signal` / `Memo`，变化时自动标脏并在当帧重绘；后台线程也可随时通过 `GpuSurfaceHandle::request_redraw()` 唤醒重绘；
    - `SurfaceFormat::Srgb8`（默认）输出 `Rgba8UnormSrgb`，`SurfaceFormat::Hdr16` 输出 `Rgba16Float` 线性广色域/HDR（两者均按**预乘 Alpha**合成）。
 2. **向 `aureole-3d` 管线注入 `CustomPassHook`**：

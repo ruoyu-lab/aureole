@@ -85,6 +85,7 @@ pub struct ListSource<T>(Source<T>);
 type ReadMemo<T> = fn(&Memo<Vec<T>>, &mut dyn FnMut(&[T]));
 
 enum Source<T> {
+    Reader(Reader<T>),
     Signal(Signal<Vec<T>>),
     Memo(Memo<Vec<T>>, ReadMemo<T>),
     Closure(Box<dyn Fn() -> Vec<T>>),
@@ -109,10 +110,20 @@ impl<T: 'static, F: Fn() -> Vec<T> + 'static> IntoListSource<T> for F {
 }
 
 /// 挂载后读数据的方式：按引用读，订阅
-enum Reader<T: 'static> {
+struct Reader<T> {
+    storage: Storage<T>,
+    skip: Option<Memo<usize>>,
+}
+
+enum Storage<T> {
     Signal(Signal<Vec<T>>),
     Memo(Memo<Vec<T>>, ReadMemo<T>),
 }
+
+impl<T: 'static> Clone for Storage<T> {
+    fn clone(&self) -> Self { *self }
+}
+impl<T: 'static> Copy for Storage<T> {}
 
 impl<T: 'static> Clone for Reader<T> {
     fn clone(&self) -> Self {
@@ -128,21 +139,25 @@ impl<T: 'static> Reader<T> {
     where
         T: Clone,
     {
-        match source {
-            Source::Signal(signal) => Self::Signal(signal),
-            Source::Memo(memo, read) => Self::Memo(memo, read),
+        let storage = match source {
+            Source::Reader(reader) => return reader,
+            Source::Signal(signal) => Storage::Signal(signal),
+            Source::Memo(memo, read) => Storage::Memo(memo, read),
             Source::Closure(f) => {
                 let cache = signal(Vec::new());
                 Effect::new(move || cache.set(f()));
-                Self::Signal(cache)
+                Storage::Signal(cache)
             }
-        }
+        };
+        Self { storage, skip: None }
     }
 
     fn with<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
-        match self {
-            Self::Signal(signal) => signal.with(|items| f(items)),
-            Self::Memo(memo, read) => {
+        let skip = self.skip.map_or(0, |s| s.get());
+        let f = |items: &[T]| f(&items[skip.min(items.len())..]);
+        match &self.storage {
+            Storage::Signal(signal) => signal.with(|items| f(items)),
+            Storage::Memo(memo, read) => {
                 let mut f = Some(f);
                 let mut result = None;
                 read(memo, &mut |items| result = f.take().map(|f| f(items)));
@@ -153,6 +168,11 @@ impl<T: 'static> Reader<T> {
 }
 
 impl<T: Clone + 'static> ListSource<T> {
+    /// 直接传入的可写信号。派生列表和只读读取器没有可写源。
+    pub fn writable(&self) -> Option<Signal<Vec<T>>> {
+        if let Source::Signal(rows) = &self.0 { Some(*rows) } else { None }
+    }
+
     /// 列表外面也要读这份数据时（控件按下标选中、键盘走到第几行）：换成一个读取器，它可以复制，
     /// 也能再交给 [`virtual_list`]。闭包的数据源在这里开始跟踪依赖，要在响应式作用域里调用
     pub fn reader(self) -> ListReader<T> {
@@ -172,6 +192,14 @@ impl<T: 'static> Clone for ListReader<T> {
 impl<T: 'static> Copy for ListReader<T> {}
 
 impl<T: 'static> ListReader<T> {
+    /// 跳过前面的若干项，按引用读取剩余的切片。项数可响应式变化，超过长度时返回空切片。
+    pub fn skip(mut self, count: impl crate::IntoProp<usize>) -> Self {
+        let previous = self.0.skip;
+        let count = count.into_reader();
+        self.0.skip = Some(memo(move || count().saturating_add(previous.map_or(0, |s| s.get()))));
+        self
+    }
+
     /// 按引用读现在的数据（响应式），不复制列表
     pub fn with<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
         self.0.with(f)
@@ -180,10 +208,7 @@ impl<T: 'static> ListReader<T> {
 
 impl<T: 'static> IntoListSource<T> for ListReader<T> {
     fn into_list_source(self) -> ListSource<T> {
-        ListSource(match self.0 {
-            Reader::Signal(signal) => Source::Signal(signal),
-            Reader::Memo(memo, read) => Source::Memo(memo, read),
-        })
+        ListSource(Source::Reader(self.0))
     }
 }
 

@@ -27,7 +27,7 @@ use crate::gradient::Fill;
 use crate::image::{ImageFit, ImageSource};
 use crate::input::ImePurpose;
 use crate::interaction::{Cursor, FocusRing, HitTest};
-use crate::layout::{Align, GridAreas, GridFlow, Direction, Justify, Length, Place, Tracks, align_items, flex_direction, justify_content};
+use crate::layout::{Align, GridAreas, GridFlow, ReadingDirection, Direction, Justify, Length, Place, Tracks, align_items, flex_direction, justify_content};
 use crate::property::registry::*;
 use crate::property::{IntoProp, PropertyValue};
 use crate::shadow::Shadows;
@@ -309,6 +309,15 @@ props! {
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.update_style(id, |s| s.flex_direction = flex_direction(v)),
         read: |t, id| style(t, id).map(|s| if s.flex_direction == crate::layout_types::FlexDirection::Column { Direction::Column } else { Direction::Row }),
+        reset: [],
+    }
+
+    /// 子树阅读顺序。嵌套容器可以显式切回从左到右。
+    reading_direction: ReadingDirection = ReadingDirection::Inherit => {
+        order: 205, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [],
+        method: exact, style: true, late: false, bind: typed,
+        write: |t, id, v| t.update_style(id, |s| s.reading_direction = v),
+        read: |t, id| style(t, id).map(|s| s.reading_direction),
         reset: [],
     }
 
@@ -1065,7 +1074,7 @@ props! {
     /// 不能做退场值和关键帧
     path: VectorPath = VectorPath::svg("") => {
         order: 860, storage: Content, dirty: LAYOUT | PAINT, applies: PATH, inherited: false, anim: [Path, 1e-3],
-        method: manual, style: false, late: false, bind: typed,
+        method: manual, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_path(id, v),
         read: |t, id| path_block(t, id)?.path.clone(),
         reset: [],

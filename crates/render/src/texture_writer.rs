@@ -130,10 +130,10 @@ impl TextureWriter {
     }
 
     /// 不画、只把攒下的块画进纹理并提交（上传了却一直不画时，见 `Renderer::submit_uploads`）
-    pub(crate) fn submit(&mut self, queue: &wgpu::Queue) {
+    pub(crate) fn submit(&mut self, queue: &wgpu::Queue, submission: crate::submission::Submission) {
         let mut commands = self.device.create_command_encoder(&Default::default());
         self.encode(&mut commands);
-        queue.submit([commands.finish()]);
+        submission.submit(queue, Some(commands.finish()));
     }
 }
 

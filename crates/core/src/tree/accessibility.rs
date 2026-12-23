@@ -67,6 +67,10 @@ pub(crate) struct NodeProps {
     pub(super) value_text: Option<String>,
     /// 虚拟列表里的一行：(第几行，从 0 起，总行数)
     item: Option<(usize, usize)>,
+    sort: Option<accesskit::SortDirection>,
+    grid_size: Option<[usize; 2]>,
+    grid_position: Option<[usize; 2]>,
+    row_position: Option<[usize; 2]>,
     /// 它是外面有焦点的容器里的当前项
     pub(super) active: bool,
 }
@@ -398,19 +402,25 @@ impl Tree {
                 self.layout.mark_dirty(layout);
             }
         }
-        // 实时区域的名字是里面的文字：里面变了（内容、子元素）它也要重建。
-        // 声明了 `Live::Off` 的子树不算在外面的实时区域里（变了不念）：往上找到它就停下
-        if self.accessibility.live > 0 {
+        // 名字来自后代文字的节点也要重发。全量建树时本来就会遍历每个节点。
+        if !full && !queue.is_empty() {
+            let targets: HashMap<_, _> = self.accessibility.labels.iter()
+                .filter_map(|&(label, handle)| self.router.handle_target(handle).map(|target| (label, target))).collect();
             let mut extra = Vec::new();
             for &id in &queue {
-                let mut current = Some(id);
-                while let Some(node) = current {
-                    match self.accessibility.props.get(node).and_then(|p| p.live) {
-                        Some(Live::Off) => break,
-                        Some(_) if node != id => extra.push(node),
-                        _ => {}
+                let mut live = self.accessibility.live > 0;
+                for node in std::iter::successors(Some(id), |&n| self.nodes.get(n).and_then(|n| n.parent)) {
+                    if !targets.is_empty() && let Some(&target) = targets.get(&node) {
+                        extra.push(target);
                     }
-                    current = self.nodes.get(node).and_then(|n| n.parent);
+                    let Some(props) = self.accessibility.props.get(node) else { continue };
+                    // Live::Off 只隔断外层实时区域的朗读，不影响列标题、行和外部标签。
+                    if props.live == Some(Live::Off) { live = false; }
+                    if node != id && ((live && props.live.is_some()) ||
+                        (props.label.is_none() && matches!(props.role, Some(Role::Row | Role::Cell | Role::GridCell | Role::ColumnHeader))))
+                    {
+                        extra.push(node);
+                    }
                 }
             }
             queue.extend(extra);
@@ -716,13 +726,27 @@ impl Tree {
             if let Some(text) = p.value_text.as_deref() {
                 ax.set_value(text);
             }
-            if let Some((index, len)) = p.item {
-                ax.set_position_in_set(index + 1);
+            if let Some(direction) = p.sort {
+                ax.set_sort_direction(direction);
+            }
+            if let Some([rows, columns]) = p.grid_size {
+                ax.set_row_count(rows);
+                ax.set_column_count(columns);
+            }
+            if let Some([row, column]) = p.grid_position {
+                ax.set_row_index(row);
+                ax.set_column_index(column);
+            }
+            if let Some((index, len)) = p.row_position.map(|[i, n]| (i, n)).or(p.item) {
+                ax.set_position_in_set(index.saturating_add(1));
                 ax.set_size_of_set(len);
                 // 表格的行：只有部分平台读上面两个，第几行、一共几行也放进说明（只有数字，不分语言）
                 if role == Role::Row {
-                    ax.set_row_index_text((index + 1).to_string());
-                    ax.set_description(format!("{} / {len}", index + 1));
+                    ax.set_row_index(index.saturating_add(1));
+                    ax.set_row_index_text(index.saturating_add(1).to_string());
+                    if p.description.is_none() {
+                        ax.set_description(format!("{} / {len}", index.saturating_add(1)));
+                    }
                 }
             }
         }
@@ -944,7 +968,11 @@ impl Tree {
 
 /// 挂载时把元素上声明的无障碍属性交给树，绑定会变的
 pub(super) fn attach(tree: &TreeRef, id: NodeId, props: AccessibilityProps) {
-    let AccessibilityProps { tooltip, label_for } = props;
+    let AccessibilityProps { tooltip, label_for, sort, grid_size, grid_position, row_position } = props;
+    bind(tree, sort, move |t, v| t.accessibility_set(id, |p| p.sort = v));
+    bind(tree, grid_size, move |t, v| t.accessibility_set(id, |p| p.grid_size = Some(v)));
+    bind(tree, grid_position, move |t, v| t.accessibility_set(id, |p| p.grid_position = Some(v)));
+    bind(tree, row_position, move |t, v| t.accessibility_set(id, |p| p.row_position = Some(v)));
     if let Some(handle) = label_for {
         let mut t = tree.borrow_mut();
         t.accessibility.labels.push((id, handle));

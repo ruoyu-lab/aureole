@@ -1,3 +1,4 @@
+import { bindDocument } from "./dom.js";
 import { startScene } from "./scenes.js";
 import { loadAssets } from "./assets.js";
 import { frameLoop, selectGPU } from "./frames.js";
@@ -24,7 +25,8 @@ function listen(canvas, dispatch, preventDefault, initialSize = [], markInput) {
         return dispatch(...event);
     };
     const listeners = new AbortController();
-    const on = (target, type, fn) => target.addEventListener(type, fn, { signal: listeners.signal });
+    const on = (target, type, fn, capture = false) => target.addEventListener(type, fn, { capture, signal: listeners.signal });
+    const bridge = bindDocument(canvas, input, on, preventDefault);
     // resize 事件和 ResizeObserver 常在同一帧到达。只提交最后的尺寸。
     let size = initialSize;
     function resize() {
@@ -49,13 +51,13 @@ function listen(canvas, dispatch, preventDefault, initialSize = [], markInput) {
         on(canvas, "pointer" + kind, (e) => {
             if (!e.isPrimary) return;
             if (kind === "down") {
-                canvas.focus({ preventScroll: true });
+                if (!bridge.ownsFocus()) canvas.focus({ preventScroll: true });
                 canvas.setPointerCapture(e.pointerId);
             }
             const box = canvas.getBoundingClientRect();
             if (kind === "cancel") {
                 input("focus", false);
-                input("focus", document.activeElement === canvas);
+                input("focus", bridge.ownsFocus());
             } else {
                 input("pointer", kind, e.clientX - box.left, e.clientY - box.top, e.button);
             }
@@ -65,30 +67,19 @@ function listen(canvas, dispatch, preventDefault, initialSize = [], markInput) {
         const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
         if (input("wheel", e.deltaX * unit, e.deltaY * unit) ?? preventDefault(e)) e.preventDefault();
     });
-    for (const type of ["keydown", "keyup"]) {
-        on(canvas, type, (e) => {
-            if (e.isComposing) return;
-            const bits = e.shiftKey | (e.ctrlKey << 1) | (e.altKey << 2) | (e.metaKey << 3);
-            if (input("key", e.key, type === "keydown", bits) ?? preventDefault(e)) e.preventDefault();
-        });
-    }
-    on(canvas, "compositionend", (e) => {
-        input("commit", e.data);
-    });
-    on(canvas, "focus", () => {
-        input("focus", true);
-    });
-    on(canvas, "blur", () => {
-        input("focus", false);
-    });
-    return () => {
-        listeners.abort();
-        observer.disconnect();
+    return {
+        update: bridge.update,
+        dispose() {
+            listeners.abort();
+            observer.disconnect();
+            if (bridge.ownsFocus()) canvas.focus({preventScroll: true});
+            bridge.dispose();
+        },
     };
 }
 
 // 已有 Rust 窗口继续走主线程，同步决定键盘和滚轮事件是否由应用消费。
-export function mount(canvas, view, { backend = "auto", workers = "auto", onFrames, onError = console.error } = {}) {
+export function mount(canvas, view, { backend = "auto", workers = "auto", onFrames, onReady, onError = console.error } = {}) {
     let loop, unbind, disposed = false;
     function attach(name) {
         canvas.dataset.thread = "main";
@@ -100,21 +91,23 @@ export function mount(canvas, view, { backend = "auto", workers = "auto", onFram
         if (disposed) return gpu?.destroy();
         loop = frameLoop(view, gpu, {
             cursor: value => canvas.style.cursor = value,
+            dom: update => unbind.update(update),
             replace() {
-                unbind();
+                unbind.dispose();
                 canvas = replaceCanvas(canvas);
                 attach("cpu");
             },
             error: onError, workers, onFrames,
         });
         attach(gpu ? "webgpu" : "cpu");
+        onReady?.(loop.input);
     }
     if (backend === "cpu" || !navigator.gpu) run(null);
     else selectGPU(backend).then(run).catch(onError);
     return () => {
         if (disposed) return;
         disposed = true;
-        unbind?.();
+        unbind?.dispose();
         if (loop) loop.stop();
         else view.free();
     };
@@ -159,7 +152,7 @@ export function mountApp(canvas, {
     let worker, timeout, unbind, stopMain, disposed = false, transferred = false;
     function release() {
         clearTimeout(timeout);
-        unbind?.();
+        unbind?.dispose();
         worker?.terminate();
         worker = null;
     }
@@ -216,6 +209,9 @@ export function mountApp(canvas, {
                         clearTimeout(timeout);
                         attach(data.backend);
                         break;
+                    case "dom":
+                        unbind.update(data.update);
+                        break;
                     case "cursor":
                         // 第一帧画完才算初始化成功。此后只在光标变化时传消息。
                         running = true;
@@ -225,7 +221,7 @@ export function mountApp(canvas, {
                         queue.ack();
                         break;
                     case "replace":
-                        unbind();
+                        unbind.dispose();
                         canvas = replaceCanvas(canvas);
                         attach("cpu");
                         break;

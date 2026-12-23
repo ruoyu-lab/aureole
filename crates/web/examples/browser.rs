@@ -318,3 +318,40 @@ fn cover(index: usize) -> ImageSource {
     }
     ImageSource::rgba(144, 96, data)
 }
+
+/// 输入、剪贴板、无障碍和密码保护的交互验证窗口。
+#[wasm_bindgen]
+pub fn editing(font: Vec<u8>, width: f32, height: f32, scale: f32) -> Result<WebWindow, String> {
+    let family = font::load(font).map_err(|e| e.to_string())?.remove(0);
+    WebWindow::mount(width, height, scale, move || {
+        let draft = signal(String::new());
+        let secret = signal(String::new());
+        let checked = signal(false);
+        column().font_family(family).padding(20).gap(12).align(Align::Start)
+            .background(Color::WHITE)
+            .child(text_field(draft).accessibility_name("Title").width(260).height(36))
+            .child(text_field(secret).password(true).accessibility_name("Password").width(260).height(36))
+            .child(checkbox(checked).label("Remember"))
+            .child(button("Clear").on_click(move || draft.set(String::new())))
+            .child(text(move || format!("Value: {}",draft.get())))
+    })
+}
+
+/// 虚拟表格。用于核对文档端的逻辑行列位置、排序和活动单元格。
+#[wasm_bindgen]
+pub fn stock_grid(font: Vec<u8>, width: f32, height: f32, scale: f32) -> Result<WebWindow, String> {
+    let family = font::load(font).map_err(|e| e.to_string())?.remove(0);
+    WebWindow::mount(width, height, scale, move || {
+        let sort = signal(None::<TableSort>);
+        let rows = memo(move || {
+            let mut values = (1..=10_000u32).collect::<Vec<_>>();
+            if sort.get().is_some_and(|s| s.order == SortOrder::Descending) { values.reverse(); }
+            values
+        });
+        column().font_family(family).background(Color::WHITE).padding(12)
+            .child(table(rows, |v: &u32| *v)
+                .column(TableColumn::new("SKU", |v: &u32| format!("A-{v:05}")).sort_key("code"))
+                .column(TableColumn::new("Zone", |v: &u32| format!("B{}", v % 8 + 1)))
+                .cell_selection(signal(None)).frozen_rows(1).sort(sort).accessibility_name("Stock").grow(1).min_height(0.))
+    })
+}

@@ -14,6 +14,10 @@ pub(super) fn receives(s: &Style) -> bool {
     s.display == Display::Grid && (s.grid_template_columns.inherited() || s.grid_template_rows.inherited())
 }
 
+fn track_slice(tracks: &[tracks::Track], start: usize, len: usize) -> Option<&[tracks::Track]> {
+    start.checked_add(len).and_then(|end| tracks.get(start..end))
+}
+
 pub(super) fn supply(
     view: &mut TreeView<'_, '_>,
     parent: NodeId,
@@ -29,7 +33,9 @@ pub(super) fn supply(
             continue;
         }
         let (start, len) = if axis == 0 { (c.x, c.width) } else { (c.y, c.height) };
-        let slice = &tracks[start..start + len];
+        let Some(slice) = track_slice(tracks, start, len) else {
+            continue;
+        };
         let gap = if len > 1 { (slice[1].start - slice[0].end).max(0.) } else { 0. };
         let parent_style = &view.node(parent).style;
         let source = if axis == 0 { &parent_style.grid_template_columns } else { &parent_style.grid_template_rows };

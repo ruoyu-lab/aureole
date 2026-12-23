@@ -134,8 +134,8 @@ struct CompositorSource {
     /// 显示器关着（合成器时钟说 OCCLUDED）
     occluded: bool,
     /// 窗口所在显示器的垂直消隐：显示器关着、合成器时钟跟着别的显示器时用。第一次要用时建；
-    /// 建不起来、坏了是 `Err`，之后显示器关着时按间隔睡，刷新率对不上时照样用合成器时钟
-    substitute: Option<Result<VerticalBlankSource, String>>,
+    /// 出错时记下允许重试的时刻。显示器重连后能恢复，又不会每帧重建 DXGI 工厂。
+    substitute: Option<Result<VerticalBlankSource, Instant>>,
     /// 合成器时钟和窗口所在显示器的刷新率对不对得上
     follow: RefreshFollow,
     /// 上次看对不对得上；`None` 是还没看过
@@ -176,6 +176,10 @@ impl CompositorSource {
         {
             return hz;
         }
+        if self.monitor.is_some_and(|(cached, _, _)| cached != monitor) {
+            // 旧输出和它的失败记录都只属于之前的显示器。
+            self.substitute = None;
+        }
         let hz = refresh_rate(monitor);
         self.monitor = Some((monitor, hz, Instant::now()));
         hz
@@ -188,7 +192,8 @@ impl CompositorSource {
         }
         self.followed = Some(Instant::now());
         self.refresh_grid();
-        let period = self.grid.map(|grid| Duration::from_secs_f64(ticks_to_seconds(grid.period, self.frequency)));
+        let period = self.grid.filter(|g| g.current(performance_ticks(), self.frequency))
+            .map(|grid| Duration::from_secs_f64(ticks_to_seconds(grid.period, self.frequency)));
         let monitor_hz = self.monitor_hz();
         let before = self.follow.choice();
         let after = self.follow.observe(period, monitor_hz);
@@ -207,24 +212,9 @@ impl CompositorSource {
     /// 等窗口所在显示器的垂直消隐（它不等时按间隔睡，见 [`VerticalBlankSource`]）；建不起来、坏了时是 `None`
     fn wait_vertical_blank(&mut self) -> Option<SourceTick> {
         let (hwnd, interval) = (self.hwnd, self.estimate.get());
-        let substitute = self.substitute.get_or_insert_with(|| VerticalBlankSource::new(hwnd, interval));
-        let waited = match substitute {
-            Ok(vertical_blank) => vertical_blank.wait(),
-            Err(_) => return None,
-        };
-        match waited {
-            Ok(tick) => {
-                if tick.is_some() {
-                    self.paced_by = FrameClockKind::VerticalBlank;
-                }
-                tick
-            }
-            Err(error) => {
-                tracing::debug!("窗口所在显示器的垂直消隐不能用：{error}；按合成器时钟走");
-                *substitute = Err(error);
-                None
-            }
-        }
+        let tick = wait_substitute(&mut self.substitute, Instant::now(), || VerticalBlankSource::new(hwnd, interval))?;
+        self.paced_by = FrameClockKind::VerticalBlank;
+        Some(tick)
     }
 
     /// 读合成器最近一帧的目标上屏时刻和帧周期。刚开始合成的那一帧常常还没有统计（`STATUS_NOT_FOUND`），退一帧读；
@@ -243,6 +233,10 @@ impl CompositorSource {
             return;
         }
         if let Some(grid) = read(id).or_else(|| read(id.saturating_sub(1))) {
+            // 同一块显示器改了模式，及时作废枚举到的旧刷新率。
+            if self.grid.is_some_and(|old| old.period.abs_diff(grid.period) > old.period / 50) {
+                self.monitor = None;
+            }
             self.grid = Some(grid);
         }
     }
@@ -305,12 +299,39 @@ impl BlockingSource for CompositorSource {
     }
 
     fn set_active(&mut self, active: bool) {
+        if !active {
+            self.estimate.break_sequence();
+            self.grid = None;
+            self.followed = None;
+        }
         self.boost(active);
     }
 
     fn current_kind(&self) -> Option<FrameClockKind> {
         Some(self.paced_by)
     }
+}
+
+/// 输出临时不可用时继续用合成器。首次枚举失败和已创建输出失效都按同一间隔重试。
+fn wait_substitute<S: BlockingSource>(
+    slot: &mut Option<Result<S, Instant>>, now: Instant, open: impl FnOnce() -> Result<S, String>,
+) -> Option<SourceTick> {
+    if let Some(Err(next)) = slot && now < *next {
+        return None;
+    }
+    let waited = match slot {
+        Some(Ok(source)) => source.wait(),
+        _ => open().and_then(|mut source| {
+            let tick = source.wait()?;
+            *slot = Some(Ok(source));
+            Ok(tick)
+        }),
+    };
+    waited.unwrap_or_else(|error| {
+        tracing::debug!("窗口所在显示器的垂直消隐暂时不可用：{error}");
+        *slot = Some(Err(now + REFIND_AT_MOST_EVERY));
+        None
+    })
 }
 
 impl Drop for CompositorSource {
@@ -332,14 +353,13 @@ struct VerticalBlankSource {
     refound: Option<Instant>,
 }
 
-/// 窗口所在显示器对应的 DXGI 输出；对不上时用第一个
+/// 窗口所在显示器对应的 DXGI 输出。热插拔期间可能暂时找不到，不能把其他输出记成目标显示器。
 fn find_output(hwnd: isize) -> Result<(IDXGIOutput, HMONITOR), String> {
     // SAFETY: MonitorFromWindow 只读窗口的位置，窗口句柄无效时按 MONITOR_DEFAULTTONEAREST 返回最近的显示器；
     // DXGI 的工厂、适配器、输出是普通的 COM 调用，不需要先初始化 COM
     unsafe {
         let monitor = MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST);
         let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(|e| format!("建不了 DXGI 工厂：{e}"))?;
-        let mut first = None;
         let mut adapter_index = 0;
         while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
             adapter_index += 1;
@@ -349,12 +369,9 @@ fn find_output(hwnd: isize) -> Result<(IDXGIOutput, HMONITOR), String> {
                 if output.GetDesc().is_ok_and(|desc| desc.Monitor == monitor) {
                     return Ok((output, monitor));
                 }
-                if first.is_none() {
-                    first = Some(output);
-                }
             }
         }
-        first.map(|output| (output, monitor)).ok_or_else(|| "没有显示输出".to_owned())
+        Err("没有与窗口所在显示器匹配的输出".to_owned())
     }
 }
 
@@ -380,6 +397,7 @@ impl VerticalBlankSource {
         self.checked = Instant::now();
         // SAFETY: 同 find_output
         let monitor = unsafe { MonitorFromWindow(HWND(self.hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST) };
+        // 输出切换期间暂时查不到，下次检查时继续找，避免单独使用垂直消隐时永久降到计时器。
         if monitor != self.monitor
             && let Ok((output, monitor)) = find_output(self.hwnd)
         {

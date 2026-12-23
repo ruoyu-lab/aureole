@@ -15,8 +15,11 @@ workspace = true
 
 [features]
 default = []
+studio = ["dep:markup"]
 
 [dependencies]
+markup = { workspace = true, optional = true }
+serde_json.workspace = true
 scene.workspace = true
 bytemuck.workspace = true
 aureole-core.workspace = true

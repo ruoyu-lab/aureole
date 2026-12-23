@@ -2,8 +2,13 @@
 //! 使用示例见 examples/browser.rs 和 static/host.js。
 mod bands;
 pub use bands::BandRenderer;
+mod dom;
 mod gpu;
 mod schedule;
+#[cfg(feature = "studio")]
+mod studio;
+#[cfg(feature = "studio")]
+pub use studio::preview_font;
 use aureole_core::{host::*, testing::Source, *};
 use cpu::{Region, Snapshot};
 use scene::Viewport;
@@ -41,6 +46,7 @@ pub mod prelude {
 }
 
 struct Browser {
+    bridge: dom::Bridge,
     scale: Cell<f32>,
     cursor: Cell<Cursor>,
     compositor: RefCell<Compositor>,
@@ -55,8 +61,23 @@ impl HostWindow for Browser {
     fn set_cursor(&self, c: Cursor) {
         self.cursor.set(c)
     }
-    fn set_ime(&self, _: Option<ImeRequest>) {}
-    fn accessibility(&self, _: TreeUpdate) {}
+    fn set_ime(&self, ime: Option<ImeRequest>) {
+        if self.bridge.ime.replace(ime) != ime {
+            self.bridge.dirty.set(true);
+        }
+    }
+    fn reset_ime(&self) {
+        self.bridge.reset.set(true);
+    }
+    fn wants_text_input_state(&self) -> bool {
+        self.bridge.active.get()
+    }
+    fn set_text_input_state(&self, state: Option<&TextInputState>) {
+        self.bridge.selection(state);
+    }
+    fn accessibility(&self, update: TreeUpdate) {
+        self.bridge.updates.borrow_mut().push(update);
+    }
     fn begin_drag_out(&self, r: DragOutRequest) {
         r.result.set(Some(false))
     }
@@ -91,6 +112,8 @@ enum Backend {
 /// 一个 Canvas 对应的窗口。在同一个 wasm 模块中使用单一宿主。
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct WebWindow {
+    #[cfg(feature = "studio")]
+    preview: Option<studio::Preview>,
     host: WindowHost<Browser>,
     source: Source,
     scope: Scope,
@@ -143,6 +166,7 @@ impl WebWindow {
             tree.mount(build());
         });
         let browser = Browser {
+            bridge: dom::Bridge::default(),
             scale: Cell::new(scale),
             cursor: Cell::default(),
             compositor: RefCell::new(Compositor::new(Some(tree.handback()))),
@@ -151,6 +175,8 @@ impl WebWindow {
             dirty: Cell::new(true),
         };
         Ok(Self {
+            #[cfg(feature = "studio")]
+            preview: None,
             host: WindowHost::new(tree, browser),
             source: Source::default(),
             scope,

@@ -337,6 +337,7 @@ struct FrameScratch {
 /// 把 [`DisplayList`] 画到目标纹理上
 pub struct Renderer {
     res: Resources,
+    submission: crate::submission::Submission,
     list: ListInfo,
     /// 分组画好的纹理，跨帧复用
     cache: Cache,
@@ -400,6 +401,7 @@ impl Renderer {
     fn build(device: &wgpu::Device, format: wgpu::TextureFormat, gpu: Option<&crate::Gpu>, direct: bool) -> Self {
         Self {
             res: Resources::new(device, gpu, direct),
+            submission: gpu.map_or_else(|| crate::submission::Submission::new(device), crate::submission::Submission::for_gpu),
             list: ListInfo::default(),
             cache: Cache::default(),
             budget: None,
@@ -489,9 +491,9 @@ impl Renderer {
             return false;
         }
         match &mut self.res.texture_writer {
-            Some(writer) if writer.has_pending() => writer.submit(queue),
+            Some(writer) if writer.has_pending() => writer.submit(queue, self.submission),
             _ => {
-                queue.submit([]);
+                self.submission.submit(queue, None);
             }
         }
         true
@@ -653,7 +655,7 @@ impl Renderer {
                 wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
             ),
         }
-        gpu.queue.submit([commands.finish()])
+        gpu.submit(commands.finish())
     }
 
     /// 下一次 [`Renderer::render`] 画完根以后，在最终目标上叠画 `quad`（`features` 是画它要的着色器特性），只用这一次。
@@ -816,7 +818,7 @@ impl Renderer {
         self.scratch.blur = blur;
         self.scratch.layers = frame_layers;
         // 之前上传的跟着这一帧一起交给 GPU
-        let index = gpu.queue.submit([commands.finish()]);
+        let index = gpu.submit(commands.finish());
         self.res.uploads.submitted(&index);
         self.res.current = None;
         self.unsubmitted = false;

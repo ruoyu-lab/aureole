@@ -264,6 +264,12 @@ fn display_info(monitor: &winit::monitor::MonitorHandle, primary: Option<&winit:
 /// 把窗口此刻的大小、位置、全屏、最小化、最大化状态写进它的响应式状态
 pub(crate) fn sync_state(handle: WindowHandle, window: &dyn NativeWindow) {
     let Some(state) = window::state(handle) else { return };
+    let minimized = window.is_minimized();
+    // Windows 最小化后会报告零尺寸和停放图标的位置。保留还原前的窗口几何，避免绑定跟着跳变。
+    if cfg!(target_os = "windows") && minimized == Some(true) {
+        state.minimized.set_if_changed(true);
+        return;
+    }
     let scale = window.scale_factor();
     let [width, height] = window.inner_size();
     state.fullscreen.set(window.is_fullscreen());
@@ -277,7 +283,7 @@ pub(crate) fn sync_state(handle: WindowHandle, window: &dyn NativeWindow) {
         state.maximized.set_if_changed(window.is_maximized());
     }
     // 不告诉（Wayland）时留着最后一次设的值
-    if let Some(minimized) = window.is_minimized() {
+    if let Some(minimized) = minimized {
         state.minimized.set_if_changed(minimized);
     }
 }

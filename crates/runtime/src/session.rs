@@ -197,6 +197,8 @@ pub(crate) struct RenderSessionConfig<'a> {
     pub native: &'a dyn NativeWindow,
     pub tree: &'a WindowTree,
     pub surface: wgpu::Surface<'static>,
+    #[cfg(target_os = "windows")]
+    pub target: crate::render_thread::SurfaceTarget,
     pub caps: wgpu::SurfaceCapabilities,
     pub gpu: Arc<Gpu>,
     pub viewport: Viewport,
@@ -226,6 +228,8 @@ pub(crate) fn start_render_session(config: RenderSessionConfig<'_>) -> Result<St
         native,
         tree,
         surface,
+        #[cfg(target_os = "windows")]
+        target,
         caps,
         gpu,
         viewport,
@@ -246,10 +250,7 @@ pub(crate) fn start_render_session(config: RenderSessionConfig<'_>) -> Result<St
     // 表面支不支持扩展范围的输出（广色域、HDR）；用不用由主线程按显示器和画面内容决定，见 `display`
     let display = crate::system::backend().window().display_color(native).unwrap_or_default();
     let output = OutputState::new(color_output, render::supports_extended(&caps), display);
-    if let Some(state) = window::state(handle) {
-        state.display.set(DisplayColor::from_platform(display, false));
-        state.backdrop.set_if_changed(backdrop);
-    }
+    initialize_output(handle, display, backdrop);
     let refill = Arc::new(AtomicBool::new(false));
     let clock = crate::system::backend().frame_clock(native, clock_options);
     tracing::debug!(window = %initial_title, clock = clock.kind().as_str(), "帧时钟");
@@ -258,6 +259,8 @@ pub(crate) fn start_render_session(config: RenderSessionConfig<'_>) -> Result<St
     let start = Instant::now();
     let render = RenderThread::new(
         surface,
+        #[cfg(target_os = "windows")]
+        target,
         caps,
         gpu,
         viewport,
@@ -279,6 +282,35 @@ pub(crate) fn start_render_session(config: RenderSessionConfig<'_>) -> Result<St
     crate::performance::startup_step("配置表面、建渲染器", start);
     let render_thread = render.spawn(handle, receiver, false)?;
     Ok(StartedRender { sender, output, refill, clock, render_thread })
+}
+
+fn initialize_output(handle: WindowHandle, display: platform::DisplayColor, backdrop: WindowMaterial) {
+    // 界面已经挂载，写初值会同步重跑绑定。此时没有当前窗口会让 display_color() 退回
+    // 普通色域，绑定也会因此失去对原窗口的订阅。
+    window::with_current(handle, || {
+        if let Some(state) = window::state(handle) {
+            state.display.set(DisplayColor::from_platform(display, false));
+            state.backdrop.set_if_changed(backdrop);
+        }
+    });
+}
+
+#[test]
+fn display_binding_keeps_its_window_during_initialization() {
+    use std::cell::Cell;
+    let handle = crate::Window::new(aureole_core::rect).open();
+    let seen = Rc::new(Cell::new(DisplayColor::SDR));
+    let observer = seen.clone();
+    let scope = Scope::new();
+    window::with_current(handle, || scope.run(|| Effect::new(move || observer.set(crate::display_color()))));
+    let wide = platform::DisplayColor { wide_gamut: true, ..platform::DisplayColor::SDR };
+    initialize_output(handle, wide, WindowMaterial::Window);
+    assert_eq!(seen.get(), DisplayColor::from_platform(wide, false));
+    window::with_current(handle, || window::state(handle).unwrap().display.set(DisplayColor::from_platform(wide, true)));
+    assert!(seen.get().extended, "初值送达后仍订阅窗口的输出变化");
+    scope.dispose();
+    window::detach(handle);
+    let _ = window::take_requests();
 }
 
 /// 监听应用外观变化：切换浅色/深色时通知窗口更新标题栏/状态栏与清屏色

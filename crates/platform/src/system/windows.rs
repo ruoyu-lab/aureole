@@ -433,7 +433,9 @@ impl Drop for WatchedKey {
 pub fn watch_settings(on_change: SettingsChanged) {
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+    let energy = EnergySaverWatch::start();
     let _ = std::thread::Builder::new().name("系统设置".into()).spawn(move || {
+        let _energy = energy;
         let keys: Vec<WatchedKey> = WATCHED_KEYS.iter().filter_map(|path| WatchedKey::open(path)).collect();
         if keys.is_empty() || !keys.iter().all(WatchedKey::arm) {
             return;
@@ -1077,9 +1079,66 @@ pub fn set_dark_frame_legacy(window: &dyn HasWindowHandle, dark: bool) -> bool {
     unsafe { DwmSetWindowAttribute(hwnd, attribute, std::ptr::from_ref(&value).cast(), size_of::<i32>() as u32) >= 0 }
 }
 
-/// 系统开着省电模式（Windows 10 的"节电模式"、Windows 11 的"节能模式"）：`GetSystemPowerStatus` 的 `SystemStatusFlag`
+/// Windows 11 24H2 起，接交流电的台式机也能开节能模式，电池状态标记可能一直为零。
+/// 只保存系统通知的最近值，不唤醒静止窗口。未收到初值时仍可查询电池状态。
+static ENERGY_SAVER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+struct EnergySaverWatch(windows_sys::Win32::System::Power::HPOWERNOTIFY);
+
+impl EnergySaverWatch {
+    fn start() -> Option<Self> {
+        use windows_sys::Win32::System::Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, PowerSettingRegisterNotification};
+        use windows_sys::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
+        if os_build() < 26100 {
+            return None;
+        }
+        const GUID_ENERGY_SAVER_STATUS: windows_sys::core::GUID = windows_sys::core::GUID::from_u128(0x550e8400_e29b_41d4_a716_446655440000);
+        let mut recipient = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(energy_changed), Context: std::ptr::null_mut() };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: 系统在登记时复制回调参数。回调没有上下文指针，只写进程内的原子值。
+        let status = unsafe { PowerSettingRegisterNotification(&GUID_ENERGY_SAVER_STATUS, DEVICE_NOTIFY_CALLBACK, (&raw mut recipient).cast(), &mut handle) };
+        (status == ERROR_SUCCESS).then(|| Self(handle as isize))
+    }
+}
+
+impl Drop for EnergySaverWatch {
+    fn drop(&mut self) {
+        // SAFETY: 只有登记成功才构造，每个通知句柄注销一次。
+        unsafe { windows_sys::Win32::System::Power::PowerSettingUnregisterNotification(self.0) };
+        ENERGY_SAVER.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+unsafe extern "system" fn energy_changed(_: *const std::ffi::c_void, kind: u32, data: *const std::ffi::c_void) -> u32 {
+    use windows_sys::Win32::System::Power::POWERBROADCAST_SETTING;
+    use windows_sys::Win32::UI::WindowsAndMessaging::PBT_POWERSETTINGCHANGE;
+    if kind == PBT_POWERSETTINGCHANGE && !data.is_null() {
+        let info = data.cast::<POWERBROADCAST_SETTING>();
+        // SAFETY: 系统在回调期间提供变长的 POWERBROADCAST_SETTING。只有载荷为一个 DWORD 才读。
+        unsafe {
+            if (*info).DataLength == size_of::<u32>() as u32 {
+                let value = (&raw const (*info).Data).cast::<u32>().read_unaligned();
+                ENERGY_SAVER.store(value, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    ERROR_SUCCESS
+}
+
+fn energy_saver_enabled(status: u32) -> Option<bool> {
+    match status {
+        0 => Some(false),
+        1 | 2 => Some(true), // 标准节能、高度节能
+        _ => None,
+    }
+}
+
+/// 系统开着省电模式（Windows 10 的节电模式、Windows 11 的节能模式）。
 pub fn is_low_power_mode() -> bool {
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    if let Some(enabled) = energy_saver_enabled(ENERGY_SAVER.load(std::sync::atomic::Ordering::Relaxed)) {
+        return enabled;
+    }
     // SAFETY: 结构体全是整数，全零有效，系统填好
     let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
     // SAFETY: 只写栈上的结构体

@@ -80,6 +80,6 @@ pub use print::{PageSetup, PrintJob, PrintOutcome, shared_gpu};
 pub use render_thread::{GroupCacheStats, group_cache_stats, set_group_cache_budget};
 pub use render::{GpuError, GpuPreference, GpuRequirements, PresentMode};
 pub use platform::{Capabilities, FrameClockKind, PlatformError, TitleBar, WindowMaterial, resource_dir};
-pub use system::{appearance, beep, capabilities, displays, haptic, notify, open_path, open_url, is_low_power_mode, is_motion_reduced, reveal_path, system_accent_color, system_appearance};
+pub use system::{appearance, beep, capabilities, displays, haptic, notify, open_path, open_url, is_low_power_mode, is_motion_reduced, preferred_language, reveal_path, system_accent_color, system_appearance};
 pub use latency::{InputLatency, InputLatencySample};
 pub use window::{CloseRequest, Window, WindowHandle, current_window, quit, windows};

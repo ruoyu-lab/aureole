@@ -456,7 +456,7 @@ enum Backend {
 
 struct GpuTarget {
     offscreen: render::Offscreen,
-    gpu: render::Gpu,
+    gpu: std::sync::Arc<render::Gpu>,
     last: Option<std::sync::Arc<scene::DisplayList>>,
 }
 
@@ -472,11 +472,7 @@ impl Backend {
         if software {
             return Ok(Self::Cpu(Box::default()));
         }
-        let gpu = match render::Gpu::request(
-            &render::instance(),
-            None,
-            render::GpuPreference::from_env().unwrap_or_default(),
-        ) {
+        let gpu = match render::headless_gpu() {
             Ok(gpu) => gpu,
             Err(_) => return Ok(Self::Cpu(Box::default())),
         };
@@ -513,6 +509,7 @@ impl Backend {
                 .map(std::borrow::Cow::Borrowed)
                 .map_err(|e| e.to_string()),
             Self::Gpu(t) => {
+                let errors = t.gpu.error_count();
                 t.offscreen.apply_atlas(&t.gpu, &h.take_atlas_updates());
                 if t.last
                     .as_ref()
@@ -522,7 +519,7 @@ impl Backend {
                     t.last = Some(list);
                 }
                 let pixels = t.offscreen.try_render(&t.gpu, &h.layers(), bg, h.time())?;
-                if t.gpu.is_lost() || t.gpu.error_count() > 0 {
+                if t.gpu.is_lost() || t.gpu.error_count() != errors {
                     return Err("GPU 渲染失败".into());
                 }
                 Ok(std::borrow::Cow::Owned(pixels))

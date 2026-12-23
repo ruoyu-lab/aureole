@@ -1,0 +1,10 @@
+name = "Aureole"
+path_suffixes = ["aur"]
+line_comments = ["// "]
+block_comment = ["/* ", " */"]
+tab_size = 4
+brackets = [
+    { start = "{", end = "}", close = true, newline = true },
+    { start = "(", end = ")", close = true, newline = false },
+    { start = "[", end = "]", close = true, newline = false },
+]

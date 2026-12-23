@@ -419,7 +419,7 @@ macro_rules! static_props {
 }
 
 // `f64`、`u32` 只有转成长度的方法收（`V: Into<Length>`）；只收 `f32` 的属性不收它们，字面量才推断得出来
-static_props!(f32, f64, u32, bool, usize, String, Angle, Color, WideColor, Shadow, Shadows, Align, Justify, Direction, [f32; 4], VectorPath, Stroke, Fill, Gradient, TextAlign, InlineAlign);
+static_props!([usize; 2], f32, f64, u32, bool, usize, String, Angle, Color, WideColor, Shadow, Shadows, Align, Justify, Direction, crate::ReadingDirection, [f32; 4], VectorPath, Stroke, Fill, Gradient, TextAlign, InlineAlign);
 static_props!(
     animation::Curve,
     crate::interaction::FocusRing,
@@ -429,6 +429,7 @@ static_props!(
     crate::input::ImePurpose,
     crate::visual_effects::Mask,
     accesskit::Role,
+    Option<accesskit::SortDirection>,
     accesskit::Live,
 );
 

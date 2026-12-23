@@ -1,18 +1,21 @@
 //! cargo aureole 项目开发命令。
 
+mod build;
+mod locales;
+mod watch;
+
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
-use std::sync::mpsc;
-use std::time::Duration;
 
-use notify::{Event, RecursiveMode, Watcher};
+use watch::subscribe;
 
 const HELP: &str = "Aureole 开发工具
   cargo aureole new <目录> [--framework <aureole 包目录> | --registry]
-  cargo aureole dev [项目目录]
+  cargo aureole locales <文案句柄名> <源码目录> [语言.ftl ...]
+  cargo aureole dev [项目目录] [--bin <目标>]
   cargo aureole check [项目目录]
   cargo aureole preview [项目目录] [--output <图片.png>] [--size 460x380]... [--theme light|dark|both] [--watch]
 
@@ -51,10 +54,12 @@ fn run(args: Vec<OsString>) -> Result<()> {
             println!("cargo-aureole {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        "locales" => return locales::run(args),
         "new" | "dev" | "check" | "preview" => {}
         _ => return Err(format!("未知命令 {command}\n{HELP}")),
     }
     let mut dir = None;
+    let mut bin = None;
     let mut framework = None;
     let mut output = PathBuf::from("preview.png");
     let mut sizes = Vec::new();
@@ -64,6 +69,9 @@ fn run(args: Vec<OsString>) -> Result<()> {
         let mut value =
             || args.next().filter(|v| !v.to_string_lossy().starts_with("--")).ok_or_else(|| format!("{} 缺少参数", arg.display()));
         match arg.to_str() {
+            Some("--bin") if command == "dev" && bin.is_none() => {
+                bin = Some(value()?.into_string().map_err(|_| "目标名称不是 UTF-8")?);
+            }
             Some("--framework") if command == "new" && framework.is_none() => framework = Some(Some(PathBuf::from(value()?))),
             Some("--registry") if command == "new" && framework.is_none() => framework = Some(None),
             Some("--output") if command == "preview" => output = PathBuf::from(value()?),
@@ -94,7 +102,7 @@ fn run(args: Vec<OsString>) -> Result<()> {
         return Err(format!("{} 下没有 Cargo.toml", root.display()));
     }
     match command {
-        "dev" => develop(&root),
+        "dev" => develop(&root, bin.as_deref()),
         "check" => {
             execute(cargo(&root).args(["check", "--all-targets"]))?;
             execute(cargo(&root).args(["check", "--all-targets", "--features", "dev"]))
@@ -109,18 +117,14 @@ fn run(args: Vec<OsString>) -> Result<()> {
             for size in sizes { job.arg("--size").arg(size); }
             if let Some(theme) = theme { job.arg("--theme").arg(theme); }
             if !watch { return execute(&mut job); }
-            let (_watcher, changes) = subscribe(&root)?;
+            let mut changes = subscribe(&root)?;
             loop {
                 let timer = std::time::Instant::now();
                 match execute(&mut job) {
                     Ok(()) => println!("预览已更新，耗时 {:?}", timer.elapsed()),
                     Err(err) => eprintln!("预览失败，等待修正。{err}"),
                 }
-                loop {
-                    let event = changes.recv().map_err(|e| e.to_string())?;
-                    if relevant(&event, true) { break; }
-                }
-                while changes.recv_timeout(Duration::from_millis(40)).is_ok() {}
+                while !changes.pending(true)? {}
             }
         }
         _ => unreachable!(),
@@ -165,12 +169,14 @@ aureole = {{ {source}, features = ["markup"] }}
 incremental = true
 debug = "line-tables-only"
 
-[profile.dev.package."*"]
-opt-level = 3
-
 [profile.release]
 codegen-units = 1
 lto = "thin"
+strip = "symbols"
+
+[profile.compact]
+inherits = "release"
+opt-level = "s"
 "#
     );
     fs::create_dir(dir).map_err(|e| format!("无法新建 {}，{e}", dir.display()))?;
@@ -180,6 +186,7 @@ lto = "thin"
         ("src/main.rs", include_str!("template/main.rs.in")),
         ("src/main.aur", include_str!("template/main.aur")),
         ("src/main.aurs", include_str!("template/main.aurs")),
+        ("src/main.preview.json", include_str!("template/main.preview.json")),
         (".gitignore", "/target\n/preview.png\n"),
     ] {
         fs::write(dir.join(file), contents).map_err(|e| format!("写入 {file} 失败，{e}"))?;
@@ -203,36 +210,17 @@ fn success(status: ExitStatus) -> Result<()> {
     if status.success() { Ok(()) } else { Err(format!("Cargo 退出，{status}")) }
 }
 
-fn relevant(event: &Event, failed: bool) -> bool {
-    !event.kind.is_access()
-        && event.paths.iter().any(|p| {
-            p.file_name().is_some_and(|n| n == "Cargo.toml")
-                || matches!(p.extension().and_then(|s| s.to_str()), Some("rs"))
-                || failed && matches!(p.extension().and_then(|s| s.to_str()), Some("aur" | "aurs"))
-        })
-}
-
-fn subscribe(root: &Path) -> Result<(notify::RecommendedWatcher, mpsc::Receiver<Event>)> {
-    let (tx, rx) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| match event {
-        Ok(event) => {
-            let _ = tx.send(event);
-        }
-        Err(e) => eprintln!("文件监听错误，{e}"),
-    })
-    .map_err(|e| e.to_string())?;
-    for (path, mode) in [(root.join("src"), RecursiveMode::Recursive), (root.to_owned(), RecursiveMode::NonRecursive)] {
-        watcher.watch(&path, mode).map_err(|e| format!("无法监听 {}，{e}", path.display()))?;
-    }
-    Ok((watcher, rx))
-}
-
-fn develop(root: &Path) -> Result<()> {
-    let (_watcher, rx) = subscribe(root)?;
+fn develop(root: &Path, bin: Option<&str>) -> Result<()> {
+    let mut changes = subscribe(root)?;
     let build = || {
         let timer = std::time::Instant::now();
-        let result = execute(cargo(root).args(["build", "--features", "dev"]));
-        eprintln!("Rust 构建耗时 {:?}", timer.elapsed());
+        let result = build::build(root, bin);
+        let outcome = match &result {
+            Ok(Some(b)) if b.fresh => "复用产物",
+            Ok(Some(_)) => "编译完成",
+            _ => "编译失败",
+        };
+        eprintln!("Rust {outcome}，耗时 {:.1} ms", timer.elapsed().as_secs_f64() * 1000.);
         result
     };
     // Windows 重启会换进程号，由此处接手下一次启动，保持同一组源码订阅。
@@ -241,9 +229,9 @@ fn develop(root: &Path) -> Result<()> {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
         env::temp_dir().join(format!("aureole-dev-{}-{stamp}.txt", std::process::id()))
     };
-    let launch = || {
-        let mut cmd = cargo(root);
-        cmd.args(["run", "--quiet", "--features", "dev"]);
+    let launch = |binary: &Path| {
+        let mut cmd = Command::new(binary);
+        cmd.current_dir(root);
         #[cfg(windows)]
         {
             cmd.env("AUREOLE_DEV_HANDOFF", &handoff);
@@ -254,15 +242,31 @@ fn develop(root: &Path) -> Result<()> {
         cmd.spawn().map_err(|e| e.to_string())
     };
     let mut app = None;
+    let mut binary = PathBuf::new();
     let mut failed = false;
     let mut pending = true;
     loop {
         if pending {
-            failed = build().is_err();
-            if failed {
-                eprintln!("编译未通过，保存修正后将自动重试。");
-            } else if app.is_none() {
-                app = Some(launch()?);
+            match build()? {
+                None => {
+                    failed = true;
+                    eprintln!("编译未通过，保存修正后将自动重试。");
+                }
+                Some(built) => {
+                    if failed { changes.resume_live_markup(); }
+                    failed = false;
+                    match &mut app {
+                        None => {
+                            app = Some(launch(&built.binary)?);
+                            binary = built.binary;
+                        }
+                        Some(child) if binary != built.binary => {
+                            eprintln!("目标路径已改变，请关闭原窗口后重新启动开发命令");
+                            return success(child.wait().map_err(|e| e.to_string())?);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         if let Some(child) = &mut app
@@ -270,18 +274,12 @@ fn develop(root: &Path) -> Result<()> {
         {
             #[cfg(windows)]
             if status.success() && handoff.is_file() {
-                app = Some(launch()?);
+                app = Some(launch(&binary)?);
                 pending = false;
                 continue;
             }
             return success(status);
         }
-        pending = false;
-        if let Ok(first) = rx.recv_timeout(Duration::from_millis(200)) {
-            pending = relevant(&first, failed);
-            while let Ok(event) = rx.recv_timeout(Duration::from_millis(35)) {
-                pending |= relevant(&event, failed);
-            }
-        }
+        pending = changes.pending(failed)?;
     }
 }

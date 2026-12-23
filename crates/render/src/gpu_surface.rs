@@ -125,6 +125,12 @@ pub struct GpuFrameContext<'a> {
 }
 
 impl GpuFrameContext<'_> {
+    /// 独立提交已完成的命令缓冲。仅跨视口资源或提前回读时使用，
+    /// 一般绘制直接写到 [`Self::encoder`]，与窗口合并提交。
+    pub fn submit(&self, commands: wgpu::CommandBuffer) -> wgpu::SubmissionIndex {
+        self.gpu.submit(commands)
+    }
+
     /// 挂起一份需要在本次 GPU 提交执行完毕后再释放的资源（例如临时暂存缓冲或跨帧对象）
     pub fn keep_alive(&mut self, resource: impl Any + Send + 'static) {
         self.keep.push(Box::new(resource));
@@ -667,7 +673,7 @@ impl<R: GpuSurfaceRenderer> OffscreenSurface<R> {
         };
         self.renderer.render(&mut cx);
         let encoded = start.map(|_| std::time::Instant::now());
-        let done = gpu.queue.submit([encoder.finish()]);
+        let done = gpu.submit(encoder.finish());
         let submitted = start.map(|_| std::time::Instant::now());
         gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(done), timeout: None })
             .map_err(|e| format!("等待离屏绘制完成失败：{e}"))?;

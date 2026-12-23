@@ -3,6 +3,11 @@
 //! 行由 [`aureole_core::virtual_list`] 挂载，十万行也只挂载看得见的部分。列宽是算出来的数（不靠每行各自弹性布局），
 //! 表头和每一行的列总是对齐；内容比表格宽时表头和行放在同一个横向滚动视口里，一起滚。
 
+mod clipboard;
+mod grid;
+mod cells;
+pub use grid::{TableCell, TableError, TableRange};
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -118,6 +123,7 @@ impl<T: 'static> Clone for Content<T> {
 pub struct TableColumn<T: 'static> {
     title: Prop<String>,
     content: Content<T>,
+    editor: Option<grid::Editor<T>>,
     width: Option<f32>,
     grow: f32,
     min: f32,
@@ -128,7 +134,7 @@ pub struct TableColumn<T: 'static> {
 
 impl<T: 'static> TableColumn<T> {
     fn with(title: impl IntoProp<String>, content: Content<T>) -> Self {
-        Self { title: title.into_prop(), content, width: None, grow: 1.0, min: MIN_COLUMN, align: TextAlign::Start, sort: None, resizable: true }
+        Self { title: title.into_prop(), content, editor: None, width: None, grow: 1.0, min: MIN_COLUMN, align: TextAlign::Start, sort: None, resizable: true }
     }
 
     /// 文字的一列：`value` 从这一行的数据算出要显示的文字，放不下时末尾省略
@@ -224,6 +230,7 @@ fn column_widths(sizes: &[ColumnSize], available: f32) -> Vec<f32> {
 struct LiveColumn<T: 'static> {
     title: Rc<dyn Fn() -> String>,
     content: Content<T>,
+    editor: Option<grid::Editor<T>>,
     align: TextAlign,
     sort: Option<&'static str>,
     resizable: bool,
@@ -259,6 +266,7 @@ struct Shared<T: 'static, K: 'static> {
     /// 上次在第几行找到光标（一般没变，不用从头找）
     hint: Cell<usize>,
     row_height: f32,
+    frozen: Memo<usize>,
     list: ScrollHandle,
     horizontal: ScrollHandle,
     focus: FocusHandle,
@@ -389,6 +397,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Shared<T, K
 
     /// 让第 `index` 行露出来
     fn reveal(&self, index: usize) {
+        let Some(index) = index.checked_sub(self.frozen.get_untracked()) else { return };
         let (top, viewport) = (index as f32 * self.row_height, self.list.viewport_size()[1]);
         let offset = self.list.offset_y();
         if top < offset {
@@ -683,6 +692,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> TableCore<K
 ///     });
 /// ```
 pub struct TableState<K: 'static> {
+    grid: Option<crate::Stored<grid::Grid<K>>>,
     core: Signal<Rc<dyn TableCore<K>>>,
     selected: Signal<Rc<HashSet<K>>>,
     cursor: Signal<Option<K>>,
@@ -984,7 +994,7 @@ impl<K: Clone + Eq + Hash + 'static> TableState<K> {
         if self.is_disabled_untracked() {
             return false;
         }
-        self.core().handle_key(e)
+        if self.selects_cells() { self.grid_key(e) } else { self.core().handle_key(e) }
     }
 }
 
@@ -1029,6 +1039,7 @@ impl<K: Clone + Eq + Hash + 'static> TableState<K> {
 ///
 /// 行高是固定的；行离开视口就卸载，要保留的状态放进数据里。数据里同一个 key 的内容变了，这一行跟着变，选中不变。
 pub struct Table<T: 'static, K: 'static> {
+    grid: grid::Options<T, K>,
     source: ListSource<T>,
     key: KeyOf<T, K>,
     columns: Vec<TableColumn<T>>,
@@ -1061,6 +1072,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
     /// `rows` 是数据（`Signal<Vec<T>>`、`Memo<Vec<T>>` 或者返回 `Vec<T>` 的闭包），`key` 认出每一行：选中、排序之后行还是那一行
     pub fn new(rows: impl IntoListSource<T>, key: impl Fn(&T) -> K + 'static) -> Self {
         Self {
+            grid: grid::Options::default(),
             source: rows.into_list_source(),
             key: Rc::new(key),
             columns: Vec::new(),
@@ -1226,6 +1238,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
 
     fn construct(self) -> Element {
         let Table {
+            grid,
             source,
             key,
             columns,
@@ -1250,7 +1263,16 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             resizer,
             after: _,
         } = self;
+        let writable = source.writable();
         let rows = source.reader();
+        let body_bounds = signal(Rect::default());
+        let requested = grid.frozen_rows;
+        let frozen = memo(move || {
+            if requested == 0 { return 0; }
+            let visible = (body_bounds.get().height / row_height).floor() as usize;
+            let count = rows.with(<[T]>::len);
+            requested.min(count).min(if count > visible { visible.saturating_sub(1) } else { visible })
+        });
         let focus = focus.unwrap_or_default();
         let (list, horizontal) = (handle.unwrap_or_default(), ScrollHandle::new());
         let disabled = Flag::new(disabled);
@@ -1276,6 +1298,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             .map(|(i, (c, dragged))| LiveColumn {
                 title: reader(c.title),
                 content: c.content,
+                editor: c.editor,
                 align: c.align,
                 sort: c.sort,
                 resizable: c.resizable,
@@ -1305,6 +1328,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             anchor: RefCell::new(None),
             hint: Cell::new(0),
             row_height,
+            frozen,
             list,
             horizontal,
             focus,
@@ -1313,8 +1337,10 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             activate,
             resized,
         });
+        let grid = grid.build(shared.clone(), writable, body_bounds);
         let core: Rc<dyn TableCore<K>> = shared;
         let state = TableState {
+            grid,
             core: signal(core),
             selected,
             cursor,
@@ -1328,6 +1354,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             list,
             horizontal,
         };
+        state.watch_grid();
         if let Some(custom) = view {
             return custom(state);
         }
@@ -1365,13 +1392,24 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             let (columns, key) = (columns.clone(), key.clone());
             move |item: T| table_row(state, &columns, &row_parts, &row_element, &live, key(&item), item)
         };
-        let body = virtual_list(rows, move |item: &T| key(item), row_height, list_view).scroll_handle(state.scroll_handle()).grow(1).min_height(0.0);
+        let body = if requested == 0 {
+            virtual_list(rows, move |item: &T| key(item), row_height, list_view).scroll_handle(list).accessibility_role(Role::RowGroup).grow(1).min_height(0.0)
+        } else {
+            let pinned = list_view.clone();
+            let identify = key.clone();
+            let scrolling = virtual_list(rows.skip(frozen), move |item: &T| key(item), row_height, list_view).scroll_handle(list).accessibility_role(Role::RowGroup).grow(1).min_height(0.0);
+            column().grow(1).min_height(0.0).report_bounds(body_bounds)
+                .each(move || rows.with(|items| items.iter().take(frozen.get()).cloned().collect()), move |item| identify(item),
+                    move |item| pinned(item).height(row_height).shrink(0))
+                .child(scrolling)
+        };
 
-        let header_parts = HeaderParts { cell: parts::table::HEADER_CELL.style().extend(&header_cell), resizer: parts::table::RESIZER.style().extend(&resizer) };
+        let body = if requested == 0 && state.selects_cells() { body.report_bounds(body_bounds) } else { body };
+        let header_parts = Rc::new(HeaderParts { cell: parts::table::HEADER_CELL.style().extend(&header_cell), resizer: parts::table::RESIZER.style().extend(&resizer) });
         let header_row = part(row(), &parts::table::HEADER.style(), &header, &States::new())
             .shrink(0)
-            .accessibility_role(Role::Row)
-            .children((0..state.column_count()).map(|index| header_cell_element(state, index, &header_parts)).collect::<Vec<_>>());
+            .accessibility_role(Role::Row);
+        let header_row = state.columns(header_row, move |i| header_cell_element(state, i, &header_parts));
         let divider_line = part(rect(), &parts::table::DIVIDER.style(), &divider, &States::new());
 
         let viewport_signal = state.viewport_signal();
@@ -1388,7 +1426,8 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
         let root = part(root, &parts::table::ROOT.style(), &style, &states)
             .focus_handle(state.focus_handle())
             .focusable(true)
-            .accessibility_role(if state.is_selectable() { Role::Grid } else { Role::Table })
+            .accessibility_role(if state.is_selectable() || state.selects_cells() { Role::Grid } else { Role::Table })
+            .accessibility_grid_size(move || [state.row_count().saturating_add(1), state.column_count()])
             .on_keyboard_focus(move |focused| state.set_keyboard_navigating(focused))
             .on_focus(move |focused| {
                 if !focused {
@@ -1396,6 +1435,10 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
                 }
             })
             .child(scroller);
+        let root = match state.grid.and_then(|g| g.get().direction) {
+            Some(direction) => root.reading_direction(direction),
+            None => root,
+        };
         on_key(root, move |e| {
             let handled = state.handle_key(e);
             if handled {
@@ -1452,13 +1495,14 @@ fn table_row<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static>(
     {
         let (live, key) = (live.clone(), key.clone());
         on_cleanup(move || {
-            live.borrow_mut().remove(&key);
+            let mut live = live.borrow_mut();
+            if live.get(&key) == Some(&data) { live.remove(&key); }
         });
     }
     let press = Press::new();
     let at_cursor = {
         let key = key.clone();
-        memo(move || state.is_cursor(&key))
+        memo(move || !state.selects_cells() && state.is_cursor(&key))
     };
     let mut states = press.pointer_states().focused(move || at_cursor.get() && state.is_keyboard_navigating());
     let mut el = press.attach_pointer(row()).accessibility_role(Role::Row).accessibility_active(at_cursor);
@@ -1470,14 +1514,42 @@ fn table_row<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static>(
         states = states.selected(is_selected);
         el = el.accessibility_selected(is_selected);
     }
-    let cells: Vec<Element> = columns.iter().enumerate().map(|(index, column)| table_cell(state, index, column, data, &parts.cell, is_selected)).collect();
+    let columns = columns.clone();
+    let cell_key = key.clone();
+    let cell_style = parts.cell.clone();
+    if let Some(grid) = state.grid {
+        let id = key.clone();
+        el = el.accessibility_row_position(move || grid.get().indices.with(|indices| [indices.get(&id).copied().unwrap_or_default(), indices.len()]));
+    }
+    let cells = move |index: usize| {
+        let column = &columns[index];
+        if state.selects_cells() {
+            cells::grid_cell(state, index, column, data, &cell_style, &cell_key)
+        } else {
+            let mut cell = table_cell(state, index, column, data, &cell_style, is_selected);
+            if state.grid.is_some_and(|g| g.get().frozen_columns > 0) {
+                cell = cell.height(pct(100)).background(move || {
+                    let palette = aureole_core::theme::palette();
+                    if state.pinned(index).is_none() {
+                        aureole_core::Color::TRANSPARENT
+                    } else if is_selected.is_some_and(|s| s.get()) {
+                        palette.accent_soft
+                    } else {
+                        palette.surface
+                    }
+                });
+            }
+            cells::position(state, cell, index, Some(&cell_key))
+        }
+    };
     let click = move |e: &ClickEvent| {
-        if !e.is_builtin_prevented(Builtin::ACTIVATE) {
+        if !state.selects_cells() && !e.is_builtin_prevented(Builtin::ACTIVATE) {
             state.click_row(key.clone(), e.modifiers, e.clicks, e.source.into());
         }
         e.stop_propagation();
     };
-    let el = part(el, &parts.row, &Style::new(), &states).align(Align::Center).builtin_handlers(|el| el.on_click(click)).children(cells);
+    let el = part(el, &parts.row, &Style::new(), &states).align(Align::Center).builtin_handlers(|el| el.on_click(click));
+    let el = state.columns(el, cells);
     match row_element {
         Some(f) => f(el, data),
         None => el,
@@ -1524,6 +1596,11 @@ fn header_cell_element<K: Clone + Eq + Hash + 'static>(state: TableState<K>, ind
         .accessibility_role(Role::ColumnHeader)
         .child(title);
     if sortable {
+        use aureole_core::accessibility::SortDirection;
+        el = el.accessibility_sort_direction(move || order.get().map(|sort| match sort {
+            SortOrder::Ascending => SortDirection::Ascending,
+            SortOrder::Descending => SortDirection::Descending,
+        }));
         el = on_activate(press.attach_pointer(el), move |source| {
             state.toggle_sort_column(index, source);
         })
@@ -1533,7 +1610,7 @@ fn header_cell_element<K: Clone + Eq + Hash + 'static>(state: TableState<K>, ind
     if state.is_column_resizable(index) {
         el = el.child(resize_grip(state, index, parts));
     }
-    el
+    cells::header(state, el, index)
 }
 
 /// 表头里表示排序方向的小箭头

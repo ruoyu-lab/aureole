@@ -1343,10 +1343,7 @@ impl GpuSurfaceRenderer for Renderer3D {
                 let batch_slices: [&[DrawBatch]; 3] = [&batches.opaque, &batches.transmission, &batches.blend];
                 let Some(pick_pass) = gpu.pick_pass.as_mut() else { return };
                 let (done, pending) = pick_pass.submit_queries(
-                    cx.device,
-                    cx.queue,
-                    cx.size,
-                    cx.scale_factor,
+                    cx,
                     unjittered_view_proj,
                     seconds,
                     &frame.clip_planes,

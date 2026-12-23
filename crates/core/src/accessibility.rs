@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 /// AccessKit 本身：测试里读写无障碍树、请求操作时用它的类型
 pub use accesskit;
-pub use accesskit::{Live, Role, Toggled};
+pub use accesskit::{Live, Role, SortDirection, Toggled};
 
 use crate::element::Element;
 use crate::handlers::{EventType, Handler, owned};
@@ -64,6 +64,10 @@ impl IntoProp<Toggled> for Toggled {
 /// 元素上和无障碍有关、又不是属性的设置（无障碍的属性定义在属性表 `tree/property_table.rs` 里），用到时才分配
 #[derive(Default)]
 pub(crate) struct AccessibilityProps {
+    pub sort: Option<Prop<Option<SortDirection>>>,
+    pub grid_size: Option<Prop<[usize; 2]>>,
+    pub grid_position: Option<Prop<[usize; 2]>>,
+    pub row_position: Option<Prop<[usize; 2]>>,
     /// 提示的文字（[`Element::tooltip`]）：没有描述时当描述
     pub tooltip: Option<Prop<String>>,
     /// 标签：给这个句柄的元素命名（`controls::Label::target`）
@@ -89,6 +93,30 @@ impl Element {
     /// ```
     pub fn accessibility_label_target(mut self, handle: crate::interaction::FocusHandle) -> Self {
         self.accessibility().label_for = Some(handle);
+        self
+    }
+
+    /// 报告表头当前的排序方向，取消排序时传入 `None`。
+    pub fn accessibility_sort_direction(mut self, direction: impl IntoProp<Option<SortDirection>>) -> Self {
+        self.accessibility().sort = Some(direction.into_prop());
+        self
+    }
+
+    /// 向辅助技术报告网格的完整行列数，包含表头与未挂载的虚拟行。
+    pub fn accessibility_grid_size(mut self, size: impl IntoProp<[usize; 2]>) -> Self {
+        self.accessibility().grid_size = Some(size.into_prop());
+        self
+    }
+
+    /// 单元格在网格中的逻辑行列下标，从零起，第一行可用于表头。
+    pub fn accessibility_grid_position(mut self, position: impl IntoProp<[usize; 2]>) -> Self {
+        self.accessibility().grid_position = Some(position.into_prop());
+        self
+    }
+
+    /// 数据行的下标（从零起）和总数，不含表头。冻结行与虚拟行可以共用同一编号。
+    pub fn accessibility_row_position(mut self, position: impl IntoProp<[usize; 2]>) -> Self {
+        self.accessibility().row_position = Some(position.into_prop());
         self
     }
 

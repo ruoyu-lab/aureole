@@ -54,6 +54,8 @@ fn identity(node: &NodeIr) -> Identity {
 }
 
 struct Entry {
+    // 源码坐标独立于节点身份。复用控件时按当前版本读取。
+    span: markup_syntax::Span,
     #[cfg(feature = "devtools")]
     sources: Vec<aureole_core::StyleOrigin>,
     identity: Identity,
@@ -120,6 +122,10 @@ impl Plan {
     ) -> u64 {
         #[cfg(feature = "devtools")]
         let sources = doc.node(&head);
+        let span = match &head {
+            NodeIr::Element(el) => el.span,
+            _ => markup_syntax::Span::default(),
+        };
         let label = identity(&head);
         let mut skin = Appearance::default();
         let mut children = Vec::new();
@@ -221,6 +227,7 @@ impl Plan {
             Entry {
                 #[cfg(feature = "devtools")]
                 sources,
+                span,
                 identity: label,
                 head,
                 skin,
@@ -365,6 +372,9 @@ impl Live {
             _ => runtime::build_base_element(el, bindings),
         };
         let node = self.decorate(base, bindings, &el.tag);
+        let node = bindings.track_source(node, move || {
+            self.graph.with_untracked(|g| g.plan.nodes.get(&self.id).map(|entry| entry.span))
+        });
         let built = runtime::apply_element(node, el, bindings);
         if matches!(el.tag.as_str(), "column" | "row" | "grid" | "flow" | "rect") { self.group(built, bindings) } else { built }
     }

@@ -883,6 +883,8 @@ struct Editors {
     restore: Option<EditorKey>,
 }
 
+type InspectSource = Rc<dyn Fn(&str, usize, usize)>;
+
 /// 一份视图的运行期绑定表（克隆廉价，内部共享）。
 #[derive(Clone, Default)]
 pub struct ViewBindings {
@@ -890,6 +892,7 @@ pub struct ViewBindings {
     native: Rc<HashMap<String, NativeValue>>,
     components: Rc<Factories>,
     page: Option<PageScope>,
+    inspect: Option<InspectSource>,
     editors: Option<Rc<RefCell<Editors>>>,
     locals: Vec<(String, Val)>,
 }
@@ -994,6 +997,20 @@ impl ViewBindings {
         self
     }
 
+    /// 在声明式预览中跟踪按下的元素。按从外到内的顺序报告源文件和 UTF-8 字节范围。
+    pub fn on_source(mut self, inspect: impl Fn(&str, usize, usize) + 'static) -> Self {
+        self.inspect = Some(Rc::new(inspect));
+        self
+    }
+
+    pub(crate) fn track_source(&self, el: Element, locate: impl Fn() -> Option<markup_syntax::Span> + 'static) -> Element {
+        let (Some(inspect), Some(page)) = (&self.inspect, &self.page) else { return el };
+        let (inspect, path) = (inspect.clone(), page.path.clone());
+        el.on_pointer_down_capture(move |_: &aureole_core::PointerEvent| {
+            if let Some(span) = locate() { inspect(&path, span.start, span.end); }
+        })
+    }
+
     /// 绑定一个视图插槽（供 `slot(name)` / `<slot of={name} />` 嵌入任意 `impl View`）。
     pub fn bind_slot<V: View>(mut self, name: impl Into<String>, f: impl Fn() -> V + 'static) -> Self {
         self.insert(name.into(), Binding::Slot(Rc::new(move || f().into_element())));
@@ -1030,6 +1047,7 @@ impl ViewBindings {
         Self {
             components: self.components.clone(),
             page: Some(page),
+            inspect: self.inspect.clone(),
             editors: self.editors.clone(),
             ..Self::default()
         }

@@ -370,7 +370,7 @@ pub fn style_value_problem(prop: &str, value: &str) -> Option<String> {
         PropKind::Structured if prop == "grid_areas" => crate::grid::areas(v).err(),
         PropKind::Structured if matches!(prop, "grid_row" | "grid_column") => crate::grid::place(v),
         PropKind::Structured if matches!(prop, "columns" | "rows" | "auto_columns" | "auto_rows") => crate::grid::tracks(v, false).err(),
-        PropKind::Structured if matches!(prop, "grid_flow" | "direction" | "focus_arrows" | "drag_preview_axis" | "align" | "align_self"
+        PropKind::Structured if matches!(prop, "grid_flow" | "reading_direction" | "direction" | "focus_arrows" | "drag_preview_axis" | "align" | "align_self"
             | "justify_items" | "justify_self" | "justify" | "align_content") =>
         {
             schema::layout_variant(prop, v).is_none().then(|| format!("`{prop}` 不支持 `{v}`"))

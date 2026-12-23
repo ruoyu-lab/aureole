@@ -309,7 +309,7 @@ impl<V: Clone + PartialEq + 'static> RadioGroup<V> {
             let dot = part(rect(), &parts::radio::MARK.style(), &mark, &states);
             let circle = part(row(), &parts::radio::CIRCLE.style(), &indicator, &states).child(dot);
             let (shown, name) = share(label);
-            let row = own.attach_pointer(row()).accessibility_role(Role::RadioButton).accessibility_name(name).accessibility_checked(is);
+            let row = own.attach_pointer(row()).accessibility_role(Role::RadioButton).accessibility_name(name).accessibility_checked(is).accessibility_active(is);
             group = group.child(on_activate(part(row, &parts::radio::ITEM.style(), &item, &states), move |source| state.choose(index, source)).child(circle).child(caption(shown)));
         }
         on_key(group, move |e: &KeyEvent| state.handle_key(e))

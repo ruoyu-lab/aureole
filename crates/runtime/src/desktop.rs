@@ -101,7 +101,13 @@ pub(crate) fn run(prepared: PreparedApp) {
         rate_cap: None,
         record: std::env::var_os("AUREOLE_RECORD").map(PathBuf::from),
     };
-    event_loop.run_app(&mut runner).expect("事件循环出错");
+    #[cfg(target_os = "linux")]
+    let display = event_loop.owned_display_handle();
+    let run = || event_loop.run_app(&mut runner).expect("事件循环出错");
+    #[cfg(target_os = "linux")]
+    platform::clipboard::wayland::with_display(&display, run);
+    #[cfg(not(target_os = "linux"))]
+    run();
 }
 
 /// 菜单栏、托盘、应用名
@@ -514,6 +520,10 @@ impl ApplicationHandler<UserEvent> for Runner {
                 | WindowEvent::Focused(true) | WindowEvent::Occluded(false));
             if recheck || matches!(event, WindowEvent::Moved(_)) {
                 let monitor = w.window().current_monitor();
+                // Windows 查询颜色能力需要枚举显示路径。同屏拖动时沿用周期检查，换屏和恢复焦点立即重查。
+                if recheck || monitor != w.rate_monitor || !cfg!(target_os = "windows") {
+                    w.host.window().output.borrow_mut().repoll();
+                }
                 if monitor.is_some() && (recheck || monitor != w.rate_monitor) {
                     w.pacer.set_rate_hint(frame_rate(monitor.as_ref(), self.low_power, self.rate_cap));
                     w.rate_monitor = monitor;
@@ -803,7 +813,11 @@ impl Runner {
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop, handle: WindowHandle, options: Window) {
+        #[cfg(feature = "devtools")]
+        let options = crate::restart::restore_geometry(options);
         let Window {
+            #[cfg(feature = "devtools")]
+            restore_id,
             build,
             title,
             size,
@@ -1034,6 +1048,12 @@ impl Runner {
             native: &*native,
             tree: &tree,
             surface,
+            #[cfg(target_os = "windows")]
+            target: render_thread::SurfaceTarget {
+                instance: self.gpu.instance().clone(),
+                window: window.clone(),
+                visual: composition.as_ref().map(|target| target.visual() as usize),
+            },
             caps,
             gpu,
             viewport,
@@ -1152,6 +1172,9 @@ impl Runner {
         #[cfg(feature = "devtools")]
         if let Some(open) = self.windows.get(&window.id()) {
             session::register_devtools(handle, &*native, open.host.tree());
+            if let Some(id) = restore_id {
+                window::with_current(handle, || crate::restart::attach_window(id, handle, open.host.tree()));
+            }
         }
         // 窗口建好了：插件的钩子（可能又打开窗口，请求排进队列，下一轮处理）
         window::with_current(handle, || self.hooks.window_open(handle));
@@ -1277,7 +1300,7 @@ impl OpenWindow {
     /// 余量变了渲染线程重画。返回离下次该问还有多久；没停、没用扩展范围的表面时为 `None`
     fn poll_display(&self) -> Option<Duration> {
         let w = self.host.window();
-        if !self.pacer.is_paused() || !w.output.borrow().is_extended() {
+        if !self.pacer.should_poll_display() || !w.output.borrow().is_extended() {
             return None;
         }
         // 在这个窗口里更新：读 `display_color()` 的绑定重新执行时拿到的是这个窗口
@@ -1296,6 +1319,22 @@ impl OpenWindow {
     fn handle_event(&mut self, event: WindowEvent, stopped: bool) {
         let w = self.host.window();
         w.accessibility.borrow_mut().process_event(&w.window, &event);
+        // Windows 用 WM_SIZE 报告最小化和还原，不会发 Occluded。还原的第一帧由下方的
+        // Resized 路径提交，最小化时不把系统的零尺寸交给布局、录制和渲染表面。
+        #[cfg(target_os = "windows")]
+        if matches!(event, WindowEvent::Resized(_)) {
+            let minimized = w.window.is_minimized() == Some(true);
+            if self.pacer.set_hidden(minimized) {
+                self.tree().set_occluded(minimized);
+                let _ = w.sender.send(RenderMsg::Occluded(minimized));
+                w.output.borrow_mut().repoll();
+            }
+            if minimized {
+                w.presized.set(None);
+                sync_state(self.handle, &WinitNativeWindow(w.window.clone()));
+                return;
+            }
+        }
         #[cfg(target_os = "linux")]
         let stopped = stopped || ((w.hidden_title_bar || w.drawn_title_bar) && self.resize_at_edge(&event));
         if !stopped {
@@ -1339,11 +1378,8 @@ impl OpenWindow {
             }
             WindowEvent::Moved(_) => {
                 sync_state(self.handle, &WinitNativeWindow(w.window.clone()));
-                // 可能挪到了另一个显示器上：下一帧重新问它的颜色能力
-                w.output.borrow_mut().repoll();
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                w.output.borrow_mut().repoll();
                 // 输入法的位置按逻辑像素记着，交给系统时按当时的缩放比例换成物理像素：换到缩放比例不同的显示器上，
                 // 逻辑位置没变也要按新的比例再交一次，不然候选窗口差出一截
                 w.refresh_ime_area();

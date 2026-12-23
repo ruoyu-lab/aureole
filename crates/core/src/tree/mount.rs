@@ -219,7 +219,14 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
         let ScrollOptions { axes, handle, surface, holder, content } = *config;
         let holder = mount(tree, *holder);
         let content = mount(tree, *content);
-        tree.borrow_mut().set_children(holder, [content].into_iter().collect(), Vec::new());
+        {
+            let mut t = tree.borrow_mut();
+            if axes[0] {
+                let layout = t.nodes[holder].layout;
+                t.layout.set_scroll_x_holder(layout);
+            }
+            t.set_children(holder, [content].into_iter().collect(), Vec::new());
+        }
         push_static(&mut slots, holder);
         scrolling::Parts { axes, handle, surface, holder, content }
     });

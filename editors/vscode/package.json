@@ -1,0 +1,115 @@
+{
+  "name": "aureole",
+  "displayName": "Aureole",
+  "description": "Aureole 声明式视图、样式和交互预览",
+  "publisher": "ruoyu-lab",
+  "version": "0.0.1-beta.8",
+  "repository": "https://github.com/ruoyu-lab/aureole",
+  "license": "Apache-2.0",
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Visualization"
+  ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "aureole",
+        "aliases": [
+          "Aureole"
+        ],
+        "extensions": [
+          ".aur"
+        ],
+        "configuration": "./language.json"
+      },
+      {
+        "id": "aureole-style",
+        "aliases": [
+          "Aureole Style"
+        ],
+        "extensions": [
+          ".aurs"
+        ],
+        "configuration": "./language.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "aureole",
+        "scopeName": "source.aureole",
+        "path": "./syntaxes/aureole.tmLanguage.json"
+      },
+      {
+        "language": "aureole-style",
+        "scopeName": "source.aureole-style",
+        "path": "./syntaxes/style.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "aureole.preview",
+        "title": "Aureole · 打开交互预览",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "aureole.develop",
+        "title": "Aureole · 运行项目"
+      },
+      {
+        "command": "aureole.check",
+        "title": "Aureole · 检查项目"
+      },
+      {
+        "command": "aureole.restartServer",
+        "title": "Aureole · 重启语言服务器"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "aureole.preview",
+          "when": "editorLangId == aureole || editorLangId == aureole-style",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Aureole",
+      "properties": {
+        "aureole.serverPath": {
+          "type": "string",
+          "default": "aureole-lsp",
+          "scope": "machine",
+          "description": "语言服务器命令或绝对路径"
+        },
+        "aureole.previewFont": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "预览附加字体的绝对路径（TTF、OTF、TTC）"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.js",
+    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository --out ../../target/aureole.vsix"
+  },
+  "dependencies": {
+    "vscode-languageclient": "12.0.0"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "4.1.1",
+    "esbuild": "0.27.4"
+  }
+}

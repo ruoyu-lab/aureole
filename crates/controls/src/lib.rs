@@ -108,13 +108,13 @@ pub use segmented::{Segmented, segmented};
 pub use select::{Select, SelectState, select};
 pub use slider::{Slider, SliderState, slider};
 pub use switch::{Switch, SwitchState, switch};
-pub use table::{SortOrder, Table, TableColumn, TableSelection, TableSort, TableState, table};
+pub use table::{SortOrder, Table, TableCell, TableColumn, TableError, TableRange, TableSelection, TableSort, TableState, table};
 pub use time_picker::{TimePicker, TimeState, TimeTexts, time_picker};
 
 /// 基础控件一次导入（也在 `aureole::prelude` 里）
 pub mod prelude {
     pub use super::{
-        FileValue, PickerValue, SortOrder, Table, TableColumn, TableSelection, TableSort, TableState, table,
+        FileValue, PickerValue, SortOrder, Table, TableCell, TableColumn, TableError, TableRange, TableSelection, TableSort, TableState, table,
         Calendar, CalendarState, CalendarTexts, Checkbox, CheckboxState, ColorFormat, ColorPanel, ColorPicker, ColorState, ColorTexts, DatePicker, FilePicker, FileState, FileTexts, Label, NumberField, NumberState, ProgressBar, RadioGroup, RadioState, Segmented, Select, SelectState, Slider, SliderState, Switch, SwitchState, TimePicker, TimeState, TimeTexts, button, calendar, checkbox, color_panel_view, color_picker, date_picker, file_picker,
         label, number_field, progress_bar, radio_group, segmented, select, slider, switch, time_picker,
     };

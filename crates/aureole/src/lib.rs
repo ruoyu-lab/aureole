@@ -1,6 +1,6 @@
 //! 自研的 Rust 应用框架：纯 Rust 链式 API + 细粒度信号。
 //!
-//! 现在是测试版，API 还会改。主要支持 macOS 和 Windows；Linux 是实验性的，还没在真实桌面上验证过。
+//! 现在是测试版，API 还会改。主要支持 macOS 和 Windows；Linux 仍属试验性，验证范围见平台表。
 //!
 //! ```no_run
 //! use aureole::prelude::*;
@@ -16,6 +16,7 @@
 //!     )
 //! }
 //!
+//! # #[cfg(feature = "native")]
 //! App::new(app).title("示例").run();
 //! ```
 //!
@@ -42,14 +43,14 @@
 //!   内置的画布就是这样做的，见 [`kinds`]
 //! - **图片和矢量**：[`image()`] 在后台解码并缓存，GIF 和动态 WebP 会动（[`PlaybackHandle`] 控制播放），`svg` 特性打开时也认得 SVG 文件；[`VectorPath`] 画图标和图表；[`Gradient`] 渐变，[`Shader`] 自定义着色器
 //! - **效果**：[`Element::filter`] 滤镜（[`Filter`]）、[`Element::blend`] 混合模式（[`BlendMode`]）、[`Element::mask`] 遮罩（[`Mask`]）；
-//!   内容没变的效果分组缓存成纹理（[`Element::group_cache`]、[`group_cache_stats`]）
+//!   内容没变的效果分组缓存成纹理（[`Element::group_cache`]、`group_cache_stats`）
 //! - **滚动**：[`scroll_y`]、[`scroll`] 滚动容器，[`scroll_y_fit`] 跟着内容长高的滚动容器，[`ScrollHandle`] 程序化滚动，
 //!   [`virtual_list`] 只构建可见的行（行高可以由内容决定：[`measured()`]）
 //! - **浮层和输入**：[`Element::overlay`] 下拉菜单、弹出面板、提示；指针手势、键盘焦点（[`FocusHandle`]）、
 //!   快捷键（[`shortcut`]）、指针形状（[`Cursor`]）；元素之间的拖放（[`Element::draggable`]、[`Element::on_drop`]）、
 //!   拖到应用外面（[`Element::drag_out`]）、按键松开（[`Element::on_key_up`]）
-//! - **窗口和任务**：[`App`]、[`Window`] 多窗口，[`App::gpu`] 选 GPU（[`GpuPreference`]），`Menu`、`Tray` 菜单栏和托盘（`menus` 特性，默认开），
-//!   [`FileDialog`]，手机上的照片选择（[`PhotoPicker`]）、拍照（[`take_photo`]）、分享面板（[`Share`]）；屏幕常亮（[`keep_awake`]）、屏幕方向（[`set_orientation`]）、应用图标上的数字（[`set_badge`]）、安全存储（[`Secrets`]）、全局快捷键（[`global_shortcut`]）、开机自启（[`set_launch_at_login`]）、生物识别（[`Biometrics`]）、定位（[`Location`]）；打开网址和文件（[`App::on_open`]、[`OpenRequest`]）、单实例（[`App::single_instance`]）；
+//! - **窗口和任务**：`App`、`Window` 多窗口，`App::gpu` 选 GPU（`GpuPreference`），`Menu`、`Tray` 菜单栏和托盘（`menus` 特性，默认开），
+//!   `FileDialog`，手机上的照片选择（`PhotoPicker`）、拍照（`take_photo`）、分享面板（`Share`）；屏幕常亮（`keep_awake`）、屏幕方向（`set_orientation`）、应用图标上的数字（`set_badge`）、安全存储（`Secrets`）、全局快捷键（`global_shortcut`）、开机自启（`set_launch_at_login`）、生物识别（`Biometrics`）、定位（`Location`）；打开网址和文件（`App::on_open`、`OpenRequest`）、单实例（`App::single_instance`）；
 //!   [`spawn`]、[`spawn_blocking`]、[`spawn_local`] 异步任务，[`after`]、[`every`] 定时器，[`resource()`](fn@resource) 数据加载；
 //!   `tokio` 特性的 `spawn_tokio`、`resource_tokio` 在 tokio 运行时上跑（reqwest、sqlx 这些库要它）
 //! - **测试**（`testing` 特性）：`testing::Harness` 不开窗口、不用 GPU 地挂载视图，手动推进帧、模拟指针和键盘、读文字；
@@ -62,6 +63,8 @@
 //!
 //! | 特性 | 默认 | 管什么 |
 //! |---|---|---|
+//! | `i18n` | 关 | 运行时语言切换、文案资源、复数和区域格式 |
+//! | `native` | 开 | 原生应用、窗口、渲染器和系统服务。自定义宿主可关闭默认特性，仅使用核心与基础控件 |
 //! | `cjk-words` | 开 | 双击选词、Option+方向键在中文、日文里按词走（二进制大约多 2 MB 的词典）；关掉时按字 |
 //! | `char-grid` | 开 | 字符网格：`char_grid`、`CharGrid` 和它们的类型 |
 //! | `menus` | 开 | 菜单栏和托盘：`Menu`、`Tray`、`App::menu`、`App::tray`（多三个库，二进制大约多 0.5 MB） |
@@ -91,6 +94,9 @@
 // 库里只用 `tracing` 报告情况，不直接往终端写（测试、示例、演示、工具 crate 不受这条限制）
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
+#[cfg(feature = "i18n")]
+pub mod i18n;
+
 #[doc(inline)]
 pub use aureole_core::{accessibility, console, font, host, kinds, property, theme};
 #[doc(inline)]
@@ -108,7 +114,7 @@ pub use aureole_core::{
     // 元素
     Element, ElementMethods, ElementProps, Shader, View, column, path, rect, row, text, text_area, text_field, TextAlign, InlineAlign, IntoInline, Span, SpanInfo, rich_text, span, flow,
     // 布局
-    CalcId, Length, Number, GridAreas, GridFlow, Place, Track, Tracks, auto, calc, em, fr, grid, max_content, min_content, pct, px, rem, vh, vw,
+    CalcId, Length, Number, GridAreas, GridFlow, ReadingDirection, Place, Track, Tracks, auto, calc, em, fr, grid, max_content, min_content, pct, px, rem, vh, vw,
     // 角度
     Angle, deg, rad, turns,
     // 时长
@@ -153,7 +159,7 @@ pub use aureole_core::{
 pub use aureole_core::{CaretShape, CharCell, CharCellContent, CharCellStyle, CharGrid, CharGridCaret, CharGridPosition, CharGridStats, char_grid};
 #[cfg(feature = "tokio")]
 pub use aureole_core::{TokioSpawner, resource_tokio, set_tokio_runtime, spawn_tokio, tokio_handle};
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "native", feature = "tokio"))]
 pub use runtime::TokioPlugin;
 
 // 开发工具的热加载
@@ -232,20 +238,22 @@ pub mod media {
 pub use controls::{
     Calendar, CalendarState, CalendarTexts, Checkbox, CheckboxState, ColorFormat, ColorPanel, ColorPicker, ColorState, ColorTexts, DatePicker, FilePicker,
     FileState, FileTexts, FileValue, Label, NumberField, NumberState, PickerValue, ProgressBar, RadioGroup, RadioState, Segmented, Select, SelectState,
-    Slider, SliderState, SortOrder, Switch, SwitchState, Table, TableColumn, TableSelection, TableSort, TableState, TimePicker, TimeState, TimeTexts, button,
+    Slider, SliderState, SortOrder, Switch, SwitchState, Table, TableCell, TableColumn, TableError, TableRange, TableSelection, TableSort, TableState, TimePicker, TimeState, TimeTexts, button,
     calendar, checkbox, color_panel_view, color_picker, date_picker, file_picker, label, number_field, progress_bar, radio_group, segmented, select, slider,
     switch, table, time_picker,
 };
 
+#[cfg(feature = "native")]
 pub use runtime::{
     App, Capabilities, CloseRequest, ColorOutput, DisplayColor, FileDialog, PhotoPicker, Share, take_photo, KeepAwake, Orientation, SecretError, Secrets, keep_awake, set_badge, set_orientation, GlobalShortcut, GlobalShortcutError, global_shortcut, LaunchAtLoginError, launches_at_login, set_launch_at_login, BiometricError, BiometricKind, Biometrics, Location, LocationError, LocationWatch, Position, FrameClockKind, GpuError, GpuPreference, GpuRequirements, GroupCacheStats, Haptic, Notification, OpenRequest, OpenSource, PresentMode, accept_drop_format,
     PageSetup, PlatformError, PrintJob, PrintOutcome, SingleInstance, TitleBar, Window, WindowHandle, WindowMaterial, beep, capabilities, clipboard, current_window, display_color, displays, group_cache_stats, haptic, notify,
-    open_path, open_url, quit, resource_dir, is_low_power_mode, is_motion_reduced, reveal_path, set_group_cache_budget, system_accent_color, system_appearance, appearance, windows,
+    open_path, open_url, quit, resource_dir, is_low_power_mode, is_motion_reduced, preferred_language, reveal_path, set_group_cache_budget, system_accent_color, system_appearance, appearance, windows,
 };
 // 菜单栏和托盘
 #[cfg(feature = "menus")]
 pub use runtime::{Menu, MenuItem, Submenu, Tray};
 // 插件与生命周期：钩子、平台事件、每帧的信息、应用生命周期事件
+#[cfg(feature = "native")]
 pub use runtime::{FrameInfo, LifecycleEvent, PlatformEvent, PlatformEventKind, Plugin, at_exit};
 
 #[cfg(feature = "devtools")]
@@ -276,6 +284,7 @@ pub mod devtools {
     pub use runtime::restart::{HotReloadPlugin, is_restored, persist, restart};
 }
 
+#[cfg(feature = "native")]
 pub mod performance {
     //! 性能和内存的测量：本进程的资源用量、渲染器分配的显存、选中的 GPU、从启动到第一帧上屏的时间、每帧的耗时。
     //!
@@ -308,6 +317,7 @@ pub mod testing {
     pub use testing::*;
 }
 
+#[cfg(feature = "native")]
 /// 打包时带上的资源文件。`path` 相对于包的目录（`"assets/logo.png"`，`[package.metadata.bundle]` 的
 /// `resources` 里列着 `"assets"`）：打包后在 [`resource_dir`] 里找，没打包运行（`cargo run`）时是包的目录里的那个。
 /// `resources` 里列包目录下第一层的文件、文件夹，打包前后的路径才一样（打包时每一项按自己的名字放）。
@@ -322,6 +332,7 @@ macro_rules! resource {
     };
 }
 
+#[cfg(feature = "native")]
 /// [`resource!`] 用的：打包后的资源目录里有 `path` 时是它，否则是 `package`（包的目录）下的 `path`
 #[doc(hidden)]
 pub fn resource_path_in(package: &str, path: &str) -> std::path::PathBuf {
@@ -338,10 +349,13 @@ pub mod prelude {
     // 基础控件
     pub use controls::prelude::*;
     // 应用和窗口
+    #[cfg(feature = "native")]
     pub use runtime::{App, Window, WindowHandle, current_window};
     // 系统设置：先装上平台的实现再读（同门面上的同名函数）
+    #[cfg(feature = "native")]
     pub use runtime::{appearance, is_motion_reduced, system_appearance};
     // 选 GPU 和呈现方式（`App::gpu`、`App::gpu_requirements`、`Window::present_mode`）
+    #[cfg(feature = "native")]
     pub use runtime::{GpuPreference, GpuRequirements, PresentMode};
     // 外观（`App::theme`）
     pub use aureole_core::theme::Theme;

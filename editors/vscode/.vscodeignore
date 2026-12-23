@@ -1,0 +1,7 @@
+**/*
+!dist/**
+!syntaxes/**
+!language.json
+!package.json
+!README.md
+!LICENSE

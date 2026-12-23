@@ -44,22 +44,59 @@ fn align(mut layout: Layout, parent: [f32; 2], [x, y]: [f32; 2]) -> Layout {
 }
 
 pub(super) fn apply(view: &mut TreeView<'_, '_>, id: NodeId) {
-    visit(view, id, [0.; 2]);
+    visit(view, id, [0.; 2], None);
 }
 
-fn visit(view: &mut TreeView<'_, '_>, id: NodeId, parent: [f32; 2]) {
-    let stamp = (parent, view.rounding_axes(id));
+// 镜像轴由父内容区的两条边决定。父宽变化或切换方向时，子树即便没有移动也必须重新对齐。
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Stamp {
+    parent: [f32; 2],
+    axes: u8,
+    mirror: Option<f32>,
+}
+
+fn flow_right(view: &TreeView<'_, '_>, id: NodeId) -> f32 {
+    view.node(id).children.iter().fold(0.0_f32, |right, &child| {
+        let c = view.node(child);
+        if c.style.position.is_out_of_flow() || c.style.display == crate::layout_types::Display::None {
+            return right;
+        }
+        right.max(c.unrounded_layout.location.x + c.unrounded_layout.size.width)
+    })
+}
+
+fn visit(view: &mut TreeView<'_, '_>, id: NodeId, parent: [f32; 2], mirror: Option<f32>) {
+    let stamp = Stamp { parent, axes: view.rounding_axes(id), mirror };
     let node = view.node(id);
     if node.rounded_at == Some(stamp) {
         return;
     }
-    let raw = node.unrounded_layout;
+    let holder = node.scroll_x_holder;
+    let mut raw = node.unrounded_layout;
+    if !holder
+        && let Some(edge) = mirror
+        && !node.style.position.is_out_of_flow()
+    {
+        raw.location.x = edge - raw.location.x - raw.size.width;
+    }
+    let rtl = match node.style.reading_direction {
+        crate::ReadingDirection::Inherit => mirror.is_some(),
+        crate::ReadingDirection::Ltr => false,
+        crate::ReadingDirection::Rtl => true,
+    };
+    let inner_width = (raw.size.width - raw.padding.left - raw.padding.right).max(0.0);
+    // 溢出内容按流内最右缘与容器内容区右缘取大值镜像，防止横向滚动或溢出子项落到负坐标。
+    let child_mirror = rtl.then(|| {
+        let base = if holder { mirror.unwrap_or(0.0) } else { (raw.size.width - raw.padding.right).max(0.0) };
+        raw.padding.left + flow_right(view, id).max(base)
+    });
+    let holder_mirror = rtl.then_some(inner_width);
     let origin = [parent[0] + raw.location.x, parent[1] + raw.location.y];
-    view.finish_geometry(id, &align(raw, parent, origin), stamp.1);
+    view.finish_geometry(id, &align(raw, parent, origin), stamp.axes, raw.location.x);
     view.node_mut(id).rounded_at = Some(stamp);
     // 没有动画的跨格空叶子共用一个累计原点，无须为每个叶子重新查询父级轴。
     let node = view.node(id);
-    if view.tree.redraw
+    if !rtl && view.tree.redraw
         && node.motion == 0
         && node.child_motion == Some(0)
         && matches!(&node.linear_children, super::linear::Children::Grid(cache) if cache.placed && cache.empty_tiles)
@@ -69,14 +106,15 @@ fn visit(view: &mut TreeView<'_, '_>, id: NodeId, parent: [f32; 2]) {
     }
     for i in 0..view.node(id).children.len() {
         let child = view.node(id).children[i];
+        let next = if view.node(child).scroll_x_holder { holder_mirror } else { child_mirror };
         // 所有子项由直接父节点定位，每个子树在文档顺序中只访问一次。
-        visit(view, child, origin);
+        visit(view, child, origin, next);
     }
 }
 
 // 此路径由网格编译时验证零内外边距、空内容、无子树。保留两条边各自取整的顺序。
 fn round_tiles(view: &mut TreeView<'_, '_>, id: NodeId, parent: [f32; 2]) {
-    let stamp = Some((parent, 0));
+    let stamp = Some(Stamp { parent, axes: 0, mirror: None });
     let left = snap(parent[0]);
     let top = snap(parent[1]);
     let mut changed = false;

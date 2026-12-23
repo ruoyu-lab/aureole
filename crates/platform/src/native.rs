@@ -157,7 +157,11 @@ impl PlatformBackend for NativeBackend {
         let macos = cfg!(target_os = "macos");
         let ios = cfg!(target_os = "ios");
         let android = cfg!(target_os = "android");
-        // macOS、Windows 都有的：拖到应用外面、指针位置、显示器颜色能力、低电量（省电模式）、打印
+        #[cfg(target_os = "linux")]
+        let text_only = crate::clipboard::wayland::text_only();
+        #[cfg(not(target_os = "linux"))]
+        let text_only = false;
+        // macOS、Windows 都有的：拖到应用外面、指针位置、显示器颜色能力、打印
         let macos_or_windows = cfg!(any(target_os = "macos", target_os = "windows"));
         let desktop = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
         Capabilities {
@@ -165,8 +169,8 @@ impl PlatformBackend for NativeBackend {
             supports_menu_bar: self.menu().is_some(),
             supports_tray: self.tray().is_some(),
             supports_clipboard: desktop || ios || android,
-            supports_clipboard_image: desktop || ios || android,
-            supports_clipboard_files: desktop || android,
+            supports_clipboard_image: (desktop && !text_only) || ios || android,
+            supports_clipboard_files: (desktop && !text_only) || android,
             supports_clipboard_rich_text: cfg!(any(target_os = "macos", target_os = "windows")),
             supports_clipboard_multiple_formats: cfg!(any(target_os = "macos", target_os = "windows", target_os = "ios")),
             supports_clipboard_custom: cfg!(any(target_os = "macos", target_os = "windows")),
@@ -179,7 +183,7 @@ impl PlatformBackend for NativeBackend {
             supports_display_color: macos_or_windows,
             supports_open_events: ios || crate::open::imp::delivers_events(),
             supports_settings_watch: desktop || ios || android,
-            supports_low_power_detection: macos_or_windows || ios || android,
+            supports_low_power_detection: desktop || ios || android,
             supports_single_instance: cfg!(all(any(unix, windows), not(any(target_os = "ios", target_os = "android")))),
             supports_hidden_title_bar: desktop,
             supports_title_bar_controls: macos,
@@ -751,6 +755,8 @@ impl EnvironmentService for NativeBackend {
 
 impl ClipboardService for NativeBackend {
     fn read_text(&self) -> Result<Option<String>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        if let Some(text) = crate::clipboard::wayland::read() { return text; }
         #[cfg(target_os = "ios")]
         return crate::ios::clipboard::read_text();
         #[cfg(target_os = "android")]
@@ -766,6 +772,8 @@ impl ClipboardService for NativeBackend {
 
     /// Windows 的换行写成 `\r\n`（Windows 的程序认这个）
     fn write_text(&self, text: &str) -> Result<(), PlatformError> {
+        #[cfg(target_os = "linux")]
+        if crate::clipboard::wayland::write(text) { return Ok(()); }
         #[cfg(target_os = "ios")]
         return crate::ios::clipboard::write_text(text);
         #[cfg(target_os = "android")]
@@ -801,6 +809,10 @@ impl ClipboardService for NativeBackend {
     /// arboard 问不了有哪些格式，只能每种读一次（要把数据传过来）。不常用，先这样
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android")))]
     fn formats(&self) -> Result<Vec<ClipFormat>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        if crate::clipboard::wayland::text_only() {
+            return Ok(self.read_text()?.map(|_| ClipFormat::Text).into_iter().collect());
+        }
         let mut formats = Vec::new();
         if !self.read_files()?.is_empty() {
             formats.push(ClipFormat::Files);
@@ -921,6 +933,10 @@ impl ClipboardService for NativeBackend {
     /// arboard 一次只放一种：文件、图片、文字里最优先的一种（带格式的文字只剩它的纯文字）；应用自己定的格式放不了
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios", target_os = "android")))]
     fn write(&self, content: &ClipboardContent) -> Result<(), PlatformError> {
+        #[cfg(target_os = "linux")]
+        if content.files.is_empty() && content.image.is_none() && crate::clipboard::wayland::active() {
+            return self.write_text(content.text.as_deref().unwrap_or_default());
+        }
         if !content.custom.is_empty() {
             tracing::debug!("这个平台的剪贴板放不了应用自己定的格式，只放别的");
         }
@@ -1203,12 +1219,14 @@ impl SingleInstanceService for NativeBackend {
 mod generic {
     use raw_window_handle::HasWindowHandle;
 
-    /// Windows：省电模式（节电模式、节能模式）开着；其他平台总是 `false`
+    /// Windows 与 Linux 的省电模式。
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn is_low_power_mode() -> bool {
         #[cfg(target_os = "windows")]
         return crate::system::windows::is_low_power_mode();
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        return crate::system::linux::is_low_power_mode();
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         false
     }
 

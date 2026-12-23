@@ -69,6 +69,7 @@ windows-future.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus.workspace = true
 wayland-client = { workspace = true, features = ["system", "dlopen"] }
+smithay-clipboard.workspace = true
 # 托盘走 D-Bus 上的 StatusNotifierItem（ksni，纯 Rust）；`menus` 特性
 ksni = { workspace = true, features = ["async-io", "blocking"], optional = true }
 

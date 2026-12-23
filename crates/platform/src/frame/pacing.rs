@@ -510,6 +510,15 @@ pub(crate) struct CompositorGrid {
     pub period: u64,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+impl CompositorGrid {
+    /// 唤醒或切换显示模式后，过期统计既不能用于对齐帧，也不能拿来决定是否换时钟。
+    pub(crate) fn current(self, now: u64, frequency: u64) -> bool {
+        let period = Duration::from_secs_f64(super::ticks_to_seconds(self.period, frequency));
+        (SHORTEST..=LONGEST).contains(&period) && self.target.abs_diff(now) <= frequency
+    }
+}
+
 /// 合成器时钟走了一格时的帧时间和刷新周期。`now` 和节拍都是性能计数器的读数。
 ///
 /// 有节拍时目标时刻对齐到节拍上：取节拍上第一个不早于"此刻加四分之一个周期"的点（醒来晚一点也还是下一次刷新），
@@ -518,11 +527,7 @@ pub(crate) struct CompositorGrid {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn compositor_frame(now: u64, grid: Option<CompositorGrid>, frequency: u64, fallback: Duration) -> (super::FrameTime, Duration) {
     let seconds = |ticks: u64| super::ticks_to_seconds(ticks, frequency);
-    let sane = |g: &CompositorGrid| {
-        let period = Duration::from_secs_f64(seconds(g.period));
-        (SHORTEST..=LONGEST).contains(&period) && g.target.abs_diff(now) <= frequency
-    };
-    let Some(grid) = grid.filter(sane) else {
+    let Some(grid) = grid.filter(|g| g.current(now, frequency)) else {
         let period = fallback.clamp(SHORTEST, LONGEST);
         let timestamp = seconds(now);
         return (super::FrameTime::from_seconds(timestamp, timestamp + period.as_secs_f64()), period);

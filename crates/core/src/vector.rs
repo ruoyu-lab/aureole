@@ -66,9 +66,30 @@ impl std::fmt::Debug for VectorPath {
 }
 
 impl VectorPath {
-    /// 开发工具里显示的一句话：几段
-    pub(crate) fn summary(&self) -> String {
-        format!("‹路径，{} 段›", self.0.commands.len())
+    /// 简短路径可以直接作为样式值编辑。图表等长路径只显示段数，避免每帧展开成大量文字。
+    pub(crate) fn write_style(&self, out: &mut String) {
+        use std::fmt::Write;
+        let commands = &self.0.commands;
+        if commands.len() > 128 || self.0.view_box.is_some() || self.0.even_odd {
+            let _ = write!(out, "‹路径，{} 段›", commands.len());
+            return;
+        }
+        if commands.is_empty() {
+            out.push_str("none");
+            return;
+        }
+        out.push('"');
+        for (i, cmd) in commands.iter().enumerate() {
+            if i > 0 { out.push(' '); }
+            let _ = match cmd {
+                Command::MoveTo([x, y]) => write!(out, "M{x} {y}"),
+                Command::LineTo([x, y]) => write!(out, "L{x} {y}"),
+                Command::QuadTo([a, b], [x, y]) => write!(out, "Q{a} {b} {x} {y}"),
+                Command::CurveTo([a, b], [c, d], [x, y]) => write!(out, "C{a} {b} {c} {d} {x} {y}"),
+                Command::Close => out.write_char('Z'),
+            };
+        }
+        out.push('"');
     }
 
     fn from_commands(commands: impl Into<Arc<[Command]>>, view_box: Option<[f32; 4]>, even_odd: bool) -> Self {
@@ -102,11 +123,24 @@ impl VectorPath {
     /// 解析 SVG 的路径数据（`<path d="...">`），支持全部命令和紧凑的写法（省略重复的命令、数字之间不留空）。
     /// 写错了时保留出错之前的部分，记一条警告（`tracing`）
     pub fn svg(data: &str) -> Self {
+        // 共享属性默认值和只由样式提供形状的图标底稿。
+        if data.is_empty() {
+            static EMPTY: OnceLock<VectorPath> = OnceLock::new();
+            return EMPTY.get_or_init(|| Self::from_commands(Vec::new(), None, false)).clone();
+        }
         let (commands, error) = raster::parse_path(data);
         if let Some(at) = error {
             tracing::warn!(at, rest = data.get(at..).unwrap_or_default(), "路径数据写错了，只画前面的部分");
         }
         Self::from_commands(commands, None, false)
+    }
+
+    /// 样式替换必须整条路径解析成功，出错时由调用方保留已有外观。
+    pub(crate) fn parse_svg(data: &str) -> Result<Self, usize> {
+        let (commands, error) = raster::parse_path(data);
+        if let Some(at) = error { return Err(at); }
+        if commands.is_empty() { return Err(0); }
+        Ok(Self::from_commands(commands, None, false))
     }
 
     /// 逐段构造路径，见 [`VectorPathBuilder`]

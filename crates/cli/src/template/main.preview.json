@@ -1,0 +1,6 @@
+{
+  "goal": "阅读",
+  "count": 0,
+  "add": { "increment": "count" },
+  "reset": { "reset": "count" }
+}

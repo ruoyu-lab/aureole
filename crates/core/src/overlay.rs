@@ -308,6 +308,9 @@ pub(crate) fn scrollable(mut root: Element) -> Element {
     if let Some(direction) = root.props.take(PropId::DIRECTION) {
         inner.props.put(PropId::DIRECTION, direction.slot, direction.span);
     }
+    if let Some(default_dir) = root.default_direction.take() {
+        inner.default_direction = Some(default_dir);
+    }
     root.put(PropId::DIRECTION, Slot::Static(Direction::Column.store()));
     // 怎么排列子元素的属性挪进去：间距、对齐、内边距、网格、换行
     for id in ARRANGEMENT {
@@ -315,6 +318,19 @@ pub(crate) fn scrollable(mut root: Element) -> Element {
             inner.props.put(id, entry.slot, entry.span);
         }
     }
+    // 样式对象里带的排布属性同样拆到内层，防止样式表挂载时把 padding / gap 重新铺回外层导致翻倍
+    let is_moved = |id: PropId| id == PropId::DIRECTION || ARRANGEMENT.contains(&id);
+    let mut kept_styles = crate::style::AppliedStyles::new();
+    for (style, states, cond) in mem::take(&mut root.applied_styles) {
+        let (surface, arrange) = style.partition_props(is_moved);
+        if !surface.is_empty() {
+            kept_styles.push((surface, states.clone(), cond));
+        }
+        if !arrange.is_empty() {
+            inner.applied_styles.push((arrange, states, cond));
+        }
+    }
+    root.applied_styles = kept_styles;
     // 内边距、间距的动画跟着属性挪进去
     let (moved, kept) = mem::take(&mut root.animations).into_iter().partition(|(property, _)| property.is_spacing());
     (inner.animations, root.animations) = (moved, kept);

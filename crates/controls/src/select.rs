@@ -37,8 +37,8 @@ use aureole_core::{
 /// 弹出的是列表，每项带选中状态。
 pub struct Select<V: 'static> {
     value: Signal<V>,
-    options: Vec<(V, String)>,
-    placeholder: String,
+    options: Vec<(V, Prop<String>)>,
+    placeholder: Prop<String>,
     disabled: Option<Prop<bool>>,
     focus: Option<FocusHandle>,
     changes: Changes<V>,
@@ -90,8 +90,8 @@ impl<V: 'static> Copy for SelectState<V> {}
 
 struct SelectShared<V> {
     values: Rc<[V]>,
-    labels: Rc<[String]>,
-    placeholder: String,
+    labels: reactive::Memo<Vec<String>>,
+    placeholder: Rc<dyn Fn() -> String>,
     changes: Changes<V>,
     typing: Typeahead,
 }
@@ -109,7 +109,7 @@ impl<V: Clone + PartialEq + 'static> SelectState<V> {
 
     /// 第 `index` 个选项的文字
     pub fn label(self, index: usize) -> String {
-        self.shared.get().labels.get(index).cloned().unwrap_or_default()
+        self.shared.get().labels.with(|labels| labels.get(index).cloned().unwrap_or_default())
     }
 
     /// 现在的值，响应式
@@ -126,7 +126,7 @@ impl<V: Clone + PartialEq + 'static> SelectState<V> {
     /// 按钮上该显示的文字（当前项的文字，不在选项里时是 [`Select::placeholder`]），响应式
     pub fn shown_text(self) -> String {
         let shared = self.shared.get();
-        self.selected_index().map_or_else(|| shared.placeholder.clone(), |i| shared.labels[i].clone())
+        self.selected_index().map_or_else(|| (shared.placeholder)(), |i| self.label(i))
     }
 
     /// 开没开，响应式
@@ -189,7 +189,7 @@ impl<V: Clone + PartialEq + 'static> SelectState<V> {
     /// 打字跳转：这个按键是打字时，返回该跳去第几项（从第 `from` 项开始找，到头绕回来；停顿 0.9 秒后重新开始拼，连按同一个字在以它开头的项之间轮流）
     pub fn type_ahead(self, e: &KeyEvent, from: usize) -> Option<usize> {
         let shared = self.shared.get();
-        shared.typing.key(e, &shared.labels, from)
+        shared.labels.with(|labels| shared.typing.key(e, labels, from))
     }
 }
 
@@ -211,7 +211,7 @@ impl<V: Clone + PartialEq + 'static> Select<V> {
             after: Default::default(),
             value,
             options: Vec::new(),
-            placeholder: "请选择".into(),
+            placeholder: Prop::Static("请选择".into()),
             disabled: None,
             focus: None,
             changes: Changes::default(),
@@ -225,14 +225,14 @@ impl<V: Clone + PartialEq + 'static> Select<V> {
     }
 
     /// 加一个选项：值和显示的文字
-    pub fn option(mut self, value: V, label: impl Into<String>) -> Self {
-        self.options.push((value, label.into()));
+    pub fn option<S: Into<String> + 'static>(mut self, value: V, label: impl IntoProp<S>) -> Self {
+        self.options.push((value, label.into_prop().map(Into::into)));
         self
     }
 
     /// 当前的值不在选项里时显示的文字（默认"请选择"）
-    pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
-        self.placeholder = placeholder.into();
+    pub fn placeholder<S: Into<String> + 'static>(mut self, placeholder: impl IntoProp<S>) -> Self {
+        self.placeholder = placeholder.into_prop().map(Into::into);
         self
     }
 
@@ -299,13 +299,15 @@ impl<V: Clone + PartialEq + 'static> Select<V> {
 
     fn construct(self) -> Element {
         let Select { value, options, placeholder, disabled, focus, mut changes, view, style, arrow, list, option, mark, after: _ } = self;
-        let labels: Rc<[String]> = options.iter().map(|(_, label)| label.clone()).collect();
-        let values: Rc<[V]> = options.into_iter().map(|(v, _)| v).collect();
+        let (values, labels): (Vec<_>, Vec<_>) = options.into_iter().map(|(v, label)| (v, super::reader(label))).unzip();
+        let labels = reactive::memo(move || labels.iter().map(|read| read()).collect::<Vec<_>>());
+        let placeholder = super::reader(placeholder);
+        let values: Rc<[V]> = values.into();
         let field = {
-            let (labels, values) = (labels.clone(), values.clone());
+            let values = values.clone();
             changes.report(move |v: &V| {
                 let index = values.iter().position(|o| o == v).unwrap_or(0);
-                FieldValue::Choice { index, text: labels.get(index).cloned().unwrap_or_default() }
+                FieldValue::Choice { index, text: labels.with(|items| items.get(index).cloned().unwrap_or_default()) }
             })
         };
         let open = signal(false);
@@ -377,7 +379,7 @@ impl<V: Clone + PartialEq + 'static> View for Select<V> {
 
 /// 下拉选择的简写：`select(value, [(值, "文字"), ..])`
 pub fn select<V: Clone + PartialEq + 'static, L: Into<String>>(value: Signal<V>, options: impl IntoIterator<Item = (V, L)>) -> Select<V> {
-    options.into_iter().fold(Select::new(value), |s, (v, l)| s.option(v, l))
+    options.into_iter().fold(Select::new(value), |s, (v, l)| s.option(v, Into::<String>::into(l)))
 }
 
 /// 打的是一个字（打字跳转用的）：有文字、不是控制字符，没按 Command、Ctrl、Alt
@@ -408,7 +410,7 @@ fn option_list<V: Clone + PartialEq + 'static>(parts: &Parts, state: SelectState
         let item = row()
             .name(label.clone())
             .accessibility_role(Role::ListBoxOption)
-            .accessibility_name(label.clone())
+            .accessibility_name(move || state.label(i))
             .accessibility_selected(chosen)
             .focus_handle(focus)
             .focus_ring(FocusRing::NONE)
@@ -431,7 +433,7 @@ fn option_list<V: Clone + PartialEq + 'static>(parts: &Parts, state: SelectState
                     e.stop_propagation();
                 })
             });
-        list = list.child(item.style_with(&parts.option, &states).child(text(label.clone()).grow(1).max_lines(1)).child(tick));
+        list = list.child(item.style_with(&parts.option, &states).child(text(move || state.label(i)).grow(1).max_lines(1)).child(tick));
     }
     let first = handles.clone();
     let body = list.on_mount(move || {

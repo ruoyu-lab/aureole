@@ -57,6 +57,8 @@ fn indicator() -> Style {
 fn embedded_field(m: &Metrics) -> Style {
     Style::new()
         .height(m.control_height - 2.0)
+        .grow(1)
+        .min_width(0)
         .radius(0)
         .background(Color::TRANSPARENT)
         .border(0, Color::TRANSPARENT)
@@ -268,13 +270,13 @@ pub mod select {
             .font_size(m.font_size)
             .max_height(300)
     });
-    /// 列表里的一项（`option_style`）：键盘、指针在上面时强调色的淡底，当前的值用强调色
+    /// 列表里的一项（`option_style`）：键盘、指针在上面时强调色的淡底，当前的值用强调色；圆角与列表外框保持同心
     pub static OPTION: Part = Part::new("select.option", |m| {
         Style::new()
             .height(m.control_height - 2.0)
             .padding_x(8)
             .gap(8)
-            .radius(m.radius)
+            .radius(inner_radius(m.panel_radius, 4.0))
             .align(Align::Center)
             .color(tone(|p| p.text))
             .focused(|s| s.background(tone(|p| p.accent_soft)))
@@ -325,14 +327,41 @@ pub mod progress {
 pub mod number {
     use super::*;
 
-    /// 外框：以输入框的框为底，里面的文字框有焦点时描边换成强调色。描边向内画、不占布局：留出一像素，按钮的底色不盖住描边
+    use aureole_core::{GridAreas, Stroke, Track, VectorPath, auto, fr, property};
+
+    /// 外框，输入框有焦点时描边换成强调色。
     pub static ROOT: Part = Part::new("number", |m| {
-        FIELD.style().height(m.control_height).padding(1).align(Align::Center).width(max_content()).focused(|s| s.border_color(tone(|p| p.accent)))
+        FIELD.style().height(m.control_height).width(max_content()).padding(1).align(Align::Stretch)
+            .focused(|s| s.border_color(tone(|p| p.accent)))
     });
-    /// 里面的文字框（`field_style`）：宽 56，没有自己的底和描边
-    pub static FIELD_TEXT: Part = Part::new("number.field", |m| embedded_field(m).width(56.0).padding_x(4));
-    /// 加减按钮（`button_style`）
-    pub static BUTTON: Part = Part::new("number.button", |m| embedded_button(m).color(tone(|p| p.text)));
+    /// 输入区占满余宽，右侧两个按钮平分高度。按钮只占半高，按整组的内沿裁剪才能保住胶囊形描边。
+    pub static LAYOUT: Part = Part::new("number.layout", |m| {
+        let fill = Track::min_max(0, fr(1));
+        Style::new().grow(1).min_width(0).clip(true).radius((m.radius - 1.).max(0.))
+            .columns([fill, auto().into()])
+            .rows([fill; 2])
+            .grid_areas(GridAreas::new(["field increase", "field decrease"]).unwrap())
+            .align(Align::Stretch)
+    });
+    /// 输入区的自然宽度容纳约六个等宽数字，外框变宽或变窄时随之伸缩。
+    pub static FIELD_TEXT: Part = Part::new("number.field", |m| {
+        embedded_field(m).height(auto()).width(m.font_size * 5.0).padding_x(8.0_f32.max(m.radius - 1.0))
+    });
+    /// 步进按钮（`button_style`），宽度与选择器的内嵌按钮一致。
+    pub static BUTTON: Part = Part::new("number.button", |m| embedded_button(m).height(auto()).color(tone(|p| p.text)));
+
+    fn arrow(data: &str) -> Style {
+        Style::new()
+            .size(12, 12)
+            .shrink(0)
+            .set(property::PATH, VectorPath::svg(data).view_box(0., 0., 12., 12.))
+            .stroke(Stroke::new(1.5).round())
+    }
+
+    /// 上方按钮图标。使用 12 × 12 画布，继承按钮的颜色。
+    pub static INCREASE_ICON: Part = Part::new("number.increase_icon", |_| arrow("M2.5 7.75 L6 4.25 L9.5 7.75"));
+    /// 下方按钮图标。使用 12 × 12 画布，继承按钮的颜色。
+    pub static DECREASE_ICON: Part = Part::new("number.decrease_icon", |_| arrow("M2.5 4.25 L6 7.75 L9.5 4.25"));
 }
 
 /// 日期选择、时间选择、颜色选择的外框（[`crate::DatePicker`]、[`crate::TimePicker`]、[`crate::ColorPicker`] 共用）
@@ -405,8 +434,8 @@ pub mod calendar {
 pub mod time {
     use super::*;
 
-    /// 一列（时、分、秒）
-    pub static COLUMN: Part = Part::new("time.column", |_| Style::new().width(62).height(224));
+    /// 一列（时、分、秒）：宽 60，高 224（隐藏窄列内叠加滚动条见 `time_picker`）
+    pub static COLUMN: Part = Part::new("time.column", |_| Style::new().width(60).height(224));
     /// 一列里的一项：选中的强调色实底
     pub static ITEM: Part = Part::new("time.item", |m| {
         hover_fill(Style::new().height(28).shrink(0).radius(m.radius).align(Align::Center).justify(Justify::Center).color(tone(|p| p.text)))
@@ -525,6 +554,12 @@ pub mod table {
     });
     /// 一格（`cell_style`）
     pub static CELL: Part = Part::new("table.cell", |_| Style::new().padding_x(10));
+    /// 可选择格子的底色与活动框，状态切换不改变尺寸。
+    pub static GRID_CELL: Part = Part::new("table.grid_cell", |_| {
+        Style::new().background(tone(|p| p.surface))
+            .selected(|s| s.background(tone(|p| p.accent_soft)))
+            .focused(|s| s.border(1, tone(|p| p.accent)))
+    });
     /// 列宽的拖动把手
     pub static RESIZER: Part = Part::new("table.resizer", |_| Style::new().width(6).hovered(|s| s.background(tone(|p| p.border))).pressed(|s| s.background(tone(|p| p.accent))));
 }

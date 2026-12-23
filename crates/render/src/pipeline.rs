@@ -347,7 +347,14 @@ fn create(
     cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let flag = |feature: ShaderFeatures| if features.contains(feature) { 1.0 } else { 0.0 };
+    // 部分 DX12 混合单元先把源透明度舍入到目标的 8 位精度。对普通色域
+    // 图元统一几何覆盖率，避免同一文字在两种表面上出现深浅不同的边缘。
+    let unorm_coverage = cfg!(windows) && !features.contains(ShaderFeatures::EXTENDED_COLORS) && {
+        let info = device.adapter_info();
+        info.backend == wgpu::Backend::Dx12 && info.vendor == 0x10de
+    };
     let constants = [
+        ("UNORM_COVERAGE", if unorm_coverage { 1.0 } else { 0.0 }),
         ("PROJECTIVE_CLIPS", flag(ShaderFeatures::PROJECTIVE_CLIPS)),
         ("EXTENDED_COLORS", flag(ShaderFeatures::EXTENDED_COLORS)),
         ("RICH_SHAPES", flag(ShaderFeatures::RICH_SHAPES)),

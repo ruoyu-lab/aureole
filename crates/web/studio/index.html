@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Aureole Studio · 组件目录</title>
+<link rel="icon" href="./mark.svg">
+<link rel="stylesheet" href="./studio.css">
+</head>
+<body>
+<header>
+  <button id="menu" aria-label="组件目录" aria-expanded="false" data-icon="menu"></button>
+  <a class="brand" href="./"><img src="./mark.svg" width="24" height="24" alt="">Aureole <span>Studio</span></a>
+  <nav><button id="library" aria-pressed="true">组件目录</button><button id="play" aria-pressed="false">Playground</button></nav>
+  <div class="actions"><button id="share" data-icon="share">复制链接</button><button id="download" data-icon="save">导出</button></div>
+</header>
+<div class="layout">
+ <aside>
+  <div class="search" data-icon="search"><input type="search" id="search" aria-label="搜索组件" placeholder="搜索组件"><kbd>/</kbd></div>
+  <div id="items"></div>
+  <div class="aside-foot"><span id="number"></span><button id="help" data-icon="info">使用说明</button></div>
+ </aside>
+ <main>
+  <section class="head">
+    <div class="meta">
+      <div class="title-row"><h1 id="title"></h1><code id="tag"></code></div>
+      <p id="intro"></p>
+    </div>
+    <button class="primary" id="fork" data-icon="open">在 Playground 打开</button>
+  </section>
+  <section class="work">
+    <div class="stage">
+      <div class="tools">
+        <div class="group seg" id="widths"><button data-width="0" aria-pressed="true" title="适应宽度" data-icon="fit" aria-label="适应宽度"></button><button data-width="390" title="390 px" data-icon="mobile" aria-label="390 px"></button><button data-width="640" title="640 px" data-icon="desktop" aria-label="640 px"></button></div>
+        <output id="dimensions"></output>
+        <div class="group end"><button id="theme" aria-pressed="false" title="切换预览外观" aria-label="切换预览外观" data-icon="moon"></button><button id="reset" title="重置预览与代码" aria-label="重置预览与代码" data-icon="reset"></button></div>
+      </div>
+      <div class="mat">
+        <div class="paper"><canvas tabindex="0" aria-label="交互预览"></canvas></div>
+      </div>
+      <div class="problem" role="alert" hidden></div>
+      <div class="status"><span class="light"></span><span id="status" role="status">加载渲染器…</span><span id="location"></span></div>
+    </div>
+    <div class="config">
+     <div class="label"><strong>预览参数</strong><button id="undo" title="还原初始参数" aria-label="还原初始参数" data-icon="reset"></button></div>
+     <div id="fields"></div>
+    </div>
+    <div class="splitter" id="split" role="separator" aria-orientation="vertical" aria-label="拖动调整预览与源码宽度" tabindex="0"></div>
+    <section class="code">
+     <div class="tabs">
+       <button data-file="source" aria-pressed="true">main.aur</button><button data-file="style">main.aurs</button><button data-file="state">main.preview.json</button>
+       <button class="end" id="copy" data-icon="copy" title="复制当前文件" aria-label="复制当前文件"></button>
+     </div>
+     <div class="edit"><pre id="lines" aria-hidden="true"></pre><pre id="ink" aria-hidden="true"></pre><textarea maxlength="64000" id="code" aria-label="源码" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" wrap="off"></textarea></div>
+    </section>
+  </section>
+ </main>
+</div>
+<div id="toast" role="status" hidden></div>
+<dialog>
+  <div class="dialog-head">
+    <h2>从组件到代码</h2>
+    <form method="dialog"><button class="close" aria-label="关闭" data-icon="close"></button></form>
+  </div>
+  <p>在画布里直接操作控件。按住 <kbd>Alt</kbd> 点击元素可跳到对应源码；编辑视图或样式会保留当前信号，修改参数则会重建画面。</p>
+  <p>打开 Playground 可在本地保存一份独立草稿。复制链接会把三个文件编码进地址片段，请勿写入敏感信息；也可导出为 JSON 文件备份。</p>
+  <p>预览数据支持字符串、数字、布尔值、颜色、时间、日期和示例动作。Rust 回调与自定义原生组件请在本地项目里验证。</p>
+  <div class="dialog-actions">
+    <button id="import" data-icon="open">导入 Playground</button><input type="file" id="file" accept=".json" hidden>
+    <button id="font">加载本地字体</button><input type="file" id="typeface" accept=".ttf,.otf,.ttc" hidden>
+  </div>
+</dialog>
+<script type="module" src="./studio.js"></script>
+</body>
+</html>

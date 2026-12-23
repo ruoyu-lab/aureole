@@ -55,6 +55,7 @@ mod plan;
 mod pool;
 mod presentation;
 mod renderer;
+mod submission;
 mod system_caret;
 mod texture_writer;
 mod timer;
@@ -86,7 +87,7 @@ pub use gpu_surface::{GpuFrameContext, GpuSurface, GpuSurfaceOptions, GpuSurface
 pub use image::{IMAGE_FLOAT_FORMAT, IMAGE_FORMAT};
 pub use wgpu;
 pub use memory::{GpuMemory, gpu_memory};
-pub use offscreen::{Offscreen, render_to_extended_image, render_to_image};
+pub use offscreen::{Offscreen, current_headless_gpu, headless_gpu, render_to_extended_image, render_to_image};
 pub use presentation::{
     DEFAULT_MAX_FRAME_LATENCY, PresentMode, clamp_max_frame_latency, flush_surface_transaction, keep_surface_contents_unscaled,
     set_surface_present_in_transaction,

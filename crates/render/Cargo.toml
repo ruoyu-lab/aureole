@@ -27,6 +27,9 @@ tracing.workspace = true
 bytemuck.workspace = true
 half.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+parking_lot = "0.12"
+
 # 测试：不开窗口，在一个 CAMetalLayer 上建表面，检查扩展范围的输出（格式、色彩空间、EDR）真的配置上了
 # 改窗口大小时画面和窗口一起变：设 Metal 层的内容重力和呈现方式（`presentation.rs`）
 [target.'cfg(target_os = "macos")'.dependencies]

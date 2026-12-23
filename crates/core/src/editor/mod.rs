@@ -461,6 +461,13 @@ impl EditorBlock {
         Some((xs, widths))
     }
 
+    /// 只取重启时需要的两个字节偏移，不复制正文或预编辑内容。
+    #[cfg(feature = "inspect")]
+    pub(crate) fn saved_selection(&self) -> Option<[usize; 2]> {
+        let selection = &self.doc.selection;
+        self.doc.compose.is_none().then_some([selection.anchor.offset, selection.focus.offset])
+    }
+
     /// 回放快照：内容（不含预编辑文字）、选区（全文的字节偏移：锚点、焦点；组字时按预编辑文字在文档里的位置）、预编辑文字
     pub fn snapshot(&self) -> (String, usize, usize, Option<String>) {
         let preedit = self.doc.compose.clone().map(|range| self.doc.slice(range));

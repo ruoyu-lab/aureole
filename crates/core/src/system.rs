@@ -593,7 +593,11 @@ pub(crate) fn show_file_dialog(request: FileDialogRequest, done: FileDialogDone)
 /// 测试工具里是固定的（2026-01-15 09:30），用 `Harness::set_local_time` 换。不是响应式的：过了午夜不会通知
 pub fn local_date_time() -> (Date, Time) {
     with_backend(|b| b.local_time()).flatten().unwrap_or_else(|| {
-        let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        #[cfg(target_arch = "wasm32")]
+        use web_time as time;
+        #[cfg(not(target_arch = "wasm32"))]
+        use std::time;
+        let seconds = time::SystemTime::now().duration_since(time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
         (Date::from_days_from_epoch(seconds.div_euclid(86_400)), Time::from_seconds_from_midnight(seconds))
     })
 }

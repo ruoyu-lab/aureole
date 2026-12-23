@@ -18,6 +18,7 @@ function serve() {
                     loop = frameLoop(view, gpu, {
                         workers: data.workers,
                         onFrames: data.profile ? frames => postMessage({ type: "frames", frames }) : null,
+                        dom: update => postMessage({ type: "dom", update }),
                         cursor: value => postMessage({ type: "cursor", value }),
                         replace: () => postMessage({ type: "replace" }),
                         error,

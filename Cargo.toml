@@ -91,6 +91,16 @@ unicode-bidi = "0.3"
 icu_properties = { version = "~2.3", default-features = false, features = ["compiled_data"] }
 icu_segmenter = { version = "~2.3", default-features = false }
 icu_provider = { version = "2", default-features = false }
+# 可选国际化（门面的 `i18n` 特性与 `aureole-cli` 的文案键检查）
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+unic-langid = "0.9"
+icu_locale = "~2.3"
+icu_decimal = "~2.3"
+icu_datetime = { version = "~2.3", default-features = false, features = ["compiled_data"] }
+icu_time = "~2.3"
+icu_calendar = "~2.3"
+icu_experimental = "~0.6.0"
 # 跨平台系统字体发现与回退
 fontique = { version = "0.13", default-features = false }
 # 字符网格里一个字占几格（汉字、emoji 两格）；wgpu 的着色器编译已经用到同一版
@@ -175,6 +185,7 @@ windows-future = { version = "0.3", default-features = false, features = ["std"]
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 # Wayland 表面的帧回调（帧时钟）：挂在窗口库的连接上，libwayland-client 运行时加载。winit 已经用了同一版
 wayland-client = { version = "0.31", default-features = false }
+smithay-clipboard = "0.7.3"
 
 # wgpu 在未优化的依赖下非常慢，开发时也把依赖编成 release
 [profile.dev.package."*"]

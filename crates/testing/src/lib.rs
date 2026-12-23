@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use platform::{NotificationResponse, PlatformBackend};
@@ -80,7 +80,6 @@ impl Platform {
                 caps.supports_drag_out = false;
                 caps.supports_external_drop = false;
                 caps.supports_pointer_position = false;
-                caps.supports_low_power_detection = false;
                 caps.supports_print = false;
             }
             Self::Ios => {
@@ -906,7 +905,7 @@ impl Harness {
         let (size, scale) = (self.probe.viewport(), self.probe.scale());
         let [width, height] = size.map(|v| ((v * scale).round() as u32).max(1));
         let viewport = Viewport { width, height, scale_factor: scale };
-        let pixels = render::render_to_image(gpu(), &self.display_list(), &self.layers(), &self.atlas(), viewport, background, self.time());
+        let pixels = render::render_to_image(&gpu(), &self.display_list(), &self.layers(), &self.atlas(), viewport, background, self.time());
         Screenshot { width, height, pixels }
     }
 
@@ -919,7 +918,7 @@ impl Harness {
         let [width, height] = size.map(|v| ((v * scale).round() as u32).max(1));
         let viewport = Viewport { width, height, scale_factor: scale };
         let pixels = render::render_to_extended_image(
-            gpu(),
+            &gpu(),
             &self.display_list(),
             &self.layers(),
             &self.atlas(),
@@ -1456,9 +1455,8 @@ impl Harness {
 }
 
 /// 截图共用的 GPU 设备
-fn gpu() -> &'static Gpu {
-    static GPU: OnceLock<Gpu> = OnceLock::new();
-    GPU.get_or_init(|| Gpu::new(&render::instance(), None))
+fn gpu() -> Arc<Gpu> {
+    render::headless_gpu().unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// 离屏截图（[`Harness::screenshot`]）：RGBA8、sRGB 编码、未预乘，逐行紧密排列

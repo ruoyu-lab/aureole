@@ -460,7 +460,7 @@ impl Debug for AnyValue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ParseError {
-    /// 这种值还不能按文字写（渐变、投影、路径这些结构化的值）
+    /// 这种值还不能按文字写
     Unsupported,
     /// 写法不对
     Invalid(String),
@@ -695,6 +695,7 @@ macro_rules! boxed_types {
 boxed_types!(
     usize,
     crate::layout::GridFlow,
+    crate::ReadingDirection,
     crate::layout::GridAreas,
     crate::layout::Tracks,
     crate::layout::Place,
@@ -769,6 +770,7 @@ exact_values!(
     Align,
     Justify,
     crate::layout::GridFlow,
+    crate::ReadingDirection,
     crate::layout::GridAreas,
     crate::layout::Place,
     crate::text::TextAlign,
@@ -1023,6 +1025,7 @@ impl Format for crate::layout::GridAreas {
     }
 }
 
+named!(crate::ReadingDirection { Inherit => "inherit", Ltr => "ltr", Rtl => "rtl" });
 named!(Direction { Row => "row", Column => "column" });
 named!(Align { Start => "start", Center => "center", End => "end", Stretch => "stretch", Baseline => "baseline" });
 named!(Justify {
@@ -1332,7 +1335,7 @@ impl Format for crate::image::ImageSource {
     }
 }
 
-/// 遮罩、着色器、路径：只说是什么，不能按文字改
+/// 遮罩、着色器：只说是什么，不能按文字改
 impl Parse for crate::visual_effects::Mask {}
 impl Format for crate::visual_effects::Mask {
     fn format(&self, out: &mut String) {
@@ -1345,10 +1348,18 @@ impl Format for crate::element::Shader {
         out.push_str(if self.animated { "‹着色器，跟着时间变›" } else { "‹着色器›" });
     }
 }
-impl Parse for VectorPath {}
+impl Parse for VectorPath {
+    fn parse(text: &str) -> Result<Self, ParseError> {
+        let text = text.trim();
+        if text == "none" { return Ok(Self::svg("")); }
+        let data = text.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+            .ok_or_else(|| invalid(text, "双引号包裹的 SVG 路径或 none"))?;
+        Self::parse_svg(data).map_err(|at| ParseError::Invalid(format!("矢量路径第 {} 字节有误", at + 1)))
+    }
+}
 impl Format for VectorPath {
     fn format(&self, out: &mut String) {
-        out.push_str(&self.summary());
+        self.write_style(out);
     }
 }
 

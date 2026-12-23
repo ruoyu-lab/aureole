@@ -70,11 +70,19 @@ fn main() {
 | 平台 | 状态 |
 |---|---|
 | macOS | 主要支持，在 Apple Silicon 上开发和验证 |
-| Windows | 主要支持 Windows 10 和 11。已在真机验证多屏窗口、帧时钟、菜单、托盘、文件对话框和拖放。本轮在 Windows 11 上验证了微软拼音、韩语组字提交、通知发送与系统历史。文字检查覆盖 4K 150% 窗口和 100% 离屏输出。1080p 实屏清晰度、精密触控板和通知按钮回调待复核。 |
-| Linux | **试验性**。在 Ubuntu 24.04 ARM64 虚拟机的 GNOME 桌面上通过 Wayland 和 XWayland 验证窗口、输入脚本、无障碍操作和通知发送。使用 llvmpipe 软件渲染，未测实体机、硬件显卡和独立 Xorg 桌面。 |
+| Windows | 主要支持 Windows 10 和 11。已在真机验证多屏窗口、帧时钟、菜单、托盘、文件对话框和拖放。Windows 11 还验证了微软拼音、韩语组字提交、通知中心按钮回调和冷启动。已在 4K 150% 160 Hz 和原生 1080p 100% 165 Hz 双屏上核对文字、跨屏刷新率和色域切换，另验证了 HDR 和节能模式。系统合成的双指滚动、惯性和捏合已通过，实体精密触控板仍待验证。 |
+| Linux | **试验性**。在 Ubuntu 24.04 ARM64 虚拟机的 GNOME 桌面上通过 Wayland 和 XWayland 验证窗口、输入、AT-SPI 表格操作与空闲暂停，在隔离会话验证纯 Wayland 文字剪贴板、节能状态和通知动作。使用 llvmpipe 软件渲染，未测实体机、硬件显卡和独立 Xorg 桌面。 |
 | iOS | **试验性**：iOS 17 及以上，框架自己的 UIKit 宿主，`cargo bundle` 能打模拟器包和真机签名包。在模拟器上验证过渲染、中文输入、软键盘、安全区和官方库，还没在实体 iPhone 上部署过，见[第 33 章](docs/guide/33-iOS.md) |
 | Android | **试验性**：Android 8.0 及以上、64 位 ARM，框架自己的 Java 活动加 JNI，`cargo bundle --target android` 打 .apk。在模拟器和一台三星手机（Android 17）上验证过渲染、触摸、拼音输入法、软键盘、安全区、前后台和返回键，见[第 35 章](docs/guide/35-Android.md) |
 | WebAssembly | **试验性**，独立宿主，优先使用 WebGPU，保留 CPU 软件渲染与 Canvas 2D 回退。单窗口示例在 Chrome 验证，见[第 37 章](docs/guide/37-WebAssembly.md) |
+
+## 可编辑数据表格
+
+库存盘点示例包含一万行数据，支持冻结行列、拖动表头、双击编辑、矩形选区和批量粘贴。可在中文、英文和阿拉伯语之间切换。见[基础控件](docs/guide/14-基础控件.md#可编辑表格)。
+
+```bash
+cargo run -p aureole --example data_grid --features i18n
+```
 
 ## 官方库：一行样式都不写也能搭应用
 
@@ -152,6 +160,8 @@ cargo bundle --release
 ```
 
 ## 开发工具
+
+想先试一下控件，可以打开 [Aureole Studio 与 Playground](docs/guide/37-WebAssembly.md#组件目录与-playground)。20 个示例都能直接交互和修改。使用 VS Code 或 Zed 时，先按[编辑器安装说明](docs/guide/31-声明式视图与样式表.md#编辑器扩展与交互预览)配置语言服务器和扩展。
 
 应用装上 `DevtoolsPlugin`（`devtools` 特性）后，运行独立工具窗口即可现场查看和修改元素、信号、动画、时间线、控制台与性能：
 

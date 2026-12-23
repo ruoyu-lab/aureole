@@ -20,8 +20,19 @@ all-features = true
 # 门面：只重新导出各个 crate，加上特性开关。应用只依赖它
 [dependencies]
 aureole-core.workspace = true
-runtime.workspace = true
+runtime = { workspace = true, optional = true }
 controls.workspace = true
+# 应用文案和区域格式数据只由开启国际化的应用引入。
+fluent-bundle = { workspace = true, optional = true }
+unic-langid = { workspace = true, optional = true }
+icu_locale = { workspace = true, optional = true }
+icu_decimal = { workspace = true, optional = true }
+icu_datetime = { workspace = true, optional = true }
+icu_experimental = { workspace = true, optional = true }
+fluent-syntax = { workspace = true, optional = true }
+icu_time = { workspace = true, optional = true }
+icu_calendar = { workspace = true, optional = true }
+
 # `testing` 特性
 testing = { workspace = true, optional = true }
 # `devtools` 特性
@@ -40,16 +51,19 @@ required-features = ["agent"]
 
 [features]
 # 显式开启无头命令行入口，普通启动和发布构建无需打开。
-agent = ["runtime/agent"]
+agent = ["native", "runtime/agent"]
 # 默认开分词词典、菜单栏和托盘；不常用、带重依赖的功能由应用自己打开
-default = ["cjk-words", "char-grid", "menus"]
+default = ["native", "cjk-words", "char-grid", "menus"]
+# 使用系统窗口与绘制线程；嵌入其他宿主时可以完全移除。
+native = ["dep:runtime"]
+i18n = ["dep:fluent-bundle", "dep:unic-langid", "dep:icu_locale", "dep:icu_decimal", "dep:icu_datetime", "dep:icu_time", "dep:icu_calendar", "dep:icu_experimental", "dep:fluent-syntax"]
 # 双击选词、Option+方向键在中文、日文里按词走（二进制大约多 2 MB 的词典）；关掉时按字
 cjk-words = ["aureole-core/cjk-words"]
 # 字符网格：`char_grid`、`CharGrid` 和它们的类型（终端、代码编辑器）。用不到的应用可以关掉，少一块代码和 unicode-width
 char-grid = ["aureole-core/char-grid"]
 # 菜单栏和托盘：`Menu`、`Tray`、`App::menu`、`App::tray`（macOS、Windows 用 muda、tray-icon，Linux 的托盘用 ksni）。
 # 关掉时这些 API 不存在，少三个库；macOS 上用窗口库默认的英文应用菜单
-menus = ["runtime/menus"]
+menus = ["native", "runtime/menus"]
 # `font::load` 认得 WOFF2、WOFF：先解压成 TTF / OTF 再登记（release 二进制大约多 260 KB，一半是 Brotli 的内置词典）。
 # 默认关：要加载 WOFF2、WOFF 字体的应用自己打开
 woff2 = ["aureole-core/woff2"]
@@ -57,25 +71,29 @@ woff2 = ["aureole-core/woff2"]
 # 默认关：要加载 SVG 文件的应用自己打开。路径字符串（`VectorPath::svg`）不需要它
 svg = ["aureole-core/svg"]
 # `spawn_tokio`、`resource_tokio`、`TokioSpawner`、`TokioPlugin`：在 tokio 运行时上跑需要它的库（reqwest、sqlx、tonic……），结果照样交回主线程
-tokio = ["aureole-core/tokio", "runtime/tokio"]
+tokio = ["aureole-core/tokio", "runtime?/tokio"]
 # 测试工具：`aureole::testing`（`Harness`、回放、离屏截图）。只在开发依赖里打开：
 # [dev-dependencies] aureole = { version = "0.0.1-beta.8", features = ["testing"] }
-testing = ["dep:testing", "runtime/testing"]
+testing = ["native", "dep:testing", "runtime/testing"]
 # 开发工具：`aureole::devtools`（`DevtoolsPlugin` 连接独立工具窗口，以及文件热加载、重新编译后原地重启、`App::restarts_on_rebuild`）。发布的应用不开，多带开发工具与文件监视依赖
-devtools = ["dep:devtools", "runtime/devtools", "markup?/devtools"]
+devtools = ["native", "dep:devtools", "runtime/devtools", "markup?/devtools"]
 # 声明式标记写法与样式表：`#[aureole::view]`、`#[aureole::view_methods]`、`aureole::aur!`、`aureole::style_sheet!`（与 `devtools` 同时启用时在调试构建中开启 `.aur`/`.aurs` 文件热重载）
 markup = ["dep:markup", "dep:markup-macros"]
 # 零拷贝 GPU 渲染表面与低层 `wgpu` 接入（`aureole::gpu`）：供 3D 视口、官方 `aureole-3d` 包与自定义 GPU 管线使用
-gpu = []
+gpu = ["native"]
 # 在 `gpu` 基础上按需请求硬件光线查询与贴图绑定数组
 gpu-ray-tracing = ["gpu", "runtime/ray-tracing"]
 # 音视频播放。
 # 默认关：解码交给系统的硬件，多带几个系统框架的绑定
-media = ["dep:media"]
+media = ["native", "dep:media"]
 # 网络播放包含本地媒体能力，纯本地应用无须引入 HTTP 或 TLS。
 media-network = ["media", "media/network"]
 # 扫码和相机。默认关：多带一个认码的库
-camera = ["dep:camera"]
+camera = ["native", "dep:camera"]
+
+[[example]]
+name = "data_grid"
+required-features = ["native", "i18n"]
 
 [dev-dependencies]
 # 自己的测试、示例用测试工具、开发工具和标记写法。开发依赖指向自己：只在编测试、示例时打开，普通构建不受影响

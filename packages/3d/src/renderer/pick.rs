@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use aureole::gpu::wgpu;
+use aureole::gpu::{GpuFrameContext, wgpu};
 
 use crate::math::Mat4;
 use crate::picking::{GpuPickQuery, PendingGpuPick, PickItem};
@@ -328,10 +328,7 @@ impl GpuPickPass {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit_queries(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        size: [u32; 2],
-        scale_factor: f32,
+        cx: &GpuFrameContext<'_>,
         view_proj: Mat4,
         time: f32,
         clip_planes: &[ResolvedClipPlane],
@@ -346,6 +343,7 @@ impl GpuPickPass {
         batches: &[&[DrawBatch]],
         queries: Vec<PendingGpuPick>,
     ) -> (Vec<CompletedGpuPick>, Vec<Readback>) {
+        let (device, queue, size, scale_factor) = (cx.device, cx.queue, cx.size, cx.scale_factor);
         if queries.is_empty() || size[0] == 0 || size[1] == 0 {
             return (queries.into_iter().map(|q| (q.id, Vec::new(), q.callback)).collect(), Vec::new());
         }
@@ -537,7 +535,7 @@ impl GpuPickPass {
             return (empty_results, Vec::new());
         }
 
-        queue.submit([encoder.finish()]);
+        cx.submit(encoder.finish());
         for job in &jobs {
             let state = Arc::clone(&job.state);
             job.buf.slice(..).map_async(wgpu::MapMode::Read, move |res| {

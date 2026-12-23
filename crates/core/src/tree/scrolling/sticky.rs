@@ -38,8 +38,11 @@ impl Tree {
             return None;
         }
         let parent = node.parent?;
+        // 纵向虚拟列表外还有横向视口。只声明一条轴时，跳过只滚动另一条轴的内层视口。
+        let x = edges[..2].iter().any(|edge| *edge != Length::Auto);
+        let y = edges[2..].iter().any(|edge| *edge != Length::Auto);
         let viewport = std::iter::successors(Some(parent), |&p| self.nodes[p].parent)
-            .find(|&p| self.nodes[p].scroll.as_ref().is_some_and(|s| !s.own))?;
+            .find(|&p| self.nodes[p].scroll.as_ref().is_some_and(|s| !s.own && ((x && s.axes[0]) || (y && s.axes[1]))))?;
         let v = self.layout_rect(viewport)?;
         let p = self.layout_rect(parent)?;
         let b = self.layout_rect(id)?;

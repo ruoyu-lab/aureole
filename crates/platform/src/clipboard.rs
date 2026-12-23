@@ -14,6 +14,8 @@ pub(crate) mod macos;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 pub(crate) mod png_codec;
 pub mod rtf;
+#[cfg(target_os = "linux")]
+pub mod wayland;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 

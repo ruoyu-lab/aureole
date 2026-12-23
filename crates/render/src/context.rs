@@ -298,8 +298,18 @@ impl std::error::Error for GpuError {}
 
 /// 创建 wgpu 实例，后端由环境变量 `WGPU_BACKEND` 决定（默认按平台选择）
 pub fn instance() -> wgpu::Instance {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    create_instance(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
+}
+
+fn create_instance(mut descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
     pick_dx12_compiler(&mut descriptor.backend_options.dx12);
+    // Windows ARM 同时初始化多个后端会在驱动加载阶段发生访问冲突。
+    // 只覆盖实例创建，后续枚举、选设备和编译都不持有这把锁。
+    #[cfg(windows)]
+    let _guard = {
+        static INIT: parking_lot::ReentrantMutex<()> = parking_lot::const_reentrant_mutex(());
+        INIT.lock()
+    };
     wgpu::Instance::new(descriptor)
 }
 
@@ -354,14 +364,13 @@ fn warmup_allowed(native_only: bool, flags: wgpu::InstanceFlags) -> bool {
 
 fn window_instance(display: impl wgpu::rwh::HasDisplayHandle + fmt::Debug + Send + Sync + 'static, native_only: bool) -> wgpu::Instance {
     let mut descriptor = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display));
-    pick_dx12_compiler(&mut descriptor.backend_options.dx12);
     if cfg!(target_os = "windows") {
         descriptor.flags = wgpu::InstanceFlags::empty().with_env();
         if native_only && only_native_backend() {
             descriptor.backends = wgpu::Backends::DX12;
         }
     }
-    wgpu::Instance::new(descriptor)
+    create_instance(descriptor)
 }
 
 /// 支持就开启的可选功能：时间戳查询测 GPU 耗时（软件适配器、部分驱动没有，没有就不测）；
@@ -544,7 +553,17 @@ impl Gpu {
         self.lost.load(Ordering::Acquire)
     }
 
-    /// 这个设备上没被错误范围接住的错误数：校验错误（渲染器或自定义代码的缺陷）、显存不足、驱动的内部错误。
+    /// 已知设备丢失后应拒绝回读。后端可以忽略对失效设备的命令，也可能不再发送校验错误。
+    pub(crate) fn check_readback(&self) -> Result<(), &'static str> {
+        if !self.is_lost() {
+            return Ok(());
+        }
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        tracing::error!("设备已丢失，不能回读像素");
+        Err("设备已丢失，不能回读像素")
+    }
+
+    /// 这个设备上没被错误范围接住的错误数（校验错误、显存不足、驱动内部错误）和因设备丢失被拒绝的回读次数。
     /// 每个都已经用 `tracing::error!` 记下，不会 panic；测试里查它是不是 0，检查器里显示它
     pub fn error_count(&self) -> u64 {
         self.errors.load(Ordering::Relaxed)

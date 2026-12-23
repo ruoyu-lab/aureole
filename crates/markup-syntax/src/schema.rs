@@ -107,6 +107,7 @@ pub const CORE_PROPS: &[PropSpec] = &[
     PropSpec { name: "rows", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "auto_rows", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "auto_columns", kind: PropKind::Structured, styleable: true },
+    PropSpec { name: "reading_direction", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "grid_flow", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "grid_areas", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "grid_column", kind: PropKind::Structured, styleable: true },
@@ -169,7 +170,7 @@ pub const CORE_PROPS: &[PropSpec] = &[
     PropSpec { name: "backdrop_blur", kind: PropKind::Float, styleable: true },
     PropSpec { name: "backdrop_saturation", kind: PropKind::Float, styleable: true },
     // 矢量与特效
-    PropSpec { name: "path", kind: PropKind::Structured, styleable: false },
+    PropSpec { name: "path", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "stroke", kind: PropKind::Structured, styleable: true },
     PropSpec { name: "stroke_start", kind: PropKind::Float, styleable: true },
     PropSpec { name: "stroke_end", kind: PropKind::Float, styleable: true },
@@ -406,6 +407,9 @@ pub fn layout_variant(name: &str, keyword: &str) -> Option<(&'static str, &'stat
     match name {
         "align" | "align_self" | "justify_items" | "justify_self" => Some(("Align", align_variant(keyword)?)),
         "justify" | "align_content" => Some(("Justify", justify_variant(keyword)?)),
+        "reading_direction" => Some(("ReadingDirection", match keyword {
+            "inherit" => "Inherit", "ltr" => "Ltr", "rtl" => "Rtl", _ => return None,
+        })),
         "grid_flow" => Some(("GridFlow", match keyword {
             "row" => "Row", "column" => "Column", "row_dense" => "RowDense", "column_dense" => "ColumnDense", _ => return None,
         })),

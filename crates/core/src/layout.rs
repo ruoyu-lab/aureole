@@ -6,6 +6,18 @@ use std::ops::{Add, Div, Mul, Sub};
 
 use crate::layout_types::{Dimension, LengthPercentage, LengthPercentageAuto, Style};
 pub(crate) mod grid;
+/// 子树的阅读顺序。只改变水平流向，不翻转文字、图标或显式绝对坐标。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ReadingDirection {
+    /// 从父容器继承。窗口根默认从左到右。
+    #[default]
+    Inherit,
+    /// 从左到右。
+    Ltr,
+    /// 从右到左。
+    Rtl,
+}
+
 pub use grid::{GridAreas, GridFlow, Place, Track, Tracks};
 
 use crate::calc::{self, CalcExpr};

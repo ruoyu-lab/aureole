@@ -33,6 +33,9 @@ use crate::{NotificationRequest, OnNotificationResponse, PlatformError};
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const REQUEST: &str = "org.freedesktop.portal.Request";
+const POWER: &str = "org.freedesktop.portal.PowerProfileMonitor";
+const POWER_SAVER: &str = "power-saver-enabled";
+const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const SETTINGS: &str = "org.freedesktop.portal.Settings";
 /// 要读的设置所在的命名空间
 const NAMESPACES: [&str; 4] = ["org.freedesktop.appearance", "org.gnome.desktop.interface", "org.gnome.desktop.wm.preferences", "org.kde.kdeglobals.KDE"];
@@ -60,6 +63,7 @@ fn bus_if_ready() -> Option<Option<&'static Connection>> {
 // ---------- 外观设置 ----------
 
 struct Desktop {
+    low_power: bool,
     settings: DesktopSettings,
     /// 门户的设置接口能用
     portal: bool,
@@ -70,7 +74,7 @@ struct Desktop {
 }
 
 static DESKTOP: Mutex<Desktop> =
-    Mutex::new(Desktop { settings: DesktopSettings::EMPTY, portal: false, loaded: false, served_early: false });
+    Mutex::new(Desktop { low_power: false, settings: DesktopSettings::EMPTY, portal: false, loaded: false, served_early: false });
 static LOADED: Condvar = Condvar::new();
 /// 监视设置的回调
 static WATCHERS: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(Vec::new());
@@ -101,14 +105,31 @@ fn start_settings_thread() {
     });
 }
 
+fn read_power(bus: &Connection) -> Option<bool> {
+    let reply = bus.call_method(Some(PORTAL), PORTAL_PATH, Some(PROPERTIES), "Get", &(POWER, POWER_SAVER)).ok()?;
+    bool::try_from(reply.body().deserialize::<OwnedValue>().ok()?).ok()
+}
+
+/// 门户不提供电源接口时按普通模式处理，主线程只读设置缓存。
+pub fn is_low_power_mode() -> bool {
+    desktop().low_power
+}
+
 fn settings_thread() {
     let bus = bus();
+    // 先订阅再读初值，避免首次读取期间的变化落在两者之间。
+    let signals = bus.and_then(|bus| {
+        let rule = MatchRule::builder().msg_type(MessageType::Signal).sender(PORTAL).ok()?.path(PORTAL_PATH).ok()?.build();
+        MessageIterator::for_match_rule(rule, bus, Some(64)).ok()
+    });
+    let low_power = bus.and_then(read_power).unwrap_or(false);
     let all = bus.and_then(|bus| {
         let reply = bus.call_method(Some(PORTAL), PORTAL_PATH, Some(SETTINGS), "ReadAll", &(NAMESPACES.to_vec(),)).ok()?;
         reply.body().deserialize::<HashMap<String, HashMap<String, OwnedValue>>>().ok()
     });
     let early = {
         let mut desktop = lock(&DESKTOP);
+        desktop.low_power = low_power;
         desktop.portal = all.is_some();
         for (namespace, values) in all.into_iter().flatten() {
             for (key, value) in values {
@@ -122,17 +143,28 @@ fn settings_thread() {
     if early {
         notify_watchers();
     }
-    let Some(bus) = bus else { return };
-    let rule = || -> zbus::Result<MatchRule<'static>> {
-        Ok(MatchRule::builder().msg_type(MessageType::Signal).interface(SETTINGS)?.member("SettingChanged")?.path(PORTAL_PATH)?.build())
-    };
-    let Ok(signals) = rule().and_then(|rule| MessageIterator::for_match_rule(rule, bus, Some(16))) else { return };
+    let (Some(bus), Some(signals)) = (bus, signals) else { return };
     for message in signals.flatten() {
-        let Ok((namespace, key, value)) = message.body().deserialize::<(String, String, OwnedValue)>() else { continue };
-        let changed = lock(&DESKTOP).settings.apply(&namespace, &key, &setting_value(&value));
-        if changed {
-            notify_watchers();
-        }
+        let header = message.header();
+        let changed = match (header.interface().map(|v| v.as_str()), header.member().map(|v| v.as_str())) {
+            (Some(SETTINGS), Some("SettingChanged")) => {
+                let Ok((namespace, key, value)) = message.body().deserialize::<(String, String, OwnedValue)>() else { continue };
+                lock(&DESKTOP).settings.apply(&namespace, &key, &setting_value(&value))
+            }
+            (Some(PROPERTIES), Some("PropertiesChanged")) => {
+                let Ok((name, mut values, invalid)) = message.body().deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>() else { continue };
+                if name != POWER { continue; }
+                let value = if invalid.iter().any(|key| key == POWER_SAVER) {
+                    read_power(bus)
+                } else {
+                    values.remove(POWER_SAVER).and_then(|v| bool::try_from(v).ok())
+                };
+                let Some(value) = value else { continue };
+                std::mem::replace(&mut lock(&DESKTOP).low_power, value) != value
+            }
+            _ => false,
+        };
+        if changed { notify_watchers(); }
     }
 }
 
@@ -245,35 +277,55 @@ struct QueuedNotification {
 const NOTIFICATIONS: &str = "org.freedesktop.Notifications";
 const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 
-/// 等用户点的通知：服务给的编号 → 回调。关掉（`NotificationClosed`）时删掉，超过上限时淘汰最旧项
-static WAITING: Mutex<Option<portable::BoundedWaiters<u32, OnNotificationResponse>>> = Mutex::new(None);
-
-fn waiting_table(
-    slot: &mut Option<portable::BoundedWaiters<u32, OnNotificationResponse>>,
-) -> &mut portable::BoundedWaiters<u32, OnNotificationResponse> {
-    slot.get_or_insert_with(|| portable::BoundedWaiters::new(portable::MAX_WAITING_NOTIFICATIONS))
+// 由同一个线程串行处理发送和响应。即使服务在 Notify 返回前就发出动作，
+// 也要等登记了返回的编号才能处理。远端调用和用户回调期间不持锁。
+enum NotificationEvent {
+    Send(QueuedNotification),
+    Action(u32, String),
+    Closed(u32),
 }
 
-/// "通知"线程的队列：第一次发通知时开线程，线程上连总线、调用 `Notify`
-fn notification_queue() -> Option<&'static Sender<QueuedNotification>> {
-    static QUEUE: OnceLock<Option<Sender<QueuedNotification>>> = OnceLock::new();
-    QUEUE
-        .get_or_init(|| {
-            let (sender, receiver) = channel::<QueuedNotification>();
-            let spawned = std::thread::Builder::new().name("通知".into()).spawn(move || {
-                for queued in receiver {
-                    let (title, body) = (queued.request.title.clone(), queued.request.body.clone());
-                    if let Err(error) = send_notification(queued) {
-                        tracing::info!(%title, %body, "系统通知没发出去（{error}），通知的内容记在这里");
+type Responses = portable::BoundedWaiters<u32, OnNotificationResponse>;
+
+fn notification_queue() -> Option<&'static Sender<NotificationEvent>> {
+    static QUEUE: OnceLock<Option<Sender<NotificationEvent>>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let (sender, receiver) = channel();
+        let events = sender.clone();
+        std::thread::Builder::new().name("通知".into()).spawn(move || {
+            let mut waiting = Responses::new(portable::MAX_WAITING_NOTIFICATIONS);
+            let mut listening = false;
+            for event in receiver {
+                match event {
+                    NotificationEvent::Send(queued) => {
+                        if queued.on_response.is_some() && !listening {
+                            listening = match start_notification_listener(events.clone()) {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    tracing::warn!("听不了通知的动作：{error}");
+                                    false
+                                }
+                            };
+                        }
+                        if let Err(error) = send_notification(queued, &mut waiting) {
+                            tracing::warn!("系统通知没发出去：{error}");
+                        }
                     }
+                    NotificationEvent::Action(id, key) => {
+                        if let Some(response) = portable::notification_response(&key)
+                            && let Some(handler) = waiting.get(&id)
+                        {
+                            handler(response);
+                        }
+                    }
+                    NotificationEvent::Closed(id) => { waiting.remove(&id); }
                 }
-            });
-            spawned.ok().map(|_| sender)
-        })
-        .as_ref()
+            }
+        }).ok().map(|_| sender)
+    }).as_ref()
 }
 
-fn send_notification(queued: QueuedNotification) -> Result<(), String> {
+fn send_notification(queued: QueuedNotification, waiting: &mut Responses) -> Result<(), String> {
     let QueuedNotification { request, on_response } = queued;
     let bus = bus().ok_or("没有会话总线")?;
     let mut hints: HashMap<&str, Value> = HashMap::new();
@@ -286,9 +338,6 @@ fn send_notification(queued: QueuedNotification) -> Result<(), String> {
         Some(_) => portable::dbus_notification_actions(&request.actions, if super::chinese() { "查看" } else { "Open" }),
         None => Vec::new(),
     };
-    if on_response.is_some() {
-        start_notification_listener();
-    }
     let reply = bus
         .call_method(
             Some(NOTIFICATIONS),
@@ -301,50 +350,33 @@ fn send_notification(queued: QueuedNotification) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     if let Some(on_response) = on_response {
         let id: u32 = reply.body().deserialize().map_err(|error| error.to_string())?;
-        waiting_table(&mut lock(&WAITING)).insert(id, on_response);
+        waiting.insert(id, on_response);
     }
     Ok(())
 }
 
-/// 开"通知回调"线程（整个进程一个）：听 `ActionInvoked`、`NotificationClosed`。先开它再发通知，免得信号比订阅先到
-fn start_notification_listener() {
-    static STARTED: Once = Once::new();
-    STARTED.call_once(|| {
-        let spawned = std::thread::Builder::new().name("通知回调".into()).spawn(|| {
-            let Some(bus) = bus() else { return };
-            let rule = || -> zbus::Result<MatchRule<'static>> {
-                Ok(MatchRule::builder().msg_type(MessageType::Signal).interface(NOTIFICATIONS)?.path(NOTIFICATIONS_PATH)?.build())
-            };
-            let signals = match rule().and_then(|rule| MessageIterator::for_match_rule(rule, bus, Some(16))) {
-                Ok(signals) => signals,
-                Err(error) => {
-                    tracing::warn!("听不了通知的动作：{error}");
-                    return;
+fn start_notification_listener(events: Sender<NotificationEvent>) -> Result<(), String> {
+    let bus = bus().ok_or("没有会话总线")?;
+    let rule = || -> zbus::Result<MatchRule<'static>> {
+        Ok(MatchRule::builder().msg_type(MessageType::Signal).sender(NOTIFICATIONS)?.interface(NOTIFICATIONS)?.path(NOTIFICATIONS_PATH)?.build())
+    };
+    let signals = rule().and_then(|r| MessageIterator::for_match_rule(r, bus, Some(32))).map_err(|e| e.to_string())?;
+    std::thread::Builder::new().name("通知回调".into()).spawn(move || {
+        for message in signals.flatten() {
+            let event = match message.header().member().map(|m| m.as_str()) {
+                Some("ActionInvoked") => {
+                    let Ok((id, key)) = message.body().deserialize::<(u32, String)>() else { continue };
+                    NotificationEvent::Action(id, key)
                 }
-            };
-            for message in signals.flatten() {
-                let header = message.header();
-                let member = header.member().map(|member| member.as_str().to_owned());
-                match member.as_deref() {
-                    Some("ActionInvoked") => {
-                        let Ok((id, key)) = message.body().deserialize::<(u32, String)>() else { continue };
-                        let on_response = waiting_table(&mut lock(&WAITING)).get(&id).cloned();
-                        if let (Some(on_response), Some(response)) = (on_response, portable::notification_response(&key)) {
-                            on_response(response);
-                        }
-                    }
-                    Some("NotificationClosed") => {
-                        let Ok((id, _reason)) = message.body().deserialize::<(u32, u32)>() else { continue };
-                        waiting_table(&mut lock(&WAITING)).remove(&id);
-                    }
-                    _ => {}
+                Some("NotificationClosed") => {
+                    let Ok((id, _)) = message.body().deserialize::<(u32, u32)>() else { continue };
+                    NotificationEvent::Closed(id)
                 }
-            }
-        });
-        if let Err(error) = spawned {
-            tracing::warn!("通知回调的线程开不出来：{error}");
+                _ => continue,
+            };
+            if events.send(event).is_err() { break; }
         }
-    });
+    }).map(|_| ()).map_err(|error| error.to_string())
 }
 
 fn enqueue(queued: QueuedNotification) -> Result<(), PlatformError> {
@@ -352,7 +384,7 @@ fn enqueue(queued: QueuedNotification) -> Result<(), PlatformError> {
         return Err(PlatformError::Unsupported("没有会话总线".into()));
     }
     let queue = notification_queue().ok_or_else(|| PlatformError::System("通知的线程开不出来".into()))?;
-    queue.send(queued).map_err(|_| PlatformError::System("通知的线程已经结束".into()))
+    queue.send(NotificationEvent::Send(queued)).map_err(|_| PlatformError::System("通知的线程已经结束".into()))
 }
 
 /// Linux 的桌面没有统一的系统提示音接口（X11 的响铃、各桌面的声音服务各管各的）
@@ -361,7 +393,7 @@ pub fn beep() -> Result<(), PlatformError> {
 }
 
 /// 发通知（`org.freedesktop.Notifications.Notify`），在"通知"线程上发，调用方不等。
-/// 已经确定没有会话总线时返回"不支持"；排进队列以后的失败在那个线程上记下通知的内容
+/// 已经确定没有会话总线时返回"不支持"；排进队列以后的失败在那个线程上只记错误原因
 pub fn notify(title: &str, body: &str) -> Result<(), PlatformError> {
     enqueue(QueuedNotification { request: NotificationRequest { title: title.to_owned(), body: body.to_owned(), ..NotificationRequest::default() }, on_response: None })
 }
