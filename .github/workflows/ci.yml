@@ -18,7 +18,7 @@ jobs:
       matrix:
         os: [macos-15, windows-latest, ubuntu-24.04]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: 工具链
         run: rustup toolchain install 1.98.0 --profile minimal --component clippy && rustup default 1.98.0
       - name: 释放磁盘空间
