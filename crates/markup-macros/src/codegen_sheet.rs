@@ -11,8 +11,9 @@ pub fn gen_static_sheet(ir: &SheetIr) -> Result<String, String> {
     }
     let count = ir.rules.iter().map(|r| r.selectors.len()).sum::<usize>();
     let mut code = format!("{{let mut __rules = ::std::vec::Vec::with_capacity({count});");
+    let mut emitted_classes = false;
     for rule in &ir.rules {
-        gen_rule(rule, &mut code)?;
+        gen_rule(rule, &mut code, &mut emitted_classes)?;
     }
     code.push_str("::aureole::StyleSheet::from_rules(__rules)}");
     Ok(code)
@@ -30,11 +31,31 @@ pub(super) fn gen_style(decls: &[DeclIr]) -> Result<String, String> {
     Ok(code)
 }
 
-fn gen_rule(rule: &RuleIr, out: &mut String) -> Result<(), String> {
+fn gen_rule(rule: &RuleIr, out: &mut String, emitted_classes: &mut bool) -> Result<(), String> {
     // 同一组逗号分隔的选择器共享声明。状态和容器条件仍独立匹配。
     out.push_str("let __style = ");
     out.push_str(&gen_style(&rule.decls)?);
     out.push(';');
+    // 同一表的简单类选择器共用一份构造代码，保留重复项和书写顺序。
+    if rule.media.is_empty() && rule.containers.is_empty() && rule.selectors.len() > 1
+        && rule.selectors.iter().all(|s| s.rest.is_empty() && s.head.single_class().is_some())
+    {
+        if !*emitted_classes {
+            out.push_str("fn __classes(out: &mut ::std::vec::Vec<::aureole::StyleRule>, names: &[&str], style: &::aureole::Style) {
+                for &name in names {
+                    let sel = ::aureole::Selector::simple(::aureole::CompoundSelector::class(name));
+                    out.push(::aureole::StyleRule::new(sel, style.clone()));
+                }
+            }");
+            *emitted_classes = true;
+        }
+        out.push_str("__classes(&mut __rules,&[");
+        for sel in &rule.selectors {
+            out.push_str(&format!("{:?},", sel.head.classes[0]));
+        }
+        out.push_str("],&__style);");
+        return Ok(());
+    }
     let mut media_suffix = if rule.media.is_empty() {
         String::new()
     } else {
@@ -121,6 +142,9 @@ fn gen_group(group: &SelectorGroupIr) -> String {
 }
 
 fn gen_compound(c: &CompoundSelectorIr) -> String {
+    if let Some(name) = c.single_class() {
+        return format!("::aureole::CompoundSelector::class({name:?})");
+    }
     let mut code = match &c.tag {
         Some(tag) => format!("::aureole::CompoundSelector::tag({tag:?})"),
         None => "::aureole::CompoundSelector::any()".to_owned(),

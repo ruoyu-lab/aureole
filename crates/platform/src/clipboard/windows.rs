@@ -343,19 +343,19 @@ pub fn write(content: &ClipboardContent) -> Result<(), PlatformError> {
 
 /// 换行写成 `\r\n`（Windows 的程序认这个）：单独的 `\n` 前面补上 `\r`，已经是 `\r\n` 的不动
 pub(crate) fn to_crlf(text: &str) -> Cow<'_, str> {
-    let bare = text.bytes().enumerate().any(|(i, b)| b == b'\n' && (i == 0 || text.as_bytes()[i - 1] != b'\r'));
-    if !bare {
-        return Cow::Borrowed(text);
+    let mut bare = text.bytes().enumerate().filter_map(|(at, byte)| {
+        (byte == b'\n' && (at == 0 || text.as_bytes()[at - 1] != b'\r')).then_some(at)
+    });
+    let Some(first) = bare.next() else { return Cow::Borrowed(text) };
+    // 只拆分裸换行，成段拷贝 UTF-8。连续换行和行首换行也要保留。
+    let mut out = String::with_capacity(text.len() + text.len() / 8 + 1);
+    let mut start = 0;
+    for at in std::iter::once(first).chain(bare) {
+        out.push_str(&text[start..at]);
+        out.push_str("\r\n");
+        start = at + 1;
     }
-    let mut out = String::with_capacity(text.len() + text.len() / 16 + 1);
-    let mut previous = '\0';
-    for c in text.chars() {
-        if c == '\n' && previous != '\r' {
-            out.push('\r');
-        }
-        out.push(c);
-        previous = c;
-    }
+    out.push_str(&text[start..]);
     Cow::Owned(out)
 }
 

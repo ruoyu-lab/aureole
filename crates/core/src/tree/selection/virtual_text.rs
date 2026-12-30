@@ -24,10 +24,19 @@ impl Logical {
         Some(Point { row: (self.rows.locate)(index)?, byte })
     }
 
-    pub(super) fn copy(&self) -> Option<String> {
+    fn clear(&mut self) {
+        self.ends = None;
+        self.rows.clear_copy();
+    }
+
+    pub(super) fn copy(&mut self) -> Option<String> {
         let (a, f) = self.ends.as_ref()?;
-        let (a, f) = (a.resolve()?, f.resolve()?);
-        (self.rows.copy)((a.min(f), a.max(f)))
+        let Some((a, f)) = a.resolve().zip(f.resolve()) else {
+            // 保留失效的端点供下一次投影清除屏幕上的高亮。
+            self.rows.clear_copy();
+            return None;
+        };
+        self.rows.copy((a.min(f), a.max(f)))
     }
 }
 
@@ -67,6 +76,7 @@ impl Tree {
         let Some(focus) = entry.focus.and_then(row) else { return };
         let anchor = if keep_anchor && logical.ends.is_some() { None } else { entry.anchor.and_then(row) };
         let logical = self.selection_roots.list[ri].logical.as_mut().unwrap();
+        logical.rows.clear_copy();
         if let Some(anchor) = anchor {
             logical.ends = Some((anchor, focus));
         } else if let Some((_, end)) = &mut logical.ends {
@@ -82,6 +92,7 @@ impl Tree {
             Some((logical.point(0, 0)?, logical.point(last, end)?))
         };
         logical.ends = untracked(range);
+        if logical.ends.is_none() { logical.rows.clear_copy(); }
         self.selection_roots.list[ri].unit = None;
         self.project_rows(ri);
         self.apply_selection_root(ri, true);
@@ -95,7 +106,7 @@ impl Tree {
         let Some(&first) = entry.members.first() else {
             let entry = &mut self.selection_roots.list[ri];
             if entry.logical.as_ref().is_some_and(|s| (s.rows.len)() == 0) {
-                entry.logical.as_mut().unwrap().ends = None;
+                entry.logical.as_mut().unwrap().clear();
             }
             (entry.anchor, entry.focus) = (None, None);
             return;
@@ -120,7 +131,7 @@ impl Tree {
         if let Some((anchor, focus)) = ends {
             (entry.anchor, entry.focus) = (Some(anchor), Some(focus));
         } else {
-            entry.logical.as_mut().unwrap().ends = None;
+            entry.logical.as_mut().unwrap().clear();
             (entry.anchor, entry.focus, entry.unit) = (None, None, None);
         }
     }

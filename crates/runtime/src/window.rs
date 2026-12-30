@@ -137,10 +137,14 @@ impl CloseRequest {
 impl Window {
     /// `build` 在窗口创建后调用一次，返回根视图；这时 [`current_window`] 就是这个窗口
     pub fn new<V: View>(build: impl FnOnce() -> V + 'static) -> Self {
+        Self::from_builder(Box::new(move || build().into_element()))
+    }
+
+    fn from_builder(build: Box<dyn FnOnce() -> Element>) -> Self {
         Self {
             #[cfg(all(feature = "devtools", not(any(target_os = "android", target_os = "ios"))))]
             restore_id: None,
-            build: Box::new(move || build().into_element()),
+            build,
             title: Prop::Static("Aureole".into()),
             size: [960.0, 640.0],
             position: None,

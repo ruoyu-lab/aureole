@@ -106,10 +106,9 @@ fn compile_sheet_resolved_inner(
         visiting.pop();
         return Err(format_diagnostics(file_key, src, &errs));
     }
-    inherited_vars = ir.scope.clone();
     let own_sheet = compile_sheet_ir(&ir, file_key, src)?;
     visiting.pop();
-    Ok((merged.extend(&own_sheet), inherited_vars))
+    Ok((merged.extend(&own_sheet), ir.scope))
 }
 
 /// 编译 `.aur` 文件内联样式块（自动继承外部 `.aurs` 与前置内联样式的 `$var`，支持内部 `@import` 与 `scoped`，
@@ -141,8 +140,8 @@ pub(crate) fn compile_inline_style(
     if !errs.is_empty() {
         return Err(format_diagnostics(aur_file, aur_src, &errs));
     }
-    *inherited_vars = ir.scope.clone();
     let mut ir = ir;
+    *inherited_vars = std::mem::take(&mut ir.scope);
     for rule in &mut ir.rules {
         for decl in &mut rule.decls {
             decl.span = decl.span.offset(delta);
@@ -158,7 +157,7 @@ pub(crate) fn compile_inline_style(
 
 /// 将已解析校验过的 [`SheetIr`] 编译为 [`StyleSheet`]。
 pub fn compile_sheet_ir(ir: &SheetIr, file: &str, src: &str) -> Result<StyleSheet, String> {
-    let mut rules = Vec::new();
+    let mut rules = Vec::with_capacity(ir.rules.iter().map(|rule| rule.selectors.len()).sum());
     #[cfg(feature = "devtools")]
     let doc = crate::origin::Document::new(file, src);
     for rule in &ir.rules {
@@ -317,6 +316,9 @@ fn convert_group(group: &SelectorGroupIr) -> SelectorGroup {
 }
 
 fn convert_compound(c: &CompoundSelectorIr) -> CompoundSelector {
+    if let Some(class) = c.single_class() {
+        return CompoundSelector::class(class);
+    }
     let mut out = match &c.tag {
         Some(tag) => CompoundSelector::tag(tag.as_str()),
         None => CompoundSelector::any(),

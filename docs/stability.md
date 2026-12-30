@@ -2,7 +2,7 @@
 
 用 Aureole 写应用的人能指望什么：升级时什么不会变，变了会怎么告诉你。
 
-**现在是测试版。** 当前版本为 `0.0.1-beta.9`。第一个正式版之前，任何一个版本都可能有破坏性改动，改了写在[更新记录](../CHANGELOG.md)里。测试版重构时直接更新公开 API，同步修改调用方、示例和文档，不保留旧名称的别名、空特性或无实际含义的占位字段。下面的约定从第一个正式版开始生效。
+当前发布候选版为 `0.1.0-rc.1`。正式版从 `0.1.0` 开始按下列约定维护。候选期间直接修改调用方，不提供旧名称、转发层或旧格式读取分支。
 
 ## 版本号
 
@@ -16,7 +16,7 @@
 
 所以写 `aureole = "0.3"` 时，`cargo update` 只会升到 `0.3.x`，不会破坏你的代码。各个 crate 的版本一起走。
 
-测试版需要指定完整版本。使用 `aureole = "=0.0.1-beta.9"` 或 `cargo add aureole@=0.0.1-beta.9` 精确锁定。
+预发布版本需要指定完整版本。使用 `aureole = "=0.1.0-rc.1"` 或 `cargo add aureole@=0.1.0-rc.1` 精确锁定。
 
 ## 约定管什么
 
@@ -25,10 +25,17 @@
 | `aureole` 这个 crate 公开的名字 | 顶层的、`prelude`、`kinds`（自定义元素）、`host`（自己的窗口宿主）、`controls`、`property`、`accessibility`、`font`、`theme`、`parts`、`performance` |
 | 打开特性才有的名字 | `testing`、`devtools`、`tokio`、`svg`、`woff2`、`native`、`menus`、`char-grid`、`cjk-words` |
 | 特性的名字和默认开哪些 | 默认开的特性变少算破坏性改动 |
+| 声明式基础语法 | 默认模板使用的 `markup` 子集和样式表行为，详见下节 |
 | 官方包定制 | `aureole-kit`、`aureole-theme`、`aureole-dock`、`aureole-icons` 的部位、`*_style`、内容插槽 |
 | 打包 | `[package.metadata.bundle]` 的键、`cargo bundle` 的参数 |
 | 录制文件 | 从正式版起，新版能读取以往正式版的录制。测试版只读取当前录制格式 |
 | 给用户用的环境变量 | `AUREOLE_GPU`、`AUREOLE_FRAME_CLOCK` |
+
+## 声明式基础语法
+
+保护从 `aureole` 门面使用的 `view`、`view_methods`、`aur!`、`style_sheet!`、`HotSession::new` 与 `reload`。块和标签两种语法都支持基础控件、文本插值、属性和事件绑定、条件、带键列表、组件和插槽。样式支持局部变量、导入、类、状态、部位、结构和逻辑选择器、`calc()` 以及局部主题。计入保护的还有 `class`、`part`、`stylesheet` 和 `StyleSheet`。
+
+同一份合法输入在静态编译和热更新中应保留相同的规则顺序、特异性和几何结果。纯样式更新不改变视图修订号。失败后保留最后一份有效界面，恢复相同源码会清除诊断。错误消息文字、语法树布局、语言服务协议和内部宏展开形式不属于此约定。
 
 ## 当前接口验证
 
@@ -48,7 +55,7 @@
 - 可选的 `i18n` 区域文案模块仍在试验期。
 
 - **试验性的 crate**：`aureole-webview`（CEF 视图）每个版本都可能改，正式版之前也不保证跟着下面的规矩走。
-- **试验性的特性**：门面的 `markup`和 `gpu`刚做出第一版，1.0 之前每个版本都可能改，改了写进更新记录。核心里给样式表用的 `class`、`part`、`stylesheet`、`StyleSheet` 和 `calc()` 跟着 `markup` 一起算试验性的。同样作为试验性接口并在 1.0 前可能调整的还有 GPU 能力定制与窗口呈现扩展：`GpuRequirements`、`App::gpu_requirements`、`aureole::gpu::{granted_features, granted_limits, offscreen_gpu_with_requirements}`、`PresentMode`、`Window::present_mode`、`Window::max_frame_latency`、`App::present_mode`、`App::max_frame_latency`、`GpuSurfaceView::uncapped`、`GpuSurfaceHandle::set_uncapped`，以及 `aureole-3d` 里的 `recommended_gpu_requirements`、`RenderStats3D::pass_timings`、`PassTimerHelper`、`CustomPassStage::{AfterDepthPrepass, AfterOpaque, AfterTransparent, BeforeTonemap}`、`CustomPassContext` 的渲染目标视图/计时帮手和自定义顶点着色器 `vertex(input, v)`。
+- **试验性的特性**：原始语法树、语言服务和未在上节列出的高级语法，以及 `gpu` 视口。同样作为试验性接口并在 1.0 前可能调整的还有 GPU 能力定制与窗口呈现扩展：`GpuRequirements`、`App::gpu_requirements`、`aureole::gpu::{granted_features, granted_limits, offscreen_gpu_with_requirements}`、`PresentMode`、`Window::present_mode`、`Window::max_frame_latency`、`App::present_mode`、`App::max_frame_latency`、`GpuSurfaceView::uncapped`、`GpuSurfaceHandle::set_uncapped`，以及 `aureole-3d` 里的 `recommended_gpu_requirements`、`RenderStats3D::pass_timings`、`PassTimerHelper`、`CustomPassStage::{AfterDepthPrepass, AfterOpaque, AfterTransparent, BeforeTonemap}`、`CustomPassContext` 的渲染目标视图/计时帮手和自定义顶点着色器 `vertex(input, v)`。
 - **试验性的音视频播放**：门面的 `media`、`media-network` 特性和 `aureole-media` 刚做出第一版，1.0 之前每个版本都可能改，改了写进更新记录。
 - **试验性的移动平台与移动端接口**：iOS、Android 平台支持与打包流程，以及新加的移动端接口——安全区（`safe_area`、`Insets`）、软键盘（`keyboard_inset`）、应用生命周期（`App::on_lifecycle`、`LifecycleEvent`）与触感反馈（`haptic`、`Haptic`），在 1.0 之前均为试验性，每个版本都可能调整，改了写进更新记录。
 - **第一版的官方包**：`aureole-charts`、`aureole-highlight`、`aureole-3d` 1.0 之前每个版本都可能改（不只是换界面的那一层）。
@@ -118,5 +125,5 @@
 
 ## 发布检查
 
-第一个正式版仍计划为 `0.1.0`，时间未定。`0.0.1-beta.n` 期间只报告接口变化并提供迁移说明。从 `0.1.0` 起，受保护组出现破坏性改动会阻止导出，试验性组只报告改动。工具失败不算比对通过。
+首个正式版计划为 `0.1.0`，候选版也按正式标准验收。以已发布的 `0.0.1-beta.9` 为基准，受保护组出现破坏性改动会阻止导出。试验性组的变化需要逐项复核并记录迁移说明。工具失败不算比对通过。
 

@@ -74,7 +74,8 @@ fn filter_options<K>(options: &[SelectOption<K>], query: &str) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, opt)| query.score(&opt.label, &[&opt.keywords]).map(|score| (score, i)))
         .collect();
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    // 同分按原始下标排列，不为大列表再分配稳定排序的临时数组。
+    scored.sort_unstable_by_key(|&(score, index)| (std::cmp::Reverse(score), index));
     scored.into_iter().map(|(_, i)| i).collect()
 }
 

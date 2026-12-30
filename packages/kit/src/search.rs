@@ -64,9 +64,11 @@ impl Query {
 
 fn find(word: &[char], text: &[char], mut marks: Option<&mut Vec<usize>>) -> Option<i32> {
     if word.len() > text.len() { return None; }
+    // 首字不存在时连续与模糊命中都不可能。只在候选起点比较其余字符。
+    let start = text.iter().position(|&c| c == word[0])?;
     let mut contiguous = None;
-    for (at, part) in text.windows(word.len()).enumerate() {
-        if part == word {
+    for at in start..=text.len() - word.len() {
+        if text[at] == word[0] && text[at + 1..at + word.len()] == word[1..] {
             if is_word_start(text, at) {
                 contiguous = Some(at);
                 break;

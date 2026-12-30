@@ -18,15 +18,7 @@ pub struct Group {
 
 /// 标题是 `title` 的一组
 pub fn group<S: Into<String> + 'static>(title: impl IntoProp<S>) -> Group {
-    Group {
-        title: Some(crate::text_prop(title)),
-        rows: Vec::new(),
-        title_style: Style::new(),
-        box_style: Style::new(),
-        row_style: Style::new(),
-        divider_style: Style::new(),
-        after: Vec::new(),
-    }
+    Group { title: Some(crate::text_prop(title)), ..Group::untitled() }
 }
 
 impl Group {

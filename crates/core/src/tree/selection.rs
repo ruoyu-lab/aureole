@@ -352,8 +352,8 @@ impl Tree {
     }
 
     /// ⌘C 要复制的：各段选中的部分按顺序连起来。上下排的段之间换行，并排的（同一行里的几段文字）用制表符隔开
-    fn selection_root_text(&self, ri: usize) -> Option<String> {
-        if let Some(logical) = &self.selection_roots.list[ri].logical {
+    fn selection_root_text(&mut self, ri: usize) -> Option<String> {
+        if let Some(logical) = &mut self.selection_roots.list[ri].logical {
             return reactive::untracked(|| logical.copy());
         }
         let ((lo, _), (hi, _)) = self.selection_root_span(ri)?;

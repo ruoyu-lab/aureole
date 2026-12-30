@@ -78,8 +78,13 @@ impl Graph {
         let resolve = |parent: &str, path: &str| {
             let (key, source) = resolver(parent, path)?;
             let mut files = files.borrow_mut();
-            let value = files.entry(key.clone()).or_insert_with(|| Rc::from(source));
-            Some((key, value.to_string()))
+            match files.entry(key.clone()) {
+                std::collections::btree_map::Entry::Occupied(old) => Some((key, old.get().to_string())),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(Rc::from(source.as_str()));
+                    Some((key, source))
+                }
+            }
         };
         let mut graph = Self::default();
         graph.load(entry, source, &resolve, &mut Vec::new())?;
@@ -404,8 +409,15 @@ impl HotSession {
     /// 按文件标识更新入口、组件或任意层级的样式表。失败时保留全部上次成功的源码和界面。
     pub fn reload(&self, path: &str, source: &str) -> Result<Reload, String> {
         let start = FrameTimer::start();
+        let key = normalize(Path::new(path));
+        // 外部解析器可在同一次保存中改变其他依赖。只有自包含快照才可跳过编译。
+        if self.resolver.is_none() && self.error.with_untracked(Option::is_none)
+            && self.sources.borrow().get(&key).is_some_and(|old| old.as_ref() == source)
+        {
+            return Ok(Reload::Unchanged);
+        }
         let mut files = self.sources.borrow().clone();
-        files.insert(normalize(Path::new(path)), Rc::from(source));
+        files.insert(key, Rc::from(source));
         let next = compile_sources(&self.entry, &files, self.resolver.as_deref());
         self.commit(next, Some(files), start, Duration::ZERO)
     }
@@ -434,10 +446,12 @@ impl HotSession {
         let change = old.change(&next);
         if change != Reload::Unchanged {
             // 组件的导入关系由每个调用节点单独跟踪，增删导入不应换掉整个窗口。
+            let unchanged_sheets = old.files.iter().filter(|(k, _)| !old.pages.contains_key(*k))
+                .eq(next.files.iter().filter(|(k, _)| !next.pages.contains_key(*k)));
             for (key, page) in &mut next.pages {
                 if let Some(previous) = old.pages.get(key)
                     && previous.ir.styles == page.ir.styles && previous.ir.inline_styles == page.ir.inline_styles
-                    && old.files.iter().filter(|(k,_)| k.ends_with(".aurs")).eq(next.files.iter().filter(|(k,_)| k.ends_with(".aurs")))
+                    && unchanged_sheets
                 {
                     page.sheet = previous.sheet.clone();
                 }

@@ -4,15 +4,23 @@
 
 重点是**性能和动画**：画面不变时不做工作；变换、透明度、滚动在渲染线程上推进，主线程忙的时候也不掉帧；所有视觉属性都能做可打断的过渡。
 
-**当前测试版为 `0.0.1-beta.9`。** 测试版 API 可能变动。升级前请查看[迁移说明](https://github.com/ruoyu-lab/aureole/blob/master/CHANGELOG.md)。
+**当前发布候选版为 `0.1.0-rc.1`。** 升级前请查看[从 beta.9 升级的说明](https://github.com/ruoyu-lab/aureole/blob/master/CHANGELOG.md)。
 
 ## 安装
 
-需要 Rust 1.92 或更新版本。在应用的 `Cargo.toml` 中添加以下依赖。
+需要 Rust 1.92 或更新版本。在应用的 `Cargo.toml` 中精确指定候选版。
 
 ```toml
 [dependencies]
-aureole = "=0.0.1-beta.9"
+aureole = "=0.1.0-rc.1"
+```
+
+在框架仓库外安装配套工具，创建使用 crates.io 依赖的项目。
+
+```bash
+cargo install aureole-cli aureole-lsp --version 0.1.0-rc.1 --locked
+cargo aureole new hello --registry
+cargo aureole dev hello
 ```
 
 在框架仓库根目录执行以下命令，生成的项目直接使用这一份源码。
@@ -115,12 +123,12 @@ cargo run -p aureole --example data_grid --features i18n
 
 ```toml
 [dependencies]
-aureole = "=0.0.1-beta.9"
-aureole-kit = "=0.0.1-beta.9"
-aureole-dock = "=0.0.1-beta.9"
-aureole-3d = "=0.0.1-beta.9"   # 需要 3D 视口与实时三维渲染时加上（需开启 aureole 的 gpu 特性）
-aureole-theme = "=0.0.1-beta.9"
-aureole-icons = "=0.0.1-beta.9"
+aureole = "=0.1.0-rc.1"
+aureole-kit = "=0.1.0-rc.1"
+aureole-dock = "=0.1.0-rc.1"
+aureole-3d = "=0.1.0-rc.1"   # 需要 3D 视口与实时三维渲染时加上（需开启 aureole 的 gpu 特性）
+aureole-theme = "=0.1.0-rc.1"
+aureole-icons = "=0.1.0-rc.1"
 ```
 
 它们只用框架公开的接口写成。示例应用（七页，没写一行样式）和运行方法见[说明](https://github.com/ruoyu-lab/aureole/blob/master/packages/README.md)。
@@ -134,7 +142,7 @@ macOS、iOS、Windows 上能放视频，Linux 上暂时只能放框架自己解�
 
 ```toml
 [dependencies]
-aureole = { version = "=0.0.1-beta.9", features = ["media"] }
+aureole = { version = "=0.1.0-rc.1", features = ["media"] }
 ```
 
 ## 扫码和相机（`camera` 特性，试验性）
@@ -144,7 +152,7 @@ aureole = { version = "=0.0.1-beta.9", features = ["media"] }
 
 ```toml
 [dependencies]
-aureole = { version = "=0.0.1-beta.9", features = ["camera"] }
+aureole = { version = "=0.1.0-rc.1", features = ["camera"] }
 ```
 
 ## CEF 视图（试验性）
@@ -156,8 +164,8 @@ macOS、Windows、Linux（Wayland、X11）上能用、能用 `cargo bundle` 打�
 
 ```toml
 [dependencies]
-aureole = "=0.0.1-beta.9"
-aureole-webview = "=0.0.1-beta.9"
+aureole = "=0.1.0-rc.1"
+aureole-webview = "=0.1.0-rc.1"
 ```
 
 ## 文档
@@ -171,7 +179,7 @@ aureole-webview = "=0.0.1-beta.9"
 装上打包工具，就能把应用打包成 macOS 的 .app 和 .dmg、Windows 的安装程序、Linux 的 .deb 和 AppImage，设置写在应用的 `Cargo.toml` 里，见教程的[打包与发布](https://github.com/ruoyu-lab/aureole/blob/master/docs/guide/23-打包与发布.md)。
 
 ```bash
-cargo install aureole-bundle --version 0.0.1-beta.9 --locked
+cargo install aureole-bundle --version 0.1.0-rc.1 --locked
 cargo bundle --release
 ```
 
@@ -182,7 +190,7 @@ cargo bundle --release
 应用装上 `DevtoolsPlugin`（`devtools` 特性）后，运行独立工具窗口即可现场查看和修改元素、信号、动画、时间线、控制台与性能：
 
 ```bash
-cargo install aureole-devtools-app --version 0.0.1-beta.9 --locked
+cargo install aureole-devtools-app --version 0.1.0-rc.1 --locked
 cargo devtools
 ```
 

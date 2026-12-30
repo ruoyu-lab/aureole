@@ -7,15 +7,19 @@ use crate::{Banner, SelectionBar};
 use crate::actions::Actions;
 use crate::parts::page as part;
 
+// 可选装饰只在 build 时构造。页面的调用方不需要实例化所有横幅和操作栏的析构代码。
+type BarBuilder = Box<dyn FnOnce() -> Element>;
+type BannerBuilder = Box<dyn FnOnce(Style) -> Element>;
+
 /// 一页，[`page`] 建。内容竖着排、间距由外观定；内容比窗口高时滚动，标题跟着滚，底部的动作条不动
 pub struct Page {
     title: Prop<String>,
     note: Option<Prop<String>>,
     actions_top: Vec<Element>,
     children: Vec<Element>,
-    actions: Option<Actions>,
-    banners: Vec<Banner>,
-    selection: Option<SelectionBar>,
+    actions: Option<BarBuilder>,
+    banners: Vec<BannerBuilder>,
+    selection: Option<BarBuilder>,
     header_style: Style,
     title_style: Style,
     note_style: Style,
@@ -58,7 +62,7 @@ impl Page {
 
     /// 贴在页面顶上的提示横幅，不跟着内容滚。可以加几条，关掉的不占地方
     pub fn banner(mut self, banner: Banner) -> Self {
-        self.banners.push(banner);
+        self.banners.push(Box::new(move |style| banner.build_in(style)));
         self
     }
 
@@ -70,13 +74,13 @@ impl Page {
 
     /// 底部的动作条（保存、取消），不跟着内容滚
     pub fn actions(mut self, actions: Actions) -> Self {
-        self.actions = Some(actions);
+        self.actions = Some(Box::new(move || actions.into_element()));
         self
     }
 
     /// 底部的批量动作（多选列表选了东西时才出现），在动作条上面
     pub fn selection(mut self, bar: SelectionBar) -> Self {
-        self.selection = Some(bar);
+        self.selection = Some(Box::new(move || bar.into_element()));
         self
     }
 
@@ -133,12 +137,12 @@ impl Page {
         }
         let body = children.into_iter().fold(column().style(&part::BODY.style()).style(&body_style).child(header), Element::child);
         let banner_frame = part::BANNER.style().extend(&banner_style);
-        let mut root = banners.into_iter().fold(column().style(&part::ROOT.style()), |root, b| root.child(b.build_in(banner_frame.clone()))).child(scroll_y(body).grow(1).min_height(0));
+        let mut root = banners.into_iter().fold(column().style(&part::ROOT.style()), |root, b| root.child(b(banner_frame.clone()))).child(scroll_y(body).grow(1).min_height(0));
         if let Some(selection) = selection {
-            root = root.child(selection);
+            root = root.child(selection());
         }
         if let Some(actions) = actions {
-            root = root.child(actions);
+            root = root.child(actions());
         }
         crate::apply_after(root, after)
     }

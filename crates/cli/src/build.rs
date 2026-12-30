@@ -140,16 +140,25 @@ pub(super) fn build(root: &Path, bin: Option<&str>, features: &str, flags: Flags
     let mut child = cmd.stdout(Stdio::piped()).spawn().map_err(|e| format!("启动 Cargo 失败，{e}"))?;
     let output = child.stdout.take().ok_or("没有收到构建输出")?;
     let mut targets = Vec::new();
-    for line in BufReader::new(output).lines() {
-        let line = match line {
-            Ok(line) => line,
+    let mut output = BufReader::new(output);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match output.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error.to_string());
             }
         };
-        if let Some(target) = artifact(&line, &manifest) { targets.push(target); }
+        // Cargo 的库和过程宏记录没有可执行文件，避免为每一条构造完整的 JSON 树。
+        if !line.contains("\"executable\":null")
+            && let Some(target) = artifact(&line, &manifest)
+        {
+            targets.push(target);
+        }
     }
     if !child.wait().map_err(|e| e.to_string())?.success() {
         // 只在编译失败时保留订阅。参数或目标选错时，保存源码无法修复命令行。

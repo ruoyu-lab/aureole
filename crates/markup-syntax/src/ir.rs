@@ -598,6 +598,13 @@ pub struct CompoundSelectorIr {
 }
 
 impl CompoundSelectorIr {
+    /// 仅含一个类名，没有其他匹配条件。供静态与动态样式编译器共用。
+    pub fn single_class(&self) -> Option<&str> {
+        let [name] = self.classes.as_slice() else { return None };
+        (self.tag.is_none() && self.part.is_none() && self.groups.is_empty()
+            && self.positions.is_empty() && self.states.is_empty()).then_some(name.as_str())
+    }
+
     /// 遍历此复合段及其嵌套组里的全部分支，供静态校验和符号索引复用。
     pub fn visit(&self, f: &mut impl FnMut(&Self)) {
         f(self);

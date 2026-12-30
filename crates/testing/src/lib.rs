@@ -1776,7 +1776,10 @@ impl aureole_core::host::SystemBackend for HeadlessSystem {
     }
 
     fn write_clipboard(&self, text: String) -> bool {
-        self.backend.clipboard().write_text(&text).is_ok()
+        // 无头剪贴板本身拥有文本，可以直接接收这一份分配。
+        if !self.backend.capabilities().supports_clipboard { return false; }
+        self.backend.set_clipboard_text(Some(text));
+        true
     }
 
     fn open_url(&self, url: &str) -> bool {

@@ -1,6 +1,6 @@
 [package]
 name = "aureole-webview"
-version = "0.0.1-beta.9"
+version = "0.1.0-rc.1"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -22,10 +22,10 @@ targets = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-lin
 [dependencies]
 # 读屏：页面的无障碍节点交给框架（和 aureole-core 用的同一版）
 accesskit = "0.25"
-aureole = { path = "../aureole", version = "0.0.1-beta.9" }
-aureole-core = { path = "../core", version = "0.0.1-beta.9" }
-aureole-render = { path = "../render", version = "0.0.1-beta.9" }
-aureole-runtime = { path = "../runtime", version = "0.0.1-beta.9" }
+aureole = { path = "../aureole", version = "0.1.0-rc.1" }
+aureole-core = { path = "../core", version = "0.1.0-rc.1" }
+aureole-render = { path = "../render", version = "0.1.0-rc.1" }
+aureole-runtime = { path = "../runtime", version = "0.1.0-rc.1" }
 # DevTools 协议返回的截图是 base64
 base64 = "0.23"
 # 页面和应用之间来往的数据、脚本的结果、DevTools 协议都是 JSON
@@ -45,12 +45,12 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "UIView", "UIResponder", "UIColor", "UIApplication", "UIWindow", "UIWindowScene", "UIScene", "UIViewController", "UIScrollView", "objc2-core-foundation"] }
 objc2-core-foundation = "0.3"
 block2 = "0.6"
-aureole-platform = { path = "../platform", version = "0.0.1-beta.9" }
+aureole-platform = { path = "../platform", version = "0.1.0-rc.1" }
 
 # Android：系统的网页组件（WebView），由框架的 Java 活动建、放在元素的位置上
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-aureole-platform = { path = "../platform", version = "0.0.1-beta.9" }
+aureole-platform = { path = "../platform", version = "0.1.0-rc.1" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.3"

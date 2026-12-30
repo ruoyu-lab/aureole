@@ -167,10 +167,22 @@ fn check_not_in_use(path: &Path) -> Result<(), Error> {
     if !path.is_file() {
         return Ok(());
     }
-    match std::fs::OpenOptions::new().write(true).open(path) {
-        Err(e) => Err(Error::io(path, e)),
-        Ok(_) => Ok(()),
+    let probe = || std::fs::OpenOptions::new().write(true).open(path);
+    // Windows 上进程已退出时，映像或扫描程序仍可能短暂占用文件。
+    // 只重试无副作用的写权限探测。持续占用时在注销、替换文件以前退出。
+    #[cfg(windows)]
+    for millis in [25, 50, 100, 200, 400] {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        match probe() {
+            Ok(_) => return Ok(()),
+            Err(e) if matches!(e.raw_os_error().map(|code| code as u32),
+                Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_ACCESS_DENIED)) => {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+            }
+            Err(e) => return Err(Error::io(path, e)),
+        }
     }
+    probe().map(drop).map_err(|e| Error::io(path, e))
 }
 
 /// 安装时做了什么：回滚按相反的顺序撤销

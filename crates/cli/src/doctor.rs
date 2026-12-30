@@ -71,6 +71,49 @@ fn save_report(path: &Path, contents: &[u8]) -> Result<()> {
         .map_err(|_| "诊断报告写入失败，请检查磁盘空间".into())
 }
 
+fn server_version_matches(path: &Path) -> Option<bool> {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(path).arg("--version")
+        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let result = child.wait_with_output().ok()?;
+    let banner = std::str::from_utf8(&result.stdout).ok()?;
+    let mut words = banner.split_whitespace();
+    if !result.status.success() || words.next()? != "aureole-lsp" {
+        return None;
+    }
+    Some(words.next()? == env!("CARGO_PKG_VERSION"))
+}
+
+// 只对直接精确锁定的包做结论。宽范围和本地路径不能从清单推断最终解析版本。
+fn pinned_tools_match(meta: &serde_json::Value, expected: &str) -> Option<bool> {
+    let mut any = false;
+    for package in meta["packages"].as_array()? {
+        for dep in package["dependencies"].as_array()? {
+            let name = dep["name"].as_str()?;
+            if (name == "aureole" || name.starts_with("aureole-"))
+                && let Some(pin) = dep["req"].as_str()?.strip_prefix('=')
+            {
+                any = true;
+                if pin != expected { return Some(false); }
+            }
+        }
+    }
+    any.then_some(true)
+}
+
 fn developer_tools(check: &mut impl FnMut(&str, bool, bool, &str)) {
     for (name, hint) in [
         ("git", "使用版本控制时安装 Git 并加入 PATH"),
@@ -89,15 +132,18 @@ fn developer_tools(check: &mut impl FnMut(&str, bool, bool, &str)) {
     ] {
         check(name, output(name, &["--version"]).is_some(), false, hint);
     }
-    // 语言服务器和调试器可能等待协议输入，不尝试直接启动它们。
-    let lsp = format!("aureole-lsp{}", env::consts::EXE_SUFFIX);
-    check(
-        "aureole-lsp",
-        installed("aureole-lsp").is_some()
-            || env::current_exe().is_ok_and(|p| executable(&p.with_file_name(lsp))),
-        false,
-        "将 aureole-lsp 加入 PATH，启用 .aur 和 .aurs 补全与诊断",
-    );
+    // 优先检查实际可从命令行启动的工具。独立安装的工具集也可能在 CLI 旁边。
+    let server = installed("aureole-lsp").or_else(|| {
+        let path = env::current_exe().ok()?.with_file_name(format!("aureole-lsp{}", env::consts::EXE_SUFFIX));
+        executable(&path).then_some(path)
+    });
+    let compatible = server.as_deref().and_then(server_version_matches);
+    let hint = match compatible {
+        Some(false) => "语言服务和 CLI 版本不同。请从同一份源码安装 crates/lsp 和 crates/cli",
+        None if server.is_some() => "无法确认版本。请检查 aureole-lsp --version",
+        _ => "将 aureole-lsp 加入 PATH，启用 .aur 和 .aurs 补全与诊断",
+    };
+    check("aureole-lsp", compatible == Some(true), false, hint);
     check(
         "lldb-dap",
         if cfg!(target_os = "macos") {
@@ -277,12 +323,17 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             "cargo",
             &["metadata", "--no-deps", "--offline", "--format-version=1"],
         );
+        let data = meta.and_then(|s| serde_json::from_str(&s).ok());
         check(
             "项目清单",
-            meta.is_some(),
+            data.is_some(),
             true,
             "运行 cargo metadata --no-deps 查看错误",
         );
+        if let Some(ok) = data.as_ref().and_then(|m| pinned_tools_match(m, env!("CARGO_PKG_VERSION"))) {
+            check("Aureole 精确版本", ok, false,
+                "框架或组件与 CLI 版本不同，请核对 Cargo.toml 和 cargo aureole --version");
+        }
     }
     desktop(&mut |name, ok, fatal, hint| check(name, ok, fatal && target == "desktop", hint));
     developer_tools(&mut check);

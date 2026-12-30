@@ -51,8 +51,8 @@ Linux 上在 Ubuntu 24.04（arm64，GNOME 46 的 Wayland 和 Xwayland）上跑�
 
 ```toml
 [dependencies]
-aureole = "=0.0.1-beta.9"
-aureole-webview = "=0.0.1-beta.9"
+aureole = "=0.1.0-rc.1"
+aureole-webview = "=0.1.0-rc.1"
 ```
 
 ## 开发时运行
@@ -74,7 +74,7 @@ CEF 的子进程跑的是另一个程序 `aureole-webview-helper`，要放在应
   rustflags = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"]
   ```
 
-- **macOS**：用 `cargo bundle`（运行 `cargo install aureole-bundle --version 0.0.1-beta.9 --locked`）打成 `.app` 再打开，内核框架和 5 个辅助程序会装进 `Contents/Frameworks`：
+- **macOS**：用 `cargo bundle`（运行 `cargo install aureole-bundle --version 0.1.0-rc.1 --locked`）打成 `.app` 再打开，内核框架和 5 个辅助程序会装进 `Contents/Frameworks`：
 
   ```bash
   cargo bundle --release

@@ -273,6 +273,11 @@ struct CompiledSheet {
 impl CompiledSheet {
     fn push(&mut self, mut rule: StyleRule) {
         let idx = self.rules.len();
+        self.index_rule(idx, &mut rule);
+        self.rules.push(rule);
+    }
+
+    fn index_rule(&mut self, idx: usize, rule: &mut StyleRule) {
         rule.order = idx as u32;
         if let Some(target) = rule.selector.target()
             && !self.index(idx, target)
@@ -286,7 +291,6 @@ impl CompiledSheet {
                 self.universal.push(idx);
             }
         }
-        self.rules.push(rule);
     }
 
     fn index(&mut self, idx: usize, target: &CompoundSelector) -> bool {
@@ -343,11 +347,14 @@ impl StyleSheet {
     }
 
     /// 由一组规则构建并编译索引表
-    pub fn from_rules(rules: Vec<StyleRule>) -> Self {
+    pub fn from_rules(mut rules: Vec<StyleRule>) -> Self {
         if rules.is_empty() { return Self::new(); }
         let mut compiled = CompiledSheet::default();
-        compiled.rules.reserve(rules.len());
-        for rule in rules { compiled.push(rule); }
+        // 索引直接指向输入的连续规则，构建期间不再同时保留两个规则数组。
+        for (index, rule) in rules.iter_mut().enumerate() {
+            compiled.index_rule(index, rule);
+        }
+        compiled.rules = rules;
         Self(Some(Rc::new(compiled)))
     }
 
