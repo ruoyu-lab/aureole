@@ -41,6 +41,7 @@
 mod cache;
 mod context;
 mod copy_pass;
+mod dirty;
 mod disk_cache;
 mod encoder;
 mod external;
@@ -49,6 +50,7 @@ mod image;
 mod memory;
 mod offscreen;
 mod output;
+mod partial_pass;
 mod pass;
 mod pipeline;
 mod plan;

@@ -32,6 +32,7 @@ pub mod color_scale;
 pub mod curve;
 pub mod data;
 pub mod export;
+mod frame;
 pub mod funnel;
 pub mod gauge;
 pub mod heatmap;

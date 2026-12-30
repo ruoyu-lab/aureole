@@ -66,7 +66,8 @@ define_class!(
         }
 
         #[unsafe(method(scene:openURLContexts:))]
-        fn open_url_contexts(&self, _scene: &UIScene, contexts: &NSSet<UIOpenURLContext>) {
+        fn open_url_contexts(&self, scene: &UIScene, contexts: &NSSet<UIOpenURLContext>) {
+            if !super::owns_scene(scene) { return; }
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let urls = extract_urls(contexts);
                 if !urls.is_empty() {
@@ -76,31 +77,35 @@ define_class!(
         }
 
         #[unsafe(method(sceneDidDisconnect:))]
-        fn did_disconnect(&self, _scene: &UIScene) {
-            let _ = std::panic::catch_unwind(AssertUnwindSafe(super::on_scene_disconnect));
+        fn did_disconnect(&self, scene: &UIScene) {
+            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| super::on_scene_disconnect(scene)));
         }
 
         #[unsafe(method(sceneDidBecomeActive:))]
         fn did_become_active(&self, scene: &UIScene) {
+            if !super::owns_scene(scene) { return; }
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 super::on_become_active(scene);
             }));
         }
 
         #[unsafe(method(sceneWillResignActive:))]
-        fn will_resign_active(&self, _scene: &UIScene) {
+        fn will_resign_active(&self, scene: &UIScene) {
+            if !super::owns_scene(scene) { return; }
             let _ = std::panic::catch_unwind(AssertUnwindSafe(super::on_resign_active));
         }
 
         #[unsafe(method(sceneWillEnterForeground:))]
         fn will_enter_foreground(&self, scene: &UIScene) {
+            if !super::owns_scene(scene) { return; }
             let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 super::on_enter_foreground(scene);
             }));
         }
 
         #[unsafe(method(sceneDidEnterBackground:))]
-        fn did_enter_background(&self, _scene: &UIScene) {
+        fn did_enter_background(&self, scene: &UIScene) {
+            if !super::owns_scene(scene) { return; }
             let _ = std::panic::catch_unwind(AssertUnwindSafe(super::on_enter_background));
         }
     }

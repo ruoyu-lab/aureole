@@ -5,10 +5,10 @@ pub use bands::BandRenderer;
 mod dom;
 mod gpu;
 mod schedule;
-#[cfg(feature = "studio")]
-mod studio;
-#[cfg(feature = "studio")]
-pub use studio::preview_font;
+#[cfg(feature = "playground")]
+mod playground;
+#[cfg(feature = "playground")]
+pub use playground::preview_font;
 use aureole_core::{host::*, testing::Source, *};
 use cpu::{Region, Snapshot};
 use scene::Viewport;
@@ -72,7 +72,7 @@ impl HostWindow for Browser {
     fn wants_text_input_state(&self) -> bool {
         self.bridge.active.get()
     }
-    fn set_text_input_state(&self, state: Option<&TextInputState>) {
+    fn set_text_input_state(&self, state: Option<&TextInputState>, _client_changed: bool) {
         self.bridge.selection(state);
     }
     fn accessibility(&self, update: TreeUpdate) {
@@ -112,8 +112,8 @@ enum Backend {
 /// 一个 Canvas 对应的窗口。在同一个 wasm 模块中使用单一宿主。
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct WebWindow {
-    #[cfg(feature = "studio")]
-    preview: Option<studio::Preview>,
+    #[cfg(feature = "playground")]
+    preview: Option<playground::Preview>,
     host: WindowHost<Browser>,
     source: Source,
     scope: Scope,
@@ -150,13 +150,14 @@ fn viewport(width: f32, height: f32, scale: f32) -> Result<Viewport, String> {
 }
 
 impl WebWindow {
-    /// 以 CSS 像素为单位挂载根视图。在调用前用 font::load 注册应用字体。
+    /// 以逻辑像素为单位挂载根视图。在调用前用 font::load 注册应用字体。
     pub fn mount(
         width: f32,
         height: f32,
         scale: f32,
         build: impl FnOnce() -> Element,
     ) -> Result<Self, String> {
+        dom::install_clipboard_backend();
         let viewport = viewport(width, height, scale)?;
         let scope = Scope::new();
         let tree = WindowTree::new([width, height]);
@@ -175,7 +176,7 @@ impl WebWindow {
             dirty: Cell::new(true),
         };
         Ok(Self {
-            #[cfg(feature = "studio")]
+            #[cfg(feature = "playground")]
             preview: None,
             host: WindowHost::new(tree, browser),
             source: Source::default(),
@@ -226,6 +227,18 @@ impl WebWindow {
     pub fn height(&self) -> u32 {
         self.viewport.height
     }
+    /// 页面隐藏时丢弃可重建内容。保留窗口、图集和交互状态，恢复后补画完整画面。
+    pub fn release_caches(&mut self) {
+        self.retained = None;
+        self.previous = None;
+        self.schedule = Schedule::default();
+        self.bands_current = false;
+        let window = self.host.window();
+        window.renderer.borrow_mut().release_caches();
+        window.dirty.set(true);
+        aureole_core::host::clear_image_cache();
+    }
+
     /// 下一次唤醒的毫秒数，0 为下一帧，负数为空闲。
     pub fn delay(&self) -> f64 {
         self.next
@@ -607,8 +620,13 @@ impl WebWindow {
         }
         Ok(pixels)
     }
-    /// 转发 move、down、up、leave。坐标相对于 Canvas 左上角。
+    /// 转发 move、down、up、leave、cancel。坐标相对于 Canvas 左上角。
     pub fn pointer(&mut self, kind: &str, x: f32, y: f32, button: i16) {
+        if kind == "cancel" {
+            let ev = self.source.cancel_pointer();
+            self.input(ev);
+            return;
+        }
         if kind == "leave" {
             let ev = self.source.moved(None);
             self.input(ev);
@@ -626,6 +644,22 @@ impl WebWindow {
             self.input(ev);
         }
     }
+    /// 每个触点有独立编号。抬手时使用事件本身的位置，取消时不合成点击。
+    pub fn touch(&mut self, kind: &str, id: u32, x: f32, y: f32) {
+        let finger = PointerId(u64::from(id));
+        let event = match kind {
+            "down" => self.source.touch_down(finger, [x, y]),
+            "move" => self.source.touch_move(finger, [x, y]),
+            "up" => {
+                self.source.touch_move(finger, [x, y]);
+                self.source.touch_up(finger)
+            }
+            "cancel" => self.source.touch_cancel(finger),
+            _ => return,
+        };
+        self.input(event);
+    }
+
     /// 像素滚动。
     pub fn wheel(&self, x: f32, y: f32) -> bool {
         self.input(
@@ -634,7 +668,10 @@ impl WebWindow {
         )
     }
     /// 浏览器焦点变化。
-    pub fn focus(&self, focused: bool) {
+    pub fn focus(&mut self, focused: bool) {
+        if !focused {
+            self.source = Source::default();
+        }
         self.input(InputKind::WindowFocus(focused));
     }
     /// 键盘事件。修饰键低四位依次对应 Shift、Control、Alt 和 Meta。

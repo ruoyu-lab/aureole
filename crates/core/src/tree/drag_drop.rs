@@ -865,7 +865,7 @@ impl Tree {
         let parent_world = node.parent.and_then(|p| self.nodes.get(p)).map_or(Affine::IDENTITY, |parent| parent.world);
         let b = node.bounds;
         let painted = node.world().apply([b.x, b.y]);
-        let radius = node.paint.radius;
+        let radii = node.paint.radii;
         let ghost = self.drag_drop.ghost.as_deref_mut()?;
         ghost.painted = painted;
         let values = ghost.values();
@@ -879,7 +879,7 @@ impl Tree {
         // 投影：和浮层一样很淡的一层，形状是源元素的圆角矩形
         let shadow = crate::theme::metrics().overlay_shadow;
         let mut quad = Quad::new(painted[0], painted[1], b.width, b.height)
-            .radius(radius)
+            .radii(radii[0], radii[1], radii[2], radii[3])
             .fill(scene::Color::TRANSPARENT)
             .shadow(shadow.x, shadow.y, shadow.blur, shadow.color);
         quad.layer = layers.len() as u32;

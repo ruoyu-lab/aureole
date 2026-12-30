@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{PopoutWindow, 
     DockPlacement, DockRect, Side, FloatingGroup, GroupLocation, GroupNode, LayoutNode, LayoutState, PanelPatch,
-    PanelRelation, PanelState, Direction, SplitNode, new_id,
+    PanelRelation, PanelState, Direction, SplitNode, new_id, reserve_id,
 };
 
 fn direction_of(side: Side) -> Direction {
@@ -107,36 +107,91 @@ pub fn normalize(node: Option<LayoutNode>) -> Option<LayoutNode> {
     }
 }
 
+/// 查找时保留组的归属，命中即可返回，不再构造所有窗口的组列表。
+#[derive(Clone, Copy)]
+pub(crate) enum Owner<'a> {
+    Grid,
+    Floating(usize, &'a FloatingGroup),
+    Popout(&'a PopoutWindow),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Located<'a> {
+    pub group: &'a GroupNode,
+    pub owner: Owner<'a>,
+}
+
+impl Located<'_> {
+    pub fn location(self) -> GroupLocation {
+        match self.owner {
+            Owner::Grid => GroupLocation::Grid,
+            Owner::Floating(..) => GroupLocation::Floating,
+            Owner::Popout(_) => GroupLocation::Popout,
+        }
+    }
+
+    pub fn visible(self, layout: &LayoutState) -> bool {
+        let root = match self.owner {
+            Owner::Floating(..) => return true,
+            Owner::Grid => layout.root.as_ref(),
+            Owner::Popout(window) => Some(&window.root),
+        };
+        !self.group.hidden && !layout.maximized.as_deref().is_some_and(|id| {
+            id != self.group.id && search_tree(root, &mut |g| (g.id == id).then_some(())).is_some()
+        })
+    }
+}
+
+fn search_tree<'a, T>(node: Option<&'a LayoutNode>, visit: &mut impl FnMut(&'a GroupNode) -> Option<T>) -> Option<T> {
+    match node? {
+        LayoutNode::Group(g) => visit(g),
+        LayoutNode::Split(split) => split.children.iter().find_map(|child| search_tree(Some(child), visit)),
+    }
+}
+
+fn search<'a, T>(layout: &'a LayoutState, mut visit: impl FnMut(Located<'a>) -> Option<T>) -> Option<T> {
+    if let Some(value) = search_tree(layout.root.as_ref(), &mut |group| visit(Located { group, owner: Owner::Grid })) {
+        return Some(value);
+    }
+    for (i, floating) in layout.floating.iter().enumerate() {
+        if let Some(value) = visit(Located { group: &floating.group, owner: Owner::Floating(i, floating) }) {
+            return Some(value);
+        }
+    }
+    layout.popouts.iter().find_map(|window| {
+        search_tree(Some(&window.root), &mut |group| visit(Located { group, owner: Owner::Popout(window) }))
+    })
+}
+
+pub(crate) fn each_group<'a>(layout: &'a LayoutState, mut visit: impl FnMut(Located<'a>)) {
+    search(layout, |entry| { visit(entry); None::<()> });
+}
+
+pub(crate) fn locate_panel<'a>(layout: &'a LayoutState, id: &str) -> Option<Located<'a>> {
+    search(layout, |entry| entry.group.panels.iter().any(|panel| panel == id).then_some(entry))
+}
+
+pub(crate) fn panel_visible(layout: &LayoutState, id: &str) -> bool {
+    search(layout, |entry| (entry.group.active.as_deref() == Some(id)).then(|| entry.visible(layout))).unwrap_or(false)
+}
+
 /// 按阅读顺序（自左而右、自上而下）收集主网格中的全部组。
 pub fn grid_groups(node: Option<&LayoutNode>) -> Vec<&GroupNode> {
     let mut out = Vec::new();
-    fn walk<'a>(node: &'a LayoutNode, out: &mut Vec<&'a GroupNode>) {
-        match node {
-            LayoutNode::Group(g) => out.push(g),
-            LayoutNode::Split(s) => {
-                for child in &s.children {
-                    walk(child, out);
-                }
-            }
-        }
-    }
-    if let Some(root) = node {
-        walk(root, &mut out);
-    }
+    search_tree(node, &mut |group| { out.push(group); None::<()> });
     out
 }
 
-/// 收集布局中的全部组：主网格组 → 浮动组 → 各个独立窗口里的组。
+/// 收集布局中的全部组，顺序为主网格、浮动、独立窗口。
 pub fn all_groups(layout: &LayoutState) -> Vec<&GroupNode> {
-    let mut groups = grid_groups(layout.root.as_ref());
-    groups.extend(layout.floating.iter().map(|f| &f.group));
-    groups.extend(layout.popouts.iter().flat_map(|w| grid_groups(Some(&w.root))));
-    groups
+    let mut out = Vec::new();
+    each_group(layout, |entry| out.push(entry.group));
+    out
 }
 
 /// 组所在的独立窗口（组在主网格或浮动时为 `None`）。
 pub fn window_of<'a>(layout: &'a LayoutState, group_id: &str) -> Option<&'a PopoutWindow> {
-    layout.popouts.iter().find(|w| grid_groups(Some(&w.root)).iter().any(|g| g.id == group_id))
+    layout.popouts.iter().find(|w| search_tree(Some(&w.root), &mut |g| (g.id == group_id).then_some(())).is_some())
 }
 
 /// 组是不是某个独立窗口里唯一的组（窗口没分屏时返回 `true`）。
@@ -146,7 +201,7 @@ pub fn is_sole_popout_group(layout: &LayoutState, group_id: &str) -> bool {
 
 /// 组在哪棵分割树里：`Some(None)` 是主网格，`Some(Some(窗口))` 是那个独立窗口；浮动组和不存在的组是 `None`
 fn tree_of<'a>(layout: &'a LayoutState, group_id: &str) -> Option<Option<&'a str>> {
-    if grid_groups(layout.root.as_ref()).iter().any(|g| g.id == group_id) {
+    if search_tree(layout.root.as_ref(), &mut |g| (g.id == group_id).then_some(())).is_some() {
         return Some(None);
     }
     window_of(layout, group_id).map(|w| Some(w.id.as_str()))
@@ -154,7 +209,7 @@ fn tree_of<'a>(layout: &'a LayoutState, group_id: &str) -> Option<Option<&'a str
 
 /// 按组 ID 查找组节点。
 pub fn find_group<'a>(layout: &'a LayoutState, id: &str) -> Option<&'a GroupNode> {
-    all_groups(layout).into_iter().find(|g| g.id == id)
+    search(layout, |entry| (entry.group.id == id).then_some(entry.group))
 }
 
 /// 按分割节点 ID 查找分割节点（在单棵树中查找）。
@@ -178,18 +233,12 @@ pub fn find_split_anywhere<'a>(layout: &'a LayoutState, id: &str) -> Option<&'a 
 
 /// 查找包含指定面板的组节点。
 pub fn group_of_panel<'a>(layout: &'a LayoutState, panel_id: &str) -> Option<&'a GroupNode> {
-    all_groups(layout).into_iter().find(|g| g.panels.iter().any(|p| p == panel_id))
+    locate_panel(layout, panel_id).map(|entry| entry.group)
 }
 
 /// 查询指定组当前处于网格、浮动还是弹出窗口中。
 pub fn location_of(layout: &LayoutState, group_id: &str) -> Option<GroupLocation> {
-    if layout.floating.iter().any(|f| f.group.id == group_id) {
-        return Some(GroupLocation::Floating);
-    }
-    if window_of(layout, group_id).is_some() {
-        return Some(GroupLocation::Popout);
-    }
-    grid_groups(layout.root.as_ref()).iter().any(|g| g.id == group_id).then_some(GroupLocation::Grid)
+    search(layout, |entry| (entry.group.id == group_id).then(|| entry.location()))
 }
 
 /// 判断组是否处于浮动状态。
@@ -207,30 +256,18 @@ pub fn is_hidden_node(node: &LayoutNode) -> bool {
 
 /// 判断组当前是否可见：浮动组始终可见；主网格和独立窗口里的组要未隐藏，且没被同一棵树里最大化的别的组遮住。
 pub fn is_group_visible(layout: &LayoutState, group_id: &str) -> bool {
-    match location_of(layout, group_id) {
-        None => false,
-        Some(GroupLocation::Floating) => true,
-        Some(GroupLocation::Grid | GroupLocation::Popout) => {
-            let Some(group) = find_group(layout, group_id) else {
-                return false;
-            };
-            !group.hidden && !covered_by_maximized(layout, group_id)
-        }
-    }
-}
-
-/// 同一棵分割树里有别的组最大化着，把这个组盖住了
-fn covered_by_maximized(layout: &LayoutState, group_id: &str) -> bool {
-    layout.maximized.as_deref().is_some_and(|max| max != group_id && tree_of(layout, max).is_some() && tree_of(layout, max) == tree_of(layout, group_id))
+    search(layout, |entry| (entry.group.id == group_id).then(|| entry.visible(layout))).unwrap_or(false)
 }
 
 /// 当前所有可见组的前景面板 ID 集合。
 pub fn visible_panels(layout: &LayoutState) -> BTreeSet<String> {
-    all_groups(layout)
-        .into_iter()
-        .filter(|g| is_group_visible(layout, &g.id))
-        .filter_map(|g| g.active.clone())
-        .collect()
+    let mut panels = BTreeSet::new();
+    each_group(layout, |entry| {
+        if entry.visible(layout) && let Some(id) = &entry.group.active {
+            panels.insert(id.clone());
+        }
+    });
+    panels
 }
 
 /// 当前活动组的前景面板 ID。
@@ -291,27 +328,37 @@ fn change_groups(layout: LayoutState, mut change: impl FnMut(GroupNode) -> Group
 
 /// 保证 `maximized` 指向可见的主网格组，`active_group` 指向存在且优先可见的组。
 fn finish(mut layout: LayoutState, prefer: Option<&str>) -> LayoutState {
-    let maximized = layout
-        .maximized
-        .as_deref()
-        .and_then(|id| tree_of(&layout, id).and_then(|_| find_group(&layout, id)).filter(|g| !g.hidden).map(|g| g.id.clone()));
-    layout.maximized = maximized.clone();
-    let groups: Vec<(String, bool, GroupLocation)> = all_groups(&layout)
-        .into_iter()
-        .filter_map(|g| location_of(&layout, &g.id).map(|loc| (g.id.clone(), g.hidden, loc)))
-        .collect();
-    let shown: Vec<&str> =
-        groups.iter().filter(|(id, hidden, _)| !hidden && !covered_by_maximized(&layout, id)).map(|(id, _, _)| id.as_str()).collect();
-
-    let active_group = prefer
-        .and_then(|p| shown.iter().copied().find(|&id| id == p))
-        .or_else(|| shown.first().copied())
-        .or_else(|| prefer.and_then(|p| groups.iter().find(|(id, _, _)| id == p).map(|(id, _, _)| id.as_str())))
-        .or_else(|| groups.first().map(|(id, _, _)| id.as_str()))
-        .map(str::to_owned);
-
-    layout.maximized = maximized;
-    layout.active_group = active_group;
+    // 最大化只覆盖同一棵树。先定位一次，再按阅读顺序选择首个可见组或指定组。
+    let max_tree = layout.maximized.as_deref().and_then(|id| {
+        search(&layout, |entry| {
+            if entry.group.id != id || entry.group.hidden { return None; }
+            match entry.owner {
+                Owner::Grid => Some(None),
+                Owner::Popout(window) => Some(Some(window.id.as_str())),
+                Owner::Floating(..) => None,
+            }
+        })
+    });
+    let mut first = None;
+    let mut preferred = None;
+    let mut visible = None;
+    each_group(&layout, |entry| {
+        let group = entry.group;
+        let id = group.id.as_str();
+        first.get_or_insert(id);
+        if prefer == Some(id) { preferred = Some(id); }
+        let covered = match entry.owner {
+            Owner::Grid => max_tree == Some(None),
+            Owner::Popout(w) => max_tree == Some(Some(w.id.as_str())),
+            Owner::Floating(..) => false,
+        } && layout.maximized.as_deref() != Some(id);
+        if !group.hidden && !covered && (visible.is_none() || prefer == Some(id)) {
+            visible = Some(id);
+        }
+    });
+    let active = visible.or(preferred).or(first).map(str::to_owned);
+    if max_tree.is_none() { layout.maximized = None; }
+    layout.active_group = active;
     layout
 }
 
@@ -617,19 +664,20 @@ pub fn remove_group(layout: &LayoutState, group_id: &str) -> LayoutState {
     ids.into_iter().fold(layout.clone(), |acc, id| remove_panel(&acc, &id))
 }
 
+pub(crate) fn front_group(layout: &LayoutState, id: &str) -> bool {
+    layout.active_group.as_deref() == Some(id) && (!is_floating(layout, id)
+        || layout.floating.last().is_some_and(|window| window.group.id == id))
+}
+
 /// 激活指定面板（切至其组前景、将其组设为活动组，若为浮动组则提至最顶层）。
 pub fn set_active_panel(layout: &LayoutState, panel_id: &str) -> LayoutState {
     let Some(source) = group_of_panel(layout, panel_id) else {
         return layout.clone();
     };
-    let source_id = source.id.clone();
-    let top_floating = layout.floating.last().map(|f| f.group.id.as_str());
-    if source.active.as_deref() == Some(panel_id)
-        && layout.active_group.as_deref() == Some(source_id.as_str())
-        && (!is_floating(layout, &source_id) || top_floating == Some(source_id.as_str()))
-    {
+    if source.active.as_deref() == Some(panel_id) && front_group(layout, &source.id) {
         return layout.clone();
     }
+    let source_id = source.id.clone();
     let changed = change_groups(layout.clone(), |mut each| {
         if each.id == source_id {
             each.active = Some(panel_id.to_owned());
@@ -644,8 +692,7 @@ pub fn set_active_group(layout: &LayoutState, group_id: &str) -> LayoutState {
     if find_group(layout, group_id).is_none() {
         return layout.clone();
     }
-    let top_floating = layout.floating.last().map(|f| f.group.id.as_str());
-    if layout.active_group.as_deref() == Some(group_id) && (!is_floating(layout, group_id) || top_floating == Some(group_id)) {
+    if front_group(layout, group_id) {
         return layout.clone();
     }
     raise_floating(finish(layout.clone(), Some(group_id)), group_id)
@@ -750,20 +797,50 @@ pub fn update_panel(layout: &LayoutState, panel_id: &str, patch: &PanelPatch) ->
     next
 }
 
+/// 编号是进程内从头数的，恢复的布局带着上次的编号：先占住它们，再把重复的（两组同号会互相画错内容）换成新的。
+fn separate_ids(layout: &mut LayoutState) {
+    fn visit(node: &mut LayoutNode, f: &mut dyn FnMut(&mut String, &str)) {
+        match node {
+            LayoutNode::Group(g) => f(&mut g.id, "g"),
+            LayoutNode::Split(s) => {
+                f(&mut s.id, "s");
+                s.children.iter_mut().for_each(|c| visit(c, f));
+            }
+        }
+    }
+    let mut each = |f: &mut dyn FnMut(&mut String, &str)| {
+        if let Some(root) = &mut layout.root {
+            visit(root, f);
+        }
+        layout.floating.iter_mut().for_each(|e| f(&mut e.group.id, "g"));
+        for window in &mut layout.popouts {
+            f(&mut window.id, "w");
+            visit(&mut window.root, f);
+        }
+    };
+    each(&mut |id, _| reserve_id(id));
+    let mut seen = BTreeSet::new();
+    each(&mut |id, prefix| {
+        if id.is_empty() || !seen.insert(id.clone()) {
+            *id = new_id(prefix);
+            seen.insert(id.clone());
+        }
+    });
+}
+
 /// 清洗外部恢复的布局数据：
 /// - 剔除未定义面板的悬挂引用与未被任何组引用的孤儿面板；
 /// - 剔除重复的面板引用（只保留首次出现的位置）；
 /// - 规范化分割树并修复 `active_group` / `maximized`；
+/// - 重复的组、分割、窗口编号换成新的，用过的编号之后不再发给新建的组；
 /// - 若 `popouts_as_floating` 为 `true`，将持久化中的弹出窗口降级为浮动窗口以免重启时突然弹出多个系统窗。
 pub fn sanitize(mut layout: LayoutState, popouts_as_floating: bool) -> LayoutState {
+    separate_ids(&mut layout);
     let valid_ids: BTreeSet<String> = layout.panels.keys().cloned().collect();
     let mut seen = BTreeSet::new();
 
     let mut clean_group = |mut g: GroupNode| -> Option<GroupNode> {
         g.panels.retain(|id| valid_ids.contains(id) && seen.insert(id.clone()));
-        if g.id.is_empty() {
-            g.id = new_id("g");
-        }
         match normalize(Some(LayoutNode::Group(g))) {
             Some(LayoutNode::Group(ok)) => Some(ok),
             _ => None,
@@ -784,9 +861,6 @@ pub fn sanitize(mut layout: LayoutState, popouts_as_floating: bool) -> LayoutSta
         .into_iter()
         .filter_map(|mut window| {
             window.root = normalize(map_groups(Some(window.root), &mut |g| clean_group(g).map(LayoutNode::Group)))?;
-            if window.id.is_empty() {
-                window.id = new_id("w");
-            }
             Some(window)
         })
         .collect();

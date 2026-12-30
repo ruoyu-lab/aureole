@@ -46,9 +46,9 @@ wuff = { workspace = true, optional = true }
 usvg = { workspace = true, optional = true }
 # 字素簇（无障碍按字素簇给文字片段）总是要；`cjk-words` 特性再带上中日文词典
 icu_segmenter = { workspace = true, features = ["compiled_data"] }
-# ICU4X 的数据接口（中日文词典的数据源用它）。开 `logging`：找不到数据时的提示交给 `log`，没人接收时什么都不做；
-# 不开时调试构建里每次都直接打印到标准错误。排版时不带中日文、东南亚文字的分词数据（见 `segmentation.rs`），
-# 排这些文字时 ICU4X 每次都提示"没有这种文字的分词模型"，这是预期的，打字时会刷屏
+# ICU4X 的数据接口（中日文词典的数据源用它，以及排版断点读取编译期内置规则表）。
+# 排版阶段已自行切开连续的复杂脚本段（见 `typeset/breaks.rs`），不再触发 ICU4X 的无模型警告；
+# 开 `logging` 仍可确保异常情况走 `log` 而非直接打到标准错误
 icu_provider = { workspace = true, features = ["logging"] }
 # `tokio` 特性：运行时（多线程）、计时器、网络、同步原语、读写工具，
 # 正是 reqwest、sqlx、tonic 这些库要的；默认不编译

@@ -26,6 +26,8 @@ pub(crate) struct ConfirmButton {
     pub label: Prop<String>,
     pub on_click: Rc<dyn Fn()>,
     pub danger: bool,
+    /// 弹出来时焦点落在它上面，不管它前面还有什么
+    pub focused: bool,
     pub style: Style,
 }
 
@@ -50,13 +52,13 @@ impl Actions {
 
     /// 确认：主要按钮，按平台的习惯摆（文字支持静态或响应式信号/闭包）
     pub fn confirm<S: Into<String> + 'static>(mut self, label: impl IntoProp<S>, on_click: impl Fn() + 'static) -> Self {
-        self.confirm = Some(ConfirmButton { label: crate::text_prop(label), on_click: Rc::new(on_click), danger: false, style: Style::new() });
+        self.confirm = Some(ConfirmButton { label: crate::text_prop(label), on_click: Rc::new(on_click), danger: false, focused: false, style: Style::new() });
         self
     }
 
     /// 危险的确认（删除、退出）：危险色实底（文字支持静态或响应式信号/闭包）
     pub fn confirm_danger<S: Into<String> + 'static>(mut self, label: impl IntoProp<S>, on_click: impl Fn() + 'static) -> Self {
-        self.confirm = Some(ConfirmButton { label: crate::text_prop(label), on_click: Rc::new(on_click), danger: true, style: Style::new() });
+        self.confirm = Some(ConfirmButton { label: crate::text_prop(label), on_click: Rc::new(on_click), danger: true, focused: false, style: Style::new() });
         self
     }
 
@@ -133,9 +135,15 @@ pub(crate) fn confirm_first() -> bool {
 
 /// 确认、取消按平台的顺序接在 `el` 后面。两个按钮的名字是 `{scope}:confirm`、`{scope}:cancel`（测试、开发工具里认它们）
 pub(crate) fn buttons(el: Element, scope: &str, confirm: Option<ConfirmButton>, cancel: Option<CancelButton>) -> Element {
-    let confirm = confirm.map(|ConfirmButton { label, on_click, danger, style }| {
+    let confirm = confirm.map(|ConfirmButton { label, on_click, danger, focused, style }| {
         let b = button(text(label)).name(format!("{scope}:confirm")).on_click(move || on_click());
         let b = if danger { b.danger_primary() } else { b.primary() };
+        let b = if focused {
+            let focus = FocusHandle::new();
+            b.focus_handle(focus).on_mount(move || focus.focus())
+        } else {
+            b
+        };
         b.style(&style)
     });
     let cancel = cancel.map(|CancelButton { label, on_click, style }| {

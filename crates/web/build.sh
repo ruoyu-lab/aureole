@@ -10,9 +10,13 @@ if [ ! -x "$bindgen" ]; then bindgen=wasm-bindgen; fi
 if [ "${AUREOLE_WASM_SIMD:-1}" = 1 ]; then
     export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-feature=+simd128"
 fi
-cargo build -p aureole-web --example browser --release --target wasm32-unknown-unknown
+# 按传输体积优化宿主。逐像素的栅格化与合成保留速度优化。
+CARGO_PROFILE_RELEASE_OPT_LEVEL=s cargo build --locked \
+    --config profile.release.package.aureole-cpu.opt-level=3 \
+    --config profile.release.package.aureole-raster.opt-level=3 \
+    -p aureole-web --example browser --release --target wasm32-unknown-unknown
 mkdir -p "$out"
-"$bindgen" --target web --no-typescript --out-dir "$out" "$target/wasm32-unknown-unknown/release/examples/browser.wasm"
+"$bindgen" --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$out" "$target/wasm32-unknown-unknown/release/examples/browser.wasm"
 cp crates/web/static/* "$out/"
 python3 crates/web/standalone.py "$out"
 printf "%s\n" "$out/index.html" "$target/Aureole-Web.html" "$target/Aureole-Benchmark.html" "$target/Aureole-Profiler.html"

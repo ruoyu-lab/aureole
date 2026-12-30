@@ -53,7 +53,7 @@ pub use filter::{BlendMode, ColorMatrix};
 pub use gradient::{ColorSpace, GradientPaint, GradientShape};
 pub use image::{EXTERNAL_TEXTURE_BASE, IMAGE_ATLAS_ALIGN, IMAGE_ATLAS_LEVELS, ImageData, ImageEncoding, ImageLevel, ImageUpdate};
 pub use limits::{max_texture_size, set_max_texture_size};
-pub use quad::{Clip, LayerTransform, Quad};
+pub use quad::{Clip, LayerTransform, Quad, normalize_radii, sd_rounded_rect};
 pub use shader_feature::{FeatureRange, ShaderFeatures};
 pub use time::{ms, secs};
 pub use viewport::Viewport;

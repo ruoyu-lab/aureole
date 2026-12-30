@@ -145,15 +145,40 @@ impl<T: 'static> Signal<T> {
     /// （在它自己的 [`Signal::with`] 闭包里）也不能原地修改它：这两种情况 panic，读的时候改用 [`Signal::set`]
     #[track_caller]
     pub fn update(&self, f: impl FnOnce(&mut T)) {
+        self.mutate(false, f);
+    }
+
+    #[track_caller]
+    fn mutate(&self, append: bool, f: impl FnOnce(&mut T)) {
         #[cfg(feature = "inspect")]
         let at = std::panic::Location::caller();
         with_runtime(|rt| {
-            if rt.update(self.id, f) {
+            if rt.mutate(self.id, append, f) {
                 #[cfg(feature = "inspect")]
                 rt.note_write(self.id, at);
                 rt.notify(self.id);
             }
         });
+    }
+}
+
+impl<T: 'static> Signal<Vec<T>> {
+    /// 在末尾追加一项并通知订阅者。自动行高的虚拟列表可以复用已有索引。
+    #[track_caller]
+    pub fn push(&self, item: T) {
+        self.mutate(true, |items| items.push(item));
+    }
+
+    /// 在末尾追加一批数据，只通知一次，保留已有行的索引。
+    #[track_caller]
+    pub fn extend(&self, added: impl IntoIterator<Item = T>) {
+        self.mutate(true, |items| items.extend(added));
+    }
+
+    /// 同一个信号两次读出的版本相同且非空时，中间只有末尾追加。
+    #[doc(hidden)]
+    pub fn prefix_revision(&self) -> Option<u32> {
+        with_runtime(|rt| rt.prefix_revision(self.id))
     }
 }
 

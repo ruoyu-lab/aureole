@@ -17,12 +17,19 @@ workspace = true
 # 界面：Session 和默认的向导。打包工具只要包格式，不用带上框架
 default = ["ui"]
 ui = ["dep:aureole"]
+# 仅在应用或独立更新助手中启用，普通安装向导不联网。
+updater = ["dep:reqwest", "dep:ring", "dep:semver", "dep:tempfile", "dep:serde"]
 
 [dependencies]
+reqwest = { workspace = true, optional = true, features = ["blocking", "rustls-tls"] }
+ring = { version = "0.17.14", optional = true }
+semver = { version = "1", optional = true }
+tempfile = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 flate2.workspace = true
 serde_json.workspace = true
 # 不要默认特性：分词词典、字符网格、菜单栏安装程序都用不到，少几 MB
-aureole = { path = "../aureole", version = "0.0.1-beta.8", optional = true, default-features = false, features = ["native"] }
+aureole = { path = "../aureole", version = "0.0.1-beta.9", optional = true, default-features = false, features = ["native"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_Shell"] }
@@ -37,3 +44,8 @@ aureole = { path = "../aureole", default-features = false, features = ["testing"
 name = "aureole-setup"
 path = "src/bin/aureole-setup.rs"
 required-features = ["ui"]
+
+[[bin]]
+name = "aureole-sign-update"
+path = "src/bin/aureole-sign-update.rs"
+required-features = ["updater"]

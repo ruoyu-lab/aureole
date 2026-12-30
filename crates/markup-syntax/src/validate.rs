@@ -136,6 +136,13 @@ fn validate_element(el: &ElementIr, errors: &mut Vec<Diagnostic>) {
         validate_expr(expr, errors);
     }
     validate_declarations(&el.style, true, errors);
+    if el.tag == "span" {
+        let check = |name: &str, value: &str| name == "letter_spacing" && value.contains("var(");
+        let attr = el.attrs.iter().any(|a| matches!(&a.value, ExprIr::Literal(LiteralIr::Str(v), _) if check(&a.name, v)));
+        if attr || el.style.iter().any(|d| check(&d.prop, &d.value)) {
+            errors.push(Diagnostic::new("富文本片段的 letter_spacing 仅支持静态字距，请在富文本父元素上绑定动态字距", el.span));
+        }
+    }
 
     for attr in &el.attrs {
         validate_expr(&attr.value, errors);
@@ -283,9 +290,9 @@ fn keyword_problem(name: &str, word: &str) -> Option<String> {
     None
 }
 
-/// 能写几个值、由生成代码拆开再设的属性（`padding: 4px 10px`、`border: 1px $line`），不按一个值查
+/// 能写几个值、由生成代码拆开再设的属性（`padding: 4px 10px`、`radius: 12 12 0 0`、`border: 1px $line`），不按一个值查
 fn takes_several_values(prop: &str) -> bool {
-    matches!(prop, "padding" | "gap") || schema::is_shorthand_prop(prop)
+    matches!(prop, "padding" | "gap" | "radius") || schema::is_shorthand_prop(prop)
 }
 
 /// 检查静态样式值、主题令牌类型与过渡目标。复杂结构再由核心解析器核对。
@@ -335,6 +342,23 @@ pub fn style_value_problem(prop: &str, value: &str) -> Option<String> {
     let kind = schema::prop_spec(prop)?.kind;
     if kind == PropKind::String {
         return None;
+    }
+    if v.contains("var(") {
+        let refs = match crate::values::variables(v) {
+            Ok(refs) => refs,
+            Err(problem) => return Some(problem),
+        };
+        if !refs.is_empty() {
+            let mut sample = String::new();
+            let mut offset = 0;
+            for var in refs {
+                sample.push_str(&v[offset..var.range.start]);
+                sample.push_str(var.fallback);
+                offset = var.range.end;
+            }
+            sample.push_str(&v[offset..]);
+            return style_value_problem(prop, &sample);
+        }
     }
     if v.contains('$') {
         let mut start = 0;
@@ -581,16 +605,18 @@ fn validate_declarations(decls: &[DeclIr], check_tokens: bool, errors: &mut Vec<
 
 fn validate_selector(sel: &SelectorIr, span: crate::span::Span, errors: &mut Vec<Diagnostic>) {
     for compound in std::iter::once(&sel.head).chain(sel.rest.iter().map(|(_, c)| c)) {
-        if let Some(tag) = &compound.tag
-            && schema::element_spec(tag).is_none()
-            && !schema::is_custom_component(tag)
-        {
-            let mut diag = Diagnostic::new(format!("样式选择器中的未知元素 `{tag}`"), span);
-            if let Some(hint) = schema::suggest(tag, schema::ELEMENTS.iter().map(|e| e.tag)) {
-                diag = diag.with_hint(format!("你是不是想写 `{hint}`？"));
+        compound.visit(&mut |compound| {
+            if let Some(tag) = &compound.tag
+                && schema::element_spec(tag).is_none()
+                && !schema::is_custom_component(tag)
+            {
+                let mut diag = Diagnostic::new(format!("样式选择器中的未知元素 `{tag}`"), span);
+                if let Some(hint) = schema::suggest(tag, schema::ELEMENTS.iter().map(|e| e.tag)) {
+                    diag = diag.with_hint(format!("你是不是想写 `{hint}`？"));
+                }
+                errors.push(diag);
             }
-            errors.push(diag);
-        }
+        });
     }
 }
 

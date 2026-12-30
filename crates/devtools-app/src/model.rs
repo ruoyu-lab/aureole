@@ -20,6 +20,7 @@ use crate::source;
 mod inspector;
 mod elements;
 mod timeline;
+pub use timeline::SlowCause;
 mod actions;
 
 /// 时间线上的事件留这么多条

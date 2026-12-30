@@ -44,6 +44,7 @@ pub fn view(model: Model, id: u64) -> Element {
         .child(header(model, id))
         .child_when(move || !is(SignalKind::Effect), move || part("现在的值", hint, value(model, id)))
         .child(part("关系", move || format!("它读的 → {} → 谁在读", name()), graph(model, id)))
+        .child_when(move || model.signal_detail.with(|s| s.as_ref().is_some_and(|g| g.info.id == id && (g.truncated || !g.edges.is_empty()))), move || indirect(model, id))
         .child_when(move || is(SignalKind::Signal), move || part("写入", "最近 30 秒，时间线“信号”那一道是全部", writes(model, id)))
 }
 
@@ -337,13 +338,14 @@ fn pill(model: Model, link: SignalLink) -> Element {
         None => {
             let target = link.id;
             let name = model.signal_name(link.location.as_ref()).unwrap_or_else(|| {
-                match link.kind {
+                let kind = match link.kind {
                     SignalKind::Memo => "派生值",
                     SignalKind::Effect => "副作用",
                     SignalKind::Stored => "存值",
                     SignalKind::Signal => "信号",
-                }
-                .to_owned()
+                };
+                let at = link.location.as_ref().map_or_else(|| format!("#{target}"), |at| at.short());
+                format!("{kind} · {at}")
             });
             base.on_click(move || model.select(Selection::Signal(target))).child(kind_glyph(link.kind, 16.0, pane, ink2)).child(text(name).max_lines(1).shrink(1).min_width(0))
         }
@@ -399,4 +401,33 @@ fn writes(model: Model, id: u64) -> Element {
         },
     );
     column().child(rect().radius(8).background(theme::band1).clip(true).child(strip)).child(labels).child(list)
+}
+
+/// 每条边都按数据流方向画，端点沿用直接关系的信号跳转和元素定位。
+fn indirect(model: Model, id: u64) -> Element {
+    let links = memo(move || model.signal_detail.with(|detail| {
+        detail.as_ref().filter(|d| d.info.id == id).map(|d| (d.edges.clone(), d.truncated)).unwrap_or_default()
+    }));
+    let expanded = signal(false);
+    column().child_keyed(move || links.get(), move |(edges, limited)| {
+        if edges.is_empty() && !limited { return column(); }
+        let count = edges.len();
+        let mut body = column().gap(8);
+        if limited {
+            body = body.child(text("已限制到四层、每个方向 48 条边。点节点可继续查看。").color(ink3).font_size(12));
+        }
+        if count == 0 { return body; }
+        body.child(theme::small_button("signal-path-toggle", move || {
+            format!("{}间接依赖 · {count} 条", if expanded.get() { "收起" } else { "展开" })
+        }, move || expanded.update(|open| *open = !*open)).width(aureole::max_content()))
+        .child_when(expanded, move || {
+            column().gap(GAP).children(edges.iter().cloned().enumerate().map(|(i, edge)| {
+                row().name(format!("signal-edge-{i}")).align(Align::Center).gap(GAP)
+                    .child(text(format!("{} · {} 层", if edge.downstream { "下游" } else { "上游" }, edge.depth)).font_size(12).color(ink3).shrink(0))
+                    .child(pill(model, edge.source).min_width(0))
+                    .child(text("→").color(ink3).shrink(0))
+                    .child(pill(model, edge.reader).min_width(0))
+            }))
+        })
+    })
 }

@@ -139,6 +139,7 @@ fn viewport(content: impl View, axes: [bool; 2]) -> Element {
 /// 挂载前的滚动设置。视口"视口 → 托架 → 内容"三层：托架和内容不放进视口的子元素，由这里直接拿着，
 /// 挂载时作为视口的第一个子元素挂上，视口记住它们是哪两个节点（不靠位置找）
 pub(crate) struct ScrollOptions {
+    pub text_rows: Option<crate::virtual_list::TextRows>,
     pub axes: [bool; 2],
     pub handle: Option<ScrollHandle>,
     /// 浮层的表面（见 `overlay::scrollable`）：内容放得下时不接滚轮；放得下时也裁剪吗（元素自己要求裁剪）
@@ -151,7 +152,7 @@ pub(crate) struct ScrollOptions {
 
 impl ScrollOptions {
     pub(crate) fn new(axes: [bool; 2], holder: Element, content: Element) -> Self {
-        Self { axes, handle: None, surface: None, holder: Box::new(holder), content: Box::new(content) }
+        Self { text_rows: None, axes, handle: None, surface: None, holder: Box::new(holder), content: Box::new(content) }
     }
 }
 

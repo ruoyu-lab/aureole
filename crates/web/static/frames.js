@@ -81,6 +81,7 @@ export function surface(canvas, gpu, workers = "auto") {
 export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers, dom }) {
     // 只开启分析时读计时器和帧统计。连续动画分批回传，静止前交出尾批。
     if (onFrames) view.set_profiling(true);
+    let visible = true;
     let previous, inputTime, batch = [], sent = 0;
     let pending = null, timer, draw, stopped = false, lastCursor, drawing = false, again = false;
     function cancel() {
@@ -89,6 +90,7 @@ export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers
         clearTimeout(timer);
     }
     function wake() {
+        if (stopped || !visible) return;
         clearTimeout(timer);
         if (drawing) { again = true; return; }
         if (draw && pending === null) pending = requestAnimationFrame(frame);
@@ -96,6 +98,7 @@ export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers
     function failed(reason) {
         if (stopped) return;
         cancel();
+        draw?.stop?.();
         draw = null;
         if (!gpu) return error(reason);
         const device = gpu;
@@ -106,6 +109,7 @@ export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers
     }
     async function frame() {
         pending = null;
+        if (stopped || !visible || !draw) return;
         let completed;
         try {
             const start = onFrames && performance.now();
@@ -117,6 +121,11 @@ export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers
                 drawing = true;
                 try { rendered = await rendered; } finally { drawing = false; }
                 if (stopped) return;
+                if (!visible) {
+                    view.release_caches();
+                    draw?.trim?.();
+                    return;
+                }
             }
             if (onFrames) {
                 const continuous = view.delay() === 0;
@@ -160,8 +169,20 @@ export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers
         });
     }
     return {
+        visible(value) {
+            if (stopped || visible === value) return;
+            visible = value;
+            if (visible) return wake();
+            cancel();
+            previous = inputTime = undefined;
+            again = false;
+            if (!drawing) view.release_caches();
+            draw?.trim?.();
+        },
         attach(canvas) {
+            if (stopped) return;
             try {
+                lastCursor = undefined;
                 if (dom) view.attach_dom();
                 draw = surface(canvas, gpu, workers);
                 wake();
@@ -173,6 +194,7 @@ export function frameLoop(view, gpu, { cursor, replace, error, onFrames, workers
             inputTime ??= at;
         },
         input(method, ...args) {
+            if (stopped) return false;
             const handled = view[method](...args);
             wake();
             return handled;

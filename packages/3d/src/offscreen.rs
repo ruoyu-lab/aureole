@@ -148,7 +148,7 @@ impl OffscreenRenderer3D {
         let gpu = self.device()?;
         let [width, height] = size.map(|v| v.max(1));
         self.surface.render_frame(&gpu, [width, height], self.scale_factor, time)?;
-        self.surface.renderer_mut().finish_gpu_cull_stats(&gpu.device);
+        self.surface.renderer_mut().finish_gpu_cull_stats(&gpu.device)?;
         Ok(())
     }
 
@@ -159,7 +159,7 @@ impl OffscreenRenderer3D {
         let timings = self
             .surface
             .render_frame_profiled(&gpu, size, self.scale_factor, time, SurfaceFormat::Srgb8)?;
-        self.surface.renderer_mut().finish_gpu_cull_stats(&gpu.device);
+        self.surface.renderer_mut().finish_gpu_cull_stats(&gpu.device)?;
         Ok(timings)
     }
 
@@ -217,7 +217,7 @@ impl OffscreenRenderer3D {
             return Ok(gpu);
         }
         self.surface.render_frame_in(&gpu, [width, height], self.scale_factor, time, format)?;
-        self.surface.renderer_mut().finish_gpu_cull_stats(&gpu.device);
+        self.surface.renderer_mut().finish_gpu_cull_stats(&gpu.device)?;
         Ok(gpu)
     }
 }

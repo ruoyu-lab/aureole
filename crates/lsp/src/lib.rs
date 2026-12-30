@@ -6,6 +6,7 @@
 //! - 上下文感知智能补全（元素、基础控件、核心属性与固定枚举值、简写属性、23 个事件、36+6 动态 `$token`、开放 `::part`、`:state`、`@media`、样式路径与同名 `.rs` 绑定）；
 //! - 悬停文档（直接读取框架核心元数据与浅/深色默认 HEX 色值）；
 //! - 跨文件跳转定义（`use`/`<style>`/`@import`、样式类名、`$var` 变量与同名 `.rs` 字段/方法）；
+//! - 类名和 `$var` 在连得到的视图、样式表里一起改名；
 //! - 文档大纲、内联色块与取色器、拼写纠错一键快速修复、代码格式化、语义高亮与代码折叠。
 
 pub mod analysis;
@@ -13,6 +14,7 @@ pub mod catalog;
 pub mod diagnostics;
 pub mod format;
 pub mod position;
+pub mod rename;
 pub mod server;
 pub mod workspace;
 

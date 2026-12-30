@@ -9,7 +9,7 @@ pub(super) struct PreparedFrame {
     pub(super) cam_rev: u64,
     pub(super) camera: Camera3D,
     pub(super) pt_target: u32,
-    #[cfg(feature = "raytracing")]
+    /// 设备能做硬件光线查询（没编进光追时总是 `false`）
     pub(super) hw_ray_query_ok: bool,
     #[cfg(feature = "raytracing")]
     pub(super) pt_options: Option<crate::raytrace::PathTraceOptions>,
@@ -169,7 +169,6 @@ impl Renderer3D {
             cam_rev,
             camera,
             pt_target,
-            #[cfg(feature = "raytracing")]
             hw_ray_query_ok,
             #[cfg(feature = "raytracing")]
             pt_options,

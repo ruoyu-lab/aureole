@@ -100,6 +100,8 @@ fn head(model: Model) -> Element {
         }))
         .child(bar_divider())
         .child(speed_button(model))
+        .child(bar_button("export-recording", "导出最近 30 秒的脱敏诊断和可回放操作", move || crate::recording::export(model),
+            icon("M12 3 V16 M6 10 L12 16 L18 10 M4 15 V21 H20 V15", 14.0)))
         .child(rect().grow(1))
         .child(
             row()

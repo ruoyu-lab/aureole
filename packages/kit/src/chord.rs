@@ -1,6 +1,6 @@
 //! 快捷键怎么写给人看：`CmdOrCtrl+Shift+N` 在 macOS 上是 ⇧⌘N，在 Windows、Linux 上是 Ctrl+Shift+N。
 
-use aureole::{Key, KeyEvent, Modifiers, NamedKey};
+use aureole::{Chord, Key, KeyEvent, Modifiers, NamedKey};
 
 /// `chord` 按此刻平台的习惯拆成按键列表，并返回当前是否 macOS 风格（决定按键胶囊之间是否显示 `+`）。
 /// 不是组合键的写法（已经写好的 `⌘E`、单个字）按单项原样返回
@@ -12,25 +12,19 @@ pub fn chord_tokens(chord: &str) -> (Vec<String>, bool) {
     if trimmed.is_empty() {
         return (Vec::new(), mac);
     }
-    let keys: Vec<&str> = trimmed.split('+').map(str::trim).collect();
-    let Some((key, modifiers)) = keys.split_last() else { return (vec![trimmed.to_owned()], mac) };
-    // 按着的键，按各平台排的顺序（macOS 用 ⌘、Windows 用 Win、Linux 用 Super）
+    let Some(parsed) = Chord::parse(trimmed) else { return (vec![trimmed.to_owned()], mac) };
+    let (key, modifiers) = parsed.resolve();
+    let held = [modifiers.has_control(), modifiers.has_alt(), modifiers.has_shift(), modifiers.has_super()];
     const MAC: [&str; 4] = ["⌃", "⌥", "⇧", "⌘"];
     const WINDOWS: [&str; 4] = ["Ctrl", "Alt", "Shift", "Win"];
     const LINUX: [&str; 4] = ["Ctrl", "Alt", "Shift", "Super"];
-    let mut held = [false; 4];
-    for modifier in modifiers {
-        let at = match modifier.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => 0,
-            "alt" | "option" => 1,
-            "shift" => 2,
-            "cmd" | "command" | "super" | "meta" => 3,
-            "cmdorctrl" | "commandorcontrol" | "primary" => if mac { 3 } else { 0 },
-            _ => return (vec![trimmed.to_owned()], mac),
-        };
-        held[at] = true;
-    }
-    let key = key_label(key, mac);
+    let key = match key {
+        Key::Named(k) => key_label(k, mac),
+        Key::Character(s) if s.as_str() == "+" => "+".to_owned(),
+        // 解析时用于匹配的小写字符可能已展开为多个码点，显示保留用户输入的单键。
+        Key::Character(_) => printable(trimmed.rsplit('+').next().unwrap().trim()),
+        _ => unreachable!("组合键只有命名键和字符键"),
+    };
     let names = if mac {
         MAC
     } else if windows {
@@ -53,26 +47,14 @@ pub fn chord_label(chord: &str) -> String {
 /// 单独按修饰键或不可录入键时返回 `None`
 pub fn chord_from_event(e: &KeyEvent) -> Option<String> {
     let key_part = match &e.base {
-        Key::Named(named) => {
-            if is_modifier_key(*named) {
-                return None;
-            }
-            named.name().to_owned()
-        }
-        Key::Character(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                if s.contains(' ') { "Space".to_owned() } else { return None }
-            } else if trimmed == "+" {
-                "Plus".to_owned()
-            } else if trimmed.chars().count() == 1 {
-                trimmed.to_uppercase()
-            } else {
-                trimmed.to_owned()
-            }
-        }
-        Key::Dead(_) | Key::Unidentified => return None,
+        Key::Named(key) => key.name().to_owned(),
+        Key::Character(s) if s.as_str() == " " => "Space".to_owned(),
+        Key::Character(s) if s.as_str() == "+" => "Plus".to_owned(),
+        Key::Character(s) if s.chars().count() == 1 && !s.trim().is_empty() => printable(s),
+        _ => return None,
     };
+    // 只记录可以交还给实际快捷键分发器的键。修饰键、死键与未支持的命名键不能独立登记。
+    Chord::parse(&key_part)?;
 
     let mac = aureole::conventions().primary_modifier == Modifiers::SUPER;
     let m = e.modifiers;
@@ -97,40 +79,25 @@ pub fn chord_from_event(e: &KeyEvent) -> Option<String> {
     Some(parts.join("+"))
 }
 
-fn is_modifier_key(k: NamedKey) -> bool {
-    matches!(
-        k,
-        NamedKey::Alt
-            | NamedKey::AltGraph
-            | NamedKey::CapsLock
-            | NamedKey::Control
-            | NamedKey::Fn
-            | NamedKey::FnLock
-            | NamedKey::NumLock
-            | NamedKey::ScrollLock
-            | NamedKey::Shift
-            | NamedKey::Symbol
-            | NamedKey::SymbolLock
-            | NamedKey::Meta
-            | NamedKey::Hyper
-            | NamedKey::Super
-    )
+// 某些字符（例如 ß）转成大写后变成多个字符，不能再作为一个键解析。
+fn printable(text: &str) -> String {
+    if text.is_ascii() { return text.to_ascii_uppercase(); }
+    let upper = text.to_uppercase();
+    if upper.chars().count() == 1 && upper.to_lowercase() == text.to_lowercase() { upper }
+    else { text.to_owned() }
 }
 
-fn key_label(key: &str, mac: bool) -> String {
-    let named = match key.to_ascii_lowercase().as_str() {
-        "up" | "arrowup" => "↑",
-        "down" | "arrowdown" => "↓",
-        "left" | "arrowleft" => "←",
-        "right" | "arrowright" => "→",
-        "enter" | "return" if mac => "↩",
-        "escape" | "esc" => if mac { "⎋" } else { "Esc" },
-        "backspace" if mac => "⌫",
-        "delete" | "del" if mac => "⌦",
-        "space" if mac => return crate::texts::with_kit_texts(|t| t.space_key.clone()),
-        "plus" => "+",
-        _ if key.chars().count() == 1 => return key.to_uppercase(),
-        _ => key,
-    };
-    named.to_owned()
+fn key_label(key: NamedKey, mac: bool) -> String {
+    match key {
+        NamedKey::ArrowUp => "↑",
+        NamedKey::ArrowDown => "↓",
+        NamedKey::ArrowLeft => "←",
+        NamedKey::ArrowRight => "→",
+        NamedKey::Enter if mac => "↩",
+        NamedKey::Escape => if mac { "⎋" } else { "Esc" },
+        NamedKey::Backspace if mac => "⌫",
+        NamedKey::Delete if mac => "⌦",
+        NamedKey::Space if mac => return crate::texts::with_kit_texts(|t| t.space_key.clone()),
+        _ => key.name(),
+    }.to_owned()
 }

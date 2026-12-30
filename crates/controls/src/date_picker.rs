@@ -8,7 +8,7 @@ use super::calendar::{CalendarOptions, CalendarTexts, Pick, calendar_options, ca
 use super::picker::{PickerValue, Shell, field_with_popup, line_icon};
 use super::{Changes, Flag};
 use aureole_core::{
-    ChangeSource, Date, Dismiss, Element, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, Prop, Style, VectorPath, View, Weekday,
+    ChangeSource, Date, Dismiss, Element, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, Prop, Style, View, Weekday,
 };
 
 /// 把日期写成文字
@@ -59,11 +59,6 @@ pub struct DatePicker<V> {
     button: Style,
     /// 元素的方法，建好元素时用上
     after: crate::ElementCalls,
-}
-
-/// 日历的图标（24 的画布）
-fn calendar_icon() -> VectorPath {
-    VectorPath::svg("M5 6 H19 V20 H5 Z M5 10.5 H19 M9 3.5 V7.5 M15 3.5 V7.5").view_box(0.0, 0.0, 24.0, 24.0)
 }
 
 element_methods!([V: PickerValue<Date>] DatePicker<V>);
@@ -162,7 +157,7 @@ impl<V: PickerValue<Date>> DatePicker<V> {
         let focus = focus.unwrap_or_default();
         let open = signal(false);
         let icon_name = options.texts.open.clone();
-        let options = Rc::new(CalendarOptions { panel: aureole_core::Style::new().shadow(aureole_core::theme::metrics().overlay_shadow).extend(&options.panel), ..options });
+        let options = Rc::new(options);
         let shown = {
             let format = format.clone();
             move |v: &V| v.picked().map_or_else(String::new, |d| format(d))
@@ -227,7 +222,7 @@ impl<V: PickerValue<Date>> DatePicker<V> {
             draft,
             placeholder,
             commit,
-            icon: line_icon(calendar_icon()),
+            icon: line_icon(crate::icons::CALENDAR.clone()),
             icon_name,
             report,
             popup,

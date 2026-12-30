@@ -1234,7 +1234,7 @@ impl Tree {
                 filter: crate::visual_effects::Filter::NONE,
                 sticky: None, depth: None,
             });
-            let mut quad = Quad::new(rect.x, rect.y, rect.width, rect.height).radius(s.bar_thickness() * 0.5).fill(s.bar.unwrap_or(self.paint.colors().scrollbar));
+            let mut quad = Quad::new(rect.x, rect.y, rect.width, rect.height).radius(s.bar_thickness() * 0.5).fill(s.bar.unwrap_or_else(|| self.colors_for(id).scrollbar));
             quad.layer = layers.len() as u32;
             quad.clip = clip;
             list.quads.push(quad);

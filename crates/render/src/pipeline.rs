@@ -1,19 +1,17 @@
 //! 管线：图元着色器（`fs_main`）、带滤镜 / 遮罩 / 混合模式的分组合成（`fs_composite`）、模糊、自定义着色器（`fs_custom`），
 //! 都按目标格式和着色器特性（[`ShaderFeatures`]）分成变体，第一次用到时创建，之后缓存着。
-//! 建渲染器时一条管线都不编译：第一帧用到哪条编哪条（一般只有窗口表面格式上什么都不开的那一条），
-//! 窗口的渲染器在第一帧画完以后把常用的几种放到后台线程上先编译好（[`Pipelines::precompile`]），
-//! 第一次出现投影、分组、模糊的那一帧不用当场编译。
+//! 内置管线的绑定布局固定，同设备的窗口按入口、输出格式、特性共享编译结果。窗口创建期间
+//! 优先预编译基础图元管线，与首帧布局重叠。未命中时由最先使用的线程编译，其他线程只等同一个变体。
+//! 自定义着色器及其管线仍由各自的渲染器管理。
 //!
 //! 着色器特性是 `quad.wgsl` 里的管线常量（`override`）：一段少用的代码只编进要它的变体，平常的变体不为它多占寄存器。
 //! 规划按绘制区间选变体，所以一帧里可能同时用到几种。每加一种特性变体数就翻一倍，一种目标格式上一个入口的变体数
 //! 有上限（[`MAX_VARIANTS_PER_FORMAT`]）：新的效果要么做成离屏的通道（`pass.rs`），要么占一个特性位，
 //! 不往 `fs_main` 里加常开的分支。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
 use scene::ShaderFeatures;
@@ -65,7 +63,7 @@ pub(crate) enum Entry {
 /// 一条管线：入口、目标格式、着色器特性
 pub(crate) type Key = (Entry, wgpu::TextureFormat, ShaderFeatures);
 
-/// 窗口的渲染器第一帧画完以后在后台先编译的管线（目标是窗口表面的格式 `format`），按用到的可能性排：
+/// 窗口基础图元之后在后台编译的常用管线（目标是窗口表面的格式 `format`），按用到的可能性排：
 /// 投影、内阴影（`RICH_SHAPES`）最常见，然后是分组的内容和合成、模糊、分组里的投影
 pub(crate) fn common(format: wgpu::TextureFormat) -> [Key; 6] {
     [
@@ -86,15 +84,27 @@ pub(crate) fn shader_module(device: &wgpu::Device, label: &str, source: wgpu::Sh
     module
 }
 
-/// 每台设备共用两份内置着色器。管线仍按渲染器自己的布局和格式创建。
+type Slot = Arc<OnceLock<wgpu::RenderPipeline>>;
+
+/// 由 Gpu 持有。换设备时一定创建新的表，不能沿用旧设备的句柄。
 #[derive(Default)]
 pub(crate) struct Modules {
-    quad: std::sync::OnceLock<wgpu::ShaderModule>,
-    blur: std::sync::OnceLock<wgpu::ShaderModule>,
-    warmup: std::sync::OnceLock<()>,
+    quad: OnceLock<wgpu::ShaderModule>,
+    blur: OnceLock<wgpu::ShaderModule>,
+    warmup: OnceLock<()>,
+    variants: Mutex<HashMap<Key, Slot>>,
 }
 
 impl Modules {
+    fn slot(&self, key: Key) -> Slot {
+        let mut slots = self.variants.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.entry(key).or_default().clone()
+    }
+
+    fn ready(&self, key: &Key) -> bool {
+        self.variants.lock().unwrap_or_else(PoisonError::into_inner).get(key).is_some_and(|slot| slot.get().is_some())
+    }
+
     fn quad(&self, device: &wgpu::Device) -> &wgpu::ShaderModule {
         self.quad.get_or_init(|| shader_module(device, "quad", wgpu::ShaderSource::Wgsl(QUAD_SHADER.into())))
     }
@@ -130,6 +140,13 @@ pub(crate) struct Sources {
 }
 
 impl Sources {
+    fn pipeline(&self, device: &wgpu::Device, key: Key) -> wgpu::RenderPipeline {
+        // 编译不持有全表的锁。初始化期间若发生 panic，OnceLock 允许恢复线程重试。
+        self.modules.slot(key).get_or_init(|| {
+            self.create(device, key)
+        }).clone()
+    }
+
     /// 编译一条管线
     fn create(&self, device: &wgpu::Device, (entry, format, features): Key) -> wgpu::RenderPipeline {
         let cache = self.cache();
@@ -164,88 +181,62 @@ pub(crate) struct Pipelines {
     built: HashMap<Key, wgpu::RenderPipeline>,
     /// 按源码的散列
     custom: HashMap<u64, Custom>,
-    /// 后台线程在先编译的
-    background: Option<Background>,
-    /// 一共编译了几条（这个线程上当场编的，加上后台编好的），测试看有没有重复编译
-    compiled: Arc<AtomicUsize>,
-}
-
-/// 后台的编译：排着的、正在编的，编好的从通道交回来
-struct Background {
-    queue: Arc<Mutex<Queue>>,
-    done: Receiver<(Key, wgpu::RenderPipeline)>,
-}
-
-#[derive(Default)]
-struct Queue {
-    waiting: VecDeque<Key>,
-    building: Option<Key>,
+    // 后台任务只持弱引用，关闭所属窗口后不再启动新的编译。
+    owner: Arc<()>,
+    background: Option<std::thread::JoinHandle<()>>,
+    first_submit: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl Pipelines {
-    /// 一条管线都不编译：第一次用到时再编
     pub fn new(sources: Sources) -> Self {
-        Self { sources, built: HashMap::new(), custom: HashMap::new(), background: None, compiled: Arc::default() }
+        Self {
+            sources, built: HashMap::new(), custom: HashMap::new(),
+            owner: Arc::new(()), background: None, first_submit: None,
+        }
     }
 
-    /// 这个入口在 `format` 的目标上带 `features` 的管线，第一次用到时创建。后台正在编它时等它编完，
-    /// 还排着时从队列里拿出来当场编
     pub fn get(&mut self, device: &wgpu::Device, entry: Entry, format: wgpu::TextureFormat, features: ShaderFeatures) -> &wgpu::RenderPipeline {
         let key = (entry, format, features);
-        if !self.built.contains_key(&key) {
-            let pipeline = self.take_background(key).unwrap_or_else(|| {
-                self.compiled.fetch_add(1, Ordering::Relaxed);
-                self.sources.create(device, key)
-            });
-            self.built.insert(key, pipeline);
-        }
-        &self.built[&key]
+        self.built.entry(key).or_insert_with(|| self.sources.pipeline(device, key))
     }
 
-    /// 在后台线程上把 `keys` 里还没有的管线先编译好（同一个设备上几个线程同时建管线是允许的）。
-    /// 编好的下次 [`Self::get`] 时收下；渲染器释放时还没开始编的不再编
-    pub fn precompile(&mut self, device: &wgpu::Device, keys: impl IntoIterator<Item = Key>) {
-        let waiting: VecDeque<Key> = keys.into_iter().filter(|key| !self.built.contains_key(key)).collect();
-        if waiting.is_empty() || self.background.is_some() {
-            return;
-        }
-        let queue = Arc::new(Mutex::new(Queue { waiting, building: None }));
-        let (send, done) = mpsc::channel();
-        let job = Job { device: device.clone(), sources: self.sources.clone(), queue: queue.clone(), send, compiled: self.compiled.clone() };
-        match std::thread::Builder::new().name("pipelines".into()).spawn(move || job.run()) {
-            Ok(_) => self.background = Some(Background { queue, done }),
-            // 开不了线程：第一次用到时照样当场编
+    /// 首帧只抢先编译基础图元。驱动可能串行编译，其他变体留到提交后，首帧真用到时仍可按需创建。
+    pub fn precompile(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        let primary = (Entry::Quad, format, ShaderFeatures::NONE);
+        if self.background.is_some() || (self.sources.modules.ready(&primary)
+            && common(format).iter().all(|key| self.sources.modules.ready(key))) { return; }
+        let sources = self.sources.clone();
+        let owner = Arc::downgrade(&self.owner);
+        let device = device.clone();
+        let (submit, submitted) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new().name("pipelines".into()).spawn(move || {
+            let start = Instant::now();
+            sources.pipeline(&device, primary);
+            let primary_time = start.elapsed();
+            // 窗口在第一帧之前关闭时，发送端随渲染器销毁，线程直接退出。
+            if submitted.recv().is_err() { return; }
+            let start = Instant::now();
+            for key in common(format) {
+                if owner.strong_count() == 0 { break; }
+                sources.pipeline(&device, key);
+            }
+            tracing::debug!(target: COMPILE_LOG, "预编译基础图元 {:.1} ms，常用变体 {:.1} ms",
+                primary_time.as_secs_f64() * 1000.0, start.elapsed().as_secs_f64() * 1000.0);
+            sources.save();
+        });
+        match worker {
+            Ok(handle) => {
+                self.first_submit = Some(submit);
+                self.background = Some(handle);
+            }
             Err(error) => tracing::warn!("开不了预编译管线的线程：{error}"),
         }
     }
 
-    /// 收下后台编好的；`key` 正在后台编时等它，还排着时从队列里拿掉（由调用方当场编）
-    fn take_background(&mut self, key: Key) -> Option<wgpu::RenderPipeline> {
-        let background = self.background.as_ref()?;
-        // 先从队列里拿掉（后台不会再开始编它），看它是不是正在编
-        let in_flight = {
-            let mut queue = background.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            queue.waiting.retain(|k| *k != key);
-            queue.building == Some(key)
-        };
-        // 后台交回一条以后才去拿下一条：上面看到的不是它，它就已经在通道里了（或者从来没在后台编过）
-        while let Ok((done, pipeline)) = background.done.try_recv() {
-            self.built.insert(done, pipeline);
+    pub fn submitted(&mut self) {
+        if let Some(submit) = self.first_submit.take() {
+            let _ = submit.try_send(());
         }
-        if let Some(pipeline) = self.built.remove(&key) {
-            return Some(pipeline);
-        }
-        if !in_flight {
-            return None;
-        }
-        // 正在编：等它（后台线程出错退出时通道断开，当场编）
-        while let Ok((done, pipeline)) = background.done.recv() {
-            if done == key {
-                return Some(pipeline);
-            }
-            self.built.insert(done, pipeline);
-        }
-        None
     }
 
     /// 自定义着色器（WGSL 源码）在 `format` 的目标上带 `features` 的管线，第一次用到时编译；
@@ -276,44 +267,7 @@ impl Pipelines {
 }
 
 impl Drop for Pipelines {
-    /// 渲染器不要了：还没开始编的不再编（正在编的那一条编完，交不出去，后台线程结束）；当场编过的存进磁盘缓存
     fn drop(&mut self) {
-        if let Some(background) = &self.background {
-            background.queue.lock().unwrap_or_else(PoisonError::into_inner).waiting.clear();
-        }
-        self.sources.save();
-    }
-}
-
-/// 后台线程：按队列的顺序一条条编，编好交回去
-struct Job {
-    device: wgpu::Device,
-    sources: Sources,
-    queue: Arc<Mutex<Queue>>,
-    send: Sender<(Key, wgpu::RenderPipeline)>,
-    compiled: Arc<AtomicUsize>,
-}
-
-impl Job {
-    fn run(self) {
-        let start = Instant::now();
-        let mut count = 0;
-        loop {
-            let key = {
-                let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                queue.building = queue.waiting.pop_front();
-                queue.building
-            };
-            let Some(key) = key else { break };
-            self.compiled.fetch_add(1, Ordering::Relaxed);
-            let pipeline = self.sources.create(&self.device, key);
-            count += 1;
-            // 渲染器已经释放：不用再编了
-            if self.send.send((key, pipeline)).is_err() {
-                break;
-            }
-        }
-        tracing::debug!(target: COMPILE_LOG, "后台预编译了 {count} 条管线：{:.1} ms", start.elapsed().as_secs_f64() * 1000.0);
         self.sources.save();
     }
 }

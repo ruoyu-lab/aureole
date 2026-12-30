@@ -557,6 +557,29 @@ impl std::fmt::Display for ChildPositionIr {
     }
 }
 
+/// 限制同一元素的逻辑伪类。多个分支共享一条规则，不做笛卡尔展开。
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SelectorGroupIr {
+    /// 任选一项。
+    Is(Vec<CompoundSelectorIr>),
+    /// 任选一项且不计入权重。
+    Where(Vec<CompoundSelectorIr>),
+    /// 排除每个分支。
+    Not(Vec<CompoundSelectorIr>),
+}
+
+impl SelectorGroupIr {
+    /// 伪类名，不带冒号。
+    pub fn name(&self) -> &'static str {
+        match self { Self::Is(_) => "is", Self::Where(_) => "where", Self::Not(_) => "not" }
+    }
+
+    /// 保留声明顺序的分支列表。
+    pub fn branches(&self) -> &[CompoundSelectorIr] {
+        match self { Self::Is(v) | Self::Where(v) | Self::Not(v) => v }
+    }
+}
+
 /// 复合选择器（作用在同一个元素上）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CompoundSelectorIr {
@@ -566,10 +589,8 @@ pub struct CompoundSelectorIr {
     pub part: Option<String>,
     /// 类名列表（不含 `.`）
     pub classes: Vec<String>,
-    /// 排除的类。
-    pub excluded_classes: Vec<String>,
-    /// 排除的动态状态。
-    pub excluded_states: Vec<StateIr>,
+    /// 附加的逻辑伪类，每项必须同时满足。
+    pub groups: Vec<SelectorGroupIr>,
     /// 结构位置列表。
     pub positions: Vec<ChildPositionIr>,
     /// 状态列表
@@ -577,6 +598,14 @@ pub struct CompoundSelectorIr {
 }
 
 impl CompoundSelectorIr {
+    /// 遍历此复合段及其嵌套组里的全部分支，供静态校验和符号索引复用。
+    pub fn visit(&self, f: &mut impl FnMut(&Self)) {
+        f(self);
+        for branch in self.groups.iter().flat_map(SelectorGroupIr::branches) {
+            branch.visit(f);
+        }
+    }
+
     /// 合并另一个复合选择器到当前选择器上（用于 `&` 嵌套拼接，如 `.card` + `&:hover.active`）。
     pub fn merge_from(&mut self, other: &Self) {
         if self.tag.is_none() {
@@ -590,8 +619,7 @@ impl CompoundSelectorIr {
                 self.classes.push(c.clone());
             }
         }
-        self.excluded_classes.extend(other.excluded_classes.iter().cloned());
-        self.excluded_states.extend(other.excluded_states.iter().copied());
+        self.groups.extend(other.groups.iter().cloned());
         for p in &other.positions {
             if !self.positions.contains(p) {
                 self.positions.push(*p);

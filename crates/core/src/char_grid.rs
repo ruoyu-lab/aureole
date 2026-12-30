@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
-use reactive::{Signal, detached, signal};
+use reactive::{OwnedScope, Signal, signal};
 use scene::{Color, Quad};
 use unicode_width::UnicodeWidthChar;
 
@@ -510,6 +510,7 @@ impl Row {
 }
 
 struct GridData {
+    _scope: OwnedScope,
     cols: usize,
     rows: Vec<Row>,
     next_version: u64,
@@ -548,7 +549,11 @@ pub struct CharGrid {
 impl CharGrid {
     /// `cols` 列、`rows` 行的空网格，插入点在左上角
     pub fn new(cols: usize, rows: usize) -> Self {
+        // 多个视图可以共享一个网格。最后一个句柄释放时，两项信号一起回收。
+        let scope = OwnedScope::new();
+        let (version, cell_size) = scope.run(|| (signal(0u64), signal(None)));
         let mut data = GridData {
+            _scope: scope,
             cols,
             rows: Vec::with_capacity(rows),
             next_version: 1,
@@ -564,9 +569,6 @@ impl CharGrid {
             let version = data.bump();
             data.rows.push(Row::new(cols, version));
         }
-        // 网格可以比创建它的作用域活得久（放在应用状态里），信号不归任何作用域
-        let version = detached(|| signal(0u64));
-        let cell_size = detached(|| signal(None));
         Self { data: Rc::new(RefCell::new(data)), version, cell_size }
     }
 

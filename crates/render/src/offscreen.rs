@@ -123,8 +123,14 @@ impl Offscreen {
 
     /// 改变目标大小和缩放系数（渲染器和它的缓存保留）
     pub fn resize(&mut self, gpu: &Gpu, viewport: Viewport) {
-        self.readback = None;
-        self.texture = target(gpu, viewport, self.format);
+        if (viewport.width, viewport.height) != (self.viewport.width, self.viewport.height) {
+            // 行对齐后恰好等大的回读缓冲可跨尺寸复用。缩小窗口时不滞留多余的显存。
+            let bytes = readback_size(viewport, self.format);
+            if self.readback.as_ref().is_some_and(|buffer| buffer.size() != bytes) {
+                self.readback = None;
+            }
+            self.texture = target(gpu, viewport, self.format);
+        }
         self.viewport = viewport;
     }
 
@@ -191,6 +197,11 @@ pub(crate) fn read_pixels(gpu: &Gpu, texture: &wgpu::Texture, viewport: Viewport
     })
 }
 
+fn readback_size(viewport: Viewport, format: wgpu::TextureFormat) -> u64 {
+    let row = viewport.width * format.block_copy_size(None).unwrap_or(4);
+    u64::from(row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)) * u64::from(viewport.height)
+}
+
 // 在同一离屏目标上复用回读缓冲。失败时直接丢弃，避免下次复用一个映射状态未知的缓冲。
 fn read_pixels_cached(
     gpu: &Gpu,
@@ -209,7 +220,7 @@ fn read_pixels_cached(
     let readback = cached.unwrap_or_else(|| {
         gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("offscreen readback"),
-            size: u64::from(padded_row) * u64::from(height),
+            size: readback_size(viewport, texture.format()),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })

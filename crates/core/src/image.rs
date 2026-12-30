@@ -104,7 +104,8 @@ pub(crate) struct SourceKey {
 enum KeyKind {
     File(Arc<Path>),
     Memory(usize, usize),
-    Rgba(usize, usize, u32),
+    Rgba(usize, usize, u32, u32),
+    RgbaF32(usize, usize, u32, u32),
 }
 
 impl ImageSource {
@@ -148,8 +149,8 @@ impl ImageSource {
             SourceKind::File(path) => KeyKind::File(path.clone()),
             SourceKind::Bytes(bytes) => KeyKind::Memory(bytes.as_ptr() as usize, bytes.len()),
             SourceKind::Static(bytes) => KeyKind::Memory(bytes.as_ptr() as usize, bytes.len()),
-            SourceKind::Rgba { width, pixels, .. } => KeyKind::Rgba(pixels.as_ptr() as usize, pixels.len(), *width),
-            SourceKind::RgbaF32 { width, pixels, .. } => KeyKind::Rgba(pixels.as_ptr() as usize, pixels.len() * 4, *width),
+            SourceKind::Rgba { width, height, pixels } => KeyKind::Rgba(pixels.as_ptr() as usize, pixels.len(), *width, *height),
+            SourceKind::RgbaF32 { width, height, pixels } => KeyKind::RgbaF32(pixels.as_ptr() as usize, pixels.len(), *width, *height),
         };
         SourceKey { kind, max_size: self.max_size, revision: self.revision }
     }
@@ -162,8 +163,8 @@ impl ImageSource {
             (SourceKind::File(a), SourceKind::File(b)) => Arc::ptr_eq(a, b),
             (SourceKind::Bytes(a), SourceKind::Bytes(b)) => Arc::ptr_eq(a, b),
             (SourceKind::Static(a), SourceKind::Static(b)) => std::ptr::eq(*a, *b),
-            (SourceKind::Rgba { width: aw, pixels: a, .. }, SourceKind::Rgba { width: bw, pixels: b, .. }) => aw == bw && Arc::ptr_eq(a, b),
-            (SourceKind::RgbaF32 { width: aw, pixels: a, .. }, SourceKind::RgbaF32 { width: bw, pixels: b, .. }) => aw == bw && Arc::ptr_eq(a, b),
+            (SourceKind::Rgba { width: aw, height: ah, pixels: a }, SourceKind::Rgba { width: bw, height: bh, pixels: b }) => aw == bw && ah == bh && Arc::ptr_eq(a, b),
+            (SourceKind::RgbaF32 { width: aw, height: ah, pixels: a }, SourceKind::RgbaF32 { width: bw, height: bh, pixels: b }) => aw == bw && ah == bh && Arc::ptr_eq(a, b),
             _ => false,
         };
         data && self.max_size == other.max_size
@@ -410,7 +411,7 @@ pub struct ImageCacheStats {
     pub bytes: u64,
     /// 没人用、但还留着的解码结果（再用到时不用重新解码）
     pub retained_images: usize,
-    /// 留着的解码结果占多少字节
+    /// 留存的解码结果与它们持有的内存来源共占多少字节
     pub retained_bytes: u64,
     /// 一共解码成功了几张
     pub decoded_images: usize,
@@ -423,9 +424,9 @@ pub fn image_cache_stats() -> ImageCacheStats {
     loader::stats()
 }
 
-/// 没人用的解码结果最多留多少字节（默认 64MB），超出时先丢最久没用的；0 表示不留
+/// 未使用图片的解码结果和内存来源合计最多留多少字节（移动端默认 32 MiB，桌面默认 64 MiB），超出时先丢最久没用的；0 表示不留
 pub fn set_image_cache_budget(bytes: u64) {
-    loader::set_budget(bytes as usize);
+    loader::set_budget(usize::try_from(bytes).unwrap_or(usize::MAX));
 }
 
 /// 清空不再被元素引用的已解码图片留存缓存（预算不变，正在显示的图片不受影响）
@@ -821,8 +822,8 @@ pub(crate) struct ImageSystem {
     /// 图片图集边长，0 表示还没建
     atlas_size: u32,
     shelves: Shelves,
-    /// 动图卸载后空出来的图集位置（按存储大小），同样大小的动图再挂载时直接用，虚拟列表来回滚动不用重新装箱
-    spare: Vec<([u32; 2], [u32; 2])>,
+    /// 只保留已卸载图片的坐标。相同存储尺寸的图可直接复用该块，各级 mip 都会重写。
+    spare: HashMap<[u32; 2], Vec<[u32; 2]>>,
     next_texture: u32,
     next_player: u64,
     updates: Vec<AtlasUpdate>,
@@ -918,19 +919,11 @@ impl ImageSystem {
         }
     }
 
-    /// 元素不再显示这个 SVG 文件：没人用的位图放掉，单独的纹理释放（图集里的位置在下次重新装箱时收回）
+    /// 元素不再显示这个 SVG 文件：放掉它引用的内嵌图片
     #[cfg(feature = "svg")]
     fn hide_embedded(&mut self, document: &svg::SvgDocument) {
         for embedded in &document.images {
-            let key = Key::Embedded(embedded.id);
-            let Some(entry) = self.images.get_mut(&key) else { continue };
-            entry.users -= 1;
-            if entry.users == 0
-                && let Some(entry) = self.images.remove(&key)
-                && let Some(Slot::Texture(id)) = entry.slot
-            {
-                self.updates.push(AtlasUpdate::Image(ImageUpdate::Release { id }));
-            }
+            self.release_key(Key::Embedded(embedded.id));
         }
     }
 
@@ -943,12 +936,17 @@ impl ImageSystem {
     /// 元素不再播放这个动图：放掉它的 GPU 位置（图集里的位置留给同样大小的动图）
     fn stop(&mut self, block: &mut ImageBlock) {
         let Some(player) = block.player.take() else { return };
-        let Some(entry) = self.images.remove(&player.key) else { return };
+        if let Some(entry) = self.images.remove(&player.key) {
+            self.recycle(entry);
+        }
+    }
+
+    fn recycle(&mut self, entry: TreeImage) {
         match entry.slot {
             Some(Slot::Texture(id)) => self.updates.push(AtlasUpdate::Image(ImageUpdate::Release { id })),
             Some(Slot::Atlas(at)) => {
-                if let Some(frame) = entry.frame {
-                    self.spare.push((frame.storage(), at));
+                if let Some(data) = entry.data() {
+                    self.spare.entry(data.storage()).or_default().push(at);
                 }
             }
             None => {}
@@ -973,7 +971,7 @@ impl ImageSystem {
         self.images.entry(Key::Image(image.id())).or_insert(entry).users += 1;
     }
 
-    /// 这棵树里没人用了：释放单独的纹理（图集里的位置在下次重新装箱时收回）
+    /// 这棵树里没人用了：释放单独纹理，回收图集位置
     fn release(&mut self, image: &ImageRef) {
         self.release_key(Key::Image(image.id()));
     }
@@ -984,9 +982,7 @@ impl ImageSystem {
         entry.users -= 1;
         if entry.users == 0 {
             let entry = self.images.remove(&key).expect("刚查到");
-            if let Some(Slot::Texture(id)) = entry.slot {
-                self.updates.push(AtlasUpdate::Image(ImageUpdate::Release { id }));
-            }
+            self.recycle(entry);
         }
     }
 
@@ -1052,6 +1048,10 @@ impl ImageSystem {
         self.images.get(&key).is_some_and(|entry| entry.slot.is_some())
     }
 
+    fn allocate(&mut self, [w, h]: [u32; 2]) -> Option<[u32; 2]> {
+        self.spare.get_mut(&[w, h]).and_then(Vec::pop).or_else(|| self.shelves.allocate(w, h))
+    }
+
     fn place_now(&mut self, key: Key, data: Arc<ImageData>) {
         if !fits_atlas(&data) {
             return self.create_texture(key, data);
@@ -1060,8 +1060,7 @@ impl ImageSystem {
             // 图集还没建：里面没有别的图片，装箱不会挪动谁
             return self.repack(vec![key]);
         }
-        let [w, h] = data.storage();
-        match self.shelves.allocate(w, h) {
+        match self.allocate(data.storage()) {
             Some(at) => {
                 self.updates.push(AtlasUpdate::Image(ImageUpdate::Atlas { x: at[0], y: at[1], image: data }));
                 self.images.get_mut(&key).expect("刚查到").slot = Some(Slot::Atlas(at));
@@ -1089,13 +1088,7 @@ impl ImageSystem {
                 self.create_texture(key, data);
                 continue;
             }
-            let [w, h] = data.storage();
-            // 动图先用空出来的同样大小的位置
-            let spare = matches!(key, Key::Player(_)).then(|| self.spare.iter().position(|(size, _)| *size == [w, h])).flatten();
-            let at = match spare {
-                Some(i) => Some(self.spare.swap_remove(i).1),
-                None => self.shelves.allocate(w, h),
-            };
+            let at = self.allocate(data.storage());
             match at {
                 Some(at) if self.atlas_size > 0 => {
                     self.updates.push(AtlasUpdate::Image(ImageUpdate::Atlas { x: at[0], y: at[1], image: data }));
@@ -1191,7 +1184,7 @@ impl ImageSystem {
         let [cx, cy] = area.local.apply(content.center());
         let mut quad = Quad::new(cx - content.width * 0.5, cy - content.height * 0.5, content.width, content.height);
         quad.transform = area.local.linear;
-        quad.radii = [area.inner_radius; 4];
+        quad.radii = area.inner_radii;
         quad.uv = [u(0.0), v(0.0), u(content.width), v(content.height)];
         quad.shadow_offset = [bounds[0], bounds[1]];
         quad.shadow_blur = bounds[2];
@@ -1278,9 +1271,9 @@ pub(crate) struct ImageArea {
     /// 到当前合成层的累积变换
     pub local: Affine,
     pub opacity: f32,
-    pub radius: f32,
-    /// 内容区的圆角：元素的圆角减去内边距
-    pub inner_radius: f32,
+    pub radii: [f32; 4],
+    /// 内容区的圆角：元素的四角圆角分别减去相邻内边距
+    pub inner_radii: [f32; 4],
     /// 边框宽度和颜色（纯色或渐变），画在图片上面
     pub border: Option<(f32, Fill)>,
 }
@@ -1295,7 +1288,7 @@ pub(crate) fn push_external(texture: u32, area: &ImageArea, list: &mut DisplayLi
     let [cx, cy] = area.local.apply(content.center());
     let mut quad = Quad::new(cx - content.width * 0.5, cy - content.height * 0.5, content.width, content.height);
     quad.transform = area.local.linear;
-    quad.radii = [area.inner_radius; 4];
+    quad.radii = area.inner_radii;
     quad.uv = [0.0, 0.0, 1.0, 1.0];
     // 图片在纹理里的范围（见 `texture_range`）：整张
     quad.shadow_offset = [0.0, 0.0];
@@ -1316,7 +1309,7 @@ impl ImageArea {
         let b = self.bounds;
         let [cx, cy] = self.local.apply(b.center());
         let mut border = Quad::new(cx - b.width * 0.5, cy - b.height * 0.5, b.width, b.height)
-            .radius(self.radius)
+            .radii(self.radii[0], self.radii[1], self.radii[2], self.radii[3])
             .fill(Color::TRANSPARENT)
             .border(*width, color.color())
             .opacity(self.opacity);

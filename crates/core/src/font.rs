@@ -23,17 +23,36 @@ use std::sync::{Arc, Mutex};
 
 use fontique::{Blob, Collection, CollectionOptions};
 
-/// 加载过的字体数据，按加载顺序
-static LOADED: Mutex<Vec<Blob<u8>>> = Mutex::new(Vec::new());
+struct LoadedFont {
+    blob: Blob<u8>,
+    names: Vec<String>,
+}
+
+/// 以解压后的完整字节判等。同名字体可以包含不同的字重或字符子集。
+fn existing<'a>(fonts: &'a [LoadedFont], bytes: &[u8]) -> Option<&'a LoadedFont> {
+    fonts.iter().find(|font| font.blob.data() == bytes)
+}
+
+/// 加载过的字体数据，按首次加载顺序
+static LOADED: Mutex<Vec<LoadedFont>> = Mutex::new(Vec::new());
 /// 加载过几份字体：元素树比较它和自己登记过的份数，决定要不要补登记
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 /// 用到过的字体族名，文字样式里存下标 + 1（0 是系统界面字体），样式保持 `Copy`、比较只比一个整数
 static FAMILIES: Mutex<Vec<Arc<str>>> = Mutex::new(Vec::new());
 
 /// 从内存加载字体（TTF、OTF、含多个字体的 TTC，或者 WOFF2、WOFF），返回其中的字体族名。
+/// 重复加载相同字体复用第一次登记的结果，不触发已有窗口重新排版。
 /// 数据不是能识别的字体（或者 WOFF2 解压失败）时返回 `InvalidData` 错误
 pub fn load(data: impl Into<Vec<u8>>) -> io::Result<Vec<String>> {
-    let blob = Blob::from(sfnt(data.into())?);
+    let data = sfnt(data.into())?;
+    let checked = {
+        let loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(font) = existing(&loaded, &data) {
+            return Ok(font.names.clone());
+        }
+        loaded.len()
+    };
+    let blob = Blob::from(data);
     // 先登记进一个不含系统字体的临时字体库：读出族名，顺便检查数据是不是字体
     let mut probe = Collection::new(CollectionOptions { shared: false, system_fonts: false });
     let mut names: Vec<String> = Vec::new();
@@ -47,8 +66,13 @@ pub fn load(data: impl Into<Vec<u8>>) -> io::Result<Vec<String>> {
     if names.is_empty() {
         return Err(invalid("不是能识别的字体（支持 TTF、OTF、TTC、WOFF2、WOFF）"));
     }
-    LOADED.lock().unwrap_or_else(|e| e.into_inner()).push(blob);
-    COUNT.fetch_add(1, Ordering::Release);
+    // 解析期间没有持锁。其他线程可能已经注册了同一字体，只需复查新追加的部分。
+    let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(font) = existing(&loaded[checked..], blob.data()) {
+        return Ok(font.names.clone());
+    }
+    loaded.push(LoadedFont { blob, names: names.clone() });
+    COUNT.store(loaded.len(), Ordering::Release);
     Ok(names)
 }
 
@@ -81,7 +105,7 @@ pub(crate) fn count() -> usize {
 
 /// 第 `from` 份之后加载的字体
 pub(crate) fn loaded_since(from: usize) -> Vec<Blob<u8>> {
-    LOADED.lock().unwrap_or_else(|e| e.into_inner()).iter().skip(from).cloned().collect()
+    LOADED.lock().unwrap_or_else(|e| e.into_inner()).iter().skip(from).map(|font| font.blob.clone()).collect()
 }
 
 /// 字体族名的编号（0 留给系统界面字体）

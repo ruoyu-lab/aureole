@@ -1106,6 +1106,12 @@ fn gen_span(el: &ElementIr, ctx: &BindingCtx, inline: bool) -> Result<String, St
         }
     }
     for a in &el.attrs {
+        if matches!(a.name.as_str(), "color" | "font_size" | "font_weight" | "letter_spacing")
+            && let ExprIr::Literal(LiteralIr::Str(value), _) = &a.value
+        {
+            s = format!("::aureole::markup::__private::span_declaration({s}, {:?}, {value:?})", a.name);
+            continue;
+        }
         if let ExprIr::Literal(LiteralIr::Dimension(n, unit), _) = &a.value
             && unit == "px" && matches!(a.name.as_str(), "font_size" | "font_weight" | "letter_spacing")
         {
@@ -1331,6 +1337,9 @@ fn gen_field(mut code: String, attr: &AttrIr, ctx: &BindingCtx) -> Result<String
     {
         let s = markup_syntax::values::scalar(name, s);
         let upper = name.to_ascii_uppercase();
+        if let Some(value) = schema::prop_spec(name).and_then(|spec| crate::codegen_sheet::literal_prop(spec.kind, s)) {
+            return Ok(format!("::aureole::Element::set({code}, ::aureole::property::{upper}, {value})"));
+        }
         return Ok(format!(
             "::aureole::markup::__private::element_parsed({code}, ::aureole::property::{upper}.id(), {s:?}, ::std::concat!(::std::file!(), \":\", ::std::line!()))"
         ));

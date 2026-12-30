@@ -3,7 +3,8 @@
 //! 行由 [`aureole_core::virtual_list`] 挂载，十万行也只挂载看得见的部分。列宽是算出来的数（不靠每行各自弹性布局），
 //! 表头和每一行的列总是对齐；内容比表格宽时表头和行放在同一个横向滚动视口里，一起滚。
 
-mod clipboard;
+mod animate;
+pub(crate) mod clipboard;
 mod grid;
 mod cells;
 pub use grid::{TableCell, TableError, TableRange};
@@ -19,7 +20,7 @@ use super::parts;
 use super::{Changes, Flag, Press, on_activate, on_key, part, reader};
 use aureole_core::accessibility::Role;
 use aureole_core::{
-    Align, Builtin, ChangeSource, ClickEvent, Cursor, DragEvent, Element, FocusHandle, GesturePhase, IntoChangeHandler, IntoListSource, IntoProp, Justify, Number,
+    Align, Builtin, ChangeSource, ClickEvent, Cursor, Curve, DragEvent, Element, FocusHandle, GesturePhase, IntoChangeHandler, IntoListSource, IntoProp, Justify, Number,
     Key, KeyEvent, ListReader, ListSource, Modifiers, NamedKey, Prop, Rect, ScrollHandle, State, States, Stroke, Style, TextAlign, VectorPath, View, column,
     path, pct, rect, row, scroll_x, text, virtual_list, without_animation,
 };
@@ -110,6 +111,12 @@ impl<T: 'static> Clone for Content<T> {
     }
 }
 
+/// 列的宽度定义：静态固定宽 / 弹性 / 响应式动态宽（返回 `<= 0` 表示收起）
+enum ColumnWidth {
+    Static(Option<f32>),
+    Dynamic(Rc<dyn Fn() -> f32>),
+}
+
 /// 表格的一列：标题、单元格的内容、宽度、对齐、排序键。默认平分剩余的宽度
 ///
 /// ```no_run
@@ -124,7 +131,7 @@ pub struct TableColumn<T: 'static> {
     title: Prop<String>,
     content: Content<T>,
     editor: Option<grid::Editor<T>>,
-    width: Option<f32>,
+    width: ColumnWidth,
     grow: f32,
     min: f32,
     align: TextAlign,
@@ -134,7 +141,7 @@ pub struct TableColumn<T: 'static> {
 
 impl<T: 'static> TableColumn<T> {
     fn with(title: impl IntoProp<String>, content: Content<T>) -> Self {
-        Self { title: title.into_prop(), content, editor: None, width: None, grow: 1.0, min: MIN_COLUMN, align: TextAlign::Start, sort: None, resizable: true }
+        Self { title: title.into_prop(), content, editor: None, width: ColumnWidth::Static(None), grow: 1.0, min: MIN_COLUMN, align: TextAlign::Start, sort: None, resizable: true }
     }
 
     /// 文字的一列：`value` 从这一行的数据算出要显示的文字，放不下时末尾省略
@@ -148,15 +155,18 @@ impl<T: 'static> TableColumn<T> {
         Self::with(title, Content::View(Rc::new(move |row| view(row).into_element())))
     }
 
-    /// 固定的宽度，逻辑像素
-    pub fn width(mut self, width: impl Number) -> Self {
-        self.width = Some(width.to_f32().max(0.0));
+    /// 固定或响应式宽度，逻辑像素（支持静态数字、信号或闭包；返回 `<= 0` 时收起该列，内容裁掉且不可聚焦）
+    pub fn width(mut self, width: impl IntoProp<f32>) -> Self {
+        self.width = match width.into_prop() {
+            Prop::Static(w) => ColumnWidth::Static(Some(w.max(0.0))),
+            Prop::Dynamic(f) => ColumnWidth::Dynamic(Rc::from(f)),
+        };
         self
     }
 
     /// 按比例分剩余的宽度（默认 1）
     pub fn grow(mut self, grow: impl Number) -> Self {
-        self.width = None;
+        self.width = ColumnWidth::Static(None);
         self.grow = grow.to_f32().max(0.0);
         self
     }
@@ -194,10 +204,17 @@ struct ColumnSize {
     min: f32,
 }
 
-/// 按可用的宽度算出每列的宽度：固定的先拿走，剩下的按比例分，分到的比最小宽度窄时按最小宽度，
+/// 按可用的宽度算出每列的宽度：固定的先拿走（显式 `<= 0` 的收起为 0），剩下的按比例分，分到的比最小宽度窄时按最小宽度，
 /// 重新分给别的列。每列的边落在整数上，总宽不变（文字不会因为小数的位置发虚）
 fn column_widths(sizes: &[ColumnSize], available: f32) -> Vec<f32> {
-    let mut widths: Vec<f32> = sizes.iter().map(|s| s.width.map_or(s.min, |w| w.max(s.min))).collect();
+    let mut widths: Vec<f32> = sizes
+        .iter()
+        .map(|s| match s.width {
+            Some(w) if w <= 0.0 => 0.0,
+            Some(w) => w.max(s.min),
+            None => s.min,
+        })
+        .collect();
     let mut flexible: Vec<usize> = (0..sizes.len()).filter(|&i| sizes[i].width.is_none() && sizes[i].grow > 0.0).collect();
     let fixed: f32 = (0..sizes.len()).filter(|i| !flexible.contains(i)).map(|i| widths[i]).sum();
     let mut left = (available - fixed).max(0.0);
@@ -235,9 +252,11 @@ struct LiveColumn<T: 'static> {
     sort: Option<&'static str>,
     resizable: bool,
     min: f32,
-    /// 拖动调过的宽度
+    /// 列是否可能收起到很窄或 0（动态宽度、静态 0 宽或最小宽小于 24）
+    collapsible: bool,
+    /// 拖动或程序设过的宽度
     dragged: Signal<Option<f32>>,
-    /// 算出来的宽度
+    /// 当前显示的宽度（开启 `column_transition` 时为动画中的宽度）
     width: Memo<f32>,
 }
 
@@ -275,6 +294,7 @@ struct Shared<T: 'static, K: 'static> {
     changes: Changes<Vec<K>>,
     activate: Vec<OnRow<T>>,
     resized: Rc<[OnResize]>,
+    animator: Option<Rc<RefCell<animate::ColumnAnimatorState>>>,
 }
 
 /// 擦除行数据类型 `T` 后的无头表格核心，供 [`TableState`] 驱动
@@ -290,8 +310,13 @@ trait TableCore<K: 'static> {
     fn column_sort_key(&self, index: usize) -> Option<&'static str>;
     fn is_column_resizable(&self, index: usize) -> bool;
     fn column_min_width(&self, index: usize) -> f32;
+    fn is_column_collapsible(&self, index: usize) -> bool;
     fn column_width(&self, index: usize) -> f32;
     fn set_column_width(&self, index: usize, width: f32);
+    fn reset_column_width(&self, index: usize);
+    fn reset_column_widths(&self);
+    fn begin_column_drag(&self, index: usize) -> f32;
+    fn end_column_drag(&self);
     fn commit_column_resize(&self, index: usize);
     fn cell_text(&self, key: &K, column: usize) -> Option<String>;
     fn cell_element(&self, key: &K, column: usize) -> Option<Element>;
@@ -545,6 +570,10 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> TableCore<K
         self.columns.get(index).map_or(0.0, |c| c.min)
     }
 
+    fn is_column_collapsible(&self, index: usize) -> bool {
+        self.columns.get(index).is_some_and(|c| c.collapsible)
+    }
+
     fn column_width(&self, index: usize) -> f32 {
         self.columns.get(index).map_or(0.0, |c| c.width.get())
     }
@@ -552,6 +581,50 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> TableCore<K
     fn set_column_width(&self, index: usize, width: f32) {
         if let Some(column) = self.columns.get(index) {
             column.dragged.set(Some(width.max(column.min)));
+        }
+    }
+
+    fn reset_column_width(&self, index: usize) {
+        if let Some(column) = self.columns.get(index) {
+            column.dragged.set(None);
+        }
+    }
+
+    fn reset_column_widths(&self) {
+        reactive::batch(|| {
+            for column in self.columns.iter() {
+                column.dragged.set(None);
+            }
+        });
+    }
+
+    fn begin_column_drag(&self, index: usize) -> f32 {
+        let Some(anim) = &self.animator else {
+            return self.columns.get(index).map_or(0.0, |c| c.width.get_untracked());
+        };
+        let was_moving = anim.borrow().is_moving();
+        let current = anim.borrow_mut().interrupt_for_drag();
+        let start = current.get(index).copied().unwrap_or(0.0);
+        if was_moving {
+            // 动画被打断时把正在动的手调列固化在当前显示宽度，避免开始拖动时跳回旧目标
+            without_animation(|| {
+                reactive::batch(|| {
+                    for (i, col) in self.columns.iter().enumerate() {
+                        if let Some(&w) = current.get(i)
+                            && (i == index || col.dragged.get_untracked().is_some())
+                        {
+                            col.dragged.set(Some(w.max(col.min)));
+                        }
+                    }
+                });
+            });
+        }
+        start
+    }
+
+    fn end_column_drag(&self) {
+        if let Some(anim) = &self.animator {
+            anim.borrow_mut().finish_drag();
         }
     }
 
@@ -812,11 +885,40 @@ impl<K: Clone + Eq + Hash + 'static> TableState<K> {
         self.total_width.get()
     }
 
-    /// 拖动调整第 `index` 列的宽度（自动不小于最小宽度）。禁用时什么都不做
+    /// 拖动或程序调整第 `index` 列的宽度（自动不小于最小宽度）。开启 [`Table::column_transition`] 且未处于拖动或抑制动画时平滑过渡。禁用时什么都不做
     pub fn set_column_width(self, index: usize, width: f32) {
         if !self.is_disabled_untracked() {
             self.core().set_column_width(index, width);
         }
+    }
+
+    /// 恢复第 `index` 列的默认宽度（清除手动或拖动设置的宽度）。开启 [`Table::column_transition`] 时平滑过渡。禁用时什么都不做
+    pub fn reset_column_width(self, index: usize) {
+        if !self.is_disabled_untracked() {
+            self.core().reset_column_width(index);
+        }
+    }
+
+    /// 恢复所有列的默认宽度。开启 [`Table::column_transition`] 时平滑过渡。禁用时什么都不做
+    pub fn reset_column_widths(self) {
+        if !self.is_disabled_untracked() {
+            self.core().reset_column_widths();
+        }
+    }
+
+    fn is_column_collapsible(self, index: usize) -> bool {
+        self.core().is_column_collapsible(index)
+    }
+
+    fn begin_column_drag(self, index: usize) -> f32 {
+        if self.is_disabled_untracked() {
+            return untracked(|| self.column_width(index));
+        }
+        self.core().begin_column_drag(index)
+    }
+
+    fn end_column_drag(self) {
+        self.core().end_column_drag();
     }
 
     /// 结束第 `index` 列的拖动调宽，调用 [`Table::on_column_resize`]。禁用时什么都不做
@@ -1054,6 +1156,8 @@ pub struct Table<T: 'static, K: 'static> {
     disabled: Option<Prop<bool>>,
     focus: Option<FocusHandle>,
     handle: Option<ScrollHandle>,
+    column_transition: Option<Curve>,
+    state_slot: Option<Signal<Option<TableState<K>>>>,
     view: Option<Box<dyn FnOnce(TableState<K>) -> Element>>,
     style: Style,
     header: Style,
@@ -1087,6 +1191,8 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             disabled: None,
             focus: None,
             handle: None,
+            column_transition: None,
+            state_slot: None,
             view: None,
             style: Style::new(),
             header: Style::new(),
@@ -1187,6 +1293,21 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
         self
     }
 
+    /// 开启列宽平滑过渡：程序改列宽（[`TableState::set_column_width`]、[`TableState::reset_column_width`]、[`TableState::reset_column_widths`]）
+    /// 或动态列宽信号变化时，所有列按 `curve` 从此刻宽度平滑走到目标宽度，表头和每一行始终共享同一份整像素列宽。
+    /// 用户拖动分隔线和窗口改大小时依然立即跟手（拖动会自动打断进行中的动画不跳）；系统开启"减少动态效果"时直接到位
+    pub fn column_transition(mut self, curve: impl Into<Curve>) -> Self {
+        self.column_transition = Some(curve.into());
+        self
+    }
+
+    /// 将构建好的 [`TableState`] 写进 `slot`，方便使用默认表格界面时也在外部调用 [`TableState::set_column_width`]、
+    /// [`TableState::reset_column_width`] 等方法
+    pub fn report_state(mut self, slot: Signal<Option<TableState<K>>>) -> Self {
+        self.state_slot = Some(slot);
+        self
+    }
+
     /// 完全重做界面：不用默认的样子，自己搭，绑定的数据、选中、排序、列宽、键盘和事件都照常工作，逻辑都在 [`TableState`] 上。
     /// 样式对象的那些方法这时不起作用
     pub fn view<V: View>(mut self, view: impl FnOnce(TableState<K>) -> V + 'static) -> Self {
@@ -1253,6 +1374,8 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             disabled,
             focus,
             handle,
+            column_transition,
+            state_slot,
             view,
             style,
             header,
@@ -1279,16 +1402,72 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
         let sort = sort.unwrap_or_else(|| signal(None));
         let resized: Rc<[_]> = resized.into();
 
-        // 列宽：可用的宽度变了、拖动调了都重新算。视口的大小在同一帧的布局之后写回来，改窗口大小时不差一帧
+        // 列宽：可用的宽度变了、拖动或程序调了、或动态列宽信号变了都重新算。视口的大小在同一帧的布局之后写回来，改窗口大小时不差一帧
         let viewport = signal(Rect::default());
         let dragged: Vec<Signal<Option<f32>>> = columns.iter().map(|_| signal(None)).collect();
-        let specs: Rc<[ColumnSize]> = columns.iter().map(|c| ColumnSize { width: c.width, grow: c.grow, min: c.min }).collect();
-        let widths = {
+        struct ColumnSpec {
+            static_w: Option<f32>,
+            dyn_w: Option<Memo<f32>>,
+            grow: f32,
+            min: f32,
+            collapsible: bool,
+        }
+        let col_specs: Rc<[ColumnSpec]> = columns
+            .iter()
+            .zip(&dragged)
+            .map(|(c, &drag)| {
+                let (static_w, dyn_w, collapsible) = match &c.width {
+                    ColumnWidth::Static(w) => (*w, None, w.is_some_and(|v| v <= 0.0) || c.min < 24.0),
+                    ColumnWidth::Dynamic(f) => {
+                        let f = f.clone();
+                        let m = memo(move || f().max(0.0));
+                        // 动态列宽变化时清除历史手调宽，使收起/展开始终生效
+                        let first = Cell::new(true);
+                        Effect::new(move || {
+                            let _ = m.get();
+                            if !first.replace(false) && drag.get_untracked().is_some() {
+                                drag.set(None);
+                            }
+                        });
+                        (None, Some(m), true)
+                    }
+                };
+                ColumnSpec { static_w, dyn_w, grow: c.grow, min: c.min, collapsible }
+            })
+            .collect();
+        let target_widths = {
             let dragged = dragged.clone();
+            let col_specs = col_specs.clone();
             memo(move || {
-                let sizes: Vec<ColumnSize> = specs.iter().zip(&dragged).map(|(s, d)| ColumnSize { width: d.get().or(s.width), ..*s }).collect();
+                let sizes: Vec<ColumnSize> = col_specs
+                    .iter()
+                    .zip(&dragged)
+                    .map(|(spec, d)| {
+                        let base = spec.dyn_w.map(|m| m.get()).or(spec.static_w);
+                        ColumnSize { width: d.get().or(base), grow: spec.grow, min: spec.min }
+                    })
+                    .collect();
                 column_widths(&sizes, viewport.get().width)
             })
+        };
+        let (widths, animator) = match column_transition {
+            None => (target_widths, None),
+            Some(curve) => {
+                let anim = animate::ColumnAnimatorState::new(curve, target_widths.get_untracked());
+                let shown = anim.borrow().shown;
+                {
+                    let anim = anim.clone();
+                    Effect::new(move || {
+                        let next = target_widths.get();
+                        let vp_w = viewport.with_untracked(|r| r.width);
+                        let instant = anim.borrow_mut().on_target(next, vp_w);
+                        if let Some(instant) = instant {
+                            shown.set(instant);
+                        }
+                    });
+                }
+                (memo(move || shown.get()), Some(anim))
+            }
         };
         let total = memo(move || widths.with(|w| w.iter().sum::<f32>()));
         let columns: Rc<[LiveColumn<T>]> = columns
@@ -1303,6 +1482,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
                 sort: c.sort,
                 resizable: c.resizable,
                 min: c.min,
+                collapsible: col_specs[i].collapsible,
                 dragged,
                 width: memo(move || widths.with(|w| w[i])),
             })
@@ -1336,6 +1516,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             changes,
             activate,
             resized,
+            animator: animator.clone(),
         });
         let grid = grid.build(shared.clone(), writable, body_bounds);
         let core: Rc<dyn TableCore<K>> = shared;
@@ -1354,9 +1535,16 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
             list,
             horizontal,
         };
+        if let Some(slot) = state_slot {
+            slot.set(Some(state));
+        }
         state.watch_grid();
         if let Some(custom) = view {
-            return custom(state);
+            let el = custom(state);
+            return match animator {
+                Some(anim) => el.child(animate::animator_element(anim)),
+                None => el,
+            };
         }
 
         // 同一个 key 的内容变了：挂载着的行不重建（滚动位置、悬停、单元格里的状态都留着），只更新这一行的信号
@@ -1405,6 +1593,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
         };
 
         let body = if requested == 0 && state.selects_cells() { body.report_bounds(body_bounds) } else { body };
+        let body = if state.selects_cells() { cells::attach_body_drag(state, body) } else { body };
         let header_parts = Rc::new(HeaderParts { cell: parts::table::HEADER_CELL.style().extend(&header_cell), resizer: parts::table::RESIZER.style().extend(&resizer) });
         let header_row = part(row(), &parts::table::HEADER.style(), &header, &States::new())
             .shrink(0)
@@ -1435,6 +1624,10 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Table<T, K>
                 }
             })
             .child(scroller);
+        let root = match animator {
+            Some(anim) => root.child(animate::animator_element(anim)),
+            None => root,
+        };
         let root = match state.grid.and_then(|g| g.get().direction) {
             Some(direction) => root.reading_direction(direction),
             None => root,
@@ -1526,19 +1719,7 @@ fn table_row<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static>(
         if state.selects_cells() {
             cells::grid_cell(state, index, column, data, &cell_style, &cell_key)
         } else {
-            let mut cell = table_cell(state, index, column, data, &cell_style, is_selected);
-            if state.grid.is_some_and(|g| g.get().frozen_columns > 0) {
-                cell = cell.height(pct(100)).background(move || {
-                    let palette = aureole_core::theme::palette();
-                    if state.pinned(index).is_none() {
-                        aureole_core::Color::TRANSPARENT
-                    } else if is_selected.is_some_and(|s| s.get()) {
-                        palette.accent_soft
-                    } else {
-                        palette.surface
-                    }
-                });
-            }
+            let cell = table_cell(state, index, column, data, &cell_style, is_selected);
             cells::position(state, cell, index, Some(&cell_key))
         }
     };
@@ -1574,7 +1755,21 @@ fn table_cell<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static>(
         }
         Content::View(view) => row().align(Align::Center).justify(justify_of(column.align)).child(view(data)),
     };
-    let cell = cell.style(style).width(move || state.column_width(index)).shrink(0);
+    let cell = cells::frozen_backing(state, cell, index, selected);
+    let cell = if column.collapsible {
+        let collapsed = memo(move || state.column_width(index) <= 0.0);
+        row()
+            .width(move || state.column_width(index))
+            .height(pct(100))
+            .shrink(0)
+            .clip(true)
+            .align(Align::Center)
+            .disabled(collapsed)
+            .accessibility_hidden(collapsed)
+            .child(cell.style(style).width(pct(100)).min_width(0.0))
+    } else {
+        cell.style(style).width(move || state.column_width(index)).shrink(0)
+    };
     match selected {
         Some(selected) => cell.accessibility_role(Role::GridCell).accessibility_selected(selected),
         None => cell.accessibility_role(Role::Cell),
@@ -1585,6 +1780,7 @@ fn table_cell<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static>(
 fn header_cell_element<K: Clone + Eq + Hash + 'static>(state: TableState<K>, index: usize, parts: &HeaderParts) -> Element {
     let press = Press::new();
     let sortable = state.column_sort_key(index).is_some();
+    let collapsible = state.is_column_collapsible(index);
     let order = memo(move || state.column_sort_order(index));
     let mut states = States::new().selected(move || order.get().is_some());
     if sortable {
@@ -1592,7 +1788,13 @@ fn header_cell_element<K: Clone + Eq + Hash + 'static>(state: TableState<K>, ind
     }
     let align = state.column_align(index);
     let title = text(move || state.column_title(index)).max_lines(1).shrink(1).min_width(0.0).text_align(align);
-    let mut el = part(row().width(move || state.column_width(index)).shrink(0).align(Align::Center).justify(justify_of(align)), &parts.cell, &Style::new(), &states)
+    let inner_width = if collapsible {
+        row().width(pct(100)).min_width(0.0)
+    } else {
+        row().width(move || state.column_width(index)).shrink(0)
+    };
+    let inner_width = cells::frozen_backing(state, inner_width, index, None);
+    let mut el = part(inner_width.align(Align::Center).justify(justify_of(align)), &parts.cell, &Style::new(), &states)
         .accessibility_role(Role::ColumnHeader)
         .child(title);
     if sortable {
@@ -1604,18 +1806,34 @@ fn header_cell_element<K: Clone + Eq + Hash + 'static>(state: TableState<K>, ind
         el = on_activate(press.attach_pointer(el), move |source| {
             state.toggle_sort_column(index, source);
         })
-        .child_when(move || order.get() == Some(SortOrder::Ascending), || sort_mark("M6 15 L12 9 L18 15"))
-        .child_when(move || order.get() == Some(SortOrder::Descending), || sort_mark("M6 9 L12 15 L18 9"));
+        .child_when(move || order.get() == Some(SortOrder::Ascending), || sort_mark(crate::icons::UP.clone()))
+        .child_when(move || order.get() == Some(SortOrder::Descending), || sort_mark(crate::icons::DOWN.clone()));
+    }
+    if state.selects_cells() && !aureole_core::theme::is_unstyled() {
+        el = el.child(cells::column_rule(state, index, None));
     }
     if state.is_column_resizable(index) {
         el = el.child(resize_grip(state, index, parts));
     }
+    let el = if collapsible {
+        let collapsed = memo(move || state.column_width(index) <= 0.0);
+        row()
+            .width(move || state.column_width(index))
+            .height(pct(100))
+            .shrink(0)
+            .clip(true)
+            .disabled(collapsed)
+            .accessibility_hidden(collapsed)
+            .child(el)
+    } else {
+        el
+    };
     cells::header(state, el, index)
 }
 
 /// 表头里表示排序方向的小箭头
-fn sort_mark(svg: &str) -> Element {
-    path(VectorPath::svg(svg).view_box(0.0, 0.0, 24.0, 24.0)).size(12, 12).shrink(0).margin_left(4).stroke(Stroke::new(2.4).round())
+fn sort_mark(shape: VectorPath) -> Element {
+    path(shape).size(12, 12).shrink(0).margin_left(4).stroke(Stroke::new(2.4).round())
 }
 
 /// 调列宽的把手：贴着表头这一格的右边
@@ -1624,11 +1842,29 @@ fn resize_grip<K: Clone + Eq + Hash + 'static>(state: TableState<K>, index: usiz
     let started = Cell::new(0.0f32);
     let grip = press.attach_pointer(rect()).inset_top(0).inset_right(0).height(pct(100)).cursor(Cursor::ColumnResize).accessibility_hidden(true);
     part(grip, &parts.resizer, &Style::new(), &press.pointer_states())
+        .on_pointer_down(move || {
+            state.begin_column_drag(index);
+        })
+        .on_pointer_up(move || {
+            state.end_column_drag();
+        })
+        .on_pointer_cancel(move || {
+            state.end_column_drag();
+        })
         .on_drag(move |e: &DragEvent| match e.phase {
-            GesturePhase::Start => started.set(untracked(|| state.column_width(index))),
+            GesturePhase::Start => {
+                let start = state.begin_column_drag(index);
+                started.set(start);
+                if e.translation[0] != 0.0 {
+                    without_animation(|| state.set_column_width(index, start + e.translation[0]));
+                }
+            }
             GesturePhase::Move => without_animation(|| state.set_column_width(index, started.get() + e.translation[0])),
-            GesturePhase::End => state.commit_column_resize(index),
-            _ => {}
+            GesturePhase::End => {
+                state.end_column_drag();
+                state.commit_column_resize(index);
+            }
+            GesturePhase::Cancel => state.end_column_drag(),
         })
         .builtin_handlers(|el| el.on_click(|e: &ClickEvent| e.stop_propagation()))
 }

@@ -65,6 +65,13 @@ pub fn set_activity(vm: JavaVM, activity: GlobalRef) {
     *ACTIVITY.write().unwrap_or_else(|e| e.into_inner()) = Some(activity);
 }
 
+/// 只由系统界面线程在当前活动的 onDestroy 内同步调用。
+/// 旧活动的销毁回调已由 Java 侧按对象身份过滤，不能在异步队列里清除新活动。
+pub fn clear_activity() {
+    let previous = ACTIVITY.write().unwrap_or_else(|e| e.into_inner()).take();
+    drop(previous);
+}
+
 /// 宿主在启动和系统配置变化时推来深浅色、减少动态效果（系统设置里的"移除动画"）。变了时通知设置监听
 pub fn set_appearance(dark: bool, reduce_motion: bool) {
     let before = DARK.swap(i8::from(dark), Ordering::AcqRel);
@@ -89,7 +96,9 @@ pub fn with_activity<R>(what: &str, f: impl FnOnce(&mut jni::JNIEnv, &JObject) -
             return None;
         }
     };
-    match f(&mut env, activity.as_obj()) {
+    // 长期附着的框架线程没有每次 Java 调用返回时的自动回收。
+    // 一次调用一个局部引用帧，要跨调用保存的对象由调用方显式转为全局引用。
+    match env.with_local_frame(16, |env| f(env, activity.as_obj())) {
         Ok(value) => Some(value),
         Err(e) => {
             if env.exception_check().unwrap_or(false) {

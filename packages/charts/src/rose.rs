@@ -3,21 +3,21 @@
 //! - 圆角花瓣扇区 + 极淡同心极坐标参考圆环 + 双列防碰撞引导线；
 //! - 120Hz 旋转绽放动效、悬停与点击选中外移、交互图例、无边框滑行浮卡与矢量 SVG 导出。
 
-use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
 
 use aureole::prelude::*;
 use aureole::theme::palette as theme_palette;
 use aureole::{
-    Canvas, CanvasTextStyle, Cursor, ElementMethods, Key, KeyEvent, NamedKey, PointerEvent, Rect, Role, Stroke, View,
+    Canvas, CanvasTextStyle, ElementMethods, Key, KeyEvent, NamedKey, PointerEvent, Rect, Stroke, View,
     canvas, effect, memo, signal, untracked,
 };
 
-use crate::anim::{AnimLoop, MountIntro, brighten, clock_secs, ease_out_cubic, ease_out_quart, exp_approach};
+use crate::anim::{FocusFade, FocusWeights, MountIntro, brighten, ease_out_cubic, ease_out_quart};
 use crate::curve::donut_sector_path;
 use crate::data::PieSlice;
 use crate::export::{SvgBuilder, sector_svg_d};
+use crate::frame::{self, ChartFrame};
 use crate::legend::{LegendEntry, LegendPosition, build_legend};
 use crate::parts::{self, ChartPalette};
 use crate::pie::IntoPieSource;
@@ -562,333 +562,229 @@ impl RoseChart {
 
     /// 构建南丁格尔玫瑰图元素树。
     pub fn build(self) -> Element {
-        let RoseChart {
-            source,
-            title,
-            subtitle,
-            mode,
-            inner_ratio,
-            pad_angle,
-            corner_radius,
-            show_labels,
-            show_guides,
-            legend,
-            state,
-            palette: custom_palette,
-            animated,
-            interactive,
-            tooltip_view,
-            overlay_draw,
-            on_click,
-            root_style,
-            legend_style,
-            legend_item_style,
-            tooltip_style,
-            empty_text,
-            aria_label,
-            after,
-        } = self;
+        let scene = RoseScene::new(&self);
+        let canvas = scene.canvas(self.overlay_draw);
+        let card = scene.clone();
+        let size = frame::stage_size(scene.stage_bounds);
+        let tooltip = build_tooltip_layer(move || card.hover_card(), size, self.tooltip_style, self.tooltip_view, self.animated);
+        let layout = scene.layout;
+        let has_data = memo(move || !layout.with(|l| l.petals.is_empty()));
+        let empty = frame::empty_layer("charts:rose-empty", has_data, self.empty_text);
+        let label = self.aria_label.or_else(|| self.title.clone()).unwrap_or_else(|| "南丁格尔玫瑰图".to_owned());
+        let stage = scene.stage(label, self.on_click).child(canvas).child(tooltip).child(empty);
+        let (legend_style, legend_item_style) = (self.legend_style, self.legend_item_style);
+        ChartFrame {
+            name: "charts:rose-root",
+            style: self.root_style,
+            title: self.title,
+            subtitle: self.subtitle,
+            after: self.after,
+        }
+        .with_legend(self.legend, || scene.legend(legend_style.clone(), legend_item_style.clone()), [stage])
+    }
+}
 
-        let state = state.unwrap_or_default();
+impl ElementMethods for RoseChart {
+    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
+        self.after.push(Box::new(f));
+        self
+    }
+}
+
+impl View for RoseChart {
+    fn into_element(self) -> Element {
+        self.build()
+    }
+}
+
+/// 一张玫瑰图里各部分共用的句柄与选项。
+#[derive(Clone)]
+struct RoseScene {
+    state: RoseState,
+    shape: RoseShape,
+    corner_radius: Option<f32>,
+    show_guides: bool,
+    interactive: bool,
+    stage_bounds: Signal<Rect>,
+    pointer_pos: Signal<[f32; 2]>,
+    palette: Memo<ChartPalette>,
+    slices: Memo<Vec<PieSlice>>,
+    layout: Memo<RoseLayout>,
+    intro: MountIntro,
+    fade: FocusFade,
+}
+
+/// 决定花瓣几何的选项。
+#[derive(Clone, Copy)]
+struct RoseShape {
+    mode: RoseMode,
+    inner_ratio: f32,
+    pad_angle: f32,
+    show_labels: bool,
+}
+
+impl RoseShape {
+    fn solve(self, size: [f32; 2], slices: &[PieSlice], visible: &[bool], pal: &ChartPalette) -> RoseLayout {
+        let Self { mode, inner_ratio, pad_angle, show_labels } = self;
+        solve_rose(size, slices, visible, mode, inner_ratio, pad_angle, show_labels, pal.tick_font_size + 4.0, pal)
+    }
+}
+
+impl RoseScene {
+    fn new(chart: &RoseChart) -> Self {
+        let state = chart.state.unwrap_or_default();
+        let shape = RoseShape {
+            mode: chart.mode,
+            inner_ratio: chart.inner_ratio,
+            pad_angle: chart.pad_angle,
+            show_labels: chart.show_labels,
+        };
         let stage_bounds = signal(Rect { x: 0.0, y: 0.0, width: 420.0, height: 280.0 });
         let pointer_pos = signal([0.0_f32, 0.0]);
-
-        let pal_memo = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
-        let slices_memo = memo(move || source());
-        let layout_memo = memo(move || {
-            let slices = slices_memo.get();
+        let custom_palette = chart.palette.clone();
+        let palette = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
+        let source = Rc::clone(&chart.source);
+        let slices = memo(move || source());
+        let layout = memo(move || {
+            let slices = slices.get();
             let vis = state.visibility_vec(slices.len());
             let b = stage_bounds.get();
             let sz = [b.width.max(120.0), b.height.max(120.0)];
-            let pal = pal_memo.get();
-            solve_rose(sz, &slices, &vis, mode, inner_ratio, pad_angle, show_labels, pal.tick_font_size + 4.0, &pal)
+            shape.solve(sz, &slices, &vis, &palette.get())
         });
+        let intro = MountIntro::new(chart.animated, 680);
+        let fade = FocusFade::new(chart.animated);
+        let scene = Self {
+            state,
+            shape,
+            corner_radius: chart.corner_radius,
+            show_guides: chart.show_guides,
+            interactive: chart.interactive,
+            stage_bounds,
+            pointer_pos,
+            palette,
+            slices,
+            layout,
+            intro,
+            fade,
+        };
+        scene.watch_focus();
+        scene.register_exporter();
+        scene
+    }
 
-        let intro = MountIntro::new(animated, 680);
-        let anim_loop = AnimLoop::new(animated);
-        let anim_state = Rc::new(RefCell::new(RoseAnimState {
-            focus_w: Vec::new(),
-            any_fw: 0.0,
-            last_time: clock_secs(),
-        }));
+    /// 悬停、选中、显隐或项数变化时，接着走强调的淡入淡出。
+    fn watch_focus(&self) {
+        let Self { state, slices, .. } = *self;
+        let fade = self.fade.clone();
+        effect(move || {
+            let n = slices.with(Vec::len);
+            let _ = state.hovered();
+            let _ = state.selected();
+            let _ = state.visibility_vec(n);
+            fade.retarget(n, move || state.hovered().or_else(|| state.selected()).filter(|&i| state.is_slice_visible(i)));
+        });
+    }
 
-        {
-            let anim_loop = anim_loop.clone();
-            let anim_state = Rc::clone(&anim_state);
-            effect(move || {
-                let n = slices_memo.with(Vec::len);
-                let _ = state.hovered();
-                let _ = state.selected();
-                let _ = state.visibility_vec(n);
-                {
-                    let mut st = anim_state.borrow_mut();
-                    st.focus_w.resize(n, 0.0);
-                    if !anim_loop.is_running() {
-                        st.last_time = clock_secs();
-                    }
-                }
-                let anim_step = Rc::clone(&anim_state);
-                let enabled = anim_loop.is_enabled();
-                anim_loop.ensure_running(move || {
-                    let now = clock_secs();
-                    let focus = untracked(|| {
-                        state
-                            .hovered()
-                            .or_else(|| state.selected())
-                            .filter(|&i| state.is_slice_visible(i))
-                    });
-                    let mut st = anim_step.borrow_mut();
-                    let dt = (now - st.last_time).clamp(0.0, 0.05) as f32;
-                    st.last_time = now;
-                    let mut moving = false;
-                    for (i, w) in st.focus_w.iter_mut().enumerate() {
-                        let tgt = if focus == Some(i) { 1.0_f32 } else { 0.0_f32 };
-                        if !enabled {
-                            *w = tgt;
-                        } else {
-                            let (next, m) = exp_approach(*w, tgt, dt, 0.04, 0.002);
-                            *w = next;
-                            moving |= m;
-                        }
-                    }
-                    let any_tgt = if focus.is_some() { 1.0_f32 } else { 0.0_f32 };
-                    if !enabled {
-                        st.any_fw = any_tgt;
-                    } else {
-                        let (na, ma) = exp_approach(st.any_fw, any_tgt, dt, 0.04, 0.002);
-                        st.any_fw = na;
-                        moving |= ma;
-                    }
-                    moving
-                });
-            });
-        }
-
-        state.set_exporter(Rc::new(move || {
+    fn register_exporter(&self) {
+        let Self { layout, palette, .. } = *self;
+        self.state.set_exporter(Rc::new(move || {
             untracked(|| {
-                let layout = layout_memo.get();
-                let pal = pal_memo.get();
+                let layout = layout.get();
+                let pal = palette.get();
                 export_rose_svg(&layout, &pal)
             })
         }));
+    }
 
-        let intro_draw = intro.clone();
-        let anim_loop_draw = anim_loop.clone();
-        let anim_state_draw = Rc::clone(&anim_state);
-        let overlay_draw_c = overlay_draw.clone();
-        let rose_canvas = canvas(move |cx: &mut Canvas| {
-            let _tick = anim_loop_draw.subscribe();
-            let sz = cx.size();
-            if sz[0] <= 2.0 || sz[1] <= 2.0 {
-                return;
-            }
-            let slices = slices_memo.get();
-            let vis = state.visibility_vec(slices.len());
-            let pal = pal_memo.get();
-            let dark = theme_palette().background.is_dark();
-            let layout = solve_rose(sz, &slices, &vis, mode, inner_ratio, pad_angle, show_labels, pal.tick_font_size + 4.0, &pal);
-            let [cx0, cy0] = layout.center;
-            let px_unit = cx.pixel();
-
-            // 1. 极淡同心极坐标参考圆环（内环跟随网格色，最外环按比例缩放轴线色，不刺眼）
-            if show_guides {
-                let last_ring = layout.guide_rings.len().saturating_sub(1);
-                cx.stroke_circle(cx0, cy0, layout.inner_radius, px_unit.max(1.0), pal.grid);
-                for (ri, &r) in layout.guide_rings.iter().enumerate() {
-                    let ring_col = if ri == last_ring {
-                        parts::scale_alpha(pal.axis, 0.72)
-                    } else {
-                        pal.grid
-                    };
-                    cx.stroke_circle(cx0, cy0, r, px_unit.max(1.0), ring_col);
-                }
-            }
-
-            if layout.petals.is_empty() {
-                return;
-            }
-
-            let raw_t = intro_draw.raw();
-            let spin_offset = (1.0 - ease_out_quart(raw_t)) * 0.42;
-            let radial_bloom = ease_out_cubic(raw_t);
-            let label_alpha = ((raw_t - 0.52) / 0.48).clamp(0.0, 1.0);
-            let cr = corner_radius.unwrap_or(pal.bar_radius.min(6.0));
-            let selected = state.selected().filter(|&i| state.is_slice_visible(i));
-            let anim = anim_state_draw.borrow();
-            let any_fw = anim.any_fw;
-            let n = layout.petals.len().max(1);
-
-            // 2. 底层引导线（沿花瓣法线径向引出，遇紧凑避让自动补短径向折膝，避免折返）
-            if label_alpha > 0.01 {
-                let line_stroke = Stroke::new(px_unit.max(1.15)).round();
-                for p in &layout.petals {
-                    if !p.show_label {
-                        continue;
-                    }
-                    let fw = anim.focus_w.get(p.index).copied().unwrap_or(0.0);
-                    let (sin_m, cos_m) = p.mid_angle.sin_cos();
-                    let cur_r = layout.inner_radius + (p.outer_r - layout.inner_radius) * radial_bloom + 6.0 * fw;
-                    let rim_pt = [
-                        cx0 + (cur_r - 1.5).max(0.0) * cos_m,
-                        cy0 + (cur_r - 1.5).max(0.0) * sin_m,
-                    ];
-                    let line_end_x = if p.on_right { p.label_pos[0] - 5.0 } else { p.label_pos[0] + 5.0 };
-                    let dim = 1.0 - 0.62 * any_fw * (1.0 - fw);
-                    let line_col = p.color.with_alpha((0.48 + 0.52 * fw) * dim * label_alpha);
-                    let dot_out = (p.elbow[0] - rim_pt[0]) * cos_m + (p.elbow[1] - rim_pt[1]) * sin_m;
-                    if dot_out < 4.0 {
-                        let knee = [cx0 + (cur_r + 8.0) * cos_m, cy0 + (cur_r + 8.0) * sin_m];
-                        cx.polyline(&[rim_pt, knee, p.elbow, [line_end_x, p.label_pos[1]]], line_stroke, line_col);
-                    } else {
-                        cx.polyline(&[rim_pt, p.elbow, [line_end_x, p.label_pos[1]]], line_stroke, line_col);
-                    }
-                }
-            }
-
-            // 3. 不透明圆角玫瑰花瓣：
-            //    - 同心径向伸展（圆心与内环始终严丝合缝，绝不遮挡或挤压相邻花瓣）
-            //    - 非聚焦花瓣向主题底面色柔和混色压暗（保持实心不透明，杜绝底层圆环与引导线透底）
-            //    - 聚焦花瓣置于最顶层绘制，选中时附加清晰克制的轮廓强调
-            let mut draw_order: Vec<usize> = (0..layout.petals.len()).collect();
-            draw_order.sort_by(|&a, &b| {
-                let fa = anim.focus_w.get(layout.petals[a].index).copied().unwrap_or(0.0);
-                let fb = anim.focus_w.get(layout.petals[b].index).copied().unwrap_or(0.0);
-                fa.total_cmp(&fb).then(a.cmp(&b))
-            });
-            for rank in draw_order {
-                let p = &layout.petals[rank];
-                let delay = (rank as f32 / (n as f32)) * 0.24;
-                let petal_t = ease_out_quart(((raw_t - delay) / (1.0 - delay).max(0.25)).clamp(0.0, 1.0));
-                if petal_t <= 0.004 {
-                    continue;
-                }
-                let fw = anim.focus_w.get(p.index).copied().unwrap_or(0.0);
-                let dim_t = 0.60 * any_fw * (1.0 - fw);
-                let fill_col = if fw > 0.01 {
-                    brighten(p.color, 0.04 * fw)
-                } else {
-                    p.color.mix(pal.surface, dim_t)
-                };
-                let a0 = p.start_angle - spin_offset;
-                let a1 = p.end_angle - spin_offset;
-                let cur_r = layout.inner_radius + (p.outer_r - layout.inner_radius) * petal_t + 6.0 * fw;
-                let path = donut_sector_path(cx0, cy0, layout.inner_radius, cur_r, a0, a1, cr);
-                cx.fill_path(&path, fill_col);
-
-                let is_sel = selected == Some(p.index);
-                if is_sel || fw > 0.04 {
-                    let stroke_a = if is_sel {
-                        if dark { 0.36 } else { 0.28 }
-                    } else if dark {
-                        0.20 * fw
-                    } else {
-                        0.15 * fw
-                    };
-                    let stroke_col = if dark {
-                        Color::rgba(255, 255, 255, stroke_a)
-                    } else {
-                        Color::rgba(15, 23, 42, stroke_a)
-                    };
-                    let width = if is_sel { 1.4 } else { 1.1 };
-                    cx.stroke_path(&path, Stroke::new(width).round(), stroke_col);
-                }
-            }
-
-            // 4. 外部清晰双列标签
-            if label_alpha > 0.01 {
-                for p in &layout.petals {
-                    if !p.show_label {
-                        continue;
-                    }
-                    let fw = anim.focus_w.get(p.index).copied().unwrap_or(0.0);
-                    let dim = 1.0 - 0.50 * any_fw * (1.0 - fw);
-                    let lbl = format!("{} {:.1}%", p.name, p.ratio * 100.0);
-                    let col = pal.label.mix(pal.text, fw);
-                    let st = CanvasTextStyle::new(pal.tick_font_size)
-                        .color(col.with_alpha(dim * label_alpha))
-                        .font_weight(if fw > 0.35 { 600.0 } else { 400.0 })
-                        .align(if p.on_right { Align::Start } else { Align::End }, Align::Center);
-                    cx.text(p.label_pos[0], p.label_pos[1], lbl, &st);
-                }
-            }
-
-            if let Some(draw) = &overlay_draw_c {
-                draw(cx, &layout);
-            }
-        })
-        .name("charts:rose-canvas")
-        .position(px(0.0), px(0.0))
-        .full_size(true);
-
-        let tooltip_layer = build_tooltip_layer(
-            move || {
-                if !interactive {
-                    return None;
-                }
-                let idx = state.hovered()?;
-                let layout = layout_memo.get();
-                let petal = layout.petals.iter().find(|p| p.index == idx)?;
-                let p = pointer_pos.get();
-                let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { petal.anchor };
-                Some(ChartHover {
-                    title: petal.name.clone(),
-                    x_value: idx as f64,
-                    anchor,
-                    items: vec![
-                        ChartHoverItem {
-                            series_index: idx,
-                            name: "数值".to_owned(),
-                            color: petal.color,
-                            value: petal.value,
-                            formatted_value: format!("{}{}", format_precise_number(petal.value), petal.unit),
-                            point: petal.anchor,
-                            point_label: None,
-                        },
-                        ChartHoverItem {
-                            series_index: idx,
-                            name: "占比".to_owned(),
-                            color: petal.color,
-                            value: f64::from(petal.ratio) * 100.0,
-                            formatted_value: format!("{:.1}%", petal.ratio * 100.0),
-                            point: petal.anchor,
-                            point_label: None,
-                        },
-                    ],
-                })
-            },
-            move || {
-                let b = stage_bounds.get();
-                [b.width, b.height]
-            },
-            tooltip_style,
-            tooltip_view,
-            animated,
-        );
-
-        let has_data = memo(move || !layout_memo.with(|l| l.petals.is_empty()));
-        let empty_layer = rect()
+    fn canvas(&self, overlay_draw: Option<RoseOverlayDrawFn>) -> Element {
+        let scene = self.clone();
+        canvas(move |cx: &mut Canvas| scene.paint(cx, overlay_draw.as_ref()))
+            .name("charts:rose-canvas")
             .position(px(0.0), px(0.0))
             .full_size(true)
-            .stack_order(15)
-            .child_when(move || !has_data.get(), move || {
-                row().name("charts:rose-empty").style(&parts::EMPTY.style()).full_size(true).child(text(empty_text.clone()))
-            });
+    }
 
-        let intro_mount = intro.clone();
-        let on_click_c = on_click.clone();
-        let a11y_title = aria_label.or_else(|| title.clone()).unwrap_or_else(|| "南丁格尔玫瑰图".to_owned());
+    fn paint(&self, cx: &mut Canvas, overlay_draw: Option<&RoseOverlayDrawFn>) {
+        self.fade.subscribe();
+        let sz = cx.size();
+        if sz[0] <= 2.0 || sz[1] <= 2.0 {
+            return;
+        }
+        let state = self.state;
+        let slices = self.slices.get();
+        let vis = state.visibility_vec(slices.len());
+        let pal = self.palette.get();
+        let dark = theme_palette().background.is_dark();
+        let layout = self.shape.solve(sz, &slices, &vis, &pal);
+        if self.show_guides {
+            paint_rose_guides(cx, &layout, &pal);
+        }
+        if layout.petals.is_empty() {
+            return;
+        }
 
-        let stage = rect()
-            .name("charts:rose-stage")
-            .grow(1)
-            .min_width(200)
-            .min_height(180)
-            .report_bounds(stage_bounds)
-            .focusable(interactive)
-            .cursor(if interactive { Cursor::Pointer } else { Cursor::Default })
-            .accessibility_role(Role::Region)
-            .accessibility_name(a11y_title)
-            .on_mount(move || intro_mount.start())
+        let raw_t = self.intro.raw();
+        let label_alpha = ((raw_t - 0.52) / 0.48).clamp(0.0, 1.0);
+        let selected = state.selected().filter(|&i| state.is_slice_visible(i));
+        let focus = self.fade.weights();
+        let frame = RoseFrame { layout: &layout, pal: &pal, focus: &focus, raw_t, label_alpha, dark, selected };
+        if label_alpha > 0.01 {
+            frame.paint_leaders(cx);
+        }
+        frame.paint_petals(cx, self.corner_radius.unwrap_or(pal.bar_radius.min(6.0)));
+        if label_alpha > 0.01 {
+            frame.paint_labels(cx);
+        }
+
+        if let Some(draw) = overlay_draw {
+            draw(cx, &layout);
+        }
+    }
+
+    /// 当前悬停花瓣的浮卡内容。
+    fn hover_card(&self) -> Option<ChartHover> {
+        if !self.interactive {
+            return None;
+        }
+        let idx = self.state.hovered()?;
+        let layout = self.layout.get();
+        let petal = layout.petals.iter().find(|p| p.index == idx)?;
+        let p = self.pointer_pos.get();
+        let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { petal.anchor };
+        Some(ChartHover {
+            title: petal.name.clone(),
+            x_value: idx as f64,
+            anchor,
+            items: vec![
+                ChartHoverItem {
+                    series_index: idx,
+                    name: "数值".to_owned(),
+                    color: petal.color,
+                    value: petal.value,
+                    formatted_value: format!("{}{}", format_precise_number(petal.value), petal.unit),
+                    point: petal.anchor,
+                    point_label: None,
+                },
+                ChartHoverItem {
+                    series_index: idx,
+                    name: "占比".to_owned(),
+                    color: petal.color,
+                    value: f64::from(petal.ratio) * 100.0,
+                    formatted_value: format!("{:.1}%", petal.ratio * 100.0),
+                    point: petal.anchor,
+                    point_label: None,
+                },
+            ],
+        })
+    }
+
+    /// 互动舞台：指针、点击与键盘。
+    fn stage(&self, label: String, on_click: Option<RoseClickFn>) -> Element {
+        let Self { state, interactive, pointer_pos, stage_bounds, layout: layout_memo, slices: slices_memo, .. } = *self;
+        let intro = self.intro.clone();
+        frame::stage("charts:rose-stage", [200.0, 180.0], stage_bounds, interactive, label)
+            .on_mount(move || intro.start())
             .on_pointer_move(move |ev: &PointerEvent| {
                 if !interactive {
                     return;
@@ -908,7 +804,7 @@ impl RoseChart {
                 let layout = layout_memo.get_untracked();
                 if let Some(idx) = layout.hit_test(ev.position) {
                     state.toggle_selected(idx);
-                    if let Some(cb) = &on_click_c {
+                    if let Some(cb) = &on_click {
                         let slices = untracked(|| slices_memo.get());
                         if let Some(s) = slices.get(idx) {
                             cb(idx, s);
@@ -955,80 +851,171 @@ impl RoseChart {
                     _ => {}
                 }
             })
-            .child(rose_canvas)
-            .child(tooltip_layer)
-            .child(empty_layer);
+    }
 
-        let build_legend_el = || {
-            let leg_style = legend_style.clone();
-            let item_style = legend_item_style.clone();
-            build_legend(
-                move || {
-                    let slices = slices_memo.get();
-                    let pal = pal_memo.get();
-                    slices
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| LegendEntry {
-                            index: i,
-                            name: s.name.clone(),
-                            color: s.color.unwrap_or_else(|| pal.color_at(i)),
-                            visible: state.is_slice_visible(i),
-                        })
-                        .collect()
-                },
-                leg_style,
-                item_style,
-                move |idx| state.toggle_slice(idx),
-                move |idx| {
-                    let filtered = idx.filter(|&i| untracked(|| state.is_slice_visible(i)));
-                    state.set_hovered(filtered);
-                },
-            )
+    fn legend(&self, style: Style, item_style: Style) -> Element {
+        let Self { state, slices: slices_memo, palette: pal_memo, .. } = *self;
+        build_legend(
+            move || {
+                let slices = slices_memo.get();
+                let pal = pal_memo.get();
+                slices
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| LegendEntry {
+                        index: i,
+                        name: s.name.clone(),
+                        color: s.color.unwrap_or_else(|| pal.color_at(i)),
+                        visible: state.is_slice_visible(i),
+                    })
+                    .collect()
+            },
+            style,
+            item_style,
+            move |idx| state.toggle_slice(idx),
+            move |idx| {
+                let filtered = idx.filter(|&i| untracked(|| state.is_slice_visible(i)));
+                state.set_hovered(filtered);
+            },
+        )
+    }
+}
+
+/// 一帧里各步绘制共用的量。
+struct RoseFrame<'a> {
+    layout: &'a RoseLayout,
+    pal: &'a ChartPalette,
+    focus: &'a FocusWeights,
+    /// 入场进度（未缓动）。
+    raw_t: f32,
+    /// 标签与引导线的不透明度。
+    label_alpha: f32,
+    dark: bool,
+    selected: Option<usize>,
+}
+
+/// 极淡同心极坐标参考圆环（内环跟随网格色，最外环按比例缩放轴线色，不刺眼）。
+fn paint_rose_guides(cx: &mut Canvas, layout: &RoseLayout, pal: &ChartPalette) {
+    let [cx0, cy0] = layout.center;
+    let px_unit = cx.pixel();
+    let last_ring = layout.guide_rings.len().saturating_sub(1);
+    cx.stroke_circle(cx0, cy0, layout.inner_radius, px_unit.max(1.0), pal.grid);
+    for (ri, &r) in layout.guide_rings.iter().enumerate() {
+        let ring_col = if ri == last_ring {
+            parts::scale_alpha(pal.axis, 0.72)
+        } else {
+            pal.grid
         };
+        cx.stroke_circle(cx0, cy0, r, px_unit.max(1.0), ring_col);
+    }
+}
 
-        let mut root = column().name("charts:rose-root").style(&parts::ROOT.style()).style(&root_style);
-        let has_header = title.is_some() || subtitle.is_some();
-        if has_header || legend == LegendPosition::Top {
-            let mut top_row = row().width(pct(100)).align(Align::End).justify(Justify::SpaceBetween).gap(12).wrap(true);
-            if has_header {
-                let mut hdr = column().style(&parts::HEADER.style());
-                if let Some(t) = title {
-                    hdr = hdr.child(text(t).style(&parts::TITLE.style()));
-                }
-                if let Some(sub) = subtitle {
-                    hdr = hdr.child(text(sub).style(&parts::SUBTITLE.style()));
-                }
-                top_row = top_row.child(hdr);
+impl RoseFrame<'_> {
+    /// 底层引导线（沿花瓣法线径向引出，遇紧凑避让自动补短径向折膝，避免折返）。
+    fn paint_leaders(&self, cx: &mut Canvas) {
+        let Self { layout, label_alpha, .. } = *self;
+        let [cx0, cy0] = layout.center;
+        let px_unit = cx.pixel();
+        let any_fw = self.focus.any;
+        let radial_bloom = ease_out_cubic(self.raw_t);
+        let line_stroke = Stroke::new(px_unit.max(1.15)).round();
+        for p in &layout.petals {
+            if !p.show_label {
+                continue;
             }
-            if legend == LegendPosition::Top {
-                top_row = top_row.child(build_legend_el());
+            let fw = self.focus.of(p.index);
+            let (sin_m, cos_m) = p.mid_angle.sin_cos();
+            let cur_r = layout.inner_radius + (p.outer_r - layout.inner_radius) * radial_bloom + 6.0 * fw;
+            let rim_pt = [
+                cx0 + (cur_r - 1.5).max(0.0) * cos_m,
+                cy0 + (cur_r - 1.5).max(0.0) * sin_m,
+            ];
+            let line_end_x = if p.on_right { p.label_pos[0] - 5.0 } else { p.label_pos[0] + 5.0 };
+            let dim = 1.0 - 0.62 * any_fw * (1.0 - fw);
+            let line_col = p.color.with_alpha((0.48 + 0.52 * fw) * dim * label_alpha);
+            let dot_out = (p.elbow[0] - rim_pt[0]) * cos_m + (p.elbow[1] - rim_pt[1]) * sin_m;
+            if dot_out < 4.0 {
+                let knee = [cx0 + (cur_r + 8.0) * cos_m, cy0 + (cur_r + 8.0) * sin_m];
+                cx.polyline(&[rim_pt, knee, p.elbow, [line_end_x, p.label_pos[1]]], line_stroke, line_col);
+            } else {
+                cx.polyline(&[rim_pt, p.elbow, [line_end_x, p.label_pos[1]]], line_stroke, line_col);
             }
-            root = root.child(top_row);
         }
-        root = root.child(stage);
-        if legend == LegendPosition::Bottom {
-            root = root.child(build_legend_el());
+    }
+
+    /// 不透明圆角玫瑰花瓣：
+    /// - 同心径向伸展（圆心与内环始终严丝合缝，绝不遮挡或挤压相邻花瓣）；
+    /// - 非聚焦花瓣向主题底面色柔和混色压暗（保持实心不透明，杜绝底层圆环与引导线透底）；
+    /// - 聚焦花瓣置于最顶层绘制，选中时附加清晰克制的轮廓强调。
+    fn paint_petals(&self, cx: &mut Canvas, cr: f32) {
+        let Self { layout, pal, raw_t, dark, selected, .. } = *self;
+        let [cx0, cy0] = layout.center;
+        let any_fw = self.focus.any;
+        let spin_offset = (1.0 - ease_out_quart(raw_t)) * 0.42;
+        let n = layout.petals.len().max(1);
+        let mut draw_order: Vec<usize> = (0..layout.petals.len()).collect();
+        draw_order.sort_by(|&a, &b| {
+            let fa = self.focus.of(layout.petals[a].index);
+            let fb = self.focus.of(layout.petals[b].index);
+            fa.total_cmp(&fb).then(a.cmp(&b))
+        });
+        for rank in draw_order {
+            let p = &layout.petals[rank];
+            let delay = (rank as f32 / (n as f32)) * 0.24;
+            let petal_t = ease_out_quart(((raw_t - delay) / (1.0 - delay).max(0.25)).clamp(0.0, 1.0));
+            if petal_t <= 0.004 {
+                continue;
+            }
+            let fw = self.focus.of(p.index);
+            let dim_t = 0.60 * any_fw * (1.0 - fw);
+            let fill_col = if fw > 0.01 {
+                brighten(p.color, 0.04 * fw)
+            } else {
+                p.color.mix(pal.surface, dim_t)
+            };
+            let a0 = p.start_angle - spin_offset;
+            let a1 = p.end_angle - spin_offset;
+            let cur_r = layout.inner_radius + (p.outer_r - layout.inner_radius) * petal_t + 6.0 * fw;
+            let path = donut_sector_path(cx0, cy0, layout.inner_radius, cur_r, a0, a1, cr);
+            cx.fill_path(&path, fill_col);
+
+            let is_sel = selected == Some(p.index);
+            if is_sel || fw > 0.04 {
+                let stroke_a = if is_sel {
+                    if dark { 0.36 } else { 0.28 }
+                } else if dark {
+                    0.20 * fw
+                } else {
+                    0.15 * fw
+                };
+                let stroke_col = if dark {
+                    Color::rgba(255, 255, 255, stroke_a)
+                } else {
+                    Color::rgba(15, 23, 42, stroke_a)
+                };
+                let width = if is_sel { 1.4 } else { 1.1 };
+                cx.stroke_path(&path, Stroke::new(width).round(), stroke_col);
+            }
         }
-        after.into_iter().fold(root, |el, f| f(el))
     }
-}
 
-impl ElementMethods for RoseChart {
-    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
-        self.after.push(Box::new(f));
-        self
+    /// 外部清晰双列标签。
+    fn paint_labels(&self, cx: &mut Canvas) {
+        let Self { layout, pal, label_alpha, .. } = *self;
+        let any_fw = self.focus.any;
+        for p in &layout.petals {
+            if !p.show_label {
+                continue;
+            }
+            let fw = self.focus.of(p.index);
+            let dim = 1.0 - 0.50 * any_fw * (1.0 - fw);
+            let lbl = format!("{} {:.1}%", p.name, p.ratio * 100.0);
+            let col = pal.label.mix(pal.text, fw);
+            let st = CanvasTextStyle::new(pal.tick_font_size)
+                .color(col.with_alpha(dim * label_alpha))
+                .font_weight(if fw > 0.35 { 600.0 } else { 400.0 })
+                .align(if p.on_right { Align::Start } else { Align::End }, Align::Center);
+            cx.text(p.label_pos[0], p.label_pos[1], lbl, &st);
+        }
     }
-}
-
-impl View for RoseChart {
-    fn into_element(self) -> Element {
-        self.build()
-    }
-}
-
-struct RoseAnimState {
-    focus_w: Vec<f32>,
-    any_fw: f32,
-    last_time: f64,
 }

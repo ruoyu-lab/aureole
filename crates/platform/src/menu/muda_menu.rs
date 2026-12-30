@@ -24,7 +24,7 @@ enum Owner {
     Tray,
 }
 
-/// Windows 应用菜单里补上的"退出"在 muda 里的编号
+/// 应用菜单里补上的"退出"在 muda 里的编号
 const QUIT: &str = "quit";
 
 fn muda_id(owner: Owner, id: MenuItemId) -> MenuId {
@@ -58,8 +58,60 @@ enum Item {
     Check(CheckMenuItem),
 }
 
+/// 快捷键的写法 → 原生的快捷键，空的没有，写错的记一条
+fn accelerator(shortcut: &str) -> Option<Accelerator> {
+    if shortcut.is_empty() {
+        return None;
+    }
+    shortcut.parse().map_err(|error| tracing::warn!("菜单快捷键 {shortcut:?} 无法识别：{error}")).ok()
+}
+
+/// 去掉菜单栏里一项的快捷键。muda 在 macOS 上不理会 `None`：先换成一个没人按的键，再到系统的菜单里找到它清空
+#[cfg(target_os = "macos")]
+fn clear_shortcut(set: impl FnOnce(Option<Accelerator>) -> muda::Result<()>) -> muda::Result<()> {
+    use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu};
+    use objc2_foundation::NSString;
+
+    /// 系统给 F24 的字符
+    const MARK: &str = "\u{f71b}";
+    fn clear(menu: &NSMenu) {
+        for item in menu.itemArray() {
+            if item.keyEquivalent().to_string() == MARK {
+                item.setKeyEquivalent(&NSString::from_str(""));
+                item.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+            }
+            if let Some(menu) = item.submenu() {
+                clear(&menu);
+            }
+        }
+    }
+    set("F24".parse().ok())?;
+    if let Some(menu) = objc2::MainThreadMarker::new().and_then(|main| NSApplication::sharedApplication(main).mainMenu()) {
+        clear(&menu);
+    }
+    Ok(())
+}
+
 impl Item {
+    fn set_shortcut(&self, shortcut: &str) {
+        let set = |to: Option<Accelerator>| match self {
+            Item::Plain(item) => item.set_accelerator(to),
+            Item::Check(item) => item.set_accelerator(to),
+        };
+        let to = accelerator(shortcut);
+        #[cfg(target_os = "macos")]
+        let result = if to.is_none() { clear_shortcut(set) } else { set(to) };
+        #[cfg(not(target_os = "macos"))]
+        let result = set(to);
+        if let Err(error) = result {
+            tracing::warn!("改菜单快捷键失败：{error}");
+        }
+    }
+
     fn update(&self, update: &MenuItemUpdate) {
+        if let Some(shortcut) = &update.shortcut {
+            self.set_shortcut(shortcut);
+        }
         match self {
             Item::Plain(item) => {
                 if let Some(text) = &update.text {
@@ -160,13 +212,7 @@ fn build(entry: MenuEntry, owner: Owner, items: &mut HashMap<MenuItemId, Item>) 
         MenuEntry::Separator => Box::new(PredefinedMenuItem::separator()),
         MenuEntry::Submenu(submenu) => Box::new(build_submenu(submenu, owner, items)),
         MenuEntry::Item(MenuItemModel { id, text, shortcut, disabled, checked }) => {
-            let accelerator = shortcut.as_deref().and_then(|s| match s.parse::<Accelerator>() {
-                Ok(accelerator) => Some(accelerator),
-                Err(error) => {
-                    tracing::warn!("菜单快捷键 {s:?} 无法识别：{error}");
-                    None
-                }
-            });
+            let accelerator = shortcut.as_deref().and_then(accelerator);
             match checked {
                 Some(checked) => {
                     let item = CheckMenuItem::with_id(muda_id(owner, id), text, !disabled, checked, accelerator);
@@ -216,7 +262,9 @@ fn build_submenu(submenu: SubmenuModel, owner: Owner, items: &mut HashMap<MenuIt
         let _ = native.append(&PredefinedMenuItem::hide_others(Some(&label("隐藏其他".into(), "Hide Others".into()))));
         let _ = native.append(&PredefinedMenuItem::show_all(Some(&label("全部显示".into(), "Show All".into()))));
         let _ = native.append(&PredefinedMenuItem::separator());
-        let _ = native.append(&PredefinedMenuItem::quit(Some(&label(format!("退出 {name}"), format!("Quit {name}")))));
+        // 退出也送回调用方：系统那一项直接结束进程，来不及问窗口要不要保存
+        let quit = label(format!("退出 {name}"), format!("Quit {name}"));
+        let _ = native.append(&muda::MenuItem::with_id(QUIT, quit, true, "CmdOrCtrl+Q".parse::<Accelerator>().ok()));
     }
     native
 }
@@ -254,7 +302,10 @@ pub(crate) mod bar {
             bar.append(build(entry, Owner::Bar, &mut items).as_ref()).map_err(error)?;
         }
         #[cfg(target_os = "macos")]
-        bar.init_for_nsapp();
+        {
+            bar.init_for_nsapp();
+            super::super::quit_event::listen(on_item.clone());
+        }
         handlers().bar = Some(on_item);
         #[cfg(target_os = "windows")]
         let windows = STATE.with(|s| s.borrow().windows.clone());

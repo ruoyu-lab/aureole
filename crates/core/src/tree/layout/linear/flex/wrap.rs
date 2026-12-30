@@ -100,7 +100,10 @@ fn metric(s: &Style, item: &Item) -> Option<Metric> {
         || !matches!(s.size.width.expand(), Dim::Length(_) | Dim::MaxContent)
         || !matches!(s.size.height.expand(), Dim::Length(_))
         || s.min_size != DEFAULT.min_size
-        || s.max_size != DEFAULT.max_size
+        || s.max_size.height != DEFAULT.max_size.height
+        // 100% 上限只在单项比整行还宽时生效。已被夹窄的项由 main != basis 排除，
+        // 缩放后放不下整项时 partition 会返回 None，交还完整布局。
+        || !(s.max_size.width.is_auto() || s.max_size.width == LengthPercentageAuto::percent(1.))
     {
         return None;
     }

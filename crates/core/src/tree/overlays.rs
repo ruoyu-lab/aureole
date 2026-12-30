@@ -459,9 +459,13 @@ impl Tree {
             if host.auto_focus && !closing && size != [0.0; 2] {
                 host.auto_focus = false;
                 let (id, modal) = (host.id, host.modal);
-                let first = self.focus_order(Some(id)).first().copied();
-                // 模态浮层里没有能获得焦点的元素时也把焦点从下面拿走：回车不能再激活下面的按钮
-                if first.is_some() || modal {
+                // 内容自己先把焦点放好了（对话框要默认落在“保存”而不是第一个按钮上）：不抢
+                let own = self.router.focused().is_some_and(|f| self.nodes.is_within(f, id));
+                let first = if own { None } else { self.focus_order(Some(id)).first().copied() };
+                if own {
+                    self.overlays.list[index].took_focus = true;
+                } else if first.is_some() || modal {
+                    // 模态浮层里没有能获得焦点的元素时也把焦点从下面拿走：回车不能再激活下面的按钮。
                     // 自动聚焦的是第一个能获得焦点的元素：不为它滚动（长对话框从顶上开始看，按钮在下面）
                     self.overlays.list[index].took_focus = true;
                     self.overlays.list[index].revealed = true;

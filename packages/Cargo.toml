@@ -6,7 +6,7 @@ resolver = "3"
 members = ["3d", "charts", "dock", "highlight", "icons", "kit", "notes", "theme"]
 
 [workspace.package]
-version = "0.0.1-beta.8"
+version = "0.0.1-beta.9"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -15,14 +15,15 @@ keywords = ["gui", "ui", "desktop", "framework", "components"]
 categories = ["gui"]
 
 [workspace.dependencies]
-aureole = { path = "../crates/aureole", version = "0.0.1-beta.8" }
-aureole-charts = { path = "charts", version = "0.0.1-beta.8" }
-aureole-dock = { path = "dock", version = "0.0.1-beta.8" }
-aureole-highlight = { path = "highlight", version = "0.0.1-beta.8" }
-aureole-icons = { path = "icons", version = "0.0.1-beta.8" }
-aureole-kit = { path = "kit", version = "0.0.1-beta.8" }
-aureole-3d = { path = "3d", version = "0.0.1-beta.8", default-features = false }
-aureole-theme = { path = "theme", version = "0.0.1-beta.8" }
+# 扩展只启用实际用到的能力。应用自己决定是否需要系统菜单、分词词典和字符网格。
+aureole = { path = "../crates/aureole", version = "0.0.1-beta.9", default-features = false }
+aureole-charts = { path = "charts", version = "0.0.1-beta.9" }
+aureole-dock = { path = "dock", version = "0.0.1-beta.9" }
+aureole-highlight = { path = "highlight", version = "0.0.1-beta.9" }
+aureole-icons = { path = "icons", version = "0.0.1-beta.9" }
+aureole-kit = { path = "kit", version = "0.0.1-beta.9" }
+aureole-3d = { path = "3d", version = "0.0.1-beta.9", default-features = false }
+aureole-theme = { path = "theme", version = "0.0.1-beta.9" }
 
 [workspace.lints.rust]
 missing_docs = "deny"
@@ -37,3 +38,17 @@ unimplemented = "deny"
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"
+
+# 显式选择的分发配置。普通 release 和下游应用的编译参数保持独立。
+[profile.compact]
+inherits = "release"
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+opt-level = "s"
+
+[profile.release.package.naga]
+opt-level = "s"
+
+[profile.release.package.wgpu-core]
+opt-level = "s"

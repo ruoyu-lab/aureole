@@ -124,11 +124,14 @@ impl Tree {
         let now = self.anim.now();
         let slot = &mut self.nodes[id].animations[index];
         let tolerance = PropId::FILTER.tolerance();
-        if slot.track.is_none() || animations_disabled() {
+        if slot.track.is_none() || animations_disabled() || (super::anim::is_motion_reduced() && !slot.curve.delay().is_zero()) {
             let track = CurveTrack::new(slot.curve, &[1.0], tolerance);
             let mix = FilterMix { from: target.clone(), to: target.clone() };
             slot.track = Some(track.clone());
             slot.mix = Some(Box::new(Mix::Filter(mix.clone())));
+            if std::mem::take(&mut slot.queued) {
+                self.anim.dequeue(id, index);
+            }
             // 滤镜在渲染线程上动：它那边也直接到位，不留着之前的过渡
             if self.nodes[id].layer {
                 self.commit.track(LayerTrack::filter(layer_key(id), track, mix));

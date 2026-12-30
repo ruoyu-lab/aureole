@@ -177,7 +177,7 @@ impl TagInputState {
 
     /// 处理输入框按键：回车提交草稿，草稿为空时退格删除最后一个标签
     pub fn handle_key(self, e: &KeyEvent) -> bool {
-        if self.is_disabled() {
+        if e.composing || self.is_disabled() {
             return false;
         }
         if e.is("Enter") {

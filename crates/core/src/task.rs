@@ -10,7 +10,7 @@
 //! aureole::spawn_blocking(|| (1..=20_000_000u64).filter(|n| n % 7 == 0).count()).then(|n| println!("{n}"));
 //! // 主线程上的 async 流程：可以读写信号，用 .await 等后台任务
 //! aureole::spawn_local(async move {
-//!     let user = aureole::spawn(load_user(7)).await;
+//!     let Ok(user) = aureole::spawn(load_user(7)).await else { return };
 //!     name.set(user);
 //! });
 //! ```
@@ -29,8 +29,7 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::pin::Pin;
@@ -40,9 +39,13 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 use crate::Instant;
 
-use reactive::{Scope, batch, on_cleanup, untracked};
+use reactive::{CleanupRegistration, Panics, Scope, batch, untracked};
 
 use crate::host::{WindowId, current_window_id, run_in_window};
+
+mod sleepers;
+pub use sleepers::{Sleep, sleep};
+pub(crate) use sleepers::{set_virtual_time, wake_virtual_sleeps};
 
 #[cfg(feature = "tokio")]
 mod tokio_bridge;
@@ -56,7 +59,6 @@ type LocalFuture = Pin<Box<dyn Future<Output = ()>>>;
 pub type SendFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// 交给执行器的阻塞工作（[`Spawner::spawn_blocking`]）
 pub type BlockingJob = Box<dyn FnOnce() + Send>;
-type Job = BlockingJob;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -79,19 +81,19 @@ struct Inbox {
 
 #[derive(Default)]
 struct InboxState {
-    ready: Vec<u64>,
+    ready: Vec<Ready>,
     /// 投递过来的工作（[`MainThreadSender`]），按投递的顺序执行
-    posted: Vec<Job>,
+    posted: Vec<BlockingJob>,
     /// 还没结束的后台任务、sleep
     pending: usize,
     /// 有任务就绪时叫醒主线程；测试里没有
     waker: Option<MainThreadWaker>,
     /// 这个线程（和它发出的后台任务）用的执行器；`None` 是内置的线程池
     spawner: Option<Arc<dyn Spawner>>,
-    /// 测试工具的虚拟时间（秒）；`None` 是真实时间。后台线程上的 `sleep` 也从这里读发出它的线程的时钟
-    virtual_time: Option<f64>,
+    /// 测试工具的虚拟时间；`None` 是真实时间。后台线程上的 `sleep` 也从这里读发出它的线程的时钟
+    virtual_time: Option<Duration>,
     /// 跟虚拟时间走的 `sleep`：(到期时间, 编号, 唤醒器)，测试工具推进时间时唤醒（[`wake_virtual_sleeps`]）
-    virtual_sleeps: Vec<(f64, u64, Waker)>,
+    virtual_sleeps: BTreeMap<(Duration, u64), Waker>,
     next_sleep: u64,
 }
 
@@ -101,28 +103,27 @@ impl InboxState {
         self.ready.is_empty() && self.posted.is_empty()
     }
 
-    /// 只在从空变成非空时唤醒：主线程一次取走全部
-    fn wake_if_idle(&self) {
-        if self.is_idle()
-            && let Some(waker) = &self.waker
-        {
-            waker.wake();
-        }
+    /// 在锁内决定要不要唤醒，回调必须在解锁后执行。
+    fn idle_waker(&self) -> Option<MainThreadWaker> {
+        if self.is_idle() { self.waker.clone() } else { None }
     }
 }
 
 impl Inbox {
-    fn push(&self, id: u64) {
+    fn push(&self, id: Ready) {
         let mut state = lock(&self.state);
-        state.wake_if_idle();
+        let wake = state.idle_waker();
         state.ready.push(id);
+        // 只有首项会让等待队列清空的主线程从睡眠转为可运行。
+        if state.ready.len() > 1 { return; }
         drop(state);
         self.changed.notify_all();
+        if let Some(wake) = wake { wake.wake(); }
     }
 
-    fn post(&self, job: Job, delivered: Option<&AtomicUsize>) {
+    fn post(&self, job: BlockingJob, delivered: Option<&AtomicUsize>) {
         let mut state = lock(&self.state);
-        state.wake_if_idle();
+        let wake = state.idle_waker();
         state.posted.push(job);
         // wait_until 在同一把锁下判断结束。计数必须在入队后、通知前发布。
         if let Some(count) = delivered {
@@ -130,6 +131,7 @@ impl Inbox {
         }
         drop(state);
         self.changed.notify_all();
+        if let Some(wake) = wake { wake.wake(); }
     }
 
     /// 开始一项后台工作，返回交给哪个执行器（同一次加锁里取，发出任务只锁一次收件箱）
@@ -148,10 +150,22 @@ impl Inbox {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LocalTag {}
+type LocalId = arena::Id<LocalTag>;
+
+/// 槽位可以复用。批次按创建顺序执行，取消和迟到的唤醒只按带代数的编号定位。
+#[derive(Clone, Copy)]
+struct Ready {
+    order: u64,
+    id: LocalId,
+}
+
 struct Local {
     inbox: Arc<Inbox>,
-    tasks: RefCell<HashMap<u64, LocalEntry>>,
+    tasks: RefCell<arena::Arena<LocalId, LocalEntry>>,
     next: Cell<u64>,
+    cancelled_ready: Cell<usize>,
 }
 
 struct LocalEntry {
@@ -159,11 +173,19 @@ struct LocalEntry {
     future: Option<LocalFuture>,
     scope: Option<Scope>,
     window: Option<WindowId>,
-    waker: Waker,
+    wake: Arc<LocalWake>,
+    _registration: Option<CleanupRegistration>,
+}
+
+impl Drop for LocalEntry {
+    fn drop(&mut self) {
+        // 已结束任务的外部唤醒器不再投递空工作。
+        self.wake.queued.store(true, Ordering::Release);
+    }
 }
 
 thread_local! {
-    static LOCAL: Local = Local { inbox: Arc::default(), tasks: RefCell::default(), next: Cell::new(0) };
+    static LOCAL: Local = Local { inbox: Arc::default(), tasks: RefCell::default(), next: Cell::new(0), cancelled_ready: Cell::new(0) };
     /// 正在轮询的后台任务算在哪个线程头上：里面再发出的任务、sleep 也算在它头上
     static CURRENT: RefCell<Option<Arc<Inbox>>> = const { RefCell::new(None) };
 }
@@ -191,35 +213,52 @@ fn with_inbox<R>(inbox: &Arc<Inbox>, f: impl FnOnce() -> R) -> R {
 }
 
 struct LocalWake {
-    id: u64,
-    inbox: Arc<Inbox>,
+    ready: Ready,
+    inbox: Weak<Inbox>,
+    queued: AtomicBool,
 }
 
 impl Wake for LocalWake {
-    fn wake(self: Arc<Self>) {
-        self.inbox.push(self.id);
-    }
+    fn wake(self: Arc<Self>) { self.wake_by_ref(); }
 
+    #[inline]
     fn wake_by_ref(self: &Arc<Self>) {
-        self.inbox.push(self.id);
+        // 已在队列中也要发布调用方先前的写入。轮询前的 Acquire 读取同一原子的释放序列。
+        if self.queued.swap(true, Ordering::Release) { return; }
+        if let Some(inbox) = self.inbox.upgrade() { inbox.push(self.ready); }
     }
 }
 
 /// 主线程上的任务（[`spawn_local`]、[`Task::then`] 返回）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LocalTask(u64);
+pub struct LocalTask(LocalId, std::marker::PhantomData<*const ()>);
 
 impl LocalTask {
     /// 取消：丢弃 future，不再执行。已经结束的不做任何事
     pub fn cancel(self) {
         // 线程退出时（守卫析构）也可能走到这里
-        let entry = LOCAL.try_with(|l| l.tasks.borrow_mut().remove(&self.0)).ok().flatten();
+        let entry = LOCAL.try_with(|local| {
+            let mut tasks = local.tasks.borrow_mut();
+            let entry = tasks.remove(self.0)?;
+            if entry.wake.queued.load(Ordering::Relaxed) {
+                // 同一帧反复创建再取消任务时，过期编号不能随取消次数无限增长。
+                // 只在累计取消量足够抵消一次扫描时加锁，保留存活任务及其创建顺序。
+                let count = local.cancelled_ready.get() + 1;
+                if count >= 256 && count >= tasks.len() {
+                    lock(&local.inbox.state).ready.retain(|job| tasks.contains_key(job.id));
+                    local.cancelled_ready.set(0);
+                } else {
+                    local.cancelled_ready.set(count);
+                }
+            }
+            Some(entry)
+        }).ok().flatten();
         drop(entry);
     }
 
     /// 已经结束（完成或被取消），和 [`Task::is_finished`] 同一个问法
     pub fn is_finished(self) -> bool {
-        !LOCAL.with(|l| l.tasks.borrow().contains_key(&self.0))
+        !LOCAL.with(|l| l.tasks.borrow().contains_key(self.0))
     }
 }
 
@@ -232,19 +271,22 @@ pub fn spawn_local(future: impl Future<Output = ()> + 'static) -> LocalTask {
     assert!(!in_background(), "spawn_local 只能在主线程调用，后台任务里用 spawn");
     let scope = Scope::current();
     let window = current_window_id();
-    let task = LOCAL.with(|local| {
-        let id = local.next.get() + 1;
-        local.next.set(id);
-        let waker = Waker::from(Arc::new(LocalWake { id, inbox: local.inbox.clone() }));
-        let entry = LocalEntry { future: Some(Box::pin(future)), scope, window, waker: waker.clone() };
-        local.tasks.borrow_mut().insert(id, entry);
-        waker.wake();
-        LocalTask(id)
-    });
-    if scope.is_some() {
-        on_cleanup(move || task.cancel());
-    }
-    task
+    LOCAL.with(|local| {
+        let order = local.next.get().checked_add(1).expect("任务序号耗尽");
+        local.next.set(order);
+        let id = local.tasks.borrow_mut().insert_with(|id| {
+            let task = LocalTask(id, std::marker::PhantomData);
+            let wake = Arc::new(LocalWake {
+                ready: Ready { order, id }, inbox: Arc::downgrade(&local.inbox), queued: AtomicBool::new(true),
+            });
+            LocalEntry {
+                future: Some(Box::pin(future)), scope, window, wake,
+                _registration: CleanupRegistration::new(move || task.cancel()),
+            }
+        });
+        local.inbox.push(Ready { order, id });
+        LocalTask(id, std::marker::PhantomData)
+    })
 }
 
 // ---------- 叫醒主线程 ----------
@@ -281,8 +323,9 @@ thread_local! {
 /// 在主线程上装上叫醒它的句柄：之后就绪的任务、解码好的图片、读好的文件都用它叫醒事件循环。
 /// 运行时在事件循环开始前调用一次
 pub fn set_main_thread_waker(waker: MainThreadWaker) {
-    LOCAL.with(|l| lock(&l.inbox.state).waker = Some(waker.clone()));
-    WAKER.with(|w| *w.borrow_mut() = Some(waker));
+    let previous = LOCAL.with(|l| lock(&l.inbox.state).waker.replace(waker.clone()));
+    WAKER.with(|w| w.replace(Some(waker)));
+    drop(previous);
 }
 
 /// 这个线程装上的叫醒句柄；没装时（测试工具、事件循环开始前）是 `None`
@@ -298,33 +341,38 @@ pub fn run_ready_tasks() -> bool {
         for _ in 0..64 {
             let (posted, mut ready) = {
                 let mut state = lock(&local.inbox.state);
+                local.cancelled_ready.set(0);
                 (std::mem::take(&mut state.posted), std::mem::take(&mut state.ready))
             };
             if posted.is_empty() && ready.is_empty() {
                 return ran;
             }
             ran = true;
-            ready.sort_unstable();
-            ready.dedup();
+            ready.sort_unstable_by_key(|job| job.order);
+            let mut panics = Panics::default();
             batch(|| {
-                run_posted_jobs(posted);
-                ready.into_iter().for_each(|id| poll_local(local, id));
+                run_posted_jobs(posted, &mut panics);
+                for Ready { id, .. } in ready {
+                    if !panics.catch(|| poll_local(local, id)) {
+                        LocalTask(id, std::marker::PhantomData).cancel();
+                    }
+                }
             });
+            panics.resume();
         }
-        let state = lock(&local.inbox.state);
-        if !state.is_idle()
-            && let Some(waker) = &state.waker
-        {
-            waker.wake();
-        }
+        let wake = {
+            let state = lock(&local.inbox.state);
+            if state.is_idle() { None } else { state.waker.clone() }
+        };
+        if let Some(waker) = wake { waker.wake(); }
         ran
     })
 }
 
 /// 投递过来的工作：不在任何作用域、窗口里，不追踪依赖
-fn run_posted_jobs(posted: Vec<Job>) {
+fn run_posted_jobs(posted: Vec<BlockingJob>, panics: &mut Panics) {
     for job in posted {
-        untracked(job);
+        panics.catch(|| untracked(job));
     }
 }
 
@@ -336,7 +384,9 @@ pub(crate) fn run_posted() {
         if state.posted.is_empty() { Vec::new() } else { std::mem::take(&mut state.posted) }
     });
     if !posted.is_empty() {
-        batch(|| run_posted_jobs(posted));
+        let mut panics = Panics::default();
+        batch(|| run_posted_jobs(posted, &mut panics));
+        panics.resume();
     }
 }
 
@@ -403,8 +453,12 @@ pub fn main_thread_sender() -> MainThreadSender {
     MainThreadSender { inbox: Arc::downgrade(&current_inbox()) }
 }
 
-fn poll_local(local: &Local, id: u64) {
-    let taken = local.tasks.borrow_mut().get_mut(&id).and_then(|e| Some((e.future.take()?, e.scope, e.window, e.waker.clone())));
+fn poll_local(local: &Local, id: LocalId) {
+    let taken = local.tasks.borrow_mut().get_mut(id).and_then(|e| {
+        let future = e.future.take()?;
+        e.wake.queued.swap(false, Ordering::Acquire);
+        Some((future, e.scope, e.window, Waker::from(e.wake.clone())))
+    });
     // 已经结束、被取消，或者重复唤醒
     let Some((mut future, scope, window, waker)) = taken else { return };
     let mut poll = || untracked(|| future.as_mut().poll(&mut Context::from_waker(&waker)));
@@ -417,9 +471,9 @@ fn poll_local(local: &Local, id: u64) {
         None => in_scope(),
     };
     if result.is_ready() {
-        let entry = local.tasks.borrow_mut().remove(&id);
+        let entry = local.tasks.borrow_mut().remove(id);
         drop(entry);
-    } else if let Some(entry) = local.tasks.borrow_mut().get_mut(&id) {
+    } else if let Some(entry) = local.tasks.borrow_mut().get_mut(id) {
         entry.future = Some(future);
         return;
     }
@@ -539,7 +593,7 @@ pub(crate) struct Pool {
 
 #[derive(Default)]
 struct PoolState {
-    jobs: VecDeque<Job>,
+    jobs: VecDeque<BlockingJob>,
     threads: usize,
     idle: usize,
     spawned: usize,
@@ -556,7 +610,7 @@ impl Pool {
         }
     }
 
-    pub(crate) fn execute(&'static self, job: Job) {
+    pub(crate) fn execute(&'static self, job: BlockingJob) {
         let mut state = lock(&self.state);
         state.jobs.push_back(job);
         if state.idle > 0 {
@@ -683,9 +737,26 @@ impl BgTask {
 
 /// 后台任务的结果，在后台线程和等它的一方之间传递
 struct Slot<T> {
+    registration: Option<CleanupRegistration>,
     state: Mutex<SlotState<T>>,
     cancelled: AtomicBool,
     inbox: Arc<Inbox>,
+}
+
+enum Canceller {
+    Poll(Waker),
+    #[cfg(feature = "tokio")]
+    Abort(tokio::task::AbortHandle),
+}
+
+impl Canceller {
+    fn wake(self) {
+        match self {
+            Self::Poll(waker) => waker.wake(),
+            #[cfg(feature = "tokio")]
+            Self::Abort(handle) => handle.abort(),
+        }
+    }
 }
 
 struct SlotState<T> {
@@ -694,25 +765,48 @@ struct SlotState<T> {
     /// 等结果的一方
     waiter: Option<Waker>,
     /// 取消时唤醒后台的 future，让它尽快被丢弃
-    canceller: Option<Waker>,
+    canceller: Option<Canceller>,
 }
 
 impl<T> Slot<T> {
     /// 在 `inbox` 名下开始一项后台工作，同时取出交给哪个执行器
-    fn new(inbox: Arc<Inbox>) -> (Self, Option<Arc<dyn Spawner>>) {
+    fn new(inbox: Arc<Inbox>) -> (Arc<Self>, Option<Arc<dyn Spawner>>)
+    where
+        T: Send + 'static,
+    {
         let spawner = inbox.begin();
-        let state = SlotState { result: None, finished: false, waiter: None, canceller: None };
-        (Self { state: Mutex::new(state), cancelled: AtomicBool::new(false), inbox }, spawner)
+        let slot = Arc::new_cyclic(|weak: &Weak<Self>| {
+            let registration = if in_background() {
+                None
+            } else {
+                let weak = weak.clone();
+                CleanupRegistration::new(move || {
+                    if let Some(slot) = weak.upgrade() { slot.cancel(); }
+                })
+            };
+            let state = SlotState { result: None, finished: false, waiter: None, canceller: None };
+            Self { registration, state: Mutex::new(state), cancelled: AtomicBool::new(false), inbox }
+        });
+        (slot, spawner)
     }
 
     /// 轮询没完成：记下这次的唤醒器，取消时用它唤醒后台的 future（下一次轮询看到取消标记就结束）。
-    /// 已经有了（同一个任务的唤醒器，或者 tokio 的 abort）就不换
+    /// 自定义执行器可以在两次 poll 之间更换任务。只唤醒最新一次，Tokio 的专用取消句柄则始终优先。
     fn park(&self, waker: &Waker) {
         let mut state = lock(&self.state);
-        if state.canceller.is_none() && !state.finished {
-            state.canceller = Some(waker.clone());
-        }
+        let replace = match &state.canceller {
+            None => true,
+            Some(Canceller::Poll(previous)) => !previous.will_wake(waker),
+            #[cfg(feature = "tokio")]
+            Some(Canceller::Abort(_)) => false,
+        };
+        let previous = if replace && !state.finished && !self.is_cancelled() {
+            state.canceller.replace(Canceller::Poll(waker.clone()))
+        } else {
+            None
+        };
         drop(state);
+        drop(previous);
         // 可能刚好在检查取消标记之后、记下唤醒器之前被取消：那次取消没唤醒任何人，这里补上
         if self.is_cancelled() {
             waker.wake_by_ref();
@@ -733,34 +827,48 @@ impl<T> Slot<T> {
         if !self.is_cancelled() {
             state.result = result;
         }
-        let waiter = state.waiter.take().filter(|_| state.result.is_some());
+        let waiter = state.waiter.take();
         let canceller = state.canceller.take();
         drop(state);
-        drop(canceller);
+        // 外部执行器可能在释放唤醒器时 panic，不得跳过等待方和收件箱计数。
+        let mut panics = Panics::default();
+        panics.catch(|| drop(canceller));
         if let Some(waiter) = waiter {
-            waiter.wake();
+            wake_from_worker(waiter);
         }
         self.inbox.end();
+        if !std::thread::panicking() { panics.resume(); }
     }
 
     fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
         let mut state = lock(&self.state);
+        self.cancelled.store(true, Ordering::Release);
+        // 不等待正在运行的阻塞闭包退出。所有唤醒和析构都在放开锁后执行。
+        let waiter = state.waiter.take();
         let result = state.result.take();
         let canceller = state.canceller.take();
         drop(state);
-        drop(result);
+        let mut panics = Panics::default();
+        panics.catch(|| drop(result));
         if let Some(canceller) = canceller {
-            canceller.wake();
+            panics.catch(|| canceller.wake());
         }
+        if let Some(waiter) = waiter {
+            panics.catch(|| waiter.wake());
+        }
+        if !std::thread::panicking() { panics.resume(); }
     }
 
-    fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T, Panic>> {
+    fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T, TaskFailure>> {
         let mut state = lock(&self.state);
         match state.result.take() {
-            Some(result) => Poll::Ready(result),
+            Some(result) => Poll::Ready(result.map_err(TaskFailure::Panic)),
+            None if self.is_cancelled() => Poll::Ready(Err(TaskFailure::Cancelled)),
+            None if state.waiter.as_ref().is_some_and(|old| old.will_wake(cx.waker())) => Poll::Pending,
             None => {
-                state.waiter = Some(cx.waker().clone());
+                let previous = state.waiter.replace(cx.waker().clone());
+                drop(state);
+                drop(previous);
                 Poll::Pending
             }
         }
@@ -810,11 +918,28 @@ impl<F: Future> Drop for Body<F> {
     }
 }
 
+pub(crate) enum TaskFailure {
+    Cancelled,
+    Panic(Panic),
+}
+
+/// 等待后台任务时，创建任务的作用域已经取消它。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskCancelled;
+
+impl std::fmt::Display for TaskCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("后台任务已取消")
+    }
+}
+
+impl std::error::Error for TaskCancelled {}
+
 /// 后台任务（[`spawn`]、[`spawn_blocking`] 返回）。
 ///
 /// - `.await` 拿到结果（在 [`spawn_local`] 或另一个后台任务里）；后台 panic 时 `.await` 的一方也 panic。
 /// - [`Task::then`] 在主线程处理结果；后台 panic 时不调用（panic 信息已经打印在终端）。
-/// - 被取消的任务不会再交出结果，等它的 `.await` 也不会继续。
+/// - `.await` 成功返回 `Ok(value)`，创建它的作用域取消任务时返回 `Err(TaskCancelled)`，不调用 `then`。
 pub struct Task<T> {
     slot: Arc<Slot<T>>,
 }
@@ -826,7 +951,8 @@ impl<T: Send + 'static> Task<T> {
         spawn_local(async move {
             match self.result().await {
                 Ok(value) => drop(f(value)),
-                Err(panic) => tracing::error!("后台任务 panic 了，then 的处理器不调用：{}", panic_message(&*panic)),
+                Err(TaskFailure::Cancelled) => {}
+                Err(TaskFailure::Panic(panic)) => tracing::error!("后台任务 panic 了，then 的处理器不调用：{}", panic_message(&*panic)),
             }
         })
     }
@@ -841,33 +967,34 @@ impl<T: Send + 'static> Task<T> {
         lock(&self.slot.state).finished
     }
 
-    /// 结果；后台 panic 时是 `Err`
-    pub(crate) fn result(self) -> impl Future<Output = Result<T, Panic>> {
+    /// 供资源和回调分别处理取消与后台异常。
+    pub(crate) fn result(self) -> impl Future<Output = Result<T, TaskFailure>> {
         std::future::poll_fn(move |cx| self.slot.poll_result(cx))
     }
 }
 
 impl<T> Future for Task<T> {
-    type Output = T;
+    type Output = Result<T, TaskCancelled>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.slot.poll_result(cx) {
-            Poll::Ready(Ok(value)) => Poll::Ready(value),
-            Poll::Ready(Err(panic)) => resume_unwind(panic),
+            Poll::Ready(Ok(value)) => Poll::Ready(Ok(value)),
+            Poll::Ready(Err(TaskFailure::Cancelled)) => Poll::Ready(Err(TaskCancelled)),
+            Poll::Ready(Err(TaskFailure::Panic(panic))) => resume_unwind(panic),
             Poll::Pending => Poll::Pending,
         }
     }
 }
 
-/// 任务归当前作用域所有：作用域释放时取消（只在主线程上）
-fn own<T: Send + 'static>(slot: &Arc<Slot<T>>) {
-    if !in_background() && Scope::current().is_some() {
-        let slot: Weak<Slot<T>> = Arc::downgrade(slot);
-        on_cleanup(move || {
-            if let Some(slot) = slot.upgrade() {
-                slot.cancel();
-            }
-        });
+// 结果尚未被等待方取走时仍要能取消。最后一个引用释放后再撤销登记；
+// 后台线程没有权限访问主线程的响应式树，把销毁动作投递回主线程。
+impl<T> Drop for Slot<T> {
+    fn drop(&mut self) {
+        if let Some(registration) = self.registration.take()
+            && !registration.is_local()
+        {
+            self.inbox.post(Box::new(move || drop(registration)), None);
+        }
     }
 }
 
@@ -882,10 +1009,8 @@ where
 {
     let inbox = current_inbox();
     let (slot, spawner) = Slot::new(inbox.clone());
-    let slot = Arc::new(slot);
     let body = Body { future: Some(Box::pin(future)), slot: slot.clone() };
     dispatch(spawner, Box::pin(Homed { future: body, inbox }));
-    own(&slot);
     Task { slot }
 }
 
@@ -899,14 +1024,12 @@ where
 {
     let inbox = current_inbox();
     let (slot, spawner) = Slot::new(inbox.clone());
-    let slot = Arc::new(slot);
     let mut body = BlockingBody { f: Some(f), slot: slot.clone(), inbox };
     let job: BlockingJob = Box::new(move || body.run());
     match spawner {
         Some(spawner) => spawner.spawn_blocking(job),
         None => PoolSpawner.spawn_blocking(job),
     }
-    own(&slot);
     Task { slot }
 }
 
@@ -921,8 +1044,8 @@ impl<F: FnOnce() -> T, T> BlockingBody<F, T> {
     fn run(&mut self) {
         let Some(f) = self.f.take() else { return };
         let result = if self.slot.is_cancelled() {
-            // 先析构闭包再宣布结束，同 Body
-            drop(f);
+            // 即使捕获的资源在析构时 panic，也要向收件箱归还 pending。
+            let _ = catch_unwind(AssertUnwindSafe(move || drop(f)));
             None
         } else {
             Some(with_inbox(&self.inbox, || catch_unwind(AssertUnwindSafe(f))))
@@ -941,225 +1064,10 @@ impl<F: FnOnce() -> T, T> Drop for BlockingBody<F, T> {
     }
 }
 
-// ---------- sleep ----------
-
-/// 等一段时间再继续。主线程任务和后台任务里都能用，等待时不占线程。
-///
-/// 读统一的时钟（和定时器、动画同一个）：真实时间由一个计时线程唤醒（主线程卡住也不耽误后台任务里的 `sleep`）；
-/// 测试工具里跟虚拟时间走，由 `Harness::advance`、`Harness::frame` 推进（后台任务里的也是，按发出它的线程的时钟）。
-/// 虚拟时间的 `sleep` 不算没做完的后台工作：`settle` 不推进时间，不等它
-pub fn sleep(duration: Duration) -> Sleep {
-    let inbox = current_inbox();
-    let virtual_now = lock(&inbox.state).virtual_time;
-    let deadline = match virtual_now {
-        Some(now) => Deadline::Virtual(now + duration.as_secs_f64()),
-        None => Deadline::Real(Instant::now() + duration),
-    };
-    Sleep { deadline, inbox, entry: None }
-}
-
-/// [`sleep`] 返回的 future
-pub struct Sleep {
-    deadline: Deadline,
-    /// 发出它的线程的收件箱：虚拟时间的 `sleep` 登记在这里
-    inbox: Arc<Inbox>,
-    entry: Option<SleepSlot>,
-}
-
-#[derive(Clone, Copy)]
-enum Deadline {
-    Real(Instant),
-    /// 虚拟时间，秒
-    Virtual(f64),
-}
-
-/// 睡下以后在哪里登记着
-enum SleepSlot {
-    /// 计时线程的表：编号和到期时要唤醒的
-    Real(u64, Arc<SleepEntry>),
-    /// 收件箱里虚拟时间的表：编号
-    Virtual(u64),
-}
-
-struct SleepEntry {
-    waker: Mutex<Option<Waker>>,
-    done: AtomicBool,
-    inbox: Arc<Inbox>,
-}
-
-impl SleepEntry {
-    /// 到期：先唤醒再结束（见 [`Inbox::end`]）
-    fn fire(&self) {
-        if !self.done.swap(true, Ordering::AcqRel) {
-            let waker = lock(&self.waker).take();
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-            self.inbox.end();
-        }
-    }
-}
-
-impl Future for Sleep {
-    type Output = ();
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        match self.deadline {
-            Deadline::Real(deadline) => self.poll_real(deadline, cx),
-            Deadline::Virtual(deadline) => self.poll_virtual(deadline, cx),
-        }
-    }
-}
-
-impl Sleep {
-    fn poll_real(&mut self, deadline: Instant, cx: &mut Context<'_>) -> Poll<()> {
-        if let Some(SleepSlot::Real(_, entry)) = &self.entry {
-            if entry.done.load(Ordering::Acquire) {
-                return Poll::Ready(());
-            }
-            *lock(&entry.waker) = Some(cx.waker().clone());
-            // 可能刚好在换唤醒器之前到期：再看一次
-            return if entry.done.load(Ordering::Acquire) { Poll::Ready(()) } else { Poll::Pending };
-        }
-        if Instant::now() >= deadline {
-            return Poll::Ready(());
-        }
-        self.inbox.begin();
-        let entry = Arc::new(SleepEntry { waker: Mutex::new(Some(cx.waker().clone())), done: AtomicBool::new(false), inbox: self.inbox.clone() });
-        let id = sleepers().add(deadline, entry.clone());
-        self.entry = Some(SleepSlot::Real(id, entry));
-        Poll::Pending
-    }
-
-    /// 虚拟时间：到了就完成；没到就把唤醒器登记（或者换掉）在收件箱的表里，测试工具推进时间时唤醒
-    fn poll_virtual(&mut self, deadline: f64, cx: &mut Context<'_>) -> Poll<()> {
-        let mut state = lock(&self.inbox.state);
-        let id = match self.entry {
-            Some(SleepSlot::Virtual(id)) => Some(id),
-            _ => None,
-        };
-        if state.virtual_time.is_none_or(|now| now >= deadline) {
-            if let Some(id) = id {
-                state.virtual_sleeps.retain(|(_, i, _)| *i != id);
-            }
-            drop(state);
-            self.entry = None;
-            return Poll::Ready(());
-        }
-        match id.and_then(|id| state.virtual_sleeps.iter_mut().find(|(_, i, _)| *i == id)) {
-            Some((_, _, waker)) => waker.clone_from(cx.waker()),
-            None => {
-                state.next_sleep += 1;
-                let id = state.next_sleep;
-                state.virtual_sleeps.push((deadline, id, cx.waker().clone()));
-                drop(state);
-                self.entry = Some(SleepSlot::Virtual(id));
-            }
-        }
-        Poll::Pending
-    }
-}
-
-impl Drop for Sleep {
-    fn drop(&mut self) {
-        match self.entry.take() {
-            Some(SleepSlot::Real(id, entry)) if !entry.done.swap(true, Ordering::AcqRel) => {
-                lock(&sleepers().state).entries.remove(&id);
-                entry.inbox.end();
-            }
-            Some(SleepSlot::Virtual(id)) => lock(&self.inbox.state).virtual_sleeps.retain(|(_, i, _)| *i != id),
-            _ => {}
-        }
-    }
-}
-
-/// 测试工具改了这个线程的虚拟时间：后台线程上的 `sleep` 也读这里
-pub(crate) fn set_virtual_time(seconds: f64) {
-    LOCAL.with(|l| lock(&l.inbox.state).virtual_time = Some(seconds));
-}
-
-/// 唤醒这个线程到期的虚拟时间的 `sleep`（测试工具推进时间后，[`crate::timer::run_due_timers`] 里），
-/// 返回有没有唤醒、下一个到期时间（秒）
-pub(crate) fn wake_virtual_sleeps(now: f64) -> (bool, Option<f64>) {
-    let (due, next) = LOCAL.with(|l| {
-        let mut state = lock(&l.inbox.state);
-        if state.virtual_sleeps.is_empty() {
-            return (Vec::new(), None);
-        }
-        let mut due = Vec::new();
-        state.virtual_sleeps.retain(|(deadline, _, waker)| {
-            if *deadline > now {
-                return true;
-            }
-            due.push(waker.clone());
-            false
-        });
-        let next = state.virtual_sleeps.iter().map(|(deadline, ..)| *deadline).reduce(f64::min);
-        (due, next)
-    });
-    // 唤醒本地任务要锁收件箱：在锁外面唤醒
-    let woke = !due.is_empty();
-    due.into_iter().for_each(Waker::wake);
-    (woke, next)
-}
-
-/// 一个计时线程管所有 sleep：睡到最早的到期时间，没有 sleep 时一直睡
-struct Sleepers {
-    state: Mutex<SleepersState>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct SleepersState {
-    heap: BinaryHeap<Reverse<(Instant, u64)>>,
-    entries: HashMap<u64, Arc<SleepEntry>>,
-    next: u64,
-    started: bool,
-}
-
-fn sleepers() -> &'static Sleepers {
-    static SLEEPERS: OnceLock<Sleepers> = OnceLock::new();
-    SLEEPERS.get_or_init(|| Sleepers { state: Mutex::default(), changed: Condvar::new() })
-}
-
-impl Sleepers {
-    fn add(&'static self, deadline: Instant, entry: Arc<SleepEntry>) -> u64 {
-        let mut state = lock(&self.state);
-        state.next += 1;
-        let id = state.next;
-        state.heap.push(Reverse((deadline, id)));
-        state.entries.insert(id, entry);
-        if !state.started {
-            state.started = true;
-            std::thread::Builder::new().name("aureole-sleep".into()).spawn(move || self.run()).expect("启动计时线程失败");
-        }
-        drop(state);
-        self.changed.notify_one();
-        id
-    }
-
-    fn run(&'static self) {
-        let mut state = lock(&self.state);
-        loop {
-            let now = Instant::now();
-            let mut due = Vec::new();
-            while let Some(&Reverse((deadline, id))) = state.heap.peek()
-                && deadline <= now
-            {
-                state.heap.pop();
-                due.extend(state.entries.remove(&id));
-            }
-            if !due.is_empty() {
-                drop(state);
-                due.iter().for_each(|entry| entry.fire());
-                state = lock(&self.state);
-                continue;
-            }
-            state = match state.heap.peek() {
-                Some(&Reverse((deadline, _))) => self.changed.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner()).0,
-                None => self.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
-            };
-        }
+/// 后台任务和计时线程共享的唤醒边界。外部执行器的 Waker 出错也要归还待处理计数。
+fn wake_from_worker(waker: Waker) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| waker.wake())) {
+        tracing::error!("后台唤醒等待者失败：{}", panic_message(&*payload));
     }
 }
 
@@ -1168,20 +1076,18 @@ impl Sleepers {
 /// 执行就绪的本地任务，等这个线程发出的后台工作（任务、sleep）全部结束，直到没有事可做。
 /// 超时返回 `false`
 pub fn settle(timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
     let inbox = LOCAL.with(|l| l.inbox.clone());
     loop {
         run_ready_tasks();
         let mut state = lock(&inbox.state);
-        while state.is_idle() {
-            if state.pending == 0 {
-                return true;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return false;
-            }
-            state = inbox.changed.wait_timeout(state, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
+        // 自唤醒任务或持续投递会让收件箱永不空闲，每一批也必须检查超时。
+        loop {
+            if state.is_idle() && state.pending == 0 { return true; }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() { return false; }
+            if !state.is_idle() { break; }
+            state = inbox.changed.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 }

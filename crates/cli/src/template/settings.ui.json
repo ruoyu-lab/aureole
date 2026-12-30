@@ -1,0 +1,15 @@
+{
+  "themes": ["light", "dark"],
+  "scales": [1, 1.5],
+  "cases": [
+    {"name": "preferences", "size": "480x320", "actions": [
+      {"op": "click", "name": "project"},
+      {"op": "key", "key": "End"},
+      {"op": "type", "text": " 项目"},
+      {"op": "expect", "name": "project", "text": "Aureole 项目"},
+      {"op": "click", "name": "autosave"},
+      {"op": "click", "name": "restore"},
+      {"op": "expect", "name": "project", "text": "Aureole"}
+    ]}
+  ]
+}

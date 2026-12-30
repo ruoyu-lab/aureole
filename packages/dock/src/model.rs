@@ -825,3 +825,11 @@ pub fn new_id(prefix: &str) -> String {
     let n = ID_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{prefix}-{n}")
 }
+
+/// 从外面来的编号（恢复的布局）：[`new_id`] 之后不再发出同一个。
+pub(crate) fn reserve_id(id: &str) {
+    // 太大的不是这里发出来的，跟着跳过去会数到头
+    if let Some(n) = id.rsplit_once('-').and_then(|(_, n)| n.parse::<u64>().ok()).filter(|n| *n < u64::MAX / 2) {
+        ID_SEQ.fetch_max(n + 1, Ordering::Relaxed);
+    }
+}

@@ -15,8 +15,198 @@ use std::sync::Arc;
 use scene::{FeatureRange, ShaderFeatures};
 
 use crate::cache::{CacheState, Decision, PxRect, Signature};
+use crate::dirty::{FrameDirty, GroupSnapshot, MIN_FULL_COST, blur_support_px, quad_unclipped_px_rect};
 use crate::pass::{QuadEffectPass, PassFeatures, PassSet, quad_effect_pass};
-use crate::{DisplayList, FilterChange, Group, GroupChange, LayerTransform, Quad, QuadEffect};
+use crate::{BlendMode, DisplayList, FilterChange, Group, GroupChange, LayerTransform, Quad, QuadEffect};
+
+/// 局部重画的策略模式
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PartialMode {
+    /// 关闭（离屏截图、测试默认）
+    #[default]
+    Off,
+    /// 自动按代价与滞回切换（窗口默认）
+    Auto,
+    /// 强制总是启用（对照测试用，跳过代价门槛与热身帧数）
+    Force,
+}
+
+/// 一帧的局部重画计划
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PartialPlan {
+    /// 整窗重画（不使用也不拍底图）
+    #[default]
+    Full,
+    /// 拍一张新底图：把完整画面画进底图纹理，再整张贴到目标
+    Capture,
+    /// 局部重画：根通道先整张贴底图，再只在 `active` 里清屏并重画（`None` 表示画面没变，只贴底图）
+    Redraw { active: Option<PxRect> },
+}
+
+/// 连续这么多个划算的小变化帧以后才拍底图（过滤静止页、一两帧偶发变化）
+pub(crate) const WARMUP_FRAMES: u32 = 4;
+/// 进入局部重画（拍底图）的代价上限：贴底图 + 活动区不超过整窗的六成
+pub(crate) const ENTER_RATIO: f64 = 0.60;
+/// 维持局部重画的代价上限（滞回，避免在临界点来回切）
+pub(crate) const EXIT_RATIO: f64 = 0.75;
+/// 拍底图时单帧变化占窗口面积的上限
+pub(crate) const ENTER_MAX_AREA: f64 = 0.40;
+/// 局部重画时活动区占窗口面积的上限
+pub(crate) const ACTIVE_MAX_AREA: f64 = 0.50;
+/// 拍完底图后至少过这么多帧才允许因活动区变大重新拍底图，防止抖动
+pub(crate) const RESNAPSHOT_COOLDOWN: u32 = 4;
+
+/// 局部重画的状态机（滞回、热身、重新拍底图），纯数据，可在规划单元测试里直接驱动
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartialPolicy {
+    /// 当前走整窗重画，`streak` 是连续满足"变化小且划算"的帧数
+    Full { streak: u32 },
+    /// 已经拍好底图：`active` 是自拍底图以来累积的活动区，`since_capture` 是拍底图之后画了多少帧
+    Active { active: Option<PxRect>, since_capture: u32 },
+}
+
+impl Default for PartialPolicy {
+    fn default() -> Self {
+        Self::Full { streak: 0 }
+    }
+}
+
+impl PartialPolicy {
+    /// 回到整窗状态（底图作废、关掉开关时调用）
+    pub fn reset(&mut self) {
+        *self = Self::Full { streak: 0 };
+    }
+
+    /// 当前整窗状态下的连续划算帧数（已拍底图时返回 0）
+    pub fn streak(&self) -> u32 {
+        match *self {
+            Self::Full { streak } => streak,
+            Self::Active { .. } => 0,
+        }
+    }
+
+    /// 决定这一帧走整窗、拍新底图还是局部重画。
+    /// `has_base`：渲染器此刻手头有没有和当前窗口参数一致的有效底图；
+    /// `expand`：按背景模糊和混合模式把活动区扩到不动点；
+    /// `costs`：给定活动区，返回 `(整窗估算代价, 贴底图 + 该活动区估算代价)`
+    #[allow(clippy::too_many_arguments)]
+    pub fn decide(
+        &mut self,
+        mode: PartialMode,
+        eligible: bool,
+        has_base: bool,
+        frame_dirty: FrameDirty,
+        screen_area: f64,
+        expand: impl Fn(Option<PxRect>) -> Option<PxRect>,
+        costs: impl Fn(Option<PxRect>) -> (f64, f64),
+    ) -> PartialPlan {
+        if mode == PartialMode::Off || !eligible || screen_area <= 0.0 {
+            self.reset();
+            return PartialPlan::Full;
+        }
+        if !has_base {
+            let streak = match *self {
+                Self::Full { streak } => streak,
+                Self::Active { .. } => 0,
+            };
+            if mode == PartialMode::Force {
+                *self = Self::Active { active: None, since_capture: 0 };
+                return PartialPlan::Capture;
+            }
+            let (FrameDirty::Rect(_) | FrameDirty::Clean) = frame_dirty else {
+                *self = Self::Full { streak: 0 };
+                return PartialPlan::Full;
+            };
+            let delta = match frame_dirty {
+                FrameDirty::Rect(r) => Some(r),
+                _ => None,
+            };
+            let expanded = expand(delta);
+            let area_ratio = expanded.map_or(0.0, |r| r.area() as f64 / screen_area);
+            let (full_cost, partial_cost) = costs(expanded);
+            if area_ratio <= ENTER_MAX_AREA && full_cost >= MIN_FULL_COST && partial_cost <= ENTER_RATIO * full_cost {
+                let next = streak + 1;
+                if next >= WARMUP_FRAMES {
+                    *self = Self::Active { active: None, since_capture: 0 };
+                    return PartialPlan::Capture;
+                }
+                *self = Self::Full { streak: next };
+            } else {
+                *self = Self::Full { streak: 0 };
+            }
+            return PartialPlan::Full;
+        }
+
+        // 手头有有效底图
+        let (prev_active, since_capture) = match *self {
+            Self::Active { active, since_capture } => (active, since_capture),
+            Self::Full { .. } => (None, 0),
+        };
+        if frame_dirty == FrameDirty::Full {
+            if mode == PartialMode::Force {
+                *self = Self::Active { active: None, since_capture: 0 };
+                return PartialPlan::Capture;
+            }
+            self.reset();
+            return PartialPlan::Full;
+        }
+        let delta = match frame_dirty {
+            FrameDirty::Rect(r) => Some(r),
+            _ => None,
+        };
+        let candidate = match (prev_active, delta) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (a, b) => a.or(b),
+        };
+        let expanded = expand(candidate);
+        let area_ratio = expanded.map_or(0.0, |r| r.area() as f64 / screen_area);
+
+        if mode == PartialMode::Force {
+            // 强制模式下活动区滚得过大且已跑了几帧时也测重新拍底图
+            if area_ratio > 0.65 && since_capture >= 2 {
+                *self = Self::Active { active: None, since_capture: 0 };
+                return PartialPlan::Capture;
+            }
+            *self = Self::Active { active: expanded, since_capture: since_capture.saturating_add(1) };
+            return PartialPlan::Redraw { active: expanded };
+        }
+
+        let (full_cost, partial_cost) = costs(expanded);
+        // 滞回：离开门槛比进入门槛宽松（0.75 vs 0.60，面积 0.50 vs 0.40，整窗下限留 15% 缓冲）
+        let still_good = area_ratio <= ACTIVE_MAX_AREA
+            && full_cost >= MIN_FULL_COST * 0.85
+            && partial_cost <= EXIT_RATIO * full_cost;
+        if still_good {
+            *self = Self::Active { active: expanded, since_capture: since_capture.saturating_add(1) };
+            return PartialPlan::Redraw { active: expanded };
+        }
+
+        // 活动区太大或不划算：如果这一帧自己的变化仍小且划算（且离上次拍底图已过冷却），重新拍一张底图
+        if since_capture >= RESNAPSHOT_COOLDOWN {
+            let fresh = expand(delta);
+            let fresh_ratio = fresh.map_or(0.0, |r| r.area() as f64 / screen_area);
+            let (full_cost_fresh, fresh_partial_cost) = costs(fresh);
+            if fresh_ratio <= ENTER_MAX_AREA && full_cost_fresh >= MIN_FULL_COST && fresh_partial_cost <= ENTER_RATIO * full_cost_fresh {
+                *self = Self::Active { active: None, since_capture: 0 };
+                return PartialPlan::Capture;
+            }
+        }
+
+        self.reset();
+        PartialPlan::Full
+    }
+}
+
+/// 规划阶段所需的局部重画输入
+pub(crate) struct PartialInput<'a> {
+    pub mode: PartialMode,
+    pub eligible: bool,
+    pub has_base: bool,
+    pub frame_dirty: FrameDirty,
+    /// 裁到窗口后的图元加权代价（不含离屏分组、背景模糊与 `root_copy`）
+    pub quad_cost: f64,
+    pub policy: &'a mut PartialPolicy,
+}
 
 /// 这一帧的颜色矩阵（[`RenderPlan::filters`]）的下标带着这一位：合成图元的 `gradient` 指向每帧上传的那块缓冲，
 /// 不是显示列表的渐变表（着色器里的 `FRAME_FILTERS`）。小于 2^24，在着色器里按浮点数传也是准的
@@ -48,6 +238,8 @@ pub(crate) struct GroupInfo {
     pub smooth: bool,
     /// 合成时裁剪链要的着色器特性（合成图元只用得到透视的裁剪）
     pub clip_features: ShaderFeatures,
+    /// 显示列表里该分组的 5 行颜色矩阵滤镜（`Group::filter != 0` 时取出，供变化比较用）
+    pub filter_rows: Option<[[f32; 4]; 5]>,
 }
 
 /// 一个特效图元
@@ -115,7 +307,14 @@ impl ListInfo {
             .map(|g| {
                 let (passes, features) = PassSet::of(g);
                 let smooth = !list.gradients.is_empty() && has_gradient(g);
-                GroupInfo { passes, features, smooth, clip_features: list.clip_features(g.clip) }
+                let filter_rows = (g.filter != 0)
+                    .then(|| {
+                        let start = g.filter as usize;
+                        let slice = list.gradients.get(start..start + 5)?;
+                        Some([slice[0], slice[1], slice[2], slice[3], slice[4]])
+                    })
+                    .flatten();
+                GroupInfo { passes, features, smooth, clip_features: list.clip_features(g.clip), filter_rows }
             })
             .collect();
         let features = list.feature_ranges();
@@ -272,6 +471,57 @@ pub(crate) struct RenderPlan {
     pub approximate: u32,
     /// 这一帧的颜色矩阵（滤镜在渲染线程上动的分组，每个 5 行），下标带 [`FRAME_FILTERS`]
     pub filters: Vec<[f32; 4]>,
+    /// 这一帧的局部重画计划（整窗 / 拍底图 / 局部重画）
+    pub partial: PartialPlan,
+}
+
+/// 规划前半段算出来的每个分组状态（未做局部重画跳过前的完整信息），供变化比较与后半段规划共用
+pub(crate) struct PreparedGroups {
+    rects: Vec<Option<PxRect>>,
+    /// 实际合成到屏幕上的范围（含缓存 `warp`，已裁到目标）
+    screen_rects: Vec<Option<PxRect>>,
+    partial: Vec<bool>,
+    offscreen: Vec<bool>,
+    effective: Vec<Option<Box<Group>>>,
+    infos: Vec<GroupInfo>,
+    decisions: Vec<Decision>,
+    touches: Vec<bool>,
+    filters: Vec<[f32; 4]>,
+    /// 每个分组这一帧实际生效的 5 行滤镜矩阵（供 `GroupSnapshot` 比较）
+    resolved_filters: Vec<Option<[[f32; 4]; 5]>>,
+}
+
+impl PreparedGroups {
+    /// 提取这一帧每个分组的快照，供 [`crate::dirty::DirtyTracker`] 和上一帧比较
+    pub fn snapshots(&self, list: &ListInfo, frame: &FrameInfo) -> Vec<GroupSnapshot> {
+        list.groups
+            .iter()
+            .enumerate()
+            .map(|(i, base)| {
+                let g = self.effective[i].as_deref().unwrap_or(base);
+                let (warped, approximate) = match self.decisions[i] {
+                    Decision::Hit { warp, approximate } => (warp.is_some(), approximate),
+                    _ => (false, false),
+                };
+                GroupSnapshot {
+                    quads: base.quads.clone(),
+                    layers: base.layers.clone(),
+                    blur: g.blur,
+                    filter: self.resolved_filters[i],
+                    blend: g.blend,
+                    offscreen_flag: g.offscreen,
+                    mask: base.mask.clone(),
+                    clip: base.clip,
+                    group_opacity: frame.layer(base.layers.start).group_opacity,
+                    went_offscreen: self.offscreen[i],
+                    rect: self.rects[i],
+                    screen_rect: self.screen_rects[i],
+                    warped,
+                    approximate,
+                }
+            })
+            .collect()
+    }
 }
 
 /// 分组要不要先画进离屏纹理再合成：半透明、要求缓存成纹理，或者有要离屏的效果（模糊、滤镜、遮罩、混合模式）。
@@ -280,8 +530,8 @@ pub(crate) fn goes_offscreen(group: &Group, features: PassFeatures, opacity: f32
     opacity < 0.999 || group.offscreen || features.offscreen
 }
 
-/// 规划一帧（纯函数）
-pub(crate) fn plan(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> RenderPlan {
+/// 规划前半段：算出每个分组的屏幕范围、是否离屏、分组缓存决定
+pub(crate) fn prepare_groups(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> PreparedGroups {
     let n = list.groups.len();
     let screen = PxRect { x: 0, y: 0, w: frame.width, h: frame.height };
 
@@ -293,27 +543,30 @@ pub(crate) fn plan(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> Re
     let mut effective: Vec<Option<Box<Group>>> = Vec::with_capacity(n);
     let mut infos = Vec::with_capacity(n);
     let mut filters = Vec::new();
+    let mut resolved_filters = Vec::with_capacity(n);
     for (i, group) in list.groups.iter().enumerate() {
-        let (now, info) = match frame.change(group) {
-            None => (None, list.group_info[i]),
+        let (now, info, filter_rows) = match frame.change(group) {
+            None => (None, list.group_info[i], list.group_info[i].filter_rows),
             Some(change) => {
-                let filter = match change.filter {
-                    FilterChange::Unchanged => group.filter,
-                    FilterChange::Cleared => 0,
+                let (filter, rows) = match change.filter {
+                    FilterChange::Unchanged => (group.filter, list.group_info[i].filter_rows),
+                    FilterChange::Cleared => (0, None),
                     FilterChange::Matrix(matrix) => {
                         let index = FRAME_FILTERS + filters.len() as u32;
-                        filters.extend(matrix.rows());
-                        index
+                        let rows = matrix.rows();
+                        filters.extend(rows);
+                        (index, Some(rows))
                     }
                 };
                 let now = Group { blur: change.blur, filter, ..group.clone() };
                 let (passes, features) = PassSet::of(&now);
-                (Some(Box::new(now)), GroupInfo { passes, features, ..list.group_info[i] })
+                (Some(Box::new(now)), GroupInfo { passes, features, ..list.group_info[i] }, rows)
             }
         };
         let wanted = info.features;
         effective.push(now);
         infos.push(info);
+        resolved_filters.push(filter_rows);
         let group = effective[i].as_deref().unwrap_or(group);
         let opacity = frame.layer(group.layers.start).group_opacity;
         let parent_visible = list.parents[i].is_none_or(|p| rects[p].is_some());
@@ -338,6 +591,7 @@ pub(crate) fn plan(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> Re
     }
     let mut decisions: Vec<Decision> = Vec::with_capacity(n);
     let mut touches = Vec::with_capacity(n);
+    let mut screen_rects = Vec::with_capacity(n);
     for i in 0..n {
         let covered = list.parents[i].is_some_and(|p| matches!(decisions[p], Decision::Hit { .. } | Decision::Covered));
         let (decision, touch) = match (rects[i], &list.signatures[i]) {
@@ -351,16 +605,120 @@ pub(crate) fn plan(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> Re
             }
             (Some(_), _) => (Decision::Fresh, false),
         };
+        // 实际合成到屏幕上的范围：缓存命中且带 warp 时，按缓存记录的矩形经过 warp 算（与 `Encoder::composite_region` 一致）
+        let composite_rect = match (decision, list.signatures[i].and_then(|s| cache.rect(s.key))) {
+            (Decision::Hit { warp: Some(warp), .. }, Some(cached)) => {
+                let s = frame.scale_factor.max(1e-3);
+                let b = [cached.x as f32 / s, cached.y as f32 / s, (cached.x + cached.w as i32) as f32 / s, (cached.y + cached.h as i32) as f32 / s];
+                let mapped = transform_bounds(&warp, b);
+                PxRect::from_bounds(mapped, s).map(|r| r.expand(2)).and_then(|r| r.intersect(screen))
+            }
+            (Decision::Hit { warp: None, .. }, Some(cached)) => cached.intersect(screen),
+            _ => rects[i].and_then(|r| r.intersect(screen)),
+        };
         decisions.push(decision);
         touches.push(touch);
+        screen_rects.push(composite_rect);
     }
 
-    // 3. 每个目标要画的步骤：内容、遮罩、根
-    let planner = Planner { list, rects: &rects, offscreen: &offscreen, variants: frame.variants };
+    PreparedGroups { rects, screen_rects, partial, offscreen, effective, infos, decisions, touches, filters, resolved_filters }
+}
+
+/// 规划一帧（纯函数，不启用局部重画）
+pub(crate) fn plan(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> RenderPlan {
+    let prepared = prepare_groups(list, frame, cache);
+    finish_plan(list, frame, prepared, None)
+}
+
+/// 规划后半段：决定局部重画、扩张活动区、跳过活动区外的根级离屏分组与特效，并排布各目标的步骤
+pub(crate) fn finish_plan(
+    list: &ListInfo,
+    frame: &FrameInfo,
+    mut prepared: PreparedGroups,
+    partial_input: Option<PartialInput<'_>>,
+) -> RenderPlan {
+    let n = list.groups.len();
+    let screen = PxRect { x: 0, y: 0, w: frame.width, h: frame.height };
+    let screen_area = screen.area() as f64;
+
+    // 预计算每个特效图元的屏幕范围（背景模糊含 3σ 采样区，供活动区扩张、跳过判断与代价估算共用）
+    let effect_rects: Vec<Option<PxRect>> = if partial_input.is_some() {
+        list.quad_effects
+            .iter()
+            .enumerate()
+            .map(|(i, e)| effect_screen_rect(e, &list.effect_info[i].quad, frame, screen))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // 3. 决定这一帧是整窗、拍新底图还是局部重画
+    let partial_plan = match partial_input {
+        Some(input) => input.policy.decide(
+            input.mode,
+            input.eligible && !frame.transparent,
+            input.has_base,
+            input.frame_dirty,
+            screen_area,
+            |seed| expand_active_rect(list, frame, &prepared, &effect_rects, seed, screen),
+            |active| estimate_costs(list, frame, &prepared, &effect_rects, input.quad_cost, active, screen_area),
+        ),
+        None => PartialPlan::Full,
+    };
+
+    // 4. 局部重画时，把完全落在活动区外面的根级（或内联分组里的）离屏分组及其子孙标为跳过；
+    //    与活动区相交的离屏分组必须完整绘制（不裁剪其内部子分组或特效），以保证缓存、模糊光晕、遮罩完全精确
+    let mut skip_group = vec![false; n];
+    let mut inside_active_offscreen = vec![false; n];
+    let cull_active = match partial_plan {
+        PartialPlan::Redraw { active } => Some(active),
+        PartialPlan::Full | PartialPlan::Capture => None,
+    };
+    if let Some(active) = cull_active {
+        for i in 0..n {
+            let parent_skipped = list.parents[i].is_some_and(|p| skip_group[p]);
+            let in_offscreen = list.parents[i].is_some_and(|p| inside_active_offscreen[p] || (!skip_group[p] && prepared.offscreen[p]));
+            inside_active_offscreen[i] = in_offscreen;
+            if parent_skipped {
+                skip_group[i] = true;
+            } else if in_offscreen {
+                skip_group[i] = false;
+            } else if prepared.offscreen[i] {
+                skip_group[i] = match (active, prepared.screen_rects[i]) {
+                    (Some(a), Some(r)) => r.intersect(a).is_none(),
+                    _ => true,
+                };
+            }
+        }
+    }
+
+    // 5. 每个目标要画的步骤：内容、遮罩、根
+    let planner = Planner {
+        list,
+        rects: &prepared.rects,
+        offscreen: &prepared.offscreen,
+        variants: frame.variants,
+        skip_group: &skip_group,
+        effect_rects: &effect_rects,
+    };
     let mut plan = RenderPlan::default();
-    for i in 0..n {
+    for (i, &skipped) in skip_group.iter().enumerate() {
+        if skipped {
+            // 跳过的离屏分组不重画也不合成；若已在分组缓存里，仍标记 touch 保持 LRU 与整窗一致
+            plan.groups.push(GroupPlan {
+                rect: prepared.rects[i],
+                partial: prepared.partial[i],
+                decision: Decision::Covered,
+                content: None,
+                mask: None,
+                touch: prepared.touches[i],
+                effective: prepared.effective[i].take(),
+                info: prepared.infos[i],
+            });
+            continue;
+        }
         let has_mask = list.group_info[i].features.mask;
-        let (content, mask) = match decisions[i] {
+        let (content, mask) = match prepared.decisions[i] {
             Decision::Fresh => (true, has_mask),
             Decision::Render { content, mask } => (content, mask),
             _ => (false, false),
@@ -368,35 +726,268 @@ pub(crate) fn plan(list: &ListInfo, frame: &FrameInfo, cache: &CacheState) -> Re
         let (content_range, mask_range) = list.parts(i);
         let split = list.children[i].partition_point(|&c| list.groups[c].quads.start < content_range.end);
         let (inner, masks) = list.children[i].split_at(split);
-        if let Decision::Hit { approximate, .. } = decisions[i] {
+        if let Decision::Hit { approximate, .. } = prepared.decisions[i] {
             plan.hits += 1;
             plan.approximate += u32::from(approximate);
         }
         plan.groups.push(GroupPlan {
-            rect: rects[i],
-            partial: partial[i],
-            decision: decisions[i],
-            content: content.then(|| planner.steps(content_range, inner)),
-            mask: mask.then(|| planner.steps(mask_range, masks)),
-            touch: touches[i],
-            effective: effective[i].take(),
-            info: infos[i],
+            rect: prepared.rects[i],
+            partial: prepared.partial[i],
+            decision: prepared.decisions[i],
+            content: content.then(|| planner.steps(content_range, inner, None)),
+            mask: mask.then(|| planner.steps(mask_range, masks, None)),
+            touch: prepared.touches[i],
+            effective: prepared.effective[i].take(),
+            info: prepared.infos[i],
         });
     }
-    plan.root = planner.steps(0..list.count, &list.roots);
-    // 背景模糊、混合模式要从目标里拷出已经画好的内容；目标不能拷贝时先画到中间纹理
-    plan.root_copy = plan.root.breaks > 0 && !frame.copyable || frame.transparent;
-    plan.transparent = frame.transparent;
+    plan.root = match cull_active {
+        Some(None) => Steps::default(),
+        Some(Some(active)) => planner.steps(0..list.count, &list.roots, Some(active)),
+        None => planner.steps(0..list.count, &list.roots, None),
+    };
+    plan.partial = partial_plan;
+    // 背景模糊、混合模式要从目标里拷出已经画好的内容；目标不能拷贝时先画到中间纹理。
+    // 拍底图那一帧直接画进底图纹理（底图本身支持拷贝/采样），不需要再另借一张中间纹理
+    plan.root_copy = match partial_plan {
+        PartialPlan::Capture => false,
+        PartialPlan::Redraw { active: None } => false,
+        PartialPlan::Redraw { active: Some(_) } => plan.root.breaks > 0 && !frame.copyable,
+        PartialPlan::Full => plan.root.breaks > 0 && !frame.copyable || frame.transparent,
+    };
+    plan.transparent = frame.transparent && matches!(partial_plan, PartialPlan::Full);
     // 贴回去的图元在屏幕坐标里、不裁剪，用不到任何特性
     plan.blit = planner.pick(ShaderFeatures::NONE);
 
-    // 4. 这一帧要的缓冲
+    // 6. 这一帧要的缓冲
     let lists = || plan.groups.iter().flat_map(|g| g.content.iter().chain(&g.mask)).chain([&plan.root]);
-    plan.targets = 1 + plan.groups.iter().flat_map(|g| g.content.iter().chain(&g.mask)).count() + usize::from(plan.root_copy);
+    let extra_root_target = usize::from(plan.root_copy || matches!(partial_plan, PartialPlan::Capture));
+    plan.targets = 1 + plan.groups.iter().flat_map(|g| g.content.iter().chain(&g.mask)).count() + extra_root_target;
     plan.extras = lists().flat_map(|s| &s.steps).filter(|step| !matches!(step, Step::Draw { .. })).count() + 1;
     plan.composites = lists().flat_map(|s| &s.steps).filter(|step| matches!(step, Step::Composite { .. })).count();
-    plan.filters = filters;
+    plan.filters = prepared.filters;
     plan
+}
+
+/// 特效图元在屏幕上的物理像素范围：背景模糊包含 3σ 采样区和图元自身抗锯齿范围的并，其它特效取图元屏幕范围
+fn effect_screen_rect(effect: &QuadEffect, quad: &Quad, frame: &FrameInfo, screen: PxRect) -> Option<PxRect> {
+    let layer = frame.layer(quad.layer);
+    let draw = quad_unclipped_px_rect(quad, &layer, frame.scale_factor, screen).and_then(|r| r.intersect(screen));
+    match *effect {
+        QuadEffect::Backdrop { blur, .. } => {
+            let b = transform_bounds(&layer, quad.bounds());
+            let margin = 3.0 * blur.max(0.0);
+            let sample = PxRect::from_bounds([b[0] - margin, b[1] - margin, b[2] + margin, b[3] + margin], frame.scale_factor)
+                .and_then(|r| r.intersect(screen));
+            match (draw, sample) {
+                (Some(a), Some(b)) => Some(a.union(b)),
+                (a, b) => a.or(b),
+            }
+        }
+        QuadEffect::Shader { .. } | QuadEffect::Image { .. } => draw,
+    }
+}
+
+/// 按背景模糊和混合模式把初始活动区扩到不动点：只要活动区碰到某特效的采样范围，
+/// 就把该特效的完整矩形加采样范围（以及其外层模糊分组的光晕）并入活动区，反复执行直到不再变大
+fn expand_active_rect(
+    list: &ListInfo,
+    frame: &FrameInfo,
+    prepared: &PreparedGroups,
+    effect_rects: &[Option<PxRect>],
+    seed: Option<PxRect>,
+    screen: PxRect,
+) -> Option<PxRect> {
+    let mut active = seed.and_then(|r| r.intersect(screen))?.align2(screen);
+    let mut effect_fired = vec![false; list.quad_effects.len()];
+    let mut group_fired = vec![false; list.groups.len()];
+
+    // 把一段位于 `quad_idx` 处的范围沿祖先模糊分组向上扩到屏幕
+    let with_ancestor_blur = |mut rect: PxRect, quad_idx: u32| -> PxRect {
+        for g in (0..list.groups.len()).rev() {
+            let group = &list.groups[g];
+            if !(group.quads.start <= quad_idx && quad_idx < group.quads.end) || !prepared.offscreen[g] {
+                continue;
+            }
+            let blur = prepared.effective[g].as_deref().unwrap_or(group).blur;
+            if blur > 0.0
+                && let Some(g_rect) = prepared.rects[g]
+            {
+                rect = rect.expand(blur_support_px(blur, frame.scale_factor));
+                if let Some(clamped) = rect.intersect(g_rect) {
+                    rect = clamped;
+                }
+            }
+        }
+        rect.intersect(screen).unwrap_or(rect)
+    };
+
+    loop {
+        let mut grew = false;
+        for (i, effect) in list.quad_effects.iter().enumerate() {
+            if effect_fired[i] || !matches!(effect, QuadEffect::Backdrop { .. }) {
+                continue;
+            }
+            let Some(region) = effect_rects[i] else { continue };
+            if active.intersect(region).is_some() {
+                effect_fired[i] = true;
+                let expanded = with_ancestor_blur(region, effect.quad());
+                let next = active.union(expanded).align2(screen);
+                if next != active {
+                    active = next;
+                    grew = true;
+                }
+            }
+        }
+        for (i, fired) in group_fired.iter_mut().enumerate() {
+            if *fired || !prepared.offscreen[i] || !prepared.infos[i].features.backdrop {
+                continue;
+            }
+            let Some(region) = prepared.screen_rects[i] else { continue };
+            if active.intersect(region).is_some() {
+                *fired = true;
+                // 若在更外层的模糊分组里，沿父链外扩
+                let mut expanded = region;
+                let mut parent = list.parents[i];
+                while let Some(p) = parent {
+                    if prepared.offscreen[p] {
+                        let blur = prepared.effective[p].as_deref().unwrap_or(&list.groups[p]).blur;
+                        if blur > 0.0
+                            && let Some(p_rect) = prepared.rects[p]
+                        {
+                            expanded = expanded.expand(blur_support_px(blur, frame.scale_factor));
+                            if let Some(clamped) = expanded.intersect(p_rect) {
+                                expanded = clamped;
+                            }
+                        }
+                    }
+                    parent = list.parents[p];
+                }
+                let next = active.union(expanded.intersect(screen).unwrap_or(expanded)).align2(screen);
+                if next != active {
+                    active = next;
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    Some(active)
+}
+
+/// 估算整窗代价与局部重画代价（以"贴一层整窗底图 = 1.0"计）
+fn estimate_costs(
+    list: &ListInfo,
+    frame: &FrameInfo,
+    prepared: &PreparedGroups,
+    effect_rects: &[Option<PxRect>],
+    quad_cost: f64,
+    active: Option<PxRect>,
+    screen_area: f64,
+) -> (f64, f64) {
+    let area = screen_area.max(1.0);
+    let mut full_extra = 0.0;
+    let mut active_extra = 0.0;
+    let mut full_root_breaks = false;
+    let mut active_root_breaks = false;
+
+    // 离屏分组代价：缓存命中只算合成，重画算离屏绘制 + 模糊 + 遮罩 + 混合模式
+    for i in 0..list.groups.len() {
+        if !prepared.offscreen[i] || matches!(prepared.decisions[i], Decision::Covered | Decision::Inline) {
+            continue;
+        }
+        let Some(rect) = prepared.screen_rects[i] else { continue };
+        let frac = rect.area() as f64 / area;
+        let g = prepared.effective[i].as_deref().unwrap_or(&list.groups[i]);
+        let is_blend = g.blend != BlendMode::Normal;
+        let cost = match prepared.decisions[i] {
+            Decision::Hit { .. } => 0.8 * frac + if is_blend { 1.5 * frac + 0.10 } else { 0.0 },
+            _ => {
+                let mut c = 1.5 * frac + 0.08;
+                if g.blur > 0.0 {
+                    c += 2.5 * frac + 0.12;
+                }
+                if g.mask.is_some() {
+                    c += 1.0 * frac + 0.05;
+                }
+                if is_blend {
+                    c += 1.5 * frac + 0.10;
+                }
+                c
+            }
+        };
+        let top = top_offscreen_ancestor(list, &prepared.offscreen, i);
+        let is_root_level = top == i;
+        full_extra += cost;
+        if is_root_level && is_blend {
+            full_root_breaks = true;
+        }
+        // 判断该分组在局部重画时是否会被画出（自身或其最外层离屏祖先与活动区相交）
+        let hits = active.is_some_and(|a| prepared.screen_rects[top].is_some_and(|r| r.intersect(a).is_some()));
+        if hits {
+            active_extra += cost;
+            if is_root_level && is_blend {
+                active_root_breaks = true;
+            }
+        }
+    }
+
+    // 背景模糊特效代价
+    for (i, effect) in list.quad_effects.iter().enumerate() {
+        if !matches!(effect, QuadEffect::Backdrop { .. }) {
+            continue;
+        }
+        let Some(rect) = effect_rects[i] else { continue };
+        let frac = rect.area() as f64 / area;
+        let cost = 3.0 * frac + 0.15;
+        let top_group = enclosing_offscreen_group(list, &prepared.offscreen, effect.quad());
+        full_extra += cost;
+        if top_group.is_none() {
+            full_root_breaks = true;
+        }
+        let hits = match (active, top_group) {
+            (Some(a), None) => rect.intersect(a).is_some(),
+            (Some(a), Some(g)) => prepared.screen_rects[g].is_some_and(|r| r.intersect(a).is_some()),
+            (None, _) => false,
+        };
+        if hits {
+            active_extra += cost;
+            if top_group.is_none() {
+                active_root_breaks = true;
+            }
+        }
+    }
+
+    let full_root_copy = if full_root_breaks && !frame.copyable { 1.0 } else { 0.0 };
+    let active_root_copy = if active_root_breaks && !frame.copyable { 1.0 } else { 0.0 };
+    let active_ratio = active.map_or(0.0, |r| r.area() as f64 / area);
+
+    let full_cost = quad_cost + full_extra + full_root_copy;
+    let partial_cost = 1.0 + quad_cost * active_ratio + active_extra + active_root_copy;
+    (full_cost, partial_cost)
+}
+
+/// 包含分组 `i` 的最外层离屏祖先（不含内联分组）；没有时返回 `i` 自己
+fn top_offscreen_ancestor(list: &ListInfo, offscreen: &[bool], mut g: usize) -> usize {
+    let mut top = g;
+    while let Some(p) = list.parents[g] {
+        if offscreen[p] {
+            top = p;
+        }
+        g = p;
+    }
+    top
+}
+
+/// 包含图元 `quad` 的最外层离屏分组；不在任何离屏分组里时是 `None`
+fn enclosing_offscreen_group(list: &ListInfo, offscreen: &[bool], quad: u32) -> Option<usize> {
+    list.groups
+        .iter()
+        .enumerate()
+        .find(|&(i, g)| offscreen[i] && g.quads.start <= quad && quad < g.quads.end)
+        .map(|(i, _)| i)
 }
 
 /// 这一步要断开渲染通道、拷出后面已经画好的内容（背景模糊、混合模式的分组）
@@ -449,6 +1040,8 @@ struct Planner<'a> {
     rects: &'a [Option<PxRect>],
     offscreen: &'a [bool],
     variants: Variants,
+    skip_group: &'a [bool],
+    effect_rects: &'a [Option<PxRect>],
 }
 
 impl Planner<'_> {
@@ -460,10 +1053,10 @@ impl Planner<'_> {
         }
     }
 
-    /// 一段图元（和其中直接包含的分组）按顺序要做的步骤
-    fn steps(&self, range: Range<u32>, children: &[usize]) -> Steps {
+    /// 一段图元（和其中直接包含的分组）按顺序要做的步骤。`cull` 在局部重画排根步骤时给出活动区，跳过落在活动区外的分组和特效
+    fn steps(&self, range: Range<u32>, children: &[usize], cull: Option<PxRect>) -> Steps {
         let mut steps = Steps::default();
-        self.collect(range, children, &mut steps);
+        self.collect(range, children, cull, &mut steps);
         steps
     }
 
@@ -473,26 +1066,28 @@ impl Planner<'_> {
     }
 
     /// 普通图元合并成一次绘制，遇到离屏分组和特效断开；不离屏的分组展开画在原处
-    fn collect(&self, range: Range<u32>, children: &[usize], steps: &mut Steps) {
+    fn collect(&self, range: Range<u32>, children: &[usize], cull: Option<PxRect>, steps: &mut Steps) {
         let mut cursor = range.start;
         for &g in children {
             let group = &self.list.groups[g];
-            self.collect_plain(cursor..group.quads.start, steps);
+            self.collect_plain(cursor..group.quads.start, cull, steps);
             if self.rects[g].is_some() {
                 if self.offscreen[g] {
-                    let features = self.pick(self.list.group_info[g].clip_features);
-                    self.push(steps, Step::Composite { group: g, features });
+                    if !(cull.is_some() && self.skip_group[g]) {
+                        let features = self.pick(self.list.group_info[g].clip_features);
+                        self.push(steps, Step::Composite { group: g, features });
+                    }
                 } else {
-                    self.collect(group.quads.clone(), &self.list.children[g], steps);
+                    self.collect(group.quads.clone(), &self.list.children[g], cull, steps);
                 }
             }
             cursor = group.quads.end;
         }
-        self.collect_plain(cursor..range.end, steps);
+        self.collect_plain(cursor..range.end, cull, steps);
     }
 
     /// 一段不含分组的图元：遇到特效图元断开
-    fn collect_plain(&self, range: Range<u32>, steps: &mut Steps) {
+    fn collect_plain(&self, range: Range<u32>, cull: Option<PxRect>, steps: &mut Steps) {
         if range.is_empty() {
             return;
         }
@@ -505,8 +1100,13 @@ impl Planner<'_> {
                 break;
             }
             self.draw(cursor..quad, steps);
-            let features = self.pick(self.list.effect_info[i].shader_features);
             cursor = quad + 1;
+            if let Some(active) = cull
+                && self.effect_rects.get(i).copied().flatten().is_none_or(|r| r.intersect(active).is_none())
+            {
+                continue;
+            }
+            let features = self.pick(self.list.effect_info[i].shader_features);
             if let QuadEffect::Image { texture, .. } = *effect
                 && let Some(Step::QuadEffect { index, count, features: same }) = steps.steps.last_mut()
                 && *same == features

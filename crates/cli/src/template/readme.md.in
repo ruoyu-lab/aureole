@@ -1,0 +1,19 @@
+在项目目录执行 `cargo aureole check` 检查静态和开发配置，运行 `cargo aureole dev` 启动开发窗口。保存 Rust 源码后自动重建。多程序项目可用 `cargo aureole check --bin $binary` 单独检查当前程序，启动和预览也可传入 `--bin $binary`。提交前执行不带 `--bin` 的完整检查。
+
+## 回归检查
+
+1. 用 `cargo aureole preview --output preview.png` 检查首屏。
+2. 阅读 `aureole.ui.json` 中的交互步骤和缩放设置。首次执行 `cargo aureole test-ui --update` 生成基准图，核对后将 `.aureole/ui` 和 `Cargo.lock` 一起提交。
+3. 后续运行 `cargo aureole test-ui` 比对截图。出现差异时检查 `target/aureole-ui/report.json`，确认改动符合预期后再更新基准。
+## 离线开发
+
+首次在联网环境运行 `cargo generate-lockfile` 和 `cargo fetch --locked`，把 `Cargo.lock` 纳入版本控制。准备好本机工具链和依赖后，在项目目录可执行以下命令。
+
+```sh
+cargo aureole check --locked --offline
+cargo aureole dev --locked --offline
+cargo aureole preview --locked --offline --output preview.png
+cargo aureole test-ui --locked --offline
+```
+
+`--locked` 禁止更新锁文件，`--offline` 禁止 Cargo 联网。首次生成截图基准仍须显式选择 `--update`。

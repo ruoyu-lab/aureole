@@ -4,7 +4,12 @@ use super::{Frame, Pixel, Region};
 use scene::{Clip, DisplayList, Group, LayerTransform, Quad, QuadEffect};
 use std::collections::VecDeque;
 
-const DEFAULT_BUDGET: usize = 64 << 20;
+/// 单窗口的默认分组缓存预算（字节）。分块绘制时由所有分块平分。
+pub const DEFAULT_CACHE_BUDGET: usize = if cfg!(any(target_os = "ios", target_os = "android", target_arch = "wasm32")) {
+    32 << 20
+} else {
+    64 << 20
+};
 const MAX_ENTRIES: usize = 128;
 
 /// 该渲染器上次绘制的分组命中计数与当前缓存用量。
@@ -57,7 +62,7 @@ impl Default for Cache {
     fn default() -> Self {
         Self {
             entries: VecDeque::new(),
-            budget: DEFAULT_BUDGET,
+            budget: DEFAULT_CACHE_BUDGET,
             stats: CacheStats::default(),
         }
     }

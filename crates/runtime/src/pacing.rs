@@ -15,7 +15,7 @@
 //! 所有窗口的时钟都暂停、没有定时器、也没有要按时刻出的帧时一直睡，画面静止的应用不再被唤醒。各平台用的是哪种时钟见 `platform::frame`。
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use platform::{FrameClock, FrameTime, monotonic_time};
@@ -55,6 +55,12 @@ struct State {
     suspended: Cell<bool>,
     /// 最近一帧的时刻：看不见时下一帧离它至少 [`HIDDEN_INTERVAL`]
     last_frame: Cell<Option<Instant>>,
+    /// 显式窗口帧率上限对应的最短帧间隔；`None` 表示不限
+    cap_interval: Cell<Option<Duration>>,
+    /// 输入唤醒后待出的第一帧：绝不因帧率上限跳过
+    input_woke: Cell<bool>,
+    /// 上一次实际执行的帧的目标时刻（用于帧率上限门控）
+    last_emitted_target: Cell<Option<Duration>>,
 }
 
 impl State {
@@ -71,9 +77,22 @@ impl FramePacer {
         let s = state.clone();
         let run: Rc<RefCell<dyn FnMut(FrameTime)>> = Rc::new(RefCell::new(move |time: FrameTime| {
             let target = time.target.max(s.last_target.get());
+            // 显式帧率上限门控：时钟本身没按上限降频（或屏幕刷新率不能整除上限）时按时间跳过多余回调；
+            // 输入唤醒后的第一帧、到点唤醒的定时帧和隐藏态不跳过
+            let force = s.input_woke.replace(false) || s.timed.get();
+            if !force
+                && !s.hidden.get()
+                && let Some(gap) = s.cap_interval.get()
+                && let Some(last) = s.last_emitted_target.get()
+                && target.saturating_sub(last) < gap.mul_f64(0.95)
+            {
+                return;
+            }
             s.last_target.set(target);
+            s.last_emitted_target.set(Some(target));
             let report = frame(FrameTime { target, ..time });
-            s.last_frame.set(Some(time.target_instant()));
+            let frame_instant = time.target_instant();
+            s.last_frame.set(Some(frame_instant));
             s.idle.set(if report.busy { 0 } else { s.idle.get().saturating_add(1) });
             if s.hidden.get() {
                 // 看不见：还要帧时隔一会儿再出（要的时刻更晚时按它），不要时一直停着
@@ -86,13 +105,24 @@ impl FramePacer {
                 return;
             }
             s.wake_at.set(match report.next {
-                NextFrame::At(at) => Some(clock::origin() + at),
+                NextFrame::At(at) => {
+                    let wake = clock::origin() + at;
+                    Some(match s.cap_interval.get() {
+                        Some(gap) => wake.max(frame_instant + gap),
+                        None => wake,
+                    })
+                }
                 NextFrame::Idle | NextFrame::Continuous => None,
             });
-            s.sleep_now.set(s.timed.get() && report.next != NextFrame::Continuous);
+            s.sleep_now.set(matches!(report.next, NextFrame::At(_)) || (s.timed.get() && report.next != NextFrame::Continuous));
         }));
         let on_clock = run.clone();
+        let status = state.clone();
         clock.start(Box::new(move |time| {
+            // 显示链接暂停时可能还有一个已排队的回调。隐藏窗口只从 dispatch 按低频出帧。
+            if status.suspended.get() || status.hidden.get() {
+                return;
+            }
             // 帧里面开了嵌套的事件循环（模态对话框）：外面这一帧没做完，这一次跳过
             if let Ok(mut frame) = on_clock.try_borrow_mut() {
                 frame(time);
@@ -104,7 +134,7 @@ impl FramePacer {
     /// 不等时钟、现在就出一帧的句柄（[`FrameNow::run`]）：窗口改了大小，这一帧要和窗口的新大小一起生效。
     /// 不借着 `FramePacer`，窗口过程的回调里也能用（窗口的大小真正变之前）
     pub(crate) fn frame_now_handle(&self) -> FrameNow {
-        FrameNow { frame: self.frame.clone() }
+        FrameNow { frame: Rc::downgrade(&self.frame), state: Rc::downgrade(&self.state) }
     }
 
     /// 有事了（输入、定时器、任务、后台的消息之后界面可能要变）：空闲计数清零，暂停着的时钟恢复。
@@ -120,6 +150,7 @@ impl FramePacer {
             state.wake_at.set(Some(state.wake_at.get().map_or(at, |wake| wake.min(at))));
             return;
         }
+        state.input_woke.set(true);
         state.timed.set(false);
         state.sleep_now.set(false);
         if let Some(clock) = &self.clock
@@ -130,11 +161,16 @@ impl FramePacer {
     }
 
     /// 显示器、系统刷新率或限帧设置变了，更新帧时钟提示。
-    #[cfg(not(target_os = "ios"))]
     pub(crate) fn set_rate_hint(&self, range: platform::FrameRateRange) {
         if let Some(clock) = &self.clock {
             clock.set_rate_hint(range);
         }
+    }
+
+    /// 设置或取消显式窗口帧率上限的兜底门控（在时钟本身未按该上限降频时生效，输入后的第一帧不跳过）
+    pub(crate) fn set_max_frame_rate(&self, fps: Option<f32>) {
+        let gap = fps.filter(|f| f.is_finite() && *f > 0.0).map(|f| Duration::from_secs_f64(1.0 / f64::from(f)));
+        self.state.cap_interval.set(gap);
     }
 
     /// 窗口看不见了（被完全挡住）/ 又露出来了，见[模块说明](self)。看不见时暂停时钟，在出帧的话隔 [`HIDDEN_INTERVAL`] 再出一帧，
@@ -156,10 +192,9 @@ impl FramePacer {
     }
 
     /// 应用进入后台彻底挂起 / 回到前台恢复（iOS）：挂起期间立即暂停帧时钟且绝不按定时补帧，恢复后重新启动
-    #[cfg_attr(not(any(target_os = "ios", target_os = "android")), allow(dead_code))]
     pub(crate) fn set_suspended(&self, suspended: bool) {
         let state = &self.state;
-        if state.suspended.replace(suspended) == suspended {
+        if self.clock.is_none() || state.suspended.replace(suspended) == suspended {
             return;
         }
         if suspended {
@@ -244,22 +279,28 @@ impl FramePacer {
 
     /// 关窗口：暂停并放掉时钟（必须在窗口之前）
     pub(crate) fn stop(&mut self) {
-        if let Some(clock) = self.clock.take() {
-            clock.set_paused(true);
-        }
+        // 在放掉时钟之前让窗口过程持有的即时出帧句柄也失效。
+        self.set_suspended(true);
+        self.clock.take();
     }
 }
 
 /// 现在就出一帧的句柄，见 [`FramePacer::frame_now_handle`]
 #[derive(Clone)]
 pub(crate) struct FrameNow {
-    frame: Rc<RefCell<dyn FnMut(FrameTime)>>,
+    // 原生尺寸回调可能晚于窗口销毁。它不拥有出帧闭包和闭包捕获的应用资源。
+    frame: Weak<RefCell<dyn FnMut(FrameTime)>>,
+    state: Weak<State>,
 }
 
 impl FrameNow {
-    /// 现在就出一帧。正在出帧（帧里面引起的）时什么也不做，返回 `false`
+    /// 现在就出一帧。窗口挂起、关闭或正在出帧时什么也不做，返回 `false`
     pub(crate) fn run(&self) -> bool {
-        let Ok(mut frame) = self.frame.try_borrow_mut() else { return false };
+        let Some(state) = self.state.upgrade() else { return false };
+        if state.suspended.get() { return false; }
+        let Some(frame) = self.frame.upgrade() else { return false };
+        let Ok(mut frame) = frame.try_borrow_mut() else { return false };
+        state.input_woke.set(true);
         let now = monotonic_time();
         frame(FrameTime { timestamp: now, target: now });
         true

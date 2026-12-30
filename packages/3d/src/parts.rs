@@ -27,4 +27,22 @@ pub static HUD_PILL: Part = Part::new("3d.hud.pill", |m: &Metrics| {
         .border(1, tone(|p| p.line))
         .color(tone(|p| p.text))
         .font_size(m.small_font_size)
-});
+}).unstyled(|s, _| s.background(tone(|p| p.surface)).color(tone(|p| p.text)));
+
+/// 框选矩形。无装饰时仅描出鼠标拖选边界。
+pub static MARQUEE: Part = Part::new("3d.marquee", |_| {
+    Style::new()
+        .radius(4)
+        .background(Color::rgba(59, 130, 246, 0.16))
+        .border(1.5, Color::rgba(96, 165, 250, 0.92))
+}).unstyled(|s, _| s.border(1.0, tone(|p| p.text)));
+
+/// 编辑工具的测量标注。最小表面遮挡下方的场景内容。
+#[cfg(feature = "editing")]
+pub static MEASUREMENT: Part = Part::new("3d.measurement", |_| {
+    Style::new()
+        .radius(6)
+        .background(Color::rgba(15, 23, 42, 0.86))
+        .border(1.0, Color::rgba(148, 163, 184, 0.35))
+        .color(Color::rgb(241, 245, 249))
+}).unstyled(|s, _| s.background(tone(|p| p.surface)).color(tone(|p| p.text)));

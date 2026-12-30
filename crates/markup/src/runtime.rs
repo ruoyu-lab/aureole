@@ -31,9 +31,13 @@ use crate::bindings::{
 };
 use crate::sheet::{metric_picker, palette_picker};
 
-pub(crate) fn collect_component_usage(root: &NodeIr) -> (HashSet<String>, HashSet<String>) {
-    let mut idents = HashSet::new();
-    let mut events = HashSet::new();
+/// 视图里用到的名字，各自第一次出现在哪里
+pub(crate) type Usage = HashMap<String, markup_syntax::Span>;
+
+/// 视图从外面要的数据和事件
+pub(crate) fn collect_component_usage(root: &NodeIr) -> (Usage, Usage) {
+    let mut idents = Usage::new();
+    let mut events = Usage::new();
     let mut locals = HashSet::new();
     walk_usage(root, &mut locals, &mut idents, &mut events);
     (idents, events)
@@ -42,8 +46,8 @@ pub(crate) fn collect_component_usage(root: &NodeIr) -> (HashSet<String>, HashSe
 fn walk_usage(
     node: &NodeIr,
     locals: &mut HashSet<String>,
-    idents: &mut HashSet<String>,
-    events: &mut HashSet<String>,
+    idents: &mut Usage,
+    events: &mut Usage,
 ) {
     match node {
         NodeIr::Element(el) => {
@@ -63,14 +67,14 @@ fn walk_usage(
             }
             for ev in &el.events {
                 match &ev.handler {
-                    ExprIr::Ident(name, _) if !locals.contains(name) => {
-                        events.insert(name.clone());
+                    ExprIr::Ident(name, span) if !locals.contains(name) => {
+                        events.entry(name.clone()).or_insert(*span);
                     }
                     ExprIr::Call { callee, args, .. } => {
-                        if let ExprIr::Ident(name, _) = callee.as_ref()
+                        if let ExprIr::Ident(name, span) = callee.as_ref()
                             && !locals.contains(name)
                         {
-                            events.insert(name.clone());
+                            events.entry(name.clone()).or_insert(*span);
                         }
                         for a in args {
                             walk_expr_usage(a, locals, idents);
@@ -108,11 +112,11 @@ fn walk_usage(
     }
 }
 
-fn walk_expr_usage(expr: &ExprIr, locals: &HashSet<String>, idents: &mut HashSet<String>) {
+fn walk_expr_usage(expr: &ExprIr, locals: &HashSet<String>, idents: &mut Usage) {
     match expr {
-        ExprIr::Ident(name, _) => {
+        ExprIr::Ident(name, span) => {
             if !locals.contains(name) && name != "auto" && !name.contains("::") {
-                idents.insert(name.clone());
+                idents.entry(name.clone()).or_insert(*span);
             }
         }
         ExprIr::Field { base, .. } | ExprIr::Unary { expr: base, .. } => walk_expr_usage(base, locals, idents),
@@ -456,7 +460,7 @@ fn render_imported_aur_component(
     let mut fallthrough_events = Vec::new();
 
     for attr in &el.attrs {
-        if used_idents.contains(&attr.name) {
+        if used_idents.contains_key(&attr.name) {
             // 若调用方直接传入双向信号、焦点句柄或插槽绑定，原样透传以保持双向控件联动
             if let ExprIr::Ident(src_name, _) = &attr.value
                 && let Some(existing) = parent_bindings.get(src_name)
@@ -489,7 +493,7 @@ fn render_imported_aur_component(
     }
 
     for ev in &el.events {
-        if used_events.contains(&ev.name) || used_idents.contains(&ev.name) {
+        if used_events.contains_key(&ev.name) || used_idents.contains_key(&ev.name) {
             let handler = ev.handler.clone();
             if let ExprIr::Ident(name, _) = &handler && let Some(Binding::Event(f)) = parent_bindings.get(name) {
                 child_bindings = child_bindings.bind(ev.name.clone(), Binding::Event(f));
@@ -507,12 +511,12 @@ fn render_imported_aur_component(
 
     // 子组件声明的可选属性/事件若调用方未传入，分别绑定为 `Val::None` 与空操作，
     // 防止未传布尔属性被 `eval_expr` 按枚举字符串回退成真值，也避免触发误报日志
-    for ev_name in used_events.iter() {
+    for ev_name in used_events.keys() {
         if child_bindings.get(ev_name).is_none() {
             child_bindings = child_bindings.bind_action_args(ev_name.clone(), |_| {});
         }
     }
-    for prop_name in used_idents.iter() {
+    for prop_name in used_idents.keys() {
         if child_bindings.get(prop_name).is_none() {
             child_bindings = child_bindings.bind(prop_name.clone(), Binding::Value(Val::None));
         }
@@ -869,6 +873,12 @@ fn render_span(el: &ElementIr, bindings: &ViewBindings, inline: bool) -> Span {
         }
     }
     for a in &el.attrs {
+        if matches!(a.name.as_str(), "color" | "font_size" | "font_weight" | "letter_spacing")
+            && let ExprIr::Literal(LiteralIr::Str(value), _) = &a.value
+        {
+            s = crate::__private::span_declaration(s, &a.name, value);
+            continue;
+        }
         match a.name.as_str() {
             "font_size" => {
                 let expr = a.value.clone();

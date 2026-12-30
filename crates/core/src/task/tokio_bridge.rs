@@ -7,13 +7,11 @@
 //! （future 在运行时的线程上被丢弃），panic 被接住，`.await` 的一方跟着 panic。
 
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
-use std::task::{Wake, Waker};
+use std::sync::OnceLock;
 
 use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
-use tokio::task::AbortHandle;
 
-use super::{BlockingJob, Body, Homed, SendFuture, Slot, Spawner, Task, current_inbox, lock, own};
+use super::{BlockingJob, Body, Canceller, Homed, SendFuture, Slot, Spawner, Task, current_inbox, lock};
 
 static HANDLE: OnceLock<Handle> = OnceLock::new();
 /// 框架自己创建的运行时：进程结束前一直留着
@@ -39,16 +37,18 @@ where
     let inbox = current_inbox();
     // 不管这个线程换上了哪个执行器，都在 tokio 上跑
     let (slot, _) = Slot::new(inbox.clone());
-    let slot = Arc::new(slot);
     let body = Body { future: Some(Box::pin(future)), slot: slot.clone() };
     let join = tokio_handle().spawn(Homed { future: body, inbox });
-    {
+    // 线程池可能已完成首次 poll。撤换普通唤醒器时在锁外释放它。
+    let previous = {
         let mut state = lock(&slot.state);
         if !state.finished {
-            state.canceller = Some(Waker::from(Arc::new(Abort(join.abort_handle()))));
+            state.canceller.replace(Canceller::Abort(join.abort_handle()))
+        } else {
+            None
         }
-    }
-    own(&slot);
+    };
+    drop(previous);
     Task { slot }
 }
 
@@ -137,18 +137,5 @@ impl Spawner for TokioSpawner {
 
     fn spawn_blocking(&self, job: BlockingJob) {
         drop(self.0.spawn_blocking(job));
-    }
-}
-
-/// 取消时（[`Slot::cancel`] 唤醒它）abort 运行时上的任务
-struct Abort(AbortHandle);
-
-impl Wake for Abort {
-    fn wake(self: Arc<Self>) {
-        self.0.abort();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.abort();
     }
 }

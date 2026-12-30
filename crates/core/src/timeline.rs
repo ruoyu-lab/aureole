@@ -27,11 +27,15 @@ use crate::property::{PropId, Property, PropertyValue};
 
 /// 一个属性的一串关键帧：从第一帧的值出发，在给定的时刻（从这一段开始算）到达每一帧的值。
 /// 每一段默认按 [`Easing::EASE`] 走，[`Keyframes::easing`]、[`Keyframes::spring`] 改刚加的那一段。
+/// 旋转属性（[`Property::Rotation`]、[`Property::RotationX`]、[`Property::RotationY`]）的值直接写 `deg(..)`、`turns(..)`，
+/// 直接写小数会当弧度。
 ///
 /// ```
 /// # use aureole::prelude::*;
 /// // 弹一下：120 毫秒先快后慢放大到 1.12，再用不回弹的弹簧在 420 毫秒时回到 1
 /// let pop = Keyframes::new(1.0).at(ms(120), 1.12).easing(Easing::EASE_OUT).at(ms(420), 1.0).spring(Spring::smooth());
+/// // 旋转直接写角度或圈数（直接写小数会当弧度）
+/// let sway = Keyframes::new(deg(-3)).at(ms(400), deg(3));
 /// // 颜色也行（在预乘的 OKLab 里插值）
 /// let flash = Keyframes::new(Color::hex(0x138a84)).at(ms(150), Color::WHITE).at(ms(400), Color::hex(0x138a84));
 /// ```
@@ -108,6 +112,18 @@ struct Definition {
     delay: Duration,
     iterations: Option<u32>,
     alternate: bool,
+    max_frame_rate: Option<f32>,
+}
+
+fn sanitize_fps(fps: f32) -> Option<f32> {
+    (fps.is_finite() && fps > 0.0).then_some(fps)
+}
+
+fn combine_fps_cap(outer: Option<f32>, inner: Option<f32>) -> Option<f32> {
+    match (outer, inner) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 impl Animation {
@@ -119,7 +135,7 @@ impl Animation {
     /// 同时播放另一条轨道。同一属性再次声明时覆盖整条旧轨道。
     pub fn track(mut self, property: Property, frames: Keyframes) -> Self {
         let def = self.0.get_or_insert_with(|| Arc::new(Definition {
-            tracks: Vec::new(), delay: Duration::ZERO, iterations: Some(1), alternate: false,
+            tracks: Vec::new(), delay: Duration::ZERO, iterations: Some(1), alternate: false, max_frame_rate: None,
         }));
         let tracks = &mut Arc::make_mut(def).tracks;
         if let Some((_, old)) = tracks.iter_mut().find(|(p, _)| *p == property) {
@@ -154,13 +170,23 @@ impl Animation {
         self
     }
 
+    /// 限制这条动画的帧率上限（每秒最多出 `fps` 帧，按统一动画时钟的格子对齐）。
+    /// 只有带上限的动画在动时，窗口按它们里最高的上限出帧；非正数或非有限值视为不限。
+    pub fn max_frame_rate(mut self, fps: f32) -> Self {
+        if let Some(def) = &mut self.0 { Arc::make_mut(def).max_frame_rate = sanitize_fps(fps); }
+        self
+    }
+
     pub(crate) fn bind(&self, handle: MotionHandle) -> Option<Motion> {
         let def = self.0.as_ref()?;
         // 纯位移动画在减弱动态效果时直接取终值。无限循环不能因此空跑。
         let reduced = def.tracks.iter().all(|(p, _)| is_movement(p.id()))
             && reactive::untracked(crate::system::is_motion_reduced);
-        let motion = parallel(def.tracks.iter().map(|(prop, keys)| handle.track(*prop, keys)))
+        let mut motion = parallel(def.tracks.iter().map(|(prop, keys)| handle.track(*prop, keys)))
             .delay(def.delay).alternate(def.alternate);
+        if let Some(fps) = def.max_frame_rate {
+            motion = motion.max_frame_rate(fps);
+        }
         if reduced { return Some(motion.times(1).delay(Duration::ZERO)); }
         Some(match def.iterations {
             Some(n) => motion.times(n),
@@ -213,6 +239,7 @@ pub struct Motion {
     stagger: f64,
     iterations: f64,
     alternate: bool,
+    max_frame_rate: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -234,7 +261,7 @@ pub fn parallel(motions: impl IntoIterator<Item = Motion>) -> Motion {
 
 impl Motion {
     fn new(kind: MotionKind) -> Self {
-        Self { kind, delay: 0.0, stagger: 0.0, iterations: 1.0, alternate: false }
+        Self { kind, delay: 0.0, stagger: 0.0, iterations: 1.0, alternate: false, max_frame_rate: None }
     }
 
     /// 晚 `delay` 开始（在序列里是接着上一段之后再等这么久）
@@ -265,6 +292,13 @@ impl Motion {
     /// 往返：第 2、4……轮倒着放（配合 [`Motion::times`]、[`Motion::forever`]）
     pub fn alternate(mut self, alternate: bool) -> Self {
         self.alternate = alternate;
+        self
+    }
+
+    /// 限制这一段的帧率上限（每秒最多出 `fps` 帧，按统一动画时钟的格子对齐）。
+    /// 对组合使用时会传给里面所有未单独更低限帧的子段；非正数或非有限值视为不限
+    pub fn max_frame_rate(mut self, fps: f32) -> Self {
+        self.max_frame_rate = sanitize_fps(fps);
         self
     }
 
@@ -304,24 +338,25 @@ impl Motion {
     }
 
     /// 排期：每条轨道从根到自己的各层时间
-    fn place(&self, start: f64, chain: &mut Vec<Timing>, counts: &dyn Fn(u64) -> usize, out: &mut Vec<Placed>) {
+    fn place(&self, start: f64, inherited_cap: Option<f32>, chain: &mut Vec<Timing>, counts: &dyn Fn(u64) -> usize, out: &mut Vec<Placed>) {
         let period = self.period(counts);
+        let cap = combine_fps_cap(inherited_cap, self.max_frame_rate);
         chain.push(Timing { start: start + self.delay, stagger: self.stagger, period, iterations: self.iterations, alternate: self.alternate });
         match &self.kind {
             MotionKind::Track { handle, property, track } => {
                 let levels: Arc<[Timing]> = chain.as_slice().into();
                 for &part in property.targets() {
-                    out.push(Placed { handle: *handle, property: part, track: track.clone(), levels: levels.clone() });
+                    out.push(Placed { handle: *handle, property: part, track: track.clone(), levels: levels.clone(), max_frame_rate: cap });
                 }
             }
             MotionKind::Sequence(motions) => {
                 let mut offset = 0.0;
                 for motion in motions {
-                    motion.place(offset, chain, counts, out);
+                    motion.place(offset, cap, chain, counts, out);
                     offset += motion.measure(counts);
                 }
             }
-            MotionKind::Parallel(motions) => motions.iter().for_each(|motion| motion.place(0.0, chain, counts, out)),
+            MotionKind::Parallel(motions) => motions.iter().for_each(|motion| motion.place(0.0, cap, chain, counts, out)),
         }
         chain.pop();
     }
@@ -334,6 +369,7 @@ pub(crate) struct Placed {
     pub property: PropId,
     pub track: Arc<KeyframeSeries>,
     pub levels: Arc<[Timing]>,
+    pub max_frame_rate: Option<f32>,
 }
 
 /// 减少动态效果时去掉的属性：移动、缩放、旋转、尺寸、描线；透明度、颜色、模糊等照常
@@ -507,7 +543,7 @@ impl Entry {
     /// 按这个窗口里各句柄的元素数排期，返回每条轨道和总时长
     pub fn schedule(&self, counts: &dyn Fn(u64) -> usize) -> (Vec<Placed>, f64) {
         let mut placed = Vec::new();
-        self.root.place(0.0, &mut Vec::new(), counts, &mut placed);
+        self.root.place(0.0, None, &mut Vec::new(), counts, &mut placed);
         (placed, self.root.measure(counts))
     }
 }

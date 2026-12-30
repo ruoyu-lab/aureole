@@ -123,6 +123,8 @@ pub fn safe_area_page() -> Element {
 
 ## 文字输入
 
+快照的正文持续维护 UTF-16 码元数。范围从较近的一端定位，落在表情代理对中间的光标向左对齐，非空选区则包住完整字符。预编辑和普通退格均按字素处理，组合重音及多人表情不会在本地快照里短暂拆开。
+
 核心基础控件 `text_field` 和 `text_area` 在 iOS 上直连系统的 `UITextInput` 与键盘事件，支持：
 
 - **中文拼音、日韩文等输入法组字**：候选未提交期间实时显示预编辑下划线，选词后提交到信号；
@@ -183,6 +185,12 @@ pub fn lifecycle_main() {
 }
 ```
 
+前后台事件和表面可用性分别记录。进入后台时撤销活跃触摸，停止出帧，归还 GPU 表面并清空不再使用的解码图片。回前台时如果系统图层尚未准备好，分别等待 32、100、250、500、1,000 毫秒再试。到了上限就等下一次系统表面或前台事件。后台收到内存警告仍可通知应用。
+
+同一进程中，系统可以断开场景而保留应用。宿主释放显示表面并解除窗口和旧场景的关联。下次连接时沿用已有窗口、控制器和元素树，更新缩放与安全区，重新进入前台后才绘制。旧场景的失活、断开或焦点事件不会关掉新场景。应用的根构建函数只调用一次。进程被系统回收后仍需应用自行恢复持久化数据。
+
+浮动键盘没有覆盖视图底边时，底部键盘避让量为零。仍需由应用把正在编辑的内容滚动到可见区域。
+
 ## 触感反馈
 
 用 `aureole::haptic(Haptic)` 触发系统触感反馈，按语义分成轻/中/重敲击（`Light`、`Medium`、`Heavy`）、选项切换（`Selection`）与结果提示（`Success`、`Warning`、`Error`）。`Haptic` 标了 `#[non_exhaustive]`。
@@ -222,7 +230,7 @@ pub fn system_actions() -> Element {
         .child(button("选择文件").height(44).on_click(move || {
             aureole::spawn_local(async move {
                 if let Some(path) = FileDialog::new().file_filter("文档", &["txt", "md"]).pick_file().await {
-                    let bytes = aureole::spawn_blocking(move || std::fs::read(&path).map(|v| v.len()).unwrap_or(0)).await;
+                    let Ok(bytes) = aureole::spawn_blocking(move || std::fs::read(&path).map(|v| v.len()).unwrap_or(0)).await else { return };
                     status.set(format!("已读取 {bytes} 字节"));
                 }
             });

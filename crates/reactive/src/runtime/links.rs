@@ -33,6 +33,25 @@ impl Links {
         }
     }
 
+    /// 再放一条就要分配
+    pub(super) fn is_full(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(_) => true,
+            Self::Many(ids) => ids.len() == ids.capacity(),
+        }
+    }
+
+    /// 扩容前去掉不要的边。留下的超过一半时照样扩容，下次清理至少隔开这么多次添加，均摊下来每次添加仍是常数时间
+    pub(super) fn prune(&mut self, keep: impl FnMut(&NodeId) -> bool) {
+        self.retain(keep);
+        if let Self::Many(ids) = self
+            && ids.len() > ids.capacity() / 2
+        {
+            ids.reserve(ids.len());
+        }
+    }
+
     pub(super) fn swap_remove(&mut self, index: usize) {
         match self {
             Self::Many(ids) => {

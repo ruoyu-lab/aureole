@@ -62,7 +62,7 @@ pub type FileDialogDone = crate::oneshot::Done<Vec<PathBuf>>;
 ///         let Some(path) = FileDialog::new().title("选择文本文件").file_filter("文本", &["txt", "md"]).pick_file().await else {
 ///             return; // 取消了
 ///         };
-///         let text = aureole::spawn_blocking(move || std::fs::read_to_string(path).unwrap_or_default()).await;
+///         let Ok(text) = aureole::spawn_blocking(move || std::fs::read_to_string(path).unwrap_or_default()).await else { return };
 ///         content.set(text);
 ///     });
 /// });

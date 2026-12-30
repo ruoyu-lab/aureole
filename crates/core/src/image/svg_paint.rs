@@ -81,7 +81,7 @@ pub(crate) fn paint(document: &SvgDocument, block: &ImageBlock, area: &ImageArea
 
     let start_clip = clip;
     let projective = may_project(layers, layer);
-    let clip_to = |rect: Rect, radius: f32, parent: u32, list: &mut DisplayList| {
+    let clip_to = |rect: Rect, radii: [f32; 4], parent: u32, list: &mut DisplayList| {
         let (inverse, half) = match world.inverse() {
             Some(inverse) => (inverse, [rect.width * 0.5, rect.height * 0.5]),
             None => (Affine::IDENTITY, [0.0, 0.0]),
@@ -93,14 +93,14 @@ pub(crate) fn paint(document: &SvgDocument, block: &ImageBlock, area: &ImageArea
             half_size: half,
             layer: if projective { layer | Clip::PROJECTIVE } else { layer },
             parent,
-            radii: [radius; 4],
+            radii,
         });
         list.clips.len() as u32
     };
     let mut clip = start_clip;
     // 内容区的圆角
-    if area.inner_radius > 0.0 {
-        clip = clip_to(content, area.inner_radius, clip, list);
+    if area.inner_radii.iter().any(|&r| r > 0.0) {
+        clip = clip_to(content, area.inner_radii, clip, list);
     }
     // 画到画布外面的（SVG 的根元素裁掉），`Cover`、`None` 时超出内容区的
     const EPSILON: f32 = 0.01;
@@ -108,7 +108,7 @@ pub(crate) fn paint(document: &SvgDocument, block: &ImageBlock, area: &ImageArea
     if document.overflows || beyond {
         let (left, top) = (origin[0].max(content.x), origin[1].max(content.y));
         let (right, bottom) = ((origin[0] + dw).min(content.x + content.width), (origin[1] + dh).min(content.y + content.height));
-        clip = clip_to(Rect { x: left, y: top, width: right - left, height: bottom - top }, 0.0, clip, list);
+        clip = clip_to(Rect { x: left, y: top, width: right - left, height: bottom - top }, [0.0; 4], clip, list);
     }
 
     let mut painter = Painter {

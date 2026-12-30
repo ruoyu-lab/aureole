@@ -262,29 +262,97 @@ fn exponential_window(c1: f64, c2: f64, r1: f64, r2: f64, limit: f64) -> (f64, f
     (quiet, calm.max(quiet))
 }
 
+/// 弹簧运动中被改目标且带延迟时，延迟期间继续滑行的旧轨迹段：到期时以连续的位置和速度无缝接给新目标
+#[derive(Clone, Debug, PartialEq)]
+struct HoldLeg {
+    start: f64,
+    from: Components,
+    velocity: Components,
+    target: Components,
+    quiet: f64,
+    calm: f64,
+}
+
+impl HoldLeg {
+    fn new(modes: Modes, len: usize, tolerance: f32, start: f64, from: Components, velocity: Components, target: Components) -> Self {
+        let init = (0..len).map(|i| (f64::from(from[i] - target[i]), f64::from(velocity[i])));
+        let (quiet, calm) = modes.window(init, f64::from(tolerance));
+        Self { start, from, velocity, target, quiet: start + quiet, calm: start + calm }
+    }
+
+    fn state(&self, modes: Modes, len: usize, tolerance: f32, t: f64, position: &mut [f32], velocity: &mut [f32]) -> TrackState {
+        eval_spring(modes, len, tolerance, self.start, &self.from, &self.velocity, &self.target, self.quiet, self.calm, t, position, velocity)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_spring(
+    modes: Modes,
+    len: usize,
+    tolerance: f32,
+    start: f64,
+    from: &Components,
+    init_vel: &Components,
+    target: &Components,
+    quiet: f64,
+    calm: f64,
+    t: f64,
+    position: &mut [f32],
+    velocity: &mut [f32],
+) -> TrackState {
+    if t >= calm {
+        position[..len].copy_from_slice(&target[..len]);
+        velocity[..len].fill(0.0);
+        return TrackState::Settled;
+    }
+    if t <= start && t < quiet {
+        position[..len].copy_from_slice(&from[..len]);
+        velocity[..len].copy_from_slice(&init_vel[..len]);
+        return TrackState::Moving;
+    }
+    let step = modes.step((t - start).max(0.0) as f32);
+    for i in 0..len {
+        let (x, v) = step.apply(from[i] - target[i], init_vel[i]);
+        position[i] = target[i] + x;
+        velocity[i] = v;
+    }
+    let (lx, lv) = (tolerance, tolerance * 10.0);
+    if t >= quiet && (0..len).all(|i| (position[i] - target[i]).abs() <= lx && velocity[i].abs() <= lv) {
+        position[..len].copy_from_slice(&target[..len]);
+        velocity[..len].fill(0.0);
+        return TrackState::Settled;
+    }
+    TrackState::Moving
+}
+
 /// 弹簧轨道：从锚点（时刻、位置、速度）出发奔向目标，任意时刻的位置和速度按解析解一步求出。
 ///
 /// 欠阻尼、临界阻尼、过阻尼三种形式，系数和关键帧的弹簧段是同一组公式（`f32`）。停稳：离目标小于容差、速度小于十倍容差，
 /// 并且之后一直如此的那一刻起，值就是目标本身。改目标时只算出一个窗口：窗口之前一定在动，
 /// 之后一定停了，窗口里按那一刻的位移和速度判断。都是时刻的纯函数，两条线程同一刻停。
-/// 改目标时从那一刻的位置和速度接着走，被打断时运动连续
+/// 改目标时从那一刻的位置和速度接着走，被打断时运动连续；带延迟且在运动中被改目标时，延迟期间继续沿旧轨迹滑行，
+/// 到期后以连续位置和速度切向新目标
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpringTrack {
     spring: Spring,
     /// 弹簧的模态：构造时算好，采样时不用再开方、相除
     modes: Modes,
+    /// 延迟（秒）：真正切向新目标的时刻是 `start + delay`
+    delay: f64,
     /// 分量数（`len()`）
     count: u8,
     tolerance: f32,
-    /// 锚点的时刻；静止的轨道为 `None`
+    /// 锚点的时刻（改目标那一刻）；静止的轨道为 `None`
     start: Option<f64>,
-    /// 锚点的位置和速度
+    /// 起跳时刻（`start + delay`）的位置和速度
     from: Components,
     velocity: Components,
     target: Components,
-    /// 停稳的窗口（时钟时刻）：`quiet` 之前一定在动，`calm` 起一定停了
+    /// 停稳的窗口（时钟时刻，均不早于 `start + delay`）：`quiet` 之前一定在动，`calm` 起一定停了
     quiet: f64,
     calm: f64,
+    /// 运动中被改目标且带延迟时，延迟期间继续滑行的旧轨迹
+    hold: Option<Box<HoldLeg>>,
 }
 
 impl SpringTrack {
@@ -300,6 +368,7 @@ impl SpringTrack {
         Self {
             spring,
             modes: Modes::of(spring),
+            delay: f64::from(seconds(spring.delay)).max(0.0),
             count: initial.len() as u8,
             tolerance,
             start: None,
@@ -308,6 +377,7 @@ impl SpringTrack {
             target: value,
             quiet: f64::NEG_INFINITY,
             calm: f64::NEG_INFINITY,
+            hold: None,
         }
     }
 
@@ -331,7 +401,14 @@ impl SpringTrack {
     pub fn restart(&mut self, t: f64, value: &[f32], velocity: &[f32]) {
         debug_assert_eq!(value.len(), self.len());
         debug_assert_eq!(velocity.len(), self.len());
-        self.anchor(t, components(value), components(velocity));
+        self.hold = None;
+        if value == self.target() && velocity.iter().all(|v| *v == 0.0) {
+            self.jump(value);
+            return;
+        }
+        // 带延迟且从给定初值出发时，延迟期间停在 `value`（速度置 0 避免延迟结束后凭空弹射）
+        let init_vel = if self.delay > 0.0 { [0.0; MAX_COMPONENTS] } else { components(velocity) };
+        self.anchor_at(t, t + self.delay, components(value), init_vel);
     }
 
     /// 直接停在 `value`（目标也是它），不再动
@@ -343,38 +420,57 @@ impl SpringTrack {
         self.velocity = [0.0; MAX_COMPONENTS];
         self.quiet = f64::NEG_INFINITY;
         self.calm = f64::NEG_INFINITY;
+        self.hold = None;
     }
 
     /// 从时刻 `t` 起把位置平移 `delta`，目标不变，保留速度接着走（参照系变了：比如元素换了布局位置）
     pub fn shift(&mut self, t: f64, delta: &[f32]) {
+        let len = self.len();
         let (mut position, mut velocity) = ([0.0; MAX_COMPONENTS], [0.0; MAX_COMPONENTS]);
         self.state(t, &mut position, &mut velocity);
         for (p, d) in position.iter_mut().zip(delta) {
             *p += d;
         }
-        if position[..self.len()] == self.target[..self.len()] && velocity[..self.len()].iter().all(|v| *v == 0.0) {
-            self.jump(&position[..self.len()]);
+        let at_rest = velocity[..len].iter().all(|v| *v == 0.0);
+        if position[..len] == self.target[..len] && at_rest {
+            self.jump(&position[..len]);
+            return;
+        }
+        if self.delay > 0.0 && !at_rest {
+            // 正在滑动中参照系再次变化：延迟期间按平移后的旧目标继续滑行，到期后再滑向新位置（目标 0）
+            let mut shifted_target = self.target;
+            for (dst, d) in shifted_target.iter_mut().zip(delta) {
+                *dst += d;
+            }
+            let hold = HoldLeg::new(self.modes, len, self.tolerance, t, position, velocity, shifted_target);
+            let launch = t + self.delay;
+            let (mut launch_pos, mut launch_vel) = ([0.0; MAX_COMPONENTS], [0.0; MAX_COMPONENTS]);
+            hold.state(self.modes, len, self.tolerance, launch, &mut launch_pos, &mut launch_vel);
+            self.hold = Some(Box::new(hold));
+            self.anchor_at(t, launch, launch_pos, launch_vel);
         } else {
-            self.anchor(t, position, velocity);
+            self.hold = None;
+            self.anchor_at(t, t + self.delay, position, velocity);
         }
     }
 
-    fn anchor(&mut self, t: f64, from: Components, velocity: Components) {
-        self.start = Some(t);
+    fn anchor_at(&mut self, start: f64, launch: f64, from: Components, velocity: Components) {
+        self.start = Some(start);
         self.from = from;
         self.velocity = velocity;
-        let start = (0..self.len()).map(|i| (f64::from(from[i] - self.target[i]), f64::from(velocity[i])));
-        let (quiet, calm) = self.modes.window(start, f64::from(self.tolerance));
-        (self.quiet, self.calm) = (t + quiet, t + calm);
+        let init = (0..self.len()).map(|i| (f64::from(from[i] - self.target[i]), f64::from(velocity[i])));
+        let (quiet, calm) = self.modes.window(init, f64::from(self.tolerance));
+        (self.quiet, self.calm) = (launch + quiet, launch + calm);
     }
 
     /// 停下的时刻：窗口里二分出"按那一刻的值已经停了"的最早时刻（只有查询时才算）；没在动、不衰减时为 `None`
     fn settle(&self) -> Option<f64> {
-        self.start?;
+        let start = self.start?;
         if !self.calm.is_finite() {
             return None;
         }
-        let (mut lo, mut hi) = (self.quiet, self.calm);
+        let launch = start + self.delay;
+        let (mut lo, mut hi) = (self.quiet.max(launch), self.calm.max(launch));
         let (mut position, mut velocity) = ([0.0; MAX_COMPONENTS], [0.0; MAX_COMPONENTS]);
         if lo >= hi || self.state(lo, &mut position, &mut velocity).is_settled() {
             return Some(lo.min(hi));
@@ -396,27 +492,20 @@ impl SpringTrack {
     /// 时刻 `t` 的位置、速度，返回在不在动
     fn state(&self, t: f64, position: &mut [f32], velocity: &mut [f32]) -> TrackState {
         let len = self.len();
-        let start = match self.start {
-            Some(start) if t < self.calm => start,
-            // 停稳了（或者从没动过）：就在目标上
-            _ => return self.rest(position, velocity),
+        let Some(start) = self.start else {
+            return self.rest(position, velocity);
         };
-        // 同一时刻连续改目标时直接传递锚点，避免先减去大目标再加回去丢失亚像素。
-        if t <= start && t < self.quiet {
-            position[..len].copy_from_slice(&self.from[..len]);
-            velocity[..len].copy_from_slice(&self.velocity[..len]);
+        let launch = start + self.delay;
+        if t < launch {
+            if let Some(hold) = &self.hold {
+                let _ = hold.state(self.modes, len, self.tolerance, t, position, velocity);
+            } else {
+                position[..len].copy_from_slice(&self.from[..len]);
+                velocity[..len].fill(0.0);
+            }
             return TrackState::Moving;
         }
-        let step = self.modes.step((t - start).max(0.0) as f32);
-        for i in 0..len {
-            let (x, v) = step.apply(self.from[i] - self.target[i], self.velocity[i]);
-            position[i] = self.target[i] + x;
-            velocity[i] = v;
-        }
-        if t >= self.quiet && self.within(position, velocity) {
-            return self.rest(position, velocity);
-        }
-        TrackState::Moving
+        eval_spring(self.modes, len, self.tolerance, launch, &self.from, &self.velocity, &self.target, self.quiet, self.calm, t, position, velocity)
     }
 
     /// 停在目标上
@@ -425,54 +514,81 @@ impl SpringTrack {
         velocity[..self.len()].fill(0.0);
         TrackState::Settled
     }
-
-    /// 位置离目标都不超过容差、速度都不超过十倍容差（停稳的窗口里，这时起就一直如此）
-    fn within(&self, position: &[f32], velocity: &[f32]) -> bool {
-        let (lx, lv) = (self.tolerance, self.tolerance * 10.0);
-        (0..self.len()).all(|i| (position[i] - self.target[i]).abs() <= lx && velocity[i].abs() <= lv)
-    }
 }
 
 impl Track for SpringTrack {
     #[inline]
     fn sample(&self, t: f64, out: &mut [f32]) -> TrackState {
         let len = self.len();
-        match self.start {
-            Some(start) if t < self.calm => {
-                let out = &mut out[..len];
-                // 锚点那一刻（刚改了目标就采样）就是锚点的位置，不用算指数和三角函数
-                if t <= start && t < self.quiet {
-                    out.copy_from_slice(&self.from[..len]);
-                    return TrackState::Moving;
-                }
-                // 停稳的窗口里要连速度一起判断
-                if t >= self.quiet {
-                    let mut velocity = [0.0; MAX_COMPONENTS];
-                    return self.state(t, out, &mut velocity);
-                }
-                for ((out, from), target) in out.iter_mut().zip(&self.from).zip(&self.target) {
-                    *out = from - target;
-                }
-                self.modes.step((t - start) as f32).positions(out, &self.velocity[..len]);
-                for (out, target) in out.iter_mut().zip(&self.target) {
-                    *out += target;
-                }
-                TrackState::Moving
+        let Some(start) = self.start else {
+            out[..len].copy_from_slice(&self.target[..len]);
+            return TrackState::Settled;
+        };
+        let launch = start + self.delay;
+        if t < launch {
+            if let Some(hold) = &self.hold {
+                let mut velocity = [0.0; MAX_COMPONENTS];
+                let _ = hold.state(self.modes, len, self.tolerance, t, out, &mut velocity);
+            } else {
+                out[..len].copy_from_slice(&self.from[..len]);
             }
-            // 停稳了（或者从没动过）：就在目标上
-            _ => {
-                out[..len].copy_from_slice(&self.target[..len]);
-                TrackState::Settled
-            }
+            return TrackState::Moving;
         }
+        if t >= self.calm {
+            out[..len].copy_from_slice(&self.target[..len]);
+            return TrackState::Settled;
+        }
+        let out = &mut out[..len];
+        // 起跳那一刻就是锚点的位置，不用算指数和三角函数
+        if t <= launch && t < self.quiet {
+            out.copy_from_slice(&self.from[..len]);
+            return TrackState::Moving;
+        }
+        // 停稳的窗口里要连速度一起判断
+        if t >= self.quiet {
+            let mut velocity = [0.0; MAX_COMPONENTS];
+            return self.state(t, out, &mut velocity);
+        }
+        for ((out, from), target) in out.iter_mut().zip(&self.from).zip(&self.target) {
+            *out = from - target;
+        }
+        self.modes.step((t - launch) as f32).positions(out, &self.velocity[..len]);
+        for (out, target) in out.iter_mut().zip(&self.target) {
+            *out += target;
+        }
+        TrackState::Moving
     }
 
     fn retarget(&mut self, t: f64, target: &[f32]) {
-        debug_assert_eq!(target.len(), self.len());
+        let len = self.len();
+        debug_assert_eq!(target.len(), len);
         let (mut position, mut velocity) = ([0.0; MAX_COMPONENTS], [0.0; MAX_COMPONENTS]);
         self.state(t, &mut position, &mut velocity);
-        self.target = components(target);
-        self.anchor(t, position, velocity);
+        let at_rest = velocity[..len].iter().all(|v| *v == 0.0);
+        // 还没动（静止在原位或延迟尚未结束且速度为 0）就改回原值：直接停住
+        if at_rest && position[..len] == *target {
+            self.jump(target);
+            return;
+        }
+        if self.delay > 0.0 && !at_rest {
+            // 运动中被改目标：保留旧轨迹在延迟期间继续自然滑行，到期后以连续位置和速度切向新目标
+            let in_existing_delay = self.start.is_some_and(|s| t < s + self.delay);
+            let hold = if in_existing_delay && let Some(existing) = self.hold.take() {
+                existing
+            } else {
+                Box::new(HoldLeg::new(self.modes, len, self.tolerance, t, position, velocity, self.target))
+            };
+            let launch = t + self.delay;
+            let (mut launch_pos, mut launch_vel) = ([0.0; MAX_COMPONENTS], [0.0; MAX_COMPONENTS]);
+            hold.state(self.modes, len, self.tolerance, launch, &mut launch_pos, &mut launch_vel);
+            self.target = components(target);
+            self.hold = Some(hold);
+            self.anchor_at(t, launch, launch_pos, launch_vel);
+        } else {
+            self.hold = None;
+            self.target = components(target);
+            self.anchor_at(t, t + self.delay, position, velocity);
+        }
     }
 
     fn describe(&self) -> TrackInfo {
@@ -483,7 +599,7 @@ impl Track for SpringTrack {
 
 // ---- 补间 ----
 
-/// 补间轨道：从锚点的值按缓动曲线走到目标，固定时长；可以循环、往返。
+/// 补间轨道：从锚点的值按缓动曲线走到目标，固定时长；可以循环、往返、延迟。
 ///
 /// 改目标时从那一刻的值重新计时（被打断时从零速度出发；`velocity` 给出的是缓动曲线上的速度）
 #[derive(Clone, Debug, PartialEq)]
@@ -491,9 +607,11 @@ pub struct TweenTrack {
     tween: Tween,
     /// 时长（秒）：构造时算好。`Duration` 换成秒要做一次浮点除法，一万层每帧采样一万次，不值得每次算
     duration: f64,
+    /// 延迟（秒）：目标变化后停在起点等待这么久再开始走（循环补间只在第一轮前等）
+    delay: f64,
     /// 分量数（`len()`）
     count: u8,
-    /// 这一段开始的时刻；静止的轨道为 `None`
+    /// 这一段开始的时刻（含延迟起点）；静止的轨道为 `None`
     start: Option<f64>,
     from: Components,
     target: Components,
@@ -510,7 +628,8 @@ impl TweenTrack {
     pub fn new(tween: Tween, initial: &[f32]) -> Self {
         let value = components(initial);
         let duration = f64::from(seconds(tween.duration));
-        Self { tween, duration, count: initial.len() as u8, start: None, from: value, target: value }
+        let delay = f64::from(seconds(tween.delay)).max(0.0);
+        Self { tween, duration, delay, count: initial.len() as u8, start: None, from: value, target: value }
     }
 
     /// 曲线
@@ -523,16 +642,20 @@ impl TweenTrack {
         &self.target[..self.len()]
     }
 
-    /// 时刻 `t` 的速度（每秒变化量）写进 `out`：两端之差乘以缓动曲线在那一刻的斜率、除以时长。停下以后是 0
+    /// 时刻 `t` 的速度（每秒变化量）写进 `out`：两端之差乘以缓动曲线在那一刻的斜率、除以时长。停下或延迟期间是 0
     pub fn velocity(&self, t: f64, out: &mut [f32]) {
         let len = self.len();
         let out = &mut out[..len];
         out.fill(0.0);
         let duration = self.duration;
         let Some(start) = self.start.filter(|_| duration > 0.0) else { return };
-        let elapsed = (t - start).max(0.0);
+        let active_start = start + self.delay;
+        if t < active_start {
+            return;
+        }
+        let elapsed = (t - active_start).max(0.0);
         let (from, to, progress) = match self.tween.repeat {
-            Repeat::Once if t >= start + duration - EPSILON => return,
+            Repeat::Once if t >= active_start + duration - EPSILON => return,
             Repeat::Once => (&self.from, &self.target, elapsed / duration),
             Repeat::Forever | Repeat::Alternate => {
                 let rounds = (elapsed / duration).floor();
@@ -584,13 +707,26 @@ impl Track for TweenTrack {
     fn sample(&self, t: f64, out: &mut [f32]) -> TrackState {
         let len = self.len();
         let duration = self.duration;
-        let Some(start) = self.start.filter(|_| duration > 0.0) else {
+        let Some(start) = self.start else {
             out[..len].copy_from_slice(&self.target[..len]);
             return TrackState::Settled;
         };
-        let elapsed = (t - start).max(0.0);
+        let active_start = start + self.delay;
+        if duration <= 0.0 {
+            if self.delay > 0.0 && t < active_start - EPSILON {
+                out[..len].copy_from_slice(&self.from[..len]);
+                return TrackState::Moving;
+            }
+            out[..len].copy_from_slice(&self.target[..len]);
+            return TrackState::Settled;
+        }
+        if t < active_start {
+            out[..len].copy_from_slice(&self.from[..len]);
+            return TrackState::Moving;
+        }
+        let elapsed = (t - active_start).max(0.0);
         let (from, to, progress, motion) = match self.tween.repeat {
-            Repeat::Once if t >= start + duration - EPSILON => {
+            Repeat::Once if t >= active_start + duration - EPSILON => {
                 out[..len].copy_from_slice(&self.target[..len]);
                 return TrackState::Settled;
             }
@@ -621,7 +757,7 @@ impl Track for TweenTrack {
         }
         let mut current = [0.0; MAX_COMPONENTS];
         self.sample(t, &mut current);
-        // 尚未离开原位就反向，单次补间无需再空跑一个周期。
+        // 尚未离开原位就反向（含延迟期间改回原值），单次补间直接停住。
         if self.tween.repeat == Repeat::Once && current[..self.len()] == *target {
             self.jump(target);
             return;
@@ -632,9 +768,13 @@ impl Track for TweenTrack {
     }
 
     fn describe(&self) -> TrackInfo {
-        let end = match self.tween.repeat {
-            Repeat::Once => self.start.map(|start| start + self.duration - EPSILON),
-            Repeat::Forever | Repeat::Alternate => None,
+        let end = if self.duration <= 0.0 {
+            self.start.filter(|_| self.delay > 0.0).map(|start| start + self.delay - EPSILON)
+        } else {
+            match self.tween.repeat {
+                Repeat::Once => self.start.map(|start| start + self.delay + self.duration - EPSILON),
+                Repeat::Forever | Repeat::Alternate => None,
+            }
         };
         TrackInfo { kind: TrackKind::Tween(self.tween), len: self.len(), start: self.start, end, target: self.target }
     }
@@ -731,10 +871,16 @@ impl CurveTrack {
     pub fn end(&self) -> Option<f64> {
         match self {
             Self::Spring(track) => track.settle(),
-            Self::Tween(track) => match track.tween.repeat {
-                Repeat::Once => track.start.map(|start| start + track.duration - EPSILON),
-                Repeat::Forever | Repeat::Alternate => None,
-            },
+            Self::Tween(track) => {
+                if track.duration <= 0.0 {
+                    track.start.filter(|_| track.delay > 0.0).map(|start| start + track.delay - EPSILON)
+                } else {
+                    match track.tween.repeat {
+                        Repeat::Once => track.start.map(|start| start + track.delay + track.duration - EPSILON),
+                        Repeat::Forever | Repeat::Alternate => None,
+                    }
+                }
+            }
         }
     }
 
@@ -746,8 +892,8 @@ impl CurveTrack {
                 !track.state(t, &mut position, &mut velocity).is_settled()
             }
             Self::Tween(track) => match track.start {
-                Some(_) if track.tween.duration.is_zero() => false,
-                Some(start) => track.tween.repeat != Repeat::Once || t < start + track.duration - EPSILON,
+                Some(start) if track.duration <= 0.0 => track.delay > 0.0 && t < start + track.delay - EPSILON,
+                Some(start) => track.tween.repeat != Repeat::Once || t < start + track.delay + track.duration - EPSILON,
                 None => false,
             },
         }

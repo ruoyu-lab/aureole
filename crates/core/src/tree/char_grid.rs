@@ -28,6 +28,6 @@ impl Tree {
             }
             current = node.parent;
         }
-        self.paint.colors().rich.background
+        self.colors_for(id).rich.background
     }
 }

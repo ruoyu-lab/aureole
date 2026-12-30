@@ -11,9 +11,10 @@ use bytemuck::{Pod, Zeroable};
 use scene::ShaderFeatures;
 
 use crate::cache::{Cache, Decision, PxRect};
+use crate::partial_pass::BaseTexture;
 use crate::pass::CompositeInput;
 use crate::pipeline::Entry;
-use crate::plan::{self, GroupInfo, ListInfo, RenderPlan, Step, Steps};
+use crate::plan::{self, GroupInfo, ListInfo, PartialPlan, RenderPlan, Step, Steps};
 use crate::pool::Target;
 use crate::renderer::Resources;
 use crate::{Color, LayerTransform, Quad, RenderStats};
@@ -48,7 +49,9 @@ pub(crate) struct Globals {
     pub extended: f32,
     /// 裁剪链走到这个裁剪为止（不含它，见 [`Surface::clip_stop`]）；0 表示走到底
     pub clip_stop: u32,
-    pub _pad: [f32; 2],
+    pub _pad: [u32; 2],
+    /// 这一帧根目标的线性清屏色（局部重画在活动区里清屏用）
+    pub clear: [f32; 4],
 }
 
 #[repr(C)]
@@ -122,7 +125,7 @@ pub(crate) struct Frame<'a> {
 
 impl Frame<'_> {
     /// 这个目标的全局参数，返回动态偏移
-    fn push_globals(&mut self, surface: &Surface) -> u32 {
+    fn push_globals(&mut self, surface: &Surface, clear: Color) -> u32 {
         let offset = self.globals.len();
         let globals = Globals {
             viewport: [surface.size[0] as f32, surface.size[1] as f32],
@@ -133,7 +136,8 @@ impl Frame<'_> {
             headroom: self.headroom,
             extended: if self.extended { 1.0 } else { 0.0 },
             clip_stop: surface.clip_stop,
-            _pad: [0.0; 2],
+            _pad: [0; 2],
+            clear: clear.to_linear(),
         };
         self.globals.extend_from_slice(bytemuck::bytes_of(&globals));
         self.globals.resize(offset + UNIFORM_STRIDE, 0);
@@ -187,6 +191,8 @@ struct Open {
     breaks: u32,
     /// 这是这一帧最后画的目标（最后一段写结束的时间戳）
     last: bool,
+    /// 局部重画时固定的裁剪矩形（物理像素，断开通道重开时自动恢复）
+    scissor: Option<PxRect>,
     /// 开着的渲染通道；断开以后、还没接着画时是 `None`
     pass: Option<wgpu::RenderPass<'static>>,
     /// 通道上此刻的管线（自定义着色器的不记）
@@ -262,26 +268,136 @@ impl<'a, 'b> Encoder<'a, 'b> {
         results
     }
 
-    /// 画根。目标不能拷贝、又要读后面的内容时，先画进一张中间纹理再贴上去
-    pub fn root(&mut self, plan: &RenderPlan, target: &wgpu::Texture, size: [u32; 2], clear: Color, results: &[Option<Rendered>]) {
+    /// 画根：按 [`RenderPlan::partial`] 决定整窗重画、拍新底图，或贴底图加活动区局部重画。
+    /// 目标不能拷贝、又要读后面的内容时，先画进一张中间纹理再贴上去
+    pub fn root(
+        &mut self,
+        plan: &RenderPlan,
+        target: &wgpu::Texture,
+        size: [u32; 2],
+        clear: Color,
+        results: &[Option<Rendered>],
+        base: Option<&BaseTexture>,
+    ) {
         let surface =
             Surface { texture: target.clone(), view: target.create_view(&Default::default()), format: target.format(), origin: [0.0; 2], size, clip_stop: 0, pooled: false };
-        if !plan.root_copy {
-            self.draw(surface, Some(clear), &plan.root, results, true);
-            return;
+        match plan.partial {
+            PartialPlan::Full => {
+                if !plan.root_copy {
+                    self.draw(surface, Some(clear), &plan.root, results, None, true);
+                    return;
+                }
+                let mut whole = self.acquire(surface.format, size[0], size[1]);
+                whole.origin = [0.0; 2];
+                self.draw(whole.surface(), Some(clear), &plan.root, results, None, false);
+                if plan.transparent {
+                    self.transparent_output(&whole, &surface);
+                    return;
+                }
+                self.blit_pass(&surface, &whole.effect, None, true);
+            }
+            PartialPlan::Capture => {
+                let base = base.expect("拍底图计划必须先准备好底图纹理");
+                self.draw(base.surface(), Some(clear), &plan.root, results, None, false);
+                self.blit_pass(&surface, &base.effect, None, true);
+            }
+            PartialPlan::Redraw { active: None } => {
+                let base = base.expect("局部重画计划必须有有效底图");
+                self.blit_pass(&surface, &base.effect, None, true);
+            }
+            PartialPlan::Redraw { active: Some(active) } => {
+                let base = base.expect("局部重画计划必须有有效底图");
+                if plan.root_copy {
+                    let mut whole = self.acquire(surface.format, size[0], size[1]);
+                    whole.origin = [0.0; 2];
+                    self.draw(whole.surface(), Some(clear), &plan.root, results, Some(active), false);
+                    self.blit_pass(&surface, &base.effect, Some((&whole.effect, active)), true);
+                    return;
+                }
+                self.draw_partial_direct(surface, base, clear, active, &plan.root, results);
+            }
         }
-        let mut whole = self.acquire(surface.format, size[0], size[1]);
-        whole.origin = [0.0; 2];
-        self.draw(whole.surface(), Some(clear), &plan.root, results, false);
-        if plan.transparent {
-            self.transparent_output(&whole, &surface);
-            return;
-        }
-        let screen = PxRect { x: 0, y: 0, w: size[0], h: size[1] };
-        let blit = composite_quad(&whole, screen, 0, 0, self.frame.scale_factor);
-        self.begin(surface, Some(clear), 0, true);
-        self.draw_extra(blit, &whole.effect, plan.blit);
+    }
+
+    /// 局部重画快路径（根不需要中间纹理）：同一个渲染通道里先不混合整张贴回底图，
+    /// 再把裁剪矩形设成 `active`、不混合用清屏色盖掉，随后照平时步骤画活动区里的内容
+    fn draw_partial_direct(
+        &mut self,
+        surface: Surface,
+        base: &BaseTexture,
+        clear: Color,
+        active: PxRect,
+        steps: &Steps,
+        results: &[Option<Rendered>],
+    ) {
+        let globals = self.frame.push_globals(&surface, clear);
+        let (blit_pipeline, clear_pipeline) = self.res.partial_pipelines(self.device, surface.format);
+        let size = surface.size;
+        let last = steps.breaks == 0;
+        let mut pass = self
+            .commands
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("quads partial"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &surface.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.frame.timestamps(last),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            })
+            .forget_lifetime();
+        pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
+        // 1. 整张贴回底图（不混合）
+        pass.set_pipeline(&blit_pipeline);
+        pass.set_bind_group(0, &base.effect, &[]);
+        pass.draw(0..3, 0..1);
+        self.frame.stats.draws += 1;
+        // 2. 活动区里先用清屏色不混合盖掉
+        pass.set_scissor_rect(active.x as u32, active.y as u32, active.w, active.h);
+        pass.set_pipeline(&clear_pipeline);
+        pass.set_bind_group(0, &self.res.current().bind_group, &[globals]);
+        pass.draw(0..3, 0..1);
+        self.frame.stats.draws += 1;
+        // 3. 恢复普通图元绘制要的默认绑定（裁剪矩形保持为活动区）
+        pass.set_bind_group(1, &self.res.no_effect, &[]);
+        pass.set_bind_group(2, self.res.images.default_group(), &[]);
+        pass.set_vertex_buffer(0, self.res.current().instances.slice(..));
+        self.open = Some(Open { surface, globals, breaks: steps.breaks, last: true, scissor: Some(active), pass: Some(pass), pipeline: None });
+        self.run_steps(steps, results);
         self.open = None;
+    }
+
+    /// 把 `source` 按像素原样不混合整张贴到 `surface`；给了 `overlay` 时在同一通道内再把 `overlay.0` 裁剪贴进 `overlay.1`
+    fn blit_pass(&mut self, surface: &Surface, source: &wgpu::BindGroup, overlay: Option<(&wgpu::BindGroup, PxRect)>, last: bool) {
+        let (blit_pipeline, _) = self.res.partial_pipelines(self.device, surface.format);
+        let mut pass = self.commands.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("partial blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &surface.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: self.frame.timestamps(last),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_viewport(0.0, 0.0, surface.size[0] as f32, surface.size[1] as f32, 0.0, 1.0);
+        pass.set_pipeline(&blit_pipeline);
+        pass.set_bind_group(0, source, &[]);
+        pass.draw(0..3, 0..1);
+        self.frame.stats.draws += 1;
+        if let Some((patch, rect)) = overlay {
+            pass.set_scissor_rect(rect.x as u32, rect.y as u32, rect.w, rect.h);
+            pass.set_bind_group(0, patch, &[]);
+            pass.draw(0..3, 0..1);
+            self.frame.stats.draws += 1;
+        }
     }
 
     /// 画完根以后在最终目标上再叠画一个图元（接着原来的内容画）：插入点交给系统闪烁时，渲染线程补画光标用
@@ -289,7 +405,7 @@ impl<'a, 'b> Encoder<'a, 'b> {
     pub fn overlay(&mut self, target: &wgpu::Texture, size: [u32; 2], quad: Quad, features: ShaderFeatures) {
         let surface =
             Surface { texture: target.clone(), view: target.create_view(&Default::default()), format: target.format(), origin: [0.0; 2], size, clip_stop: 0, pooled: false };
-        self.begin(surface, None, 0, false);
+        self.begin(surface, None, 0, None, false);
         let no_effect = self.res.no_effect.clone();
         self.draw_extra(quad, &no_effect, features);
         self.open = None;
@@ -322,14 +438,19 @@ impl<'a, 'b> Encoder<'a, 'b> {
     fn draw_offscreen(&mut self, rect: PxRect, clip: u32, steps: &Steps, results: &[Option<Rendered>]) -> Target {
         let mut target = self.acquire(OFFSCREEN, rect.w, rect.h);
         target.origin = [rect.x as f32, rect.y as f32];
-        self.draw(Surface { clip_stop: clip, ..target.surface() }, Some(Color::TRANSPARENT), steps, results, false);
+        self.draw(Surface { clip_stop: clip, ..target.surface() }, Some(Color::TRANSPARENT), steps, results, None, false);
         target
     }
 
     /// 按步骤画一个目标。`last`：这是这一帧最后画的目标
-    fn draw(&mut self, surface: Surface, clear: Option<Color>, steps: &Steps, results: &[Option<Rendered>], last: bool) {
+    fn draw(&mut self, surface: Surface, clear: Option<Color>, steps: &Steps, results: &[Option<Rendered>], scissor: Option<PxRect>, last: bool) {
+        self.begin(surface, clear, steps.breaks, scissor, last);
+        self.run_steps(steps, results);
+        self.open = None;
+    }
+
+    fn run_steps(&mut self, steps: &Steps, results: &[Option<Rendered>]) {
         let list = self.list;
-        self.begin(surface, clear, steps.breaks, last);
         for step in &steps.steps {
             if plan::breaks_pass(list, step)
                 && let Some(open) = self.open.as_mut()
@@ -342,13 +463,12 @@ impl<'a, 'b> Encoder<'a, 'b> {
                 Step::QuadEffect { index, count, features } => self.quad_effect(index, count, features),
             }
         }
-        self.open = None;
     }
 
     /// 开始画一个目标：`clear` 是清成的颜色（`None` 保留原来的内容），`breaks` 是要断开渲染通道的步骤数
-    fn begin(&mut self, surface: Surface, clear: Option<Color>, breaks: u32, last: bool) {
-        let globals = self.frame.push_globals(&surface);
-        self.open = Some(Open { surface, globals, breaks, last, pass: None, pipeline: None });
+    fn begin(&mut self, surface: Surface, clear: Option<Color>, breaks: u32, scissor: Option<PxRect>, last: bool) {
+        let globals = self.frame.push_globals(&surface, clear.unwrap_or(Color::TRANSPARENT));
+        self.open = Some(Open { surface, globals, breaks, last, scissor, pass: None, pipeline: None });
         self.begin_pass(clear);
     }
 
@@ -380,6 +500,9 @@ impl<'a, 'b> Encoder<'a, 'b> {
             })
             .forget_lifetime();
         pass.set_viewport(0.0, 0.0, open.surface.size[0] as f32, open.surface.size[1] as f32, 0.0, 1.0);
+        if let Some(scissor) = open.scissor {
+            pass.set_scissor_rect(scissor.x as u32, scissor.y as u32, scissor.w, scissor.h);
+        }
         pass.set_bind_group(0, &self.res.current().bind_group, &[open.globals]);
         pass.set_bind_group(1, &self.res.no_effect, &[]);
         pass.set_bind_group(2, self.res.images.default_group(), &[]);

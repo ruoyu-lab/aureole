@@ -14,6 +14,9 @@ description = "Aureole 的运行时：应用、窗口和事件循环、输入换
 workspace = true
 
 [dependencies]
+crc32fast = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 testing = { workspace = true, optional = true, features = ["agent"] }
 aureole-core.workspace = true
 # `devtools` 特性：重新编译后原地重启要监视自己的可执行文件
@@ -39,6 +42,11 @@ winit.workspace = true
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 accesskit_winit.workspace = true
 
+# macOS：无障碍文本选择、原生窗口与屏幕工作区几何
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSString", "NSObject", "NSGeometry", "objc2-core-foundation"] }
+
 # Android：自己的活动（薄的 Java 类）经 JNI 交来表面、触摸、按键、输入法和生命周期
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
@@ -56,6 +64,7 @@ objc2-ui-kit = { workspace = true, features = ["NSText", "UIApplication", "UICol
 block2.workspace = true
 
 [features]
+session = ["dep:serde", "dep:serde_json", "dep:crc32fast"]
 agent = ["dep:testing"]
 default = ["menus"]
 # 菜单栏和托盘（`Menu`、`Tray`、`App::menu`、`App::tray`）

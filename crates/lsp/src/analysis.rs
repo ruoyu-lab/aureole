@@ -716,15 +716,19 @@ fn complete_aurs_inner(
 
     // 6. 单冒号状态伪类补全（在选择器位置输入 `:` 如 `&:hov` 或 `button:`）
     if is_in_aurs_state_pseudo(prefix) {
-        return catalog::STATE_DOCS.iter().chain(catalog::POSITION_DOCS).map(|st| {
-            let argument = st.name.starts_with("nth_");
+        return catalog::pseudo_docs().map(|st| {
+            let argument = match st.name {
+                "nth_child" | "nth_last_child" => Some("odd"),
+                "is" | "where" | "not" => Some(".item"),
+                _ => None,
+            };
             CompletionItem {
                 label: st.name.to_owned(),
                 kind: KIND_ENUM,
                 detail: Some("样式伪类".to_owned()),
                 documentation: Some(MarkupContent::markdown(st.summary)),
-                insert_text: argument.then(|| format!("{}(${{1:odd}})", st.name)),
-                insert_text_format: argument.then_some(2),
+                insert_text: argument.map(|default| format!("{}(${{1:{default}}})", st.name)),
+                insert_text_format: argument.map(|_| 2),
                 sort_text: Some(format!("0_{}", st.name)),
             }
         }).collect();
@@ -878,11 +882,13 @@ fn complete_aurs_decl_value(prop: &str, vars: &HashMap<String, String>) -> Vec<C
     }
 
     if catalog::prop_expects_color(prop) {
+        items.push(value_item("var(--brand, $accent)", "动态设计变量，缺失时使用主题强调色", "0"));
         items.push(value_item("transparent", "透明色", "0"));
         items.push(snippet_item("rgba", "rgba($1, $2, $3, $4)", "RGBA 颜色函数", "0"));
         items.push(snippet_item("linear", "linear(90deg, $1 0%, $2 100%)", "线性渐变填充", "0"));
         items.extend(complete_theme_tokens("", Some(true), Some(vars)));
     } else if catalog::prop_expects_length(prop) {
+        items.push(value_item("var(--space, 8px)", "动态设计变量，缺失时使用 8px", "0"));
         items.push(snippet_item("calc", "calc(100% - $1px)", "混合单位长度表达式", "0"));
         items.push(value_item("auto", "自动尺寸", "0"));
         items.extend(complete_theme_tokens("", Some(false), Some(vars)));
@@ -1054,7 +1060,7 @@ pub fn hover(ws: &Workspace, uri: &str, kind: DocKind, text: &str, pos: Position
     if style_like
         && start >= 1
         && text.as_bytes()[start - 1] == b':'
-        && let Some(st) = catalog::state_doc(word).or_else(|| catalog::POSITION_DOCS.iter().find(|p| p.name == word))
+        && let Some(st) = catalog::pseudo_docs().find(|s| s.name == word)
     {
         let full_range = Some(Range::new(idx.position_at(text, start - 1), idx.position_at(text, end)));
         return Some(Hover {

@@ -236,6 +236,112 @@ pub(crate) struct GpuCuller {
     dummy_hiz_view: wgpu::TextureView,
 }
 
+/// Hi-Z 一步的绑定：读一张深度（或上一级），写 R32Float 的下一级，尺寸在带动态偏移的 uniform 里
+fn hiz_layout(device: &wgpu::Device, label: &str, sample_type: wgpu::TextureSampleType, multisampled: bool) -> wgpu::BindGroupLayout {
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[
+            entry(
+                0,
+                wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled },
+            ),
+            entry(
+                1,
+                wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::R32Float,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+            ),
+            entry(
+                2,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(16),
+                },
+            ),
+        ],
+    })
+}
+
+/// 剔除着色器的绑定
+fn cull_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
+    let storage = |binding, read_only, min_size| {
+        entry(
+            binding,
+            wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(min_size),
+            },
+        )
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene3d.gpu_cull_bgl"),
+        entries: &[
+            // CullUniform（带动态偏移，支持一次上传多个阴影视锥）
+            entry(
+                0,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(CULL_UNIFORM_SIZE),
+                },
+            ),
+            // src_instances
+            storage(1, true, SRC_INSTANCE_STRIDE),
+            // group_metas
+            storage(2, true, GROUP_META_STRIDE),
+            // visibility
+            storage(3, false, 4),
+            // drawn_p1
+            storage(4, false, 4),
+            // indirect_args
+            storage(5, false, INDIRECT_ARGS_STRIDE),
+            // compacted_instances
+            storage(6, false, COMPACTED_INSTANCE_STRIDE),
+            // cull_stats
+            storage(7, false, STATS_BUF_SIZE),
+            // 虚拟网格页的索引
+            storage(9, true, 4),
+            // hiz_tex（不可过滤的 R32Float）
+            entry(
+                8,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            ),
+        ],
+    })
+}
+
+fn compute_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    bgl: &wgpu::BindGroupLayout,
+    module: &wgpu::ShaderModule,
+    entry: &str,
+) -> wgpu::ComputePipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[Some(bgl)],
+        immediate_size: 0,
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        module,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache: None,
+    })
+}
+
 impl GpuCuller {
     pub(super) fn prepare_scatter(&mut self, device: &wgpu::Device) {
         self.pending.prepare(device);
@@ -254,295 +360,40 @@ impl GpuCuller {
         }
         let has_first_instance = device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
 
-        let hiz_mip0_1x_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene3d.hiz_mip0_1x_shader"),
-            source: wgpu::ShaderSource::Wgsl(HIZ_MIP0_1X_WGSL.into()),
-        });
-        let hiz_mip0_4x_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene3d.hiz_mip0_4x_shader"),
-            source: wgpu::ShaderSource::Wgsl(HIZ_MIP0_4X_WGSL.into()),
-        });
-        let hiz_down_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene3d.hiz_down_shader"),
-            source: wgpu::ShaderSource::Wgsl(HIZ_DOWN_WGSL.into()),
-        });
-        let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scene3d.gpu_cull_shader"),
-            source: wgpu::ShaderSource::Wgsl(GPU_CULL_WGSL.into()),
-        });
-
-        let hiz_mip0_1x_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene3d.hiz_mip0_1x_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(16),
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let hiz_mip0_4x_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene3d.hiz_mip0_4x_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: true,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(16),
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let hiz_down_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene3d.hiz_down_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: wgpu::TextureFormat::R32Float,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(16),
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let make_comp = |label: &str, bgl: &wgpu::BindGroupLayout, module: &wgpu::ShaderModule, entry: &str| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let shader = |label: &str, source: &'static str| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
-                bind_group_layouts: &[Some(bgl)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
+                source: wgpu::ShaderSource::Wgsl(source.into()),
             })
         };
+        let hiz_mip0_1x_shader = shader("scene3d.hiz_mip0_1x_shader", HIZ_MIP0_1X_WGSL);
+        let hiz_mip0_4x_shader = shader("scene3d.hiz_mip0_4x_shader", HIZ_MIP0_4X_WGSL);
+        let hiz_down_shader = shader("scene3d.hiz_down_shader", HIZ_DOWN_WGSL);
+        let cull_shader = shader("scene3d.gpu_cull_shader", GPU_CULL_WGSL);
 
-        let hiz_mip0_1x_pipe = make_comp("scene3d.hiz_mip0_1x", &hiz_mip0_1x_bgl, &hiz_mip0_1x_shader, "build_mip0_1x");
-        let hiz_mip0_4x_pipe = make_comp("scene3d.hiz_mip0_4x", &hiz_mip0_4x_bgl, &hiz_mip0_4x_shader, "build_mip0_4x");
-        let hiz_down_pipe = make_comp("scene3d.hiz_down", &hiz_down_bgl, &hiz_down_shader, "downsample");
+        let hiz_mip0_1x_bgl = hiz_layout(device, "scene3d.hiz_mip0_1x_bgl", wgpu::TextureSampleType::Depth, false);
+        let hiz_mip0_4x_bgl = hiz_layout(device, "scene3d.hiz_mip0_4x_bgl", wgpu::TextureSampleType::Depth, true);
+        let hiz_down_bgl =
+            hiz_layout(device, "scene3d.hiz_down_bgl", wgpu::TextureSampleType::Float { filterable: false }, false);
+        let cull_bgl = cull_layout(device);
 
-        let cull_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene3d.gpu_cull_bgl"),
-            entries: &[
-                // 0: CullUniform (带动态偏移，支持一次上传多个阴影视锥)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: wgpu::BufferSize::new(CULL_UNIFORM_SIZE),
-                    },
-                    count: None,
-                },
-                // 1: src_instances (read)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(SRC_INSTANCE_STRIDE),
-                    },
-                    count: None,
-                },
-                // 2: group_metas (read)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(GROUP_META_STRIDE),
-                    },
-                    count: None,
-                },
-                // 3: visibility (read_write)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(4),
-                    },
-                    count: None,
-                },
-                // 4: drawn_p1 (read_write)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(4),
-                    },
-                    count: None,
-                },
-                // 5: indirect_args (read_write)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(INDIRECT_ARGS_STRIDE),
-                    },
-                    count: None,
-                },
-                // 6: compacted_instances (read_write)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(COMPACTED_INSTANCE_STRIDE),
-                    },
-                    count: None,
-                },
-                // 7: cull_stats (read_write)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(STATS_BUF_SIZE),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 9,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(4),
-                    },
-                    count: None,
-                },
-                // 8: hiz_tex (unfilterable R32Float)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 8,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let reset_pipe = make_comp("scene3d.cull_reset", &cull_bgl, &cull_shader, "reset_indirect");
-        let cull_p1_pipe = make_comp("scene3d.cull_pass1", &cull_bgl, &cull_shader, "cull_pass1");
-        let cull_p2_pipe = make_comp("scene3d.cull_pass2", &cull_bgl, &cull_shader, "cull_pass2");
-        let cull_shadow_pipe = make_comp("scene3d.cull_shadow", &cull_bgl, &cull_shader, "cull_shadow");
-
-        // 2 个主通道 uniform 槽（Pass1 / Pass2，每槽 512 字节对齐）
-        let cull_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene3d.cull_uniform"),
-            size: 512 * 2,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let shadow_cull_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene3d.shadow_cull_uniform"),
-            size: 512 * MAX_SHADOW_FRUSTUMS as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        // 最多 16 级 mip 的维度 uniform（每级 256 字节对齐）
-        let hiz_dims_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("scene3d.hiz_dims"),
-            size: HIZ_DIMS_STRIDE * 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let hiz_mip0_1x_pipe = compute_pipeline(device, "scene3d.hiz_mip0_1x", &hiz_mip0_1x_bgl, &hiz_mip0_1x_shader, "build_mip0_1x");
+        let hiz_mip0_4x_pipe = compute_pipeline(device, "scene3d.hiz_mip0_4x", &hiz_mip0_4x_bgl, &hiz_mip0_4x_shader, "build_mip0_4x");
+        let hiz_down_pipe = compute_pipeline(device, "scene3d.hiz_down", &hiz_down_bgl, &hiz_down_shader, "downsample");
+        let reset_pipe = compute_pipeline(device, "scene3d.cull_reset", &cull_bgl, &cull_shader, "reset_indirect");
+        let cull_p1_pipe = compute_pipeline(device, "scene3d.cull_pass1", &cull_bgl, &cull_shader, "cull_pass1");
+        let cull_p2_pipe = compute_pipeline(device, "scene3d.cull_pass2", &cull_bgl, &cull_shader, "cull_pass2");
+        let cull_shadow_pipe = compute_pipeline(device, "scene3d.cull_shadow", &cull_bgl, &cull_shader, "cull_shadow");
 
         let mk_buf = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
         };
+        let uniform = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        // 2 个主通道 uniform 槽（Pass1 / Pass2，每槽 512 字节对齐）
+        let cull_uniform_buf = mk_buf("scene3d.cull_uniform", 512 * 2, uniform);
+        let shadow_cull_uniform_buf = mk_buf("scene3d.shadow_cull_uniform", 512 * MAX_SHADOW_FRUSTUMS as u64, uniform);
+        // 最多 16 级 mip 的维度 uniform（每级 256 字节对齐）
+        let hiz_dims_buf = mk_buf("scene3d.hiz_dims", HIZ_DIMS_STRIDE * 16, uniform);
 
         let src_capacity = SRC_INSTANCE_STRIDE * 64;
         let vis_capacity = 4 * 64;

@@ -171,7 +171,7 @@ fn icon_button(icon: impl Fn() -> &'static str + 'static, name: impl Fn() -> Str
     let style = Style::new()
         .size(BUTTON, BUTTON)
         .padding(0)
-        .radius(BUTTON / 2.0)
+        .radius(control_radius(BUTTON / 2.0))
         .border(0, Color::TRANSPARENT)
         .background(Color::TRANSPARENT)
         .color(Color::WHITE)
@@ -516,8 +516,13 @@ pub(crate) fn bar(player: &Player, scrub: &Scrub, area: Rc<dyn Fn() -> [f32; 3]>
         .child(buttons)
 }
 
+fn control_radius(radius: f32) -> f32 {
+    if aureole_core::theme::is_unstyled() { 0.0 } else { radius }
+}
+
 /// 按钮悬停、按下的样子：很淡的一层白，图标还是白的
 fn hover_look(style: Style) -> Style {
+    if aureole_core::theme::is_unstyled() { return style; }
     style.hovered(|s| s.background(Color::rgba(255, 255, 255, 0.1))).pressed(|s| s.background(Color::rgba(255, 255, 255, 0.16)))
 }
 
@@ -550,7 +555,7 @@ pub(super) fn waiting(player: &Player) -> Element {
                 shown.set(true);
             });
             text("缓冲中…").font_size(13).color(Color::WHITE)
-                .padding(EDGE).radius(EDGE).background(Color::rgba(0, 0, 0, 0.68))
+                .padding(EDGE).radius(control_radius(EDGE)).background(Color::rgba(0, 0, 0, 0.68))
                 .opacity(move || if shown.get() { 1.0 } else { 0.0 })
                 .name("video-buffering")
         })
@@ -581,7 +586,8 @@ fn seek_bar(player: &Player, scrub: &Scrub) -> Element {
     };
     let (p1, p2, at1, at2, at3, s1, s2) = (player.clone(), player.clone(), at.clone(), at.clone(), at, scrub.clone(), scrub.clone());
     let track = move || if active() { 5.0f32 } else { 3.0 };
-    let radius = move || track() / 2.0;
+    let square = aureole_core::theme::is_unstyled();
+    let radius = move || if square { 0.0 } else { track() / 2.0 };
     let slider = Slider::new(scrub.progress)
         .track_style(
             &Style::new()
@@ -589,8 +595,8 @@ fn seek_bar(player: &Player, scrub: &Scrub) -> Element {
                 .radius(radius)
                 .background(Color::rgba(255, 255, 255, 0.32)),
         )
-        .fill_style(&parts::SEEK_FILL.style().radius(radius))
-        .thumb_style(&parts::SEEK_THUMB.style().border(0, Color::TRANSPARENT).opacity(move || if active() { 1.0 } else { 0.0 }))
+        .fill_style(&Style::new().radius(radius).extend(&parts::SEEK_FILL.style()))
+        .thumb_style(&Style::new().border(0, Color::TRANSPARENT).extend(&parts::SEEK_THUMB.style()).opacity(move || if active() { 1.0 } else { 0.0 }))
         .on_change(move |v: f32| s1.moved(&p1, at1(v)))
         .on_commit(move |v: f32| s2.released(&p2, at2(v)))
         .into_element()
@@ -616,7 +622,7 @@ fn seek_bar(player: &Player, scrub: &Scrub) -> Element {
         .tabular_numbers(true)
         .color(Color::WHITE)
         .background(Color::rgba(0, 0, 0, 0.72))
-        .radius(4)
+        .radius(control_radius(4.))
         .padding_y(2)
         .padding_x(6)
         .min_width(TIP)
@@ -713,9 +719,9 @@ fn volume(player: &Player, scrub: &Scrub, popup: &Popup) -> Element {
         let (p, start, end) = (player.clone(), content_popup.clone(), content_popup.clone());
         let slider = Slider::new(level)
             .direction(Direction::Column)
-            .track_style(&Style::new().width(4).radius(2).background(tone(|p| p.track)))
-            .fill_style(&parts::VOLUME_FILL.style().radius(2))
-            .thumb_style(&parts::VOLUME_THUMB.style().border(0, Color::TRANSPARENT))
+            .track_style(&Style::new().width(4).radius(control_radius(2.)).background(tone(|p| p.track)))
+            .fill_style(&Style::new().radius(control_radius(2.)).extend(&parts::VOLUME_FILL.style()))
+            .thumb_style(&Style::new().border(0, Color::TRANSPARENT).extend(&parts::VOLUME_THUMB.style()))
             .on_change(move |v: f32| {
                 start.hold(true);
                 p.set_volume(v);
@@ -734,7 +740,7 @@ fn volume(player: &Player, scrub: &Scrub, popup: &Popup) -> Element {
                 &Style::new()
                     .size(24, 24)
                     .padding(0)
-                    .radius(12)
+                    .radius(control_radius(12.))
                     .border(0, Color::TRANSPARENT)
                     .background(Color::TRANSPARENT)
                     .color(tone(|p| p.text))

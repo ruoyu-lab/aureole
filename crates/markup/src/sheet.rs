@@ -3,8 +3,10 @@
 //! 6 个主题尺寸令牌（`$radius` / `$panel_radius` 等）、常用简写属性与全部核心样式属性。
 
 use markup_syntax::StyleScope;
+use markup_syntax::ir::SelectorGroupIr;
+use aureole_core::SelectorGroup;
 use std::path::{Path, PathBuf};
-use markup_syntax::values::{self, CurveSpec, split_value_items};
+use markup_syntax::values::{self, CurveKind, CurveSpec, split_value_items};
 
 use animation::{Curve, Spring, Tween};
 use aureole_core::property::{self, PropId};
@@ -237,6 +239,9 @@ fn compile_rule(rule: &RuleIr, file: &str, src: &str, out: &mut Vec<StyleRule>, 
     };
     for sel in &rule.selectors {
         let mut built = StyleRule::new(convert_selector(sel), style.clone());
+        for (index, segment) in std::iter::once(&sel.head).chain(sel.rest.iter().map(|(_, s)| s)).enumerate() {
+            for group in &segment.groups { built = built.filter_at(index, convert_group(group)); }
+        }
         if !rule.media.is_empty() {
             let conds = rule.media.clone();
             built = built.when(move || matches_media(&conds, None));
@@ -298,6 +303,19 @@ fn convert_selector(sel: &SelectorIr) -> Selector {
     out
 }
 
+fn convert_group(group: &SelectorGroupIr) -> SelectorGroup {
+    let choices = group.branches().iter().map(|branch| {
+        let base = SelectorGroup::Compound(convert_compound(branch));
+        if branch.groups.is_empty() { return base; }
+        SelectorGroup::All(std::iter::once(base).chain(branch.groups.iter().map(convert_group)).collect())
+    }).collect();
+    match group {
+        SelectorGroupIr::Is(_) => SelectorGroup::Is(choices),
+        SelectorGroupIr::Where(_) => SelectorGroup::Where(choices),
+        SelectorGroupIr::Not(_) => SelectorGroup::Not(choices),
+    }
+}
+
 fn convert_compound(c: &CompoundSelectorIr) -> CompoundSelector {
     let mut out = match &c.tag {
         Some(tag) => CompoundSelector::tag(tag.as_str()),
@@ -318,7 +336,6 @@ fn convert_compound(c: &CompoundSelectorIr) -> CompoundSelector {
             ChildPositionIr::NthLast { step, offset } => ChildPosition::NthLast { step, offset },
         });
     }
-    for cls in &c.excluded_classes { out = out.without_class(cls.as_str()); }
     let state = |st| match st {
             StateIr::Hovered => State::Hovered,
             StateIr::Focused => State::Focused,
@@ -328,7 +345,6 @@ fn convert_compound(c: &CompoundSelectorIr) -> CompoundSelector {
             StateIr::Open => State::Open,
             StateIr::Disabled => State::Disabled,
     };
-    for &s in &c.excluded_states { out = out.without_state(state(s)); }
     for &s in &c.states { out = out.with_state(state(s)); }
     out
 }
@@ -433,16 +449,17 @@ pub(crate) fn parse_curve(parts: &[&str]) -> Result<Curve, String> {
 }
 
 pub(crate) fn compile_curve(spec: CurveSpec) -> Curve {
-    match spec {
-        CurveSpec::CubicBezier(d, [x, y, u, v]) => Tween::new(d).easing(animation::Easing::CubicBezier(x, y, u, v)).into(),
-        CurveSpec::Linear(d) => Tween::new(d).linear().into(),
-        CurveSpec::EaseIn(d) => Tween::new(d).ease_in().into(),
-        CurveSpec::EaseOut(d) => Tween::new(d).ease_out().into(),
-        CurveSpec::EaseInOut(d) => Tween::new(d).ease_in_out().into(),
-        CurveSpec::Smooth => Spring::smooth().into(),
-        CurveSpec::Snappy => Spring::snappy().into(),
-        CurveSpec::Bouncy => Spring::bouncy().into(),
-        CurveSpec::Spring(d, damping) => Spring::new(d, damping).into(),
+    let delay = spec.delay;
+    match spec.kind {
+        CurveKind::CubicBezier(d, [x, y, u, v]) => Tween::new(d).easing(animation::Easing::CubicBezier(x, y, u, v)).delay(delay).into(),
+        CurveKind::Linear(d) => Tween::new(d).linear().delay(delay).into(),
+        CurveKind::EaseIn(d) => Tween::new(d).ease_in().delay(delay).into(),
+        CurveKind::EaseOut(d) => Tween::new(d).ease_out().delay(delay).into(),
+        CurveKind::EaseInOut(d) => Tween::new(d).ease_in_out().delay(delay).into(),
+        CurveKind::Smooth => Spring::smooth().delay(delay).into(),
+        CurveKind::Snappy => Spring::snappy().delay(delay).into(),
+        CurveKind::Bouncy => Spring::bouncy().delay(delay).into(),
+        CurveKind::Spring(d, damping) => Spring::new(d, damping).delay(delay).into(),
     }
 }
 

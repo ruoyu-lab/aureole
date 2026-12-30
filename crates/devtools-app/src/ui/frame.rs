@@ -70,7 +70,8 @@ pub fn view(model: Model, n: u64) -> Element {
         .child(theme::small_button("previous-over", "上一个超出的", move || model.step_over_budget(false)))
         .child(theme::small_button("next-over", "下一个", move || model.step_over_budget(true)));
     let counts = format!("图元 {} · 合成层 {} · 还在动的动画 {}{}", frame.quads, frame.layers, frame.animations, if frame.repainted { " · 重画了" } else { " · 没重画" });
-    column()
+    let slow = untracked(|| model.slow_causes(n));
+    let mut view = column()
         .name("frame-view")
         .child(Header { path: None, title: Box::new(move || format!("第 {n} 帧")), rest: Box::new(move || format!("{total:.1} ms")), line: summary, actions }.view())
         .child(geometry::view(model, n, frame.geometry.clone()))
@@ -78,7 +79,20 @@ pub fn view(model: Model, n: u64) -> Element {
         .child(section("渲染线程", "", phases(&render_pieces(&frame), frame.render.map(|r| r.total), budget, "画面没变，没交给渲染线程")))
         .child(section(repaint_title(&frame), "指着一行，应用里框出它", repaints(model, &frame)))
         .child(section("合成层", "此刻单独成层的元素：它们的变换、透明度在渲染线程上动，不用重画", layers(model, &frame)))
-        .child(section("为什么布局", if frame.laid_out { "指着一行，应用里框出它" } else { "" }, causes(model, &frame).child(text(counts).font_size(12).color(ink3).margin_top(10))))
+        .child(section("为什么布局", if frame.laid_out { "指着一行，应用里框出它" } else { "" }, causes(model, &frame).child(text(counts).font_size(12).color(ink3).margin_top(10))));
+    if !slow.is_empty() {
+        let rows = slow.into_iter().enumerate().map(|(i, cause)| {
+            let worst = cause.worst;
+            row().gap(8).align(Align::Center)
+                .child(element_row(model, format!("slow-cause-{i}"), cause.node).grow(1).min_width(0)
+                    .child(text(cause.label).min_width(0).max_lines(1).grow(1))
+                    .child(text(format!("{} 帧", cause.frames)).color(ink3).shrink(0)))
+                .child(theme::small_button(format!("slow-frame-{i}"), format!("最慢 {:.2} ms ↗", cause.ms),
+                    move || model.select(crate::model::Selection::Frame(worst))))
+        });
+        view = view.child(section("慢帧中的共同原因", "选中帧及之前最多 120 帧 · 耗时为整帧", column().gap(4).children(rows)));
+    }
+    view
 }
 
 /// 一条分段的长条（长度按预算的比例，竖线是预算）和下面每段多久

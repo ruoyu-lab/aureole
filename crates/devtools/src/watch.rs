@@ -14,7 +14,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -32,6 +32,73 @@ enum Message {
     Changed(PathBuf),
     /// 监视的文件夹变了（系统的监视重新开始时，中间的事件可能丢掉）：所有文件都比较一遍
     Rescan,
+}
+
+// 队列里只有一个通知。路径在发送端合并，目录批量改名时退回对全部订阅做一次内容核对。
+const MAX_PATHS: usize = 512;
+const MAX_BATCH: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct Changes {
+    paths: HashSet<PathBuf>,
+    rescan: bool,
+    preview: bool,
+}
+
+impl Changes {
+    fn push(&mut self, message: Message) {
+        match message {
+            Message::Rescan => self.rescan = true,
+            Message::Changed(path) => {
+                self.preview |= matches!(path.extension().and_then(|s| s.to_str()), Some("aur" | "aurs"));
+                if !self.rescan {
+                    self.paths.insert(path);
+                    self.rescan = self.paths.len() > MAX_PATHS;
+                }
+            }
+        }
+        if self.rescan { self.paths.clear(); }
+    }
+
+    fn contains(&self, file: &Path) -> bool {
+        self.rescan || self.paths.contains(file) || file.parent().is_some_and(|dir| self.paths.contains(dir))
+    }
+}
+
+struct Mailbox {
+    changes: Mutex<Changes>,
+    notify: SyncSender<()>,
+}
+
+impl Mailbox {
+    fn send(&self, message: Message) {
+        let mut changes = lock(&self.changes);
+        changes.push(message);
+        // 先登记，再通知。已挂起的通知会覆盖它到达前的所有改动。
+        let _ = self.notify.try_send(());
+    }
+
+    fn take(&self, receiver: &Receiver<()>) -> Option<(Changes, std::time::Instant)> {
+        loop {
+            receiver.recv().ok()?;
+            let start = std::time::Instant::now();
+            while !lock(&self.changes).preview {
+                let remaining = MAX_BATCH.saturating_sub(start.elapsed());
+                if remaining.is_zero() { break; }
+                match receiver.recv_timeout(remaining.min(SETTLE)) {
+                    Ok(()) => {}
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => return None,
+                }
+            }
+            let mut changes = lock(&self.changes);
+            // 取出路径和消费最后一次通知必须在同一把锁下，避免下轮收到空通知。
+            let _ = receiver.try_recv();
+            if changes.rescan || !changes.paths.is_empty() {
+                return Some((std::mem::take(&mut *changes), start));
+            }
+        }
+    }
 }
 
 type Parse = Box<dyn Fn(&[u8]) -> Box<dyn Any + Send> + Send + Sync>;
@@ -61,19 +128,20 @@ struct Service {
     dirs: Mutex<HashMap<PathBuf, usize>>,
     subscribers: Mutex<HashMap<u64, Arc<Subscriber>>>,
     next: AtomicU64,
-    worker: Mutex<Sender<Message>>,
+    worker: Arc<Mailbox>,
 }
 
 fn service() -> &'static Arc<Service> {
     static SERVICE: OnceLock<Arc<Service>> = OnceLock::new();
     SERVICE.get_or_init(|| {
-        let (sender, receiver) = mpsc::channel::<Message>();
+        let (notify, receiver) = mpsc::sync_channel(1);
+        let sender = Arc::new(Mailbox { changes: Mutex::default(), notify });
         let service = Arc::new(Service {
             watcher: Mutex::new(None),
             dirs: Mutex::default(),
             subscribers: Mutex::default(),
             next: AtomicU64::new(1),
-            worker: Mutex::new(sender.clone()),
+            worker: sender.clone(),
         });
         let worker = service.clone();
         std::thread::Builder::new()
@@ -83,13 +151,13 @@ fn service() -> &'static Arc<Service> {
         let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
             if let Ok(event) = event {
                 if event.need_rescan() {
-                    let _ = sender.send(Message::Rescan);
+                    sender.send(Message::Rescan);
                 }
                 if event.kind.is_access() {
                     return;
                 }
                 for path in event.paths {
-                    let _ = sender.send(Message::Changed(path));
+                    sender.send(Message::Changed(path));
                 }
             }
         });
@@ -103,7 +171,7 @@ fn service() -> &'static Arc<Service> {
 
 impl Service {
     /// 后台线程：等事件，攒一会儿，把变了的文件重新读一遍，直到发送端关闭。出错（panic）时记一条错误接着监视
-    fn run(&self, receiver: Receiver<Message>) {
+    fn run(&self, receiver: Receiver<()>) {
         loop {
             match catch_unwind(AssertUnwindSafe(|| self.watch(&receiver))) {
                 Ok(()) => return,
@@ -112,39 +180,14 @@ impl Service {
         }
     }
 
-    fn watch(&self, receiver: &Receiver<Message>) {
-        while let Ok(first) = receiver.recv() {
-            let started = std::time::Instant::now();
-            let mut changed = HashSet::new();
-            let mut rescan = false;
-            let mut message = Some(first);
-            let mut preview = false;
-            while let Some(m) = message.take() {
-                match m {
-                    Message::Changed(path) => {
-                        preview |= matches!(path.extension().and_then(|s| s.to_str()), Some("aur" | "aurs"));
-                        changed.insert(path);
-                    }
-                    Message::Rescan => rescan = true,
-                }
-                // 视图和样式按完整图校验，先处理已到达的一批，避免每次编辑再额外等一个静默期。
-                if preview {
-                    message = receiver.try_recv().ok();
-                    continue;
-                }
-                message = match receiver.recv_timeout(SETTLE) {
-                    Ok(m) => Some(m),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
-                };
-            }
+    fn watch(&self, receiver: &Receiver<()>) {
+        while let Some((changes, started)) = self.worker.take(receiver) {
             let mut checked_transient_write = false;
-            let subscribers: Vec<(u64, Arc<Subscriber>)> = lock(&self.subscribers).iter().map(|(&id, s)| (id, s.clone())).collect();
+            let subscribers: Vec<_> = lock(&self.subscribers).iter()
+                .filter(|(_, s)| changes.contains(&s.file))
+                .map(|(&id, s)| (id, s.clone()))
+                .collect();
             for (id, subscriber) in subscribers {
-                let hit = rescan || changed.iter().any(|p| *p == subscriber.file || subscriber.file.parent() == Some(p.as_path()));
-                if !hit {
-                    continue;
-                }
                 let mut now = read(&subscriber.file, subscriber.metadata);
                 let mut last = lock(&subscriber.last);
                 // 某些编辑器先截断原文件再写入。空值和删除仍然合法，给写入再留一个
@@ -186,12 +229,12 @@ impl Service {
         {
             match watcher.watch(&dir, RecursiveMode::NonRecursive) {
                 // 系统的监视重新开始了一遍，这期间别的文件的事件可能丢掉：比较一遍
-                Ok(()) => _ = lock(&self.worker).send(Message::Rescan),
+                Ok(()) => self.worker.send(Message::Rescan),
                 Err(e) => tracing::error!(dir = %dir.display(), "监视文件夹失败：{e}"),
             }
         } else if *count > 1 {
             // 首次读取和登记之间也可能发生保存，复用已有目录时同样要核对一次。
-            let _ = lock(&self.worker).send(Message::Changed(real_path(path)));
+            self.worker.send(Message::Changed(real_path(path)));
         }
         id
     }
@@ -207,7 +250,7 @@ impl Service {
                 if let Some(watcher) = lock(&self.watcher).as_mut()
                     && watcher.unwatch(&dir).is_ok()
                 {
-                    let _ = lock(&self.worker).send(Message::Rescan);
+                    self.worker.send(Message::Rescan);
                 }
             }
         }

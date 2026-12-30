@@ -10,11 +10,11 @@ use crate::event::{KeyEvent, PointerEvent, PointerEventKind};
 use crate::geometry::Rect;
 use crate::input::{ImePurpose, Key};
 use crate::interaction::Cursor;
-use accesskit::Role;
+use accesskit::{Action, ActionData, Role};
 
 use crate::kinds::{
-    AccessibilityContext, AccessibilityProvider, AvailableSpace, ElementKind, Focusable, Handled, InputTarget, KindHooks, KindInfo,
-    MeasureContext, NextFrame, PaintContext, StyleContext, TargetContext, TextInputClient, TickContext,
+    AccessibilityAction, AccessibilityContext, AccessibilityProvider, AvailableSpace, ElementKind, Focusable, Handled, InputTarget, KindHooks,
+    KindInfo, MeasureContext, NextFrame, PaintContext, StyleContext, TargetContext, TextInputClient, TickContext,
 };
 use crate::property::registry::{Dirty, KindMask};
 
@@ -61,7 +61,7 @@ impl ElementKind for CharGridBlock {
         // 反色时要知道底下是什么颜色
         let backdrop = cx.tree.backdrop(cx.id);
         let focused = cx.tree.router.focused() == Some(cx.id);
-        let selection = [self.selection, cx.tree.paint.colors().rich.inactive];
+        let selection = [self.selection, cx.tree.colors_for(cx.id).rich.inactive];
         let origin = [area.content.x, area.content.y];
         self.inset = [area.content.x - area.bounds.x, area.content.y - area.bounds.y];
         CharGridBlock::paint(self, &mut cx.tree.text, origin, &area.local, ink, backdrop, selection, focused, &mut cx.list.quads);
@@ -84,6 +84,10 @@ impl ElementKind for CharGridBlock {
     }
 
     fn accessibility_provider(&self) -> Option<&dyn AccessibilityProvider> {
+        Some(self)
+    }
+
+    fn accessibility_provider_mut(&mut self) -> Option<&mut dyn AccessibilityProvider> {
         Some(self)
     }
 
@@ -146,14 +150,32 @@ impl InputTarget for CharGridBlock {
     }
 }
 
-/// 字符网格给辅助技术的：终端，值是全部文字（一行一行用换行符连起来）
+/// 字符网格给辅助技术的：终端，值是全部文字（一行一行用换行符连起来）。
+///
+/// 接文字输入且未禁用时声明并处理 `Action::ReplaceSelectedText`（交给 `on_text_insert`）；
+/// 不声明也不处理 `Action::SetValue`，避免辅助工具把"整屏旧值+新字"写回后整屏内容被当成命令输入。
 impl AccessibilityProvider for CharGridBlock {
     fn role(&self) -> Option<Role> {
         Some(Role::Terminal)
     }
 
-    fn write_node(&self, node: &mut accesskit::Node, _: &AccessibilityContext) {
+    fn write_node(&self, node: &mut accesskit::Node, cx: &AccessibilityContext) {
         node.set_value(self.text());
+        if self.text_input && !cx.is_disabled() {
+            node.add_action(Action::ReplaceSelectedText);
+        } else if !self.text_input {
+            node.set_read_only();
+        }
+    }
+
+    fn action(&mut self, action: &AccessibilityAction, cx: &mut TargetContext) -> Handled {
+        match (action.action, action.data) {
+            (Action::ReplaceSelectedText, Some(ActionData::Value(text))) if self.text_input => {
+                self.commit(text, cx);
+                Handled::Yes
+            }
+            _ => Handled::No,
+        }
     }
 }
 

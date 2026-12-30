@@ -12,6 +12,7 @@ struct Globals {
     headroom: f32,       // 这一帧最终的目标能显示到多亮（SDR 白的倍数）：8 位目标是 1，扩展范围的表面是显示器此刻的余量
     extended: f32,       // 1：这一帧最终的目标是扩展范围的（负的分量是广色域的颜色）；0：8 位 sRGB
     clip_stop: u32,      // 裁剪链走到这个裁剪为止（不含它）：离屏分组合成时的裁剪，合成上屏时才用；0 表示走到底
+    clear: vec4<f32>,    // 这一帧根目标的线性清屏色（局部重画在活动区里清屏用）
 }
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -289,7 +290,7 @@ fn clip_coverage(first: u32, screen: vec2<f32>) -> f32 {
             area = determinant(layer_linear);
         }
         let p = inverse * layer_point + clip.inverse_offset - clip.center;
-        let d = sd_rounded_rect(p, clip.half_size, corner_radius(p, clip.radii));
+        let d = sd_rounded_rect(p, clip.half_size, normalize_radii(clip.radii, clip.half_size));
         // 元素坐标的 1 个单位 = 多少物理像素
         let pixels = sqrt(abs(area / determinant(inverse))) * globals.scale;
         coverage *= clamp(0.5 - d * pixels, 0.0, 1.0);
@@ -367,7 +368,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, quad: QuadIn) -> VsOut {
     out.position = vec4(ndc, 0.0, w);
     out.local = local;
     out.half_size = half_size;
-    out.radii = min(quad.radii, vec4(min(half_size.x, half_size.y)));
+    out.radii = normalize_radii(quad.radii, half_size);
     out.fill = premultiply(quad.fill);
     out.border_color = premultiply(quad.border_color);
     out.shadow_color = premultiply(quad.shadow_color);
@@ -505,9 +506,58 @@ fn corner_radius(p: vec2<f32>, radii: vec4<f32>) -> f32 {
     return select(bottom, top, p.y < 0.0);
 }
 
-fn sd_rounded_rect(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
-    let q = abs(p) - half_size + vec2(radius);
-    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+// 将四个角的圆角半径按相邻边长等比例缩小（与单值时 min(r, min(half.x, half.y)) 一致）
+fn normalize_radii(radii: vec4<f32>, half_size: vec2<f32>) -> vec4<f32> {
+    let r = max(radii, vec4(0.0));
+    let w = max(half_size.x * 2.0, 0.0);
+    let h = max(half_size.y * 2.0, 0.0);
+    var f = 1.0;
+    let top = r.x + r.y;
+    if top > w {
+        f = min(f, w / top);
+    }
+    let right = r.y + r.z;
+    if right > h {
+        f = min(f, h / right);
+    }
+    let bottom = r.z + r.w;
+    if bottom > w {
+        f = min(f, w / bottom);
+    }
+    let left = r.w + r.x;
+    if left > h {
+        f = min(f, h / left);
+    }
+    return r * f;
+}
+
+// 四角独立圆角矩形的精确有符号距离场；radii = (左上, 右上, 右下, 左下)，需已按边长归一化。
+// 四角都不超过半短边时（同一图元上所有像素分支一致），四角各自落在所在象限内，走单角快路径与四角结果完全等价
+fn sd_rounded_rect(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
+    if all(radii <= vec4(min(half_size.x, half_size.y))) {
+        let r = corner_radius(p, radii);
+        let q = abs(p) - half_size + vec2(r);
+        return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+    }
+    let b = abs(p) - half_size;
+    var d = length(max(b, vec2(0.0))) + min(max(b.x, b.y), 0.0);
+    let q0 = vec2(-half_size.x + radii.x - p.x, -half_size.y + radii.x - p.y);
+    if q0.x > 0.0 && q0.y > 0.0 {
+        d = max(d, length(q0) - radii.x);
+    }
+    let q1 = vec2(p.x - half_size.x + radii.y, -half_size.y + radii.y - p.y);
+    if q1.x > 0.0 && q1.y > 0.0 {
+        d = max(d, length(q1) - radii.y);
+    }
+    let q2 = vec2(p.x - half_size.x + radii.z, p.y - half_size.y + radii.z);
+    if q2.x > 0.0 && q2.y > 0.0 {
+        d = max(d, length(q2) - radii.z);
+    }
+    let q3 = vec2(-half_size.x + radii.w - p.x, p.y - half_size.y + radii.w);
+    if q3.x > 0.0 && q3.y > 0.0 {
+        d = max(d, length(q3) - radii.w);
+    }
+    return d;
 }
 
 // Abramowitz & Stegun 7.1.27 近似
@@ -529,9 +579,9 @@ fn layered_shadow(in: VsOut, p: vec2<f32>, d: f32, aa: f32, color: vec4<f32>) ->
     let grow = select(in.params.w, -in.params.w, inset);
     let half = max(in.half_size + vec2(grow), vec2(0.0));
     let rounded = select(max(in.radii + vec4(grow), vec4(0.0)), vec4(0.0), in.radii <= vec4(0.0));
-    let radii = min(rounded, vec4(min(half.x, half.y)));
+    let radii = normalize_radii(rounded, half);
     let sp = p - in.params.xy;
-    let ds = sd_rounded_rect(sp, half, corner_radius(sp, radii));
+    let ds = sd_rounded_rect(sp, half, radii);
     let sigma = in.params.z;
     // 在扩展后的形状外面的程度
     var outside: f32;
@@ -665,7 +715,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 导数必须在统一控制流里计算，所以放在按种类分支之前
     let p = select(in.local, (in.position.xy - in.extra.zw) / globals.scale,
                    in.kind == SHAPE && in.extra.y == 1.0);
-    let d = sd_rounded_rect(p, in.half_size, corner_radius(p, in.radii));
+    let d = sd_rounded_rect(p, in.half_size, in.radii);
     // 用距离场自身的屏幕空间导数做抗锯齿，旋转、缩放后依然正确
     // 精细的导数：只说 dpdx 时驱动可以按 2×2 的像素块算一个（DX12、Intel 的 Vulkan 这样做），距离场在角上分段变化，
     // 同一块里的像素落在角的两侧时导数算偏，角附近的像素覆盖率不到 1
@@ -793,7 +843,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     if in.shadow_color.a > 0.0 {
         let sp = p - in.params.xy;
-        let ds = sd_rounded_rect(sp, in.half_size, corner_radius(sp, in.radii));
+        let ds = sd_rounded_rect(sp, in.half_size, in.radii);
         let sigma = in.params.z;
         var shadow: f32;
         if sigma > 0.0 {

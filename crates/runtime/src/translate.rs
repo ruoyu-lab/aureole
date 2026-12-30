@@ -40,8 +40,11 @@ pub(crate) struct TranslateState {
     /// 拖文件时平台告诉的指针位置（逻辑像素）：调用方在换算文件事件、调用 [`Self::file_hover`]、[`Self::take_drop`] 之前写好
     pub file_cursor: Option<[f32; 2]>,
     scale: f64,
+    scale_pending: bool,
+    blurred: bool,
     modifiers: Modifiers,
-    cursor: Option<[f32; 2]>,
+    // 指针停着时窗口也可能换屏。保留原始坐标，交付按钮和手势时才应用当前缩放。
+    cursor: Option<winit::dpi::PhysicalPosition<f64>>,
     buttons: Buttons,
     file_hovering: bool,
     /// 最近一次交出去的文件悬停的位置（`Some(None)` 是交过"不知道位置"）；位置一样时不再交
@@ -69,6 +72,8 @@ impl TranslateState {
             time: Duration::ZERO,
             file_cursor: None,
             scale,
+            scale_pending: false,
+            blurred: false,
             modifiers: Modifiers::empty(),
             cursor: None,
             buttons: Buttons::empty(),
@@ -80,6 +85,32 @@ impl TranslateState {
             external_hovered_at: None,
             held_modifiers: InlineVec::new(),
         }
+    }
+
+    // 部分平台在物理尺寸不变时只通知缩放。先等待同一批次的真实尺寸，避免中途呈现一次旧尺寸。
+    fn change_scale(&mut self, scale: f64) {
+        if scale.is_finite() && scale > 0. && self.scale != scale {
+            self.scale = scale;
+            self.scale_pending = true;
+        }
+    }
+
+    pub(crate) fn take_pending_scale(&mut self) -> bool {
+        std::mem::take(&mut self.scale_pending)
+    }
+
+    // 失焦时，弹窗和切换应用可能截走抬手、松键或输入法通知。清理只影响当前窗口。
+    pub(crate) fn focus_changed(&mut self, focused: bool) -> bool {
+        self.blurred = !focused;
+        if focused { return false; }
+        if !self.fingers.is_empty() {
+            self.fingers.clear();
+            self.lifted_at = Some(self.time);
+        }
+        self.release_buttons();
+        self.held_modifiers.clear();
+        let previous = std::mem::replace(&mut self.modifiers, Modifiers::empty());
+        !previous.is_empty()
     }
 
     /// 修饰键自己按下、松开以后的修饰键：按着的修饰键里还有没有这一种。不是修饰键时就是现在的修饰键。
@@ -158,8 +189,12 @@ impl TranslateState {
         Some(InputEvent::new(self.time, InputKind::FileDrop { position: self.file_cursor, paths }))
     }
 
+    fn cursor_position(&self) -> Option<[f32; 2]> {
+        self.cursor.map(|p| self.logical(p.x, p.y))
+    }
+
     fn pointer(&self, button: Option<MouseButton>) -> PointerInput {
-        let mut pointer = PointerInput::mouse(self.cursor).buttons(self.buttons).modifiers(self.modifiers);
+        let mut pointer = PointerInput::mouse(self.cursor_position()).buttons(self.buttons).modifiers(self.modifiers);
         pointer.button = button;
         pointer
     }
@@ -207,29 +242,23 @@ pub(crate) fn translate(event: &WindowEvent, state: &mut TranslateState) -> Inli
     let mut out = InlineVec::new();
     let kind = match event {
         WindowEvent::Resized(size) => {
+            state.scale_pending = false;
             let scale = state.scale as f32;
             let [w, h] = [size.width.max(1), size.height.max(1)];
             Some(InputKind::Resize { size: [w as f32 / scale, h as f32 / scale], scale_factor: scale })
         }
-        // 缩放变了之后系统接着发一次改大小（带上新的缩放）
         WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-            state.scale = *scale_factor;
+            state.change_scale(*scale_factor);
             None
         }
         WindowEvent::Focused(focused) => {
-            // 切到别的应用时可能收不到抬起：元素树那边也把手指都取消了
-            if !focused && !state.fingers.is_empty() {
-                state.fingers.clear();
-                state.lifted_at = Some(state.time);
-            }
-            // 修饰键也可能收不到松开：回来时窗口库报的修饰键是准的
-            if !focused {
-                state.held_modifiers.clear();
+            if state.focus_changed(*focused) {
+                out.push(InputEvent::new(state.time, InputKind::Modifiers(Modifiers::empty())));
             }
             Some(InputKind::WindowFocus(*focused))
         }
         WindowEvent::CursorMoved { position, .. } => {
-            state.cursor = Some(state.logical(position.x, position.y));
+            state.cursor = Some(*position);
             (!state.mouse_muted()).then(|| InputKind::PointerMove(state.pointer(None)))
         }
         WindowEvent::CursorEntered { .. } => Some(InputKind::PointerEnter(state.pointer(None))),
@@ -243,7 +272,7 @@ pub(crate) fn translate(event: &WindowEvent, state: &mut TranslateState) -> Inli
                 MouseScrollDelta::LineDelta(x, y) => WheelDelta::Lines([-x, -y]),
                 MouseScrollDelta::PixelDelta(p) => WheelDelta::Pixels(state.logical(-p.x, -p.y)),
             };
-            Some(InputKind::Wheel(WheelInput::new(delta, state.cursor).phase(gesture_phase(*phase)).modifiers(state.modifiers)))
+            Some(InputKind::Wheel(WheelInput::new(delta, state.cursor_position()).phase(gesture_phase(*phase)).modifiers(state.modifiers)))
         }
         WindowEvent::MouseInput { state: pressed, button, .. } => {
             let button = mouse_button(*button);
@@ -257,19 +286,27 @@ pub(crate) fn translate(event: &WindowEvent, state: &mut TranslateState) -> Inli
                 Some(if pressed { InputKind::PointerDown(pointer) } else { InputKind::PointerUp(pointer) })
             }
         }
+        // 失焦时已取消全部触点。迟到的移动或抬手不能创建新手势或再次压制鼠标。
+        WindowEvent::Touch(touch) if touch.phase != TouchPhase::Started && !state.fingers.contains(&touch.id) => None,
         WindowEvent::Touch(touch) => Some(state.touch(touch)),
         // 触控板手势：正值放大；旋转的正值是逆时针
         WindowEvent::PinchGesture { delta, phase, .. } => {
-            Some(InputKind::Pinch(GestureInput::new(*delta as f32, gesture_phase(*phase), state.cursor)))
+            Some(InputKind::Pinch(GestureInput::new(*delta as f32, gesture_phase(*phase), state.cursor_position())))
         }
         // 窗口库给的是角度，换成弧度
         WindowEvent::RotationGesture { delta, phase, .. } => {
-            Some(InputKind::Rotate(GestureInput::new(delta.to_radians(), gesture_phase(*phase), state.cursor)))
+            Some(InputKind::Rotate(GestureInput::new(delta.to_radians(), gesture_phase(*phase), state.cursor_position())))
         }
         WindowEvent::ModifiersChanged(modifiers) => {
-            state.modifiers = from_winit_modifiers(modifiers.state());
-            Some(InputKind::Modifiers(state.modifiers))
+            let current = from_winit_modifiers(modifiers.state());
+            if state.blurred && !current.is_empty() { return out; }
+            // 系统快照可先于单键松开发送，也可能是唯一的松键信息。
+            state.held_modifiers.retain(|(_, key)| current.contains(*key));
+            state.modifiers = current;
+            Some(InputKind::Modifiers(current))
         }
+        // WindowFocus(false) 已取消组字并释放所有键；迟到的事件不能投递到旧输入框。
+        WindowEvent::Ime(_) | WindowEvent::KeyboardInput { .. } if state.blurred => None,
         WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
             let pressed = event.state == ElementState::Pressed;
             let modifiers = state.own_modifier(&event.logical_key, event.physical_key, pressed);

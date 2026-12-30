@@ -15,11 +15,17 @@ pub use table::Table;
 const MAX_GENERATION: u32 = 0x0fff_ffff;
 
 /// 节点编号。Tag 是主表的标记类型，编号和 `Option<Id>` 都只占八字节。
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub struct Id<Tag> {
     slot: u32,
     generation: NonZeroU32,
     marker: PhantomData<fn() -> Tag>,
+}
+
+impl<Tag> Copy for Id<Tag> {}
+
+impl<Tag> Clone for Id<Tag> {
+    fn clone(&self) -> Self { *self }
 }
 
 impl<Tag> Id<Tag> {
@@ -140,21 +146,26 @@ impl<Tag, T> Arena<Id<Tag>, T> {
     /// 存入节点，分配新编号。编号空间耗尽时会 panic。
     #[inline]
     pub fn insert(&mut self, value: T) -> Id<Tag> {
+        self.insert_with(|_| value)
+    }
+
+    /// 用即将分配的编号构造值。构造中断时不占用槽位，不要从失败的构造中保留编号。
+    #[inline]
+    pub fn insert_with(&mut self, make: impl FnOnce(Id<Tag>) -> T) -> Id<Tag> {
         let id = if self.free == 0 {
             let slot = self.slot_bound() as u32;
             assert_ne!(slot, u32::MAX, "节点编号耗尽");
-            self.slots.push(Slot {
-                value: Some(value),
-                generation: NonZeroU32::MIN,
-                next: 0,
-            });
-            Id::new(slot, NonZeroU32::MIN)
+            let id = Id::new(slot, NonZeroU32::MIN);
+            let value = make(id);
+            self.slots.push(Slot { value: Some(value), generation: NonZeroU32::MIN, next: 0 });
+            id
         } else {
             let slot = self.free;
             let entry = &mut self.slots[slot as usize - 1];
+            let id = Id::new(slot, entry.generation);
+            entry.value = Some(make(id));
             self.free = entry.next;
-            entry.value = Some(value);
-            Id::new(slot, entry.generation)
+            id
         };
         self.len += 1;
         id

@@ -1,0 +1,5 @@
+{
+  "themes": ["light", "dark"],
+  "scales": [1, 1.5],
+  "cases": [{"name": "hello", "size": "480x320"}]
+}

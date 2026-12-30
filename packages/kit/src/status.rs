@@ -186,22 +186,23 @@ impl Avatar {
     /// 建成元素
     pub fn build(self) -> Element {
         let Avatar { name, diameter, image, after } = self;
-        let el = row()
-            .style(&parts::avatar::ROOT.style())
-            .size(diameter, diameter)
-            .radius(diameter / 2.0)
-            .accessibility_role(Role::Image)
-            .accessibility_name(name.clone());
+        let mut el = row().size(diameter, diameter);
+        if !aureole::theme::is_unstyled() {
+            el = el.radius(diameter / 2.0);
+            if image.is_none() {
+                // 名字决定色相，显式部位和实例样式随后仍可覆盖。
+                let hue = name.chars().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32)) % 360;
+                let dark = || aureole::appearance() == Appearance::Dark;
+                el = el.background(move || Color::hsl(deg(hue as f32), 0.45, if dark() { 0.3 } else { 0.88 }))
+                    .color(move || Color::hsl(deg(hue as f32), 0.5, if dark() { 0.82 } else { 0.32 }));
+            }
+        }
+        let el = el.style(&parts::avatar::ROOT.style()).accessibility_role(Role::Image).accessibility_name(name.clone());
         let el = if let Some(image) = image {
             el.child(image.size(diameter, diameter))
         } else {
-            // 名字定一个色相：浅色时淡底深字，深色时深底浅字
-            let hue = name.chars().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32)) % 360;
-            let dark = || aureole::appearance() == Appearance::Dark;
             let initial: String = name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-            el.background(move || Color::hsl(deg(hue as f32), 0.45, if dark() { 0.3 } else { 0.88 }))
-                .color(move || Color::hsl(deg(hue as f32), 0.5, if dark() { 0.82 } else { 0.32 }))
-                .child(text(initial).font_size(diameter * 0.42).font_weight(600.0))
+            el.child(text(initial).font_size(diameter * 0.42).font_weight(600.0))
         };
         crate::apply_after(el, after)
     }

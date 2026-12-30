@@ -75,7 +75,7 @@ impl Tree {
 
     /// 选择根里的文字：选择根接管它的选字、⌘C、⌘A
     pub(in crate::tree) fn in_selection_root(&self, id: NodeId) -> bool {
-        self.nodes.element_kind(id).is_some_and(|k| k.kind_mask().contains(KindMask::TEXT)) && self.selection_root_of(id).is_some()
+        self.selection_roots.parked(id) || (self.nodes.element_kind(id).is_some_and(|k| k.kind_mask().contains(KindMask::TEXT)) && self.selection_root_of(id).is_some())
     }
 
     /// 自己就是文字的焦点目标：能获得焦点的输入目标（输入框、可选中的文字、字符网格……），或者选择根里的文字。

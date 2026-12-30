@@ -93,18 +93,19 @@ pub(crate) fn set_for_id(id: u32, gpu: &Gpu, texture: wgpu::Texture, colors: Col
     let entry = entries
         .entry(id)
         .or_insert_with(|| Entry { texture: texture.clone(), device: gpu.id(), colors, replaced: 0, content: 0, copies: Vec::new() });
-    entry.texture = texture;
+    let previous = std::mem::replace(&mut entry.texture, texture);
     entry.device = gpu.id();
     entry.colors = colors;
     entry.replaced += 1;
     entry.content += 1;
-    let cleared = entry.copies.len();
-    entry.copies.clear();
-    if cleared > 0 {
-        REGISTRY.pending_copies.fetch_sub(cleared, Ordering::Release);
+    let discarded = std::mem::take(&mut entry.copies);
+    if !discarded.is_empty() {
+        REGISTRY.pending_copies.fetch_sub(discarded.len(), Ordering::Release);
     }
     drop(entries);
     bump_revision();
+    // 外部所有者的析构可能再次访问登记表，先解锁并发布变更。
+    drop((previous, discarded));
 }
 
 /// 供同 crate 的 [`crate::gpu_surface`] 在复用既有目标纹理重绘后通知分组缓存作废
@@ -161,8 +162,8 @@ impl ExternalTexture {
             REGISTRY.pending_copies.fetch_sub(dropped.len() - 1, Ordering::Release);
         }
         drop(entries);
+        bump_revision();
         drop(dropped);
-        REGISTRY.revision.fetch_add(1, Ordering::AcqRel);
     }
 
     /// 纹理的内容变了（原地写过）：下一帧重画用到它的地方，缓存了它的分组作废
@@ -177,13 +178,14 @@ impl ExternalTexture {
 impl Drop for ExternalTexture {
     fn drop(&mut self) {
         let mut entries = entries();
-        if let Some(entry) = entries.remove(&self.id)
-            && !entry.copies.is_empty()
-        {
-            REGISTRY.pending_copies.fetch_sub(entry.copies.len(), Ordering::Release);
+        let removed = entries.remove(&self.id);
+        let discarded = removed.as_ref().map_or(0, |entry| entry.copies.len());
+        if discarded > 0 {
+            REGISTRY.pending_copies.fetch_sub(discarded, Ordering::Release);
         }
         drop(entries);
-        REGISTRY.revision.fetch_add(1, Ordering::AcqRel);
+        bump_revision();
+        drop(removed);
     }
 }
 
@@ -261,8 +263,9 @@ pub(crate) struct Seen {
     entries: HashMap<u32, (u64, u64)>,
 }
 
-/// 把登记表对到渲染器的图片资源上：换了的纹理重建绑定组，撤销的拿掉。内容变过时返回真（有图片的分组缓存要作废）
-pub(crate) fn sync(images: &mut Images, gpu: &Gpu, seen: &mut Seen) -> bool {
+/// 把登记表对到渲染器的图片资源上：换了的纹理重建绑定组，撤销的拿掉。
+/// 内容变过或被撤销的外部纹理编号追加到 `changed_ids`，有任意变化时返回真（有图片的分组缓存要作废）
+pub(crate) fn sync(images: &mut Images, gpu: &Gpu, seen: &mut Seen, changed_ids: &mut Vec<u32>) -> bool {
     let revision = external_revision();
     if revision == seen.revision {
         return false;
@@ -274,6 +277,7 @@ pub(crate) fn sync(images: &mut Images, gpu: &Gpu, seen: &mut Seen) -> bool {
         let keep = entries.get(id).is_some_and(|e| e.device == gpu.id());
         if !keep {
             images.remove_external(*id);
+            changed_ids.push(*id);
             changed = true;
         }
         keep
@@ -287,11 +291,13 @@ pub(crate) fn sync(images: &mut Images, gpu: &Gpu, seen: &mut Seen) -> bool {
             Some(&old) if old == state => {}
             Some(&(replaced, _)) if replaced == entry.replaced => {
                 seen.entries.insert(id, state);
+                changed_ids.push(id);
                 changed = true;
             }
             _ => {
                 images.set_external(&gpu.device, &gpu.queue, id, &entry.texture, entry.colors);
                 seen.entries.insert(id, state);
+                changed_ids.push(id);
                 changed = true;
             }
         }

@@ -34,7 +34,16 @@ pub(super) fn build_grid_group_chrome(dock: Dock, slots: Rc<RenderSlots>, group_
         let d = dock.clone();
         let gid = group_id.clone();
         let surf = surface.clone();
-        memo(move || d.solution_of(&surf).group(&gid).cloned())
+        memo(move || {
+            if surf == Surface::Main { d.shown_groups().into_iter().find(|g| g.id == gid) } else { d.solution_of(&surf).group(&gid).cloned() }
+        })
+    };
+    // 正在收起、恢复的那组垫在其余组下面
+    let revealed = {
+        let d = dock.clone();
+        let gid = group_id.clone();
+        let main = surface == Surface::Main;
+        memo(move || main && d.inner.reveal.with(|r| r.as_ref().is_some_and(|r| r.group == gid)))
     };
     let card = {
         let d = dock.clone();
@@ -112,7 +121,7 @@ pub(super) fn build_grid_group_chrome(dock: Dock, slots: Rc<RenderSlots>, group_
             move || px(solved.get().map_or(0.0, |g| g.rect.width)),
             move || px(solved.get().map_or(0.0, |g| g.rect.height)),
         )
-        .stack_order(move || if is_max.get() { 20 } else { 10 })
+        .stack_order(move || if revealed.get() { 8 } else if is_max.get() { 20 } else { 10 })
         .on_pointer_down_capture(move |_: &PointerEvent| {
             d_act.set_active_group(&gid_act);
         })

@@ -63,14 +63,23 @@ impl ElementKind for ImageBlock {
 /// 图片（和外部纹理）铺在哪：元素的范围、内容区、变换、透明度、圆角（内容区的圆角是元素的圆角减去内边距）、边框
 pub(crate) fn image_area(tree: &crate::tree::Tree, id: crate::tree::NodeId, a: &crate::tree::ContentArea) -> ImageArea {
     let paint = &tree.nodes[id].paint;
-    let inset = (a.content.x - a.bounds.x).min(a.content.y - a.bounds.y);
+    let left = a.content.x - a.bounds.x;
+    let top = a.content.y - a.bounds.y;
+    let right = (a.bounds.x + a.bounds.width) - (a.content.x + a.content.width);
+    let bottom = (a.bounds.y + a.bounds.height) - (a.content.y + a.content.height);
+    let r = paint.radii;
     ImageArea {
         bounds: a.bounds,
         content: a.content,
         local: a.local,
         opacity: a.opacity,
-        radius: paint.radius,
-        inner_radius: (paint.radius - inset).max(0.0),
+        radii: r,
+        inner_radii: [
+            (r[0] - left.min(top)).max(0.0),
+            (r[1] - right.min(top)).max(0.0),
+            (r[2] - right.min(bottom)).max(0.0),
+            (r[3] - left.min(bottom)).max(0.0),
+        ],
         border: (paint.border_width > 0.0 && !paint.border_color.is_transparent()).then(|| (paint.border_width, paint.border_fill())),
     }
 }

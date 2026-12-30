@@ -1,4 +1,8 @@
 //! 应用内的无头 Agent 命令行，仅在显式打开 agent 特性时编译。
+mod compare;
+mod interact;
+mod overrides;
+mod report;
 use crate::Harness;
 use aureole_core::{Element, FrameStats, NamedKey, View};
 use scene::Color;
@@ -31,7 +35,7 @@ pub fn run(size: [f32; 2], background: Option<Color>, build: Box<dyn FnOnce() ->
     }
 }
 
-const HELP: &str = "--aureole-agent tree | inspect NAME | script FILE | snap PNG | strip PNG | trace [--script FILE] [--size WxH]... [--theme light|dark|both] [--scale N] [--frames N] [--step N] [--hz N] [--target NAME] [--cpu]";
+const HELP: &str = "--aureole-agent tree | inspect NAME | script FILE | snap PNG | strip PNG | trace [--script FILE] [--size WxH]... [--theme light|dark|both] [--scale N] [--frames N] [--step N] [--hz N] [--target NAME] [--cpu] [--report FILE [--override-file FILE | --interactive]] [--baseline PNG --diff PNG --tolerance N]";
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -65,6 +69,7 @@ enum Action {
     Key {
         key: String,
     },
+    Settle,
     Wait {
         frames: u32,
     },
@@ -75,6 +80,15 @@ enum Action {
     },
     Absent {
         name: String,
+    },
+    Inside { outer: String, inner: String },
+    Motion {
+        name: String,
+        frames: u32,
+        tolerance: f32,
+        #[serde(default)]
+        exit: bool,
+        trigger: Box<Action>,
     },
     Inset {
         outer: String,
@@ -110,7 +124,7 @@ fn inspect(h: &Harness, name: &str) -> Result<Value, String> {
         "layout":bounds_array(info.node.bounds),"text":h.text(name).or_else(||h.text_state(name)),
         "hovered":info.node.flags.hovered,"focused":info.node.flags.focused,
         "exiting":info.node.flags.exiting,"animating":info.node.flags.animating,
-        "radius":info.paint.radius,"opacity":info.paint.opacity,"border":info.paint.border_width}),
+        "radius":info.paint.radius,"radii":info.paint.radii,"opacity":info.paint.opacity,"border":info.paint.border_width}),
     )
 }
 
@@ -150,10 +164,24 @@ fn act(h: &Harness, action: Action, stats: &mut FrameStats) -> Result<(), String
         Action::Move { x, y } => h.mouse_move(x, y),
         Action::Wheel { x, y, dx, dy } => h.wheel(x, y, dx, dy),
         Action::Type { text } => h.type_text(&text),
+        // 带修饰键的写法和应用里登记快捷键一样，例如 CmdOrCtrl+S
+        Action::Key { key } if key.len() > 1 && key.contains('+') => {
+            h.chord(&key);
+        }
         Action::Key { key } => {
             let k = NamedKey::from_name(&key).ok_or_else(|| format!("未知键名 {key}"))?;
             h.key_down(k);
             h.key_up(k);
+        }
+        Action::Settle => {
+            if !crate::settle_tasks(std::time::Duration::from_secs(10)) {
+                return Err("后台任务未在十秒内完成，等待虚拟时钟的任务请先用 wait 推进".into());
+            }
+            // 后台任务的结果可能到这一帧才挂载图片。解码池与异步执行器分离，
+            // 等待解码完成再提交下面的帧，避免在首个可用画面之前截图。
+            h.frame();
+            crate::wait_image_idle(std::time::Duration::from_secs(10))
+                .map_err(|pending|format!("图片解码超时，仍在等待 {} 张图片",pending.len()))?;
         }
         Action::Wait { frames } => {
             for _ in 0..frames {
@@ -179,6 +207,29 @@ fn act(h: &Harness, action: Action, stats: &mut FrameStats) -> Result<(), String
                 return Err(format!("断言失败，实际 {item}"));
             }
             return Ok(());
+        }
+        Action::Inside {outer,inner} => {
+            let a=unique(h,&outer)?.window_bounds;
+            let b=unique(h,&inner)?.window_bounds;
+            if !(b.width>0. && b.height>0. && b.x>=a.x && b.y>=a.y && b.x+b.width<=a.x+a.width && b.y+b.height<=a.y+a.height) {
+                return Err(format!("{inner} 的外框 {b:?} 没有完整落在 {outer} 内 {a:?}"));
+            }
+            return Ok(());
+        }
+        Action::Motion { name, frames, tolerance, exit, trigger } => {
+            unique(h, &name)?;
+            if !matches!(*trigger, Action::Click{..} | Action::Hover{..} | Action::Move{..} | Action::Key{..} | Action::RightClick{..} | Action::ClickAt{..}) {
+                return Err("motion 需要点击、悬停、移动或按键动作".into());
+            }
+            let mut positions=vec![h.window_bounds(&name)];
+            act(h,*trigger,stats)?;
+            positions.push(h.window_bounds(&name));
+            for _ in 0..frames {
+                *stats=h.frame();
+                positions.push(h.window_bounds(&name));
+            }
+            let trace=crate::quality::MotionTrace::from_frames(&name,positions);
+            return if exit { trace.exit(None,0.,0.,tolerance,1) } else { trace.stable(tolerance) };
         }
         Action::Inset {
             outer,
@@ -237,14 +288,29 @@ fn execute(
     }
     let mut sizes = Vec::new();
     let mut theme = "light";
+    let mut interactive = false;
     let mut software = false;
+    let mut baseline = None;
+    let mut diff = None;
+    let mut report = None;
+    let mut overrides = None;
+    let mut tolerance = 0_u8;
     while let Some(flag) = args.next() {
+        if flag == "--interactive" && command == "snap" {
+            interactive = true;
+            continue;
+        }
         if flag == "--cpu" && path.is_some() {
             software = true;
             continue;
         }
         let value = args.next().ok_or_else(|| format!("{flag} 缺少参数"))?;
         match flag {
+            "--report" if command=="snap" && report.is_none() => report=Some(value),
+            "--override-file" if command=="snap" && overrides.is_none() => overrides=Some(value),
+            "--baseline" if command=="snap" => baseline=Some(value),
+            "--diff" if command=="snap" => diff=Some(value),
+            "--tolerance" if command=="snap" => tolerance=value.parse().map_err(|_|HELP)?,
             "--script" if script.is_none() => script = Some(value),
             "--target" if command == "trace" => target = Some(value),
             "--size" => {
@@ -292,6 +358,7 @@ fn execute(
         .iter()
         .map(|a| match a {
             Action::Wait { frames } => u64::from(*frames),
+            Action::Motion { frames, .. } => u64::from(*frames)+1,
             _ => 1,
         })
         .sum();
@@ -300,18 +367,38 @@ fn execute(
     }
     // 截图时让主着色器编译与建树、首帧排版和脚本输入重叠。
     let matrix = sizes.len() > 1 || theme == "both";
-    let mut strip = if path.is_some() && !matrix {
+    if baseline.is_some()!=diff.is_some() || (matrix && baseline.is_some()) {
+        return Err("比较需要单张截图、基准图和差异图".into());
+    }
+    if report.is_some() && (matrix || report == path) {
+        return Err("检查报告需要单张预览和独立的输出文件".into());
+    }
+    if interactive && (report.is_none() || overrides.is_some() || baseline.is_some() || !software) {
+        return Err("交互预览要求 --cpu 和 --report，样式由输入流提供".into());
+    }
+    let overrides = overrides.map(|file| {
+        let dest = report.ok_or("--override-file 要求同时指定 --report")?;
+        overrides::read(file, &[Some(dest), path, diff])
+    }).transpose()?;
+    let mut strip = if path.is_some() && !matrix && !interactive {
         Some(Strip::new(width, height, scale, frames, software)?)
     } else {
         None
     };
-    let h = Harness::new(size[0], size[1], build);
+    let h = Harness::mount(size[0], size[1], build, report.is_some());
     if theme == "dark" { h.set_system_appearance(aureole_core::Appearance::Dark); }
     h.set_refresh_rate(hz);
     h.set_scale_factor(scale);
     let mut stats = h.frame();
     for (i, action) in actions.into_iter().enumerate() {
         act(&h, action, &mut stats).map_err(|e| format!("第 {} 步：{e}", i + 1))?;
+    }
+    if interactive {
+        return interact::run(&h, size, background, scene::Viewport { width, height, scale_factor: scale }, path.ok_or(HELP)?, report.ok_or(HELP)?);
+    }
+    if let Some((name, values)) = overrides {
+        h.probe.override_snapshot(&name, &values)?;
+        stats = h.frame();
     }
     if matrix {
         return preview_matrix(&h, &sizes, scale, background, theme, path.ok_or(HELP)?);
@@ -331,7 +418,13 @@ fn execute(
             }
         }
         if let Some(ref mut strip) = strip {
+            let start = std::time::Instant::now();
             strip.push(&h, i, background)?;
+            if let Some(dest) = report {
+                let render_us = start.elapsed().as_micros();
+                report::save(std::path::Path::new(dest), &h, size, scale, &stats, render_us)
+                    .map_err(|e|format!("检查报告写入失败 {e}"))?;
+            }
         } else {
             let position = if let Some(name) = target {
                 let matches = h
@@ -364,6 +457,9 @@ fn execute(
             .image
             .save_png(path)
             .map_err(|e| format!("{path}: {e}"))?;
+        if let (Some(base),Some(mask))=(baseline,diff) {
+            return compare::compare(&h,&strip.image,scale,base,mask,tolerance);
+        }
         return Ok(
             json!({"backend":strip.backend.name(),"path":path,"width":width*frames,"height":height,"frames":frames,"step":step,"hz":hz}),
         );

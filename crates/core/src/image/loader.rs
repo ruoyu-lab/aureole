@@ -2,7 +2,7 @@
 //!
 //! 缓存在主线程（和响应式运行时一起，所有窗口共用）：同一个来源只解码一次，
 //! 用到它的元素各持有一个 [`ImageRef`]，最后一个释放时条目删除；解码好的像素按最近使用
-//! 留在一个有预算的缓存里（默认 64MB），很快又用到时（列表滚回来、切回上一张）不用重新解码。
+//! 留在一个有预算的缓存里，很快又用到时（列表滚回来、切回上一张）不用重新解码。
 //!
 //! 解码在后台线程池里做（最多 4 个线程，按需开、空闲久了退出）。做完把结果投递回主线程（[`MainThreadSender`]，
 //! 和任务共用一个收件箱，投递时唤醒事件循环）；主线程在事件循环这一轮、或者下一帧开始时把状态写进条目，
@@ -14,13 +14,16 @@
 //! SVG 文件（`svg` 特性）走同一条路：后台解析，缓存、预算、出错都一样，只是结果是文档，不是像素。
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use crate::Instant;
+
+mod retained;
+use retained::Retained;
 
 use reactive::Signal;
 use scene::ImageData;
@@ -30,7 +33,11 @@ use super::{ImageCacheStats, ImageSource, ImageState, SourceKey, SourceKind};
 use crate::task::{MainThreadSender, Pool, main_thread_sender, panic_message};
 
 /// 默认留着多少字节没人用的解码结果
-const DEFAULT_BUDGET: usize = 64 << 20;
+const DEFAULT_BUDGET: usize = if cfg!(any(target_os = "ios", target_os = "android", target_arch = "wasm32")) {
+    32 << 20
+} else {
+    64 << 20
+};
 
 #[derive(Clone)]
 pub(crate) enum Status {
@@ -70,14 +77,12 @@ pub(crate) struct Entry {
     id: u64,
     key: SourceKey,
     /// 留着来源：内存里的数据按地址区分，来源活着地址就不会被别的数据复用
-    source: ImageSource,
+    image: Arc<Decode>,
     status: RefCell<Status>,
     /// 还在等解码结果的元素（每个元素一个计数信号，加一就让它的绑定重新执行）
     listeners: RefCell<Vec<Signal<u64>>>,
     /// 有画布在等它解码好（[`ImageRef::watch`]）
     watched: Cell<bool>,
-    /// 没人用了：还没开始解码就不做了
-    cancel: Arc<AtomicBool>,
 }
 
 /// 对一张图片的引用。克隆便宜；最后一个释放时缓存条目删除（像素进入最近使用的缓存或直接释放）
@@ -98,7 +103,7 @@ impl ImageRef {
     }
 
     pub fn source(&self) -> &ImageSource {
-        &self.0.source
+        &self.0.image.source
     }
 
     pub fn state(&self) -> ImageState {
@@ -134,7 +139,6 @@ impl ImageRef {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
         let status = std::mem::replace(self.status.get_mut(), Status::Loading);
         // 线程退出时缓存可能已经析构；正被借用时（不应该发生）只是少做清理，弱引用会在下次查找时被覆盖
         let _ = CACHE.try_with(|cache| {
@@ -144,22 +148,10 @@ impl Drop for Entry {
             }
             cache.by_id.remove(&self.id);
             if status.is_ready() {
-                cache.retain(Retained { key: self.key.clone(), _source: self.source.clone(), status });
+                let budget = cache.budget;
+                cache.retained.save(&self.image.source, status, budget);
             }
         });
-    }
-}
-
-/// 没人用、但还留着的解码结果
-struct Retained {
-    key: SourceKey,
-    _source: ImageSource,
-    status: Status,
-}
-
-impl Retained {
-    fn bytes(&self) -> usize {
-        self.status.bytes()
     }
 }
 
@@ -167,9 +159,7 @@ struct Cache {
     entries: HashMap<SourceKey, Weak<Entry>>,
     by_id: HashMap<u64, Weak<Entry>>,
     next: u64,
-    /// 最近使用的在后面
-    retained: VecDeque<Retained>,
-    retained_bytes: usize,
+    retained: Retained,
     budget: usize,
     loader: Option<Loader>,
     decoded: usize,
@@ -177,26 +167,6 @@ struct Cache {
 }
 
 impl Cache {
-    fn retain(&mut self, retained: Retained) {
-        let bytes = retained.bytes();
-        if bytes > self.budget {
-            return;
-        }
-        self.retained_bytes += bytes;
-        self.retained.push_back(retained);
-        while self.retained_bytes > self.budget {
-            let Some(old) = self.retained.pop_front() else { break };
-            self.retained_bytes -= old.bytes();
-        }
-    }
-
-    fn take_retained(&mut self, key: &SourceKey) -> Option<Retained> {
-        let index = self.retained.iter().position(|r| &r.key == key)?;
-        let retained = self.retained.remove(index)?;
-        self.retained_bytes -= retained.bytes();
-        Some(retained)
-    }
-
     /// 一张动图的所有帧最多占多少字节：缓存预算的一半，至少 [`MIN_ANIMATION_CAP`]
     fn animation_cap(&self) -> usize {
         (self.budget / 2).max(MIN_ANIMATION_CAP)
@@ -211,8 +181,7 @@ thread_local! {
         entries: HashMap::new(),
         by_id: HashMap::new(),
         next: 0,
-        retained: VecDeque::new(),
-        retained_bytes: 0,
+        retained: Retained::default(),
         budget: DEFAULT_BUDGET,
         loader: None,
         decoded: 0,
@@ -229,14 +198,13 @@ pub(crate) fn acquire(source: &ImageSource) -> ImageRef {
     }
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let retained = cache.take_retained(&key);
+        let status = cache.retained.take(&key).unwrap_or(Status::Loading);
         cache.next += 1;
         let id = cache.next;
-        let status = retained.as_ref().map_or(Status::Loading, |r| r.status.clone());
         // 单线程 WASM 没有原生解码线程。已提供的 RGBA 像素直接建图，
         // 同样进入缓存，避免永远停在 Loading 或为首帧额外投递一次任务。
         #[cfg(target_arch = "wasm32")]
-        let status = if retained.is_none() && matches!(source.kind, SourceKind::Rgba { .. }) {
+        let status = if matches!(status, Status::Loading) && matches!(source.kind, SourceKind::Rgba { .. }) {
             let start = Instant::now();
             let status = load(source, cache.animation_cap());
             if status.is_ready() {
@@ -248,21 +216,19 @@ pub(crate) fn acquire(source: &ImageSource) -> ImageRef {
             status
         };
         let pending = matches!(status, Status::Loading);
-        let cancel = Arc::new(AtomicBool::new(false));
         let entry = Rc::new(Entry {
             id,
             key: key.clone(),
-            source: source.clone(),
+            image: Arc::new(Decode { source: source.clone(), done: Mutex::new(None) }),
             status: RefCell::new(status),
             listeners: RefCell::new(Vec::new()),
             watched: Cell::new(false),
-            cancel: cancel.clone(),
         });
         cache.entries.insert(key, Rc::downgrade(&entry));
         cache.by_id.insert(id, Rc::downgrade(&entry));
         if pending {
             let cap = cache.animation_cap();
-            cache.loader.get_or_insert_with(Loader::new).submit(Job { id, source: source.clone(), cancel, cap });
+            cache.loader.get_or_insert_with(Loader::new).submit(id, &entry.image, cap);
         }
         ImageRef(entry)
     })
@@ -270,18 +236,19 @@ pub(crate) fn acquire(source: &ImageSource) -> ImageRef {
 
 /// 收下一张后台解码好的图片（解码线程投递过来，在主线程的批量更新里执行，不在借用元素树时）：
 /// 写进缓存条目，让在等的元素的绑定重新执行
-fn apply(done: Done) {
+fn apply(id: u64) {
     let entry = CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        let entry = cache.by_id.get(&done.id).and_then(Weak::upgrade)?;
+        let entry = cache.by_id.get(&id).and_then(Weak::upgrade)?;
+        let done = entry.image.done.lock().unwrap_or_else(PoisonError::into_inner).take()?;
         if done.status.is_ready() {
             cache.decoded += 1;
             cache.decode_time += done.took;
         }
-        Some(entry)
+        Some((entry, done))
     });
     // 条目可能已经没人用了；有人用时，最后一个引用在缓存的借用之外释放（释放时要借缓存）
-    let Some(entry) = entry else { return };
+    let Some((entry, done)) = entry else { return };
     *entry.status.borrow_mut() = done.status;
     for tick in entry.listeners.take() {
         tick.update(|t| *t += 1);
@@ -322,7 +289,7 @@ pub(crate) fn wait_idle(stall: Duration) -> Result<(), Vec<String>> {
         let delivered = DELIVERED.load(Ordering::Acquire);
         if delivered == seen {
             let pending = results.pending.lock().unwrap_or_else(PoisonError::into_inner);
-            return Err(pending.iter().map(|(_, source)| format!("{source:?}")).collect());
+            return Err(pending.values().filter_map(std::sync::Weak::upgrade).map(|img| format!("{:?}", img.source)).collect());
         }
         seen = delivered;
     }
@@ -339,7 +306,7 @@ pub(crate) fn stats() -> ImageCacheStats {
             loading_images: loading,
             bytes: live_bytes as u64,
             retained_images: cache.retained.len(),
-            retained_bytes: cache.retained_bytes as u64,
+            retained_bytes: cache.retained.bytes() as u64,
             decoded_images: cache.decoded,
             decode_time: cache.decode_time,
         };
@@ -353,9 +320,10 @@ pub(crate) fn set_budget(bytes: usize) {
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         cache.budget = bytes;
-        while cache.retained_bytes > cache.budget {
-            let Some(old) = cache.retained.pop_front() else { break };
-            cache.retained_bytes -= old.bytes();
+        if bytes == 0 {
+            cache.retained = Retained::default();
+        } else {
+            cache.retained.trim(bytes);
         }
     });
 }
@@ -364,21 +332,20 @@ pub(crate) fn set_budget(bytes: usize) {
 pub(crate) fn clear_retained() {
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
-        cache.retained.clear();
-        cache.retained_bytes = 0;
+        cache.retained = Retained::default();
+        cache.entries.shrink_to_fit();
+        cache.by_id.shrink_to_fit();
     });
 }
 
-struct Job {
-    id: u64,
+// 只有使用者和正在解码的工作线程持有强引用。等待解码时只登记弱引用，
+// 结果交回时只投递编号，避免卸载后的大图被两个队列继续持有。
+struct Decode {
     source: ImageSource,
-    cancel: Arc<AtomicBool>,
-    /// 动图所有帧最多占多少字节
-    cap: usize,
+    done: Mutex<Option<Done>>,
 }
 
 struct Done {
-    id: u64,
     status: Status,
     took: Duration,
 }
@@ -392,15 +359,15 @@ struct Results {
     /// 已经投递回去的结果数
     finished: AtomicUsize,
     /// 提交了、还没交回的：编号和来源。等图片超时的时候说明在等哪几张
-    pending: Mutex<Vec<(u64, ImageSource)>>,
+    pending: Mutex<HashMap<u64, std::sync::Weak<Decode>>>,
 }
 
 impl Results {
-    fn deliver(&self, done: Done) {
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner).retain(|(id, _)| *id != done.id);
-        // 池进度供超时诊断使用，当前线程的完成数则和结果一起交给收件箱。
+    fn deliver(&self, id: u64) {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+        // 即使已经取消也要结清计数。收件箱里不携带来源或解码后的像素。
         DELIVERED.fetch_add(1, Ordering::Release);
-        self.sender.post(move || apply(done), Some(&self.finished));
+        self.sender.post(move || apply(id), Some(&self.finished));
     }
 }
 
@@ -412,15 +379,19 @@ struct Loader {
 
 impl Loader {
     fn new() -> Self {
-        let results = Results { sender: main_thread_sender(), finished: AtomicUsize::new(0), pending: Mutex::new(Vec::new()) };
+        let results = Results { sender: main_thread_sender(), finished: AtomicUsize::new(0), pending: Mutex::new(HashMap::new()) };
         Self { results: Arc::new(results), submitted: 0 }
     }
 
-    fn submit(&mut self, job: Job) {
+    fn submit(&mut self, id: u64, image: &Arc<Decode>, cap: usize) {
         self.submitted += 1;
-        self.results.pending.lock().unwrap_or_else(PoisonError::into_inner).push((job.id, job.source.clone()));
+        let request = Arc::downgrade(image);
+        self.results.pending.lock().unwrap_or_else(PoisonError::into_inner).insert(id, request.clone());
         let results = self.results.clone();
-        decode_pool().execute(Box::new(move || decode(job, &results)));
+        decode_pool().execute(Box::new(move || {
+            if let Some(image) = request.upgrade() { decode(&image, cap); }
+            results.deliver(id);
+        }));
     }
 }
 
@@ -434,21 +405,17 @@ fn decode_pool() -> &'static Pool {
 }
 
 /// 在解码线程上解码一张，结果投递回提交它的线程。解码器 panic 时这一张按失败交回
-fn decode(job: Job, results: &Results) {
+fn decode(image: &Decode, cap: usize) {
     let start = Instant::now();
-    let status = if job.cancel.load(Ordering::Relaxed) {
-        Status::Error("已取消".into())
-    } else {
-        match catch_unwind(AssertUnwindSafe(|| load(&job.source, job.cap))) {
-            Ok(status) => status,
-            Err(panic) => {
-                let message = panic_message(&*panic);
-                tracing::error!(source = ?job.source.key(), "解码图片时出错（解码器 panic）：{message}");
-                Status::Error(format!("解码时出错：{message}").into())
-            }
+    let status = match catch_unwind(AssertUnwindSafe(|| load(&image.source, cap))) {
+        Ok(status) => status,
+        Err(panic) => {
+            let message = panic_message(&*panic);
+            tracing::error!(source = ?image.source.key(), "解码图片时出错（解码器 panic）：{message}");
+            Status::Error(format!("解码时出错：{message}").into())
         }
     };
-    results.deliver(Done { id: job.id, status, took: start.elapsed() });
+    *image.done.lock().unwrap_or_else(PoisonError::into_inner) = Some(Done { status, took: start.elapsed() });
 }
 
 /// 数据是 SVG：第一个不是空白的字符是 `<`、里面有 `<svg`（位图的文件头都不是这样），或者是 gzip 压缩的（只有 SVG 这样压，

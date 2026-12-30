@@ -3,11 +3,11 @@
 //! - 仅在动效进行期间按约 120Hz（`8ms`）驱动帧步进，停稳或组件卸载后立刻取消定时器，静止时零唤醒；
 //! - 自动遵循 `.animated(false)` 与系统「减少动态效果」（[`aureole::is_motion_reduced`]）。
 
-use std::cell::Cell;
+use std::cell::{Cell, Ref, RefCell};
 use std::rc::Rc;
 
 use aureole::prelude::*;
-use aureole::{Timer, animation_clock, detached, every, is_motion_reduced, ms, on_cleanup, signal};
+use aureole::{Timer, animation_clock, detached, every, is_motion_reduced, ms, on_cleanup, signal, untracked};
 
 /// 读取当前动画时钟时间（秒）。
 #[inline]
@@ -322,5 +322,213 @@ impl MountIntro {
     #[inline]
     pub(crate) fn raw(&self) -> f32 {
         self.raw.get()
+    }
+}
+
+/// 各项的强调权重：第 `i` 项淡入淡出到哪了，以及“现在有没有强调某一项”。
+#[derive(Default)]
+pub(crate) struct FocusWeights {
+    items: Vec<f32>,
+    /// 有任何一项被强调的总权重（其余项按它压暗）。
+    pub(crate) any: f32,
+    last_time: f64,
+}
+
+impl FocusWeights {
+    /// 第 `index` 项的强调权重（`0.0..=1.0`）。
+    #[inline]
+    pub(crate) fn of(&self, index: usize) -> f32 {
+        self.items.get(index).copied().unwrap_or(0.0)
+    }
+
+    fn step(&mut self, now: f64, target: Option<usize>, enabled: bool) -> bool {
+        let dt = (now - self.last_time).clamp(0.0, 0.05) as f32;
+        self.last_time = now;
+        let mut moving = false;
+        let mut approach = |w: &mut f32, on: bool| {
+            let goal = if on { 1.0_f32 } else { 0.0_f32 };
+            if enabled {
+                let (next, active) = exp_approach(*w, goal, dt, 0.04, 0.002);
+                *w = next;
+                moving |= active;
+            } else {
+                *w = goal;
+            }
+        };
+        for (i, w) in self.items.iter_mut().enumerate() {
+            approach(w, target == Some(i));
+        }
+        approach(&mut self.any, target.is_some());
+        moving
+    }
+}
+
+/// 悬停、选中项的强调淡入淡出（瀑布图、玫瑰图）。
+#[derive(Clone)]
+pub(crate) struct FocusFade {
+    anim_loop: AnimLoop,
+    weights: Rc<RefCell<FocusWeights>>,
+}
+
+impl FocusFade {
+    pub(crate) fn new(animated: bool) -> Self {
+        let anim_loop = AnimLoop::new(animated);
+        let weights = FocusWeights { last_time: clock_secs(), ..Default::default() };
+        Self { anim_loop, weights: Rc::new(RefCell::new(weights)) }
+    }
+
+    /// 项数或强调对象变了：朝 `target` 继续走，走到位自动停。
+    pub(crate) fn retarget(&self, count: usize, target: impl Fn() -> Option<usize> + 'static) {
+        {
+            let mut weights = self.weights.borrow_mut();
+            weights.items.resize(count, 0.0);
+            if !self.anim_loop.is_running() {
+                weights.last_time = clock_secs();
+            }
+        }
+        let weights = Rc::clone(&self.weights);
+        let enabled = self.anim_loop.is_enabled();
+        self.anim_loop.ensure_running(move || {
+            let now = clock_secs();
+            let target = untracked(&target);
+            weights.borrow_mut().step(now, target, enabled)
+        });
+    }
+
+    /// 绘制时订阅后续的每一步。
+    pub(crate) fn subscribe(&self) {
+        self.anim_loop.subscribe();
+    }
+
+    /// 当前权重。
+    pub(crate) fn weights(&self) -> Ref<'_, FocusWeights> {
+        self.weights.borrow()
+    }
+}
+
+/// 下钻图表的动画进度。
+pub(crate) struct DrillProgress {
+    /// 整体展开进度（`0.0..=1.0`，未缓动）。
+    pub(crate) bloom: f32,
+    bloom_start: f64,
+    bloom_active: bool,
+    focus: Vec<f32>,
+    last_time: f64,
+    last_drill: Vec<usize>,
+    mounted: bool,
+}
+
+impl DrillProgress {
+    /// 第 `index` 块的悬停权重（`0.0..=1.0`）。
+    #[inline]
+    pub(crate) fn focus_of(&self, index: usize) -> f32 {
+        self.focus.get(index).copied().unwrap_or(0.0)
+    }
+
+    fn restart_bloom(&mut self, now: f64, enabled: bool) {
+        if enabled {
+            self.bloom = 0.0;
+            self.bloom_start = now;
+        } else {
+            self.bloom = 1.0;
+        }
+        self.bloom_active = enabled;
+    }
+}
+
+/// 下钻图表（旭日图、矩形树图）的动画：上屏和换层级时整体展开一次，悬停的那一块淡入强调。
+#[derive(Clone)]
+pub(crate) struct DrillAnim {
+    anim_loop: AnimLoop,
+    progress: Rc<RefCell<DrillProgress>>,
+    bloom_secs: f64,
+    focus_half_life: f32,
+}
+
+impl DrillAnim {
+    pub(crate) fn new(animated: bool, bloom_secs: f64, focus_half_life: f32) -> Self {
+        let anim_loop = AnimLoop::new(animated);
+        let progress = DrillProgress {
+            bloom: if anim_loop.is_enabled() { 0.0 } else { 1.0 },
+            bloom_start: clock_secs(),
+            bloom_active: false,
+            focus: Vec::new(),
+            last_time: clock_secs(),
+            last_drill: Vec::new(),
+            mounted: false,
+        };
+        Self { anim_loop, progress: Rc::new(RefCell::new(progress)), bloom_secs, focus_half_life }
+    }
+
+    /// 层级、块数或悬停变了（在副作用里调用）；上屏之前只记下层级。
+    pub(crate) fn update(&self, drill: Vec<usize>, count: usize, hovered: impl Fn() -> Option<usize> + 'static) {
+        let now = clock_secs();
+        let mut progress = self.progress.borrow_mut();
+        progress.focus.resize(count, 0.0);
+        if !progress.mounted {
+            progress.last_drill = drill;
+            return;
+        }
+        if progress.last_drill != drill {
+            progress.last_drill = drill;
+            progress.focus.fill(0.0);
+            progress.restart_bloom(now, self.anim_loop.is_enabled());
+        }
+        drop(progress);
+        self.kick(hovered);
+    }
+
+    /// 上屏：第一次整体展开。
+    pub(crate) fn mount(&self, hovered: impl Fn() -> Option<usize> + 'static) {
+        {
+            let mut progress = self.progress.borrow_mut();
+            progress.mounted = true;
+            progress.restart_bloom(clock_secs(), self.anim_loop.is_enabled());
+        }
+        self.kick(hovered);
+    }
+
+    /// 绘制时订阅后续的每一步。
+    pub(crate) fn subscribe(&self) {
+        self.anim_loop.subscribe();
+    }
+
+    /// 当前进度。
+    pub(crate) fn progress(&self) -> Ref<'_, DrillProgress> {
+        self.progress.borrow()
+    }
+
+    fn kick(&self, hovered: impl Fn() -> Option<usize> + 'static) {
+        if !self.anim_loop.is_running() {
+            self.progress.borrow_mut().last_time = clock_secs();
+        }
+        let this = self.clone();
+        self.anim_loop.ensure_running(move || this.step(untracked(&hovered)));
+    }
+
+    fn step(&self, hovered: Option<usize>) -> bool {
+        let enabled = self.anim_loop.is_enabled();
+        let now = clock_secs();
+        let mut progress = self.progress.borrow_mut();
+        let dt = (now - progress.last_time).clamp(0.0, 0.05) as f32;
+        progress.last_time = now;
+        let mut active = false;
+        if progress.bloom_active {
+            let raw = if enabled { ((now - progress.bloom_start) / self.bloom_secs).clamp(0.0, 1.0) as f32 } else { 1.0 };
+            progress.bloom = raw;
+            progress.bloom_active = raw < 1.0;
+            active = progress.bloom_active;
+        }
+        for (i, w) in progress.focus.iter_mut().enumerate() {
+            let goal = if hovered == Some(i) { 1.0_f32 } else { 0.0_f32 };
+            if enabled {
+                let (next, moving) = exp_approach(*w, goal, dt, self.focus_half_life, 0.002);
+                *w = next;
+                active |= moving;
+            } else {
+                *w = goal;
+            }
+        }
+        active
     }
 }

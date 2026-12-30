@@ -1,0 +1,8 @@
+use aureole::prelude::*;
+
+fn main() {
+    let app = App::new(|| text("Hello, Aureole")).title("Aureole").size(480, 320);
+    #[cfg(all(debug_assertions, feature = "dev"))]
+    let app = app.restarts_on_rebuild(true);
+    app.run();
+}

@@ -79,12 +79,14 @@
 //! | `media` | 关 | 音视频播放：`aureole::media`（`Player`、`video` 画面元素、自定义文件读取、解码器和媒体源） |
 //! | `media-network` | 关 | 启用 `media`、HTTP/HTTPS 渐进播放、HLS 和 DASH，支持直播回看、自适应码率和可替换的传输 |
 //! | `camera` | 关 | 扫码和相机：`aureole::camera`（从图片认二维码和条码，手机上的相机画面边看边认、拍照） |
+//! | `large-table` | 关 | 试验性双向虚拟化工作表、分块数据源、分组和 CSV 编辑 |
+//! | `session` | 关 | 试验性应用会话存档与窗口恢复 |
 //!
 //! 特性关着时对应的 API 不存在。测试里用测试工具：
 //!
 //! ```toml
 //! [dev-dependencies]
-//! aureole = { version = "0.0.1-beta.8", features = ["testing"] }
+//! aureole = { version = "=0.0.1-beta.9", features = ["testing"] }
 //! ```
 //!
 //! 这个 crate 是门面：只重新导出，加上特性开关。元素树、布局、文字、输入、动画在 `aureole-core`，应用、窗口、
@@ -101,6 +103,13 @@ pub mod i18n;
 pub use aureole_core::{accessibility, console, font, host, kinds, property, theme};
 #[doc(inline)]
 pub use controls;
+#[cfg(feature = "large-table")]
+pub use controls::large_table;
+#[cfg(feature = "session")]
+pub use runtime::session_store;
+pub use aureole_core::{Document, Edit, Store, TextEdit, Transaction};
+pub use aureole_core::{StreamError, StreamSender, Subscription, spawn_stream, subscribe};
+pub use aureole_core::{Action, KeyBinding, Keymap, KeymapError};
 #[doc(inline)]
 pub use controls::parts;
 
@@ -110,7 +119,7 @@ pub use aureole_core::{
     // 日期和时间、文件对话框的类型
     Date, ParseDateError, Time, Weekday, local_date_time, today, FileDialogKind, FileDialogRequest, FileFilter, PhotoRequest, ShareRequest,
     // 样式对象、样式表、外观、效果
-    ChildPosition, Combinator, CompoundSelector, Selector, State, States, Style, StyleRule, StyleSheet, SubmitKey, BlendMode, Filter, FilterChain, Mask, theme::Theme,
+    ChildPosition, Combinator, CompoundSelector, Selector, SelectorGroup, State, States, Style, StyleRule, StyleSheet, SubmitKey, BlendMode, Filter, FilterChain, Mask, theme::{StyleMode, Theme}, DesignToken,
     // 元素
     Element, ElementMethods, ElementProps, Shader, View, column, path, rect, row, text, text_area, text_field, TextAlign, InlineAlign, IntoInline, Span, SpanInfo, rich_text, span, flow,
     // 布局
@@ -123,9 +132,9 @@ pub use aureole_core::{
     ImageCacheStats, ImageFit, PlaybackHandle, ImageSource, ImageState, RgbaImage, image, image_cache_stats, set_image_cache_budget,
     Fill, Gradient, StopColor, ColorSpace, LineCap, LineJoin, VectorPath, VectorPathBuilder, Stroke,
     // 数据加载、按窗口大小切换、安全区和软键盘、系统外观
-    Resource, debounced, resource, HeightClass, Insets, SizeClass, WindowShape, window_height_class, window_shape, window_scale_factor, TitleBarInfo, is_window_at_least, keyboard_inset, responsive, safe_area, set_size_class_widths, set_size_class_heights, title_bar_info, window_size_class, window_size, Appearance, AppearanceMode, appearance_mode, set_appearance_mode, Conventions, conventions, DisplayInfo,
+    Resource, debounced, resource, HeightClass, Insets, SizeClass, WindowShape, window_height_class, window_shape, window_scale_factor, TitleBarInfo, is_window_at_least, keyboard_inset, responsive, safe_area, set_size_class_widths, set_size_class_heights, title_bar_info, window_size_class, window_size, Appearance, AppearanceMode, appearance_mode, provide_appearance, set_appearance_mode, Conventions, conventions, DisplayInfo,
     // 任务和定时器、时间线
-    LocalTask, Sleep, Task, sleep, spawn, spawn_blocking, spawn_local, Timer, after, every,
+    LocalTask, Sleep, Task, TaskCancelled, sleep, spawn, spawn_blocking, spawn_local, Timer, after, every,
     // 后台执行器：内置的线程池，或者应用换上的
     BlockingJob, PoolSpawner, SendFuture, Spawner, set_spawner, spawner,
     // 从任何线程往主线程投递工作
@@ -134,7 +143,7 @@ pub use aureole_core::{
     Cancel, CancelGuard,
     Animation, Finished, Keyframes, Motion, MotionHandle, Timeline, parallel, sequence,
     // 输入：事件对象和传播、指针、手势、焦点、快捷键、浮层、拖放
-    ClickSource, Builtin, ChangeEvent, ChangeSource, ClickEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropData, ExternalDropEffect, ExternalDropEvent,
+    Chord, ClickSource, Builtin, ChangeEvent, ChangeSource, ClickEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropData, ExternalDropEffect, ExternalDropEvent,
     FieldChangeEvent, FieldHandle, FieldValue, FileDropEvent, IntoChangeHandler,
     IntoHandler, PropagationPhase, PointerEventKind, ScrollEvent, WheelEvent,
     Cursor, DragEvent, FocusHandle, FocusRing, GesturePhase, HitTest, IntoStackOrder, KeyEvent, MouseButton, PinchEvent, PointerEvent,
@@ -144,10 +153,10 @@ pub use aureole_core::{
     Buttons, GestureInput, Ime, ImePurpose, ImeRequest, InputEvent, InputKind, Key, KeyInput, KeyText, Modifiers, NamedKey, PhysicalKey, PointerId, PointerInput, PointerKind,
     TextInputState, WheelDelta, WheelInput,
     // 属性的值、响应式
-    IntoProp, Prop, Effect, Memo, Scope, Signal, StoredValue, batch, detached, effect, flush_effects, live_node_count, memo, on_cleanup, signal, stored_value, untracked,
+    IntoProp, Prop, Effect, Memo, OwnedScope, Scope, Signal, StoredValue, batch, detached, effect, flush_effects, live_node_count, memo, on_cleanup, signal, stored_value, untracked,
     // 颜色、滚动、虚拟列表、样式的值、画布
     Color, WideColor, decode_srgb, encode_srgb, ElementHandle, ScrollHandle, scroll, scroll_x, scroll_y, scroll_y_fit,
-    IntoListSource, ListReader, ListSource, Measured, IntoRowHeights, RowHeights, measured, virtual_list,
+    IntoListSource, ListReader, ListSource, Measured, IntoRowHeights, RowHeights, measured, virtual_list, virtual_text_list,
     Align, Direction, Justify, Rect, Shadow, Shadows, Canvas, CanvasHits, CanvasImageStyle, CanvasTextMetrics, CanvasTextStyle, Drawing, canvas, Waveform, WaveformFrame, WaveformStats, WaveformError, FrameStats, without_animation,
     // 元素种类：自己定义带内容的元素（见 `kinds` 模块）
     ElementKind,
@@ -234,18 +243,16 @@ pub mod media {
     pub use media::*;
 }
 
-// 基础控件
-pub use controls::{
-    Calendar, CalendarState, CalendarTexts, Checkbox, CheckboxState, ColorFormat, ColorPanel, ColorPicker, ColorState, ColorTexts, DatePicker, FilePicker,
-    FileState, FileTexts, FileValue, Label, NumberField, NumberState, PickerValue, ProgressBar, RadioGroup, RadioState, Segmented, Select, SelectState,
-    Slider, SliderState, SortOrder, Switch, SwitchState, Table, TableCell, TableColumn, TableError, TableRange, TableSelection, TableSort, TableState, TimePicker, TimeState, TimeTexts, button,
-    calendar, checkbox, color_panel_view, color_picker, date_picker, file_picker, label, number_field, progress_bar, radio_group, segmented, select, slider,
-    switch, table, time_picker,
-};
+// 基础控件只在 controls 维护公开清单。动作按钮需要显式导入。
+pub use controls::{action_button, prelude::*};
+
+// 嵌入宿主使用核心的响应式外观状态；原生应用还会在首次读取时安装系统后端。
+#[cfg(not(feature = "native"))]
+pub use aureole_core::{appearance, is_motion_reduced, system_appearance, system_accent_color};
 
 #[cfg(feature = "native")]
 pub use runtime::{
-    App, Capabilities, CloseRequest, ColorOutput, DisplayColor, FileDialog, PhotoPicker, Share, take_photo, KeepAwake, Orientation, SecretError, Secrets, keep_awake, set_badge, set_orientation, GlobalShortcut, GlobalShortcutError, global_shortcut, LaunchAtLoginError, launches_at_login, set_launch_at_login, BiometricError, BiometricKind, Biometrics, Location, LocationError, LocationWatch, Position, FrameClockKind, GpuError, GpuPreference, GpuRequirements, GroupCacheStats, Haptic, Notification, OpenRequest, OpenSource, PresentMode, accept_drop_format,
+    App, Capabilities, CloseReason, CloseRequest, ColorOutput, DisplayColor, FileDialog, PhotoPicker, Share, take_photo, KeepAwake, Orientation, SecretError, Secrets, keep_awake, set_badge, set_orientation, GlobalShortcut, GlobalShortcutError, global_shortcut, LaunchAtLoginError, launches_at_login, set_launch_at_login, BiometricError, BiometricKind, Biometrics, Location, LocationError, LocationWatch, Position, FrameClockKind, GpuError, GpuPreference, GpuRequirements, GroupCacheStats, Haptic, Notification, OpenRequest, OpenSource, PresentMode, accept_drop_format,
     PageSetup, PlatformError, PrintJob, PrintOutcome, SingleInstance, TitleBar, Window, WindowHandle, WindowMaterial, beep, capabilities, clipboard, current_window, display_color, displays, group_cache_stats, haptic, notify,
     open_path, open_url, quit, resource_dir, is_low_power_mode, is_motion_reduced, preferred_language, reveal_path, set_group_cache_budget, system_accent_color, system_appearance, appearance, windows,
 };
@@ -304,7 +311,7 @@ pub mod performance {
     pub use aureole_core::performance::{FrameTimes, percentile, set_frame_recording, take_frame_times};
     pub use runtime::{InputLatency, InputLatencySample};
     pub use runtime::performance::{
-        GpuBackend, GpuInfo, GpuKind, GpuMemory, Usage, event_loop_wakeup_count, first_present, gpu_info, gpu_memory, scheduled_wakeup_count, since_start, usage,
+        GpuBackend, GpuInfo, GpuKind, GpuMemory, RenderHealth, Usage, event_loop_wakeup_count, first_present, gpu_info, gpu_memory, render_health, scheduled_wakeup_count, since_start, usage,
     };
 }
 
@@ -351,12 +358,10 @@ pub mod prelude {
     // 应用和窗口
     #[cfg(feature = "native")]
     pub use runtime::{App, Window, WindowHandle, current_window};
-    // 系统设置：先装上平台的实现再读（同门面上的同名函数）
-    #[cfg(feature = "native")]
-    pub use runtime::{appearance, is_motion_reduced, system_appearance};
+    pub use super::{appearance, is_motion_reduced, system_appearance};
     // 选 GPU 和呈现方式（`App::gpu`、`App::gpu_requirements`、`Window::present_mode`）
     #[cfg(feature = "native")]
     pub use runtime::{GpuPreference, GpuRequirements, PresentMode};
     // 外观（`App::theme`）
-    pub use aureole_core::theme::Theme;
+    pub use aureole_core::{DesignToken, SelectorGroup, theme::{StyleMode, Theme}};
 }

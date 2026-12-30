@@ -7,12 +7,14 @@
 //!
 //! 成员：子孙里的文字（`text`、`rich_text`），不用逐个写 `.selectable(true)`；可点击、能获得焦点的元素
 //! （按钮这类）里面的字、输入框、嵌套的另一个选择根不算。成员表按需重算（树的结构变了之后第一次用到时）。
-//! 虚拟列表滚出去的行卸载了：不在成员里；选区一端所在的行卸载后，整个选区清空。
+//! 普通列表只知道挂载着的文字。虚拟文字列表按稳定行键保存选区，复制时按逻辑范围读取。
 //!
 //! 键盘（按着 Shift 的移动键）从活动端扩展、收缩选区，单独一段可选中的文字走同一套（只有一段的成员表）。哪个键往哪走、
 //! 一段之内怎么走和输入框共用（`editor/motion.rs`）。这里只有段和段之间：左右到段的边上接着下一段，上下按布局坐标找
 //! 下一排的行。没有选区时不处理，按键照常往外传。上下移动保持的横坐标记在树上（一个窗口只有一个焦点），活动端
 //! 被别的操作挪走之后对不上，自然作废。选区一端挨着行内元素时的位置按元素那一列算（`text/inline.rs`）。
+
+mod virtual_text;
 
 use std::mem;
 use std::ops::Range;
@@ -45,6 +47,7 @@ enum Spot {
 
 /// 一个选择根
 struct SelectionRoot {
+    logical: Option<Box<virtual_text::Logical>>,
     node: NodeId,
     /// 成员：里面的文字，按树的顺序；`version` 是算它时树的结构版本
     members: Vec<NodeId>,
@@ -64,7 +67,7 @@ struct SelectionRoot {
 
 impl SelectionRoot {
     fn new(node: NodeId) -> Self {
-        Self { node, members: Vec::new(), version: u64::MAX, anchor: None, focus: None, focus_side: Affinity::Downstream, unit: None, painted: None, painted_pass: 0 }
+        Self { logical: None, node, members: Vec::new(), version: u64::MAX, anchor: None, focus: None, focus_side: Affinity::Downstream, unit: None, painted: None, painted_pass: 0 }
     }
 }
 
@@ -107,6 +110,9 @@ impl Tree {
 
     /// 文字所在的选择根（下标）：往上找，先遇到选择根就是它，先遇到挡住的元素（按钮）就不在选择根里
     pub(super) fn selection_root_of(&self, id: NodeId) -> Option<usize> {
+        if self.selection_roots.parked(id) {
+            return self.selection_roots.list.iter().position(|s| s.node == id);
+        }
         if self.selection_roots.list.is_empty() || self.blocks_selection(id) {
             return None;
         }
@@ -160,11 +166,14 @@ impl Tree {
 
     /// 选择根里的文字被按下、拖动（`window` 是窗口坐标）
     pub(super) fn selection_root_pointer(&mut self, ri: usize, id: NodeId, window: [f32; 2], action: PointerAction) {
+        self.restore_virtual_selection();
         self.refresh_members(ri);
+        let keep_anchor = matches!(action, PointerAction::Drag | PointerAction::Press { clicks: 1, extend: true });
         match action {
             PointerAction::Press { clicks, extend } => self.selection_root_press(ri, id, window, clicks, extend),
             PointerAction::Drag => self.selection_root_drag(ri, window),
         }
+        self.remember_ends(ri, keep_anchor);
         self.apply_selection_root(ri, true);
     }
 
@@ -269,6 +278,7 @@ impl Tree {
     /// ⌘A：选中选择根里的全部文字
     fn selection_root_select_all(&mut self, ri: usize) {
         self.refresh_members(ri);
+        if self.select_all_rows(ri) { return; }
         let members = &self.selection_roots.list[ri].members;
         let (Some(&first), Some(&last)) = (members.first(), members.last()) else { return };
         let len = self.text_block(last).map_or(0, |b| b.shown_len());
@@ -291,7 +301,7 @@ impl Tree {
     fn apply_selection_root(&mut self, ri: usize, whole: bool) {
         let key = layer_key(self.selection_roots.list[ri].node);
         let pass = self.layout.passes();
-        let whole = whole || mem::replace(&mut self.selection_roots.list[ri].painted_pass, pass) != pass;
+        let whole = mem::replace(&mut self.selection_roots.list[ri].painted_pass, pass) != pass || whole;
         let span = self.selection_root_span(ri);
         if span.is_none() {
             // 一端卸载了（虚拟列表滚出去的行）：整个选区清空
@@ -343,6 +353,9 @@ impl Tree {
 
     /// ⌘C 要复制的：各段选中的部分按顺序连起来。上下排的段之间换行，并排的（同一行里的几段文字）用制表符隔开
     fn selection_root_text(&self, ri: usize) -> Option<String> {
+        if let Some(logical) = &self.selection_roots.list[ri].logical {
+            return reactive::untracked(|| logical.copy());
+        }
         let ((lo, _), (hi, _)) = self.selection_root_span(ri)?;
         let mut text = String::new();
         let mut previous: Option<NodeId> = None;
@@ -383,6 +396,7 @@ impl Tree {
     fn forget_selection_root_ends(&mut self) {
         for ri in 0..self.selection_roots.list.len() {
             let entry = &self.selection_roots.list[ri];
+            if entry.logical.is_some() { continue; }
             let gone = |end: Option<End>| end.is_some_and(|(id, _)| !self.nodes.contains_key(id));
             if gone(entry.anchor) || gone(entry.focus) {
                 let entry = &mut self.selection_roots.list[ri];
@@ -394,7 +408,9 @@ impl Tree {
 
     /// 绘制时：有焦点的文字所在的选择根（选区画成有焦点的颜色）
     pub(super) fn focused_selection_root(&self) -> Option<u64> {
-        self.text_block(self.router.focused()?)?.selection_root
+        let id = self.router.focused()?;
+        if self.selection_roots.parked(id) { return Some(layer_key(id)); }
+        self.text_block(id)?.selection_root
     }
 
     // ---- 键盘 ----
@@ -422,6 +438,7 @@ impl Tree {
     }
 
     fn extend_selection_root(&mut self, ri: usize, motion: Motion) -> bool {
+        self.restore_virtual_selection();
         self.refresh_members(ri);
         if self.selection_root_span(ri).is_none() {
             // 没有选区，或者一端已经不是成员了（挪进了按钮里）：有的话清掉
@@ -446,6 +463,7 @@ impl Tree {
         entry.members = members;
         let Some((to_node, to)) = moved else { return true };
         (entry.focus, entry.focus_side, entry.unit) = (Some((to_node, to.index())), to.affinity(), None);
+        self.remember_ends(ri, true);
         self.apply_selection_root(ri, false);
         self.reveal_selection_end(to_node, to);
         true

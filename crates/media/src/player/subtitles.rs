@@ -115,7 +115,8 @@ impl Player {
         let generation = self.inner.generation.get();
         let file = aureole_core::FileDialog::new().title("打开字幕").file_filter("字幕", crate::SUBTITLE_EXTENSIONS).pick_file().await;
         if let Some(path) = file {
-            let docs = aureole_core::spawn_blocking(move || read_subtitles(&path)).await?;
+            let Ok(docs) = aureole_core::spawn_blocking(move || read_subtitles(&path)).await else { return Ok(()) };
+            let docs = docs?;
             if self.inner.generation.get() == generation {
                 self.attach_subtitles(slot, docs);
             }

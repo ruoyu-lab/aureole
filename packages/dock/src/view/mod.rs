@@ -3,21 +3,22 @@
 //! `popout`（独立系统窗口的同步与窗口里的视图）、`overlay`（拖放预览、跟手浮标与键盘菜单浮层）。
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use aureole::prelude::*;
 use aureole::{
-    Builtin, DragEvent, Effect, KeyEvent,
-    PointerEvent, Rect, current_window, memo,
+    Builtin, DragEvent, Effect, HitTest, KeyEvent,
+    PointerEvent, Property, Rect, Tween, current_window, memo,
     on_cleanup, signal,
 };
 use aureole_kit::Menu;
 
 use crate::options::DockMenuContext;
-use crate::controller::{Dock, GroupHandle, PanelHandle, floating_border_inset, group_border_inset, panel_content_rect};
+use crate::controller::{Dock, GroupHandle, PanelHandle, floating_border_inset, group_border_inset};
 use crate::drag::on_root_drag;
 use crate::interaction::{ResizeEdge, Surface, mounted_panels};
 use crate::menus::DockMenuHook;
-use crate::model::{DockRect, GroupLocation, PanelState};
+use crate::model::{DockRect, PanelState};
 use crate::ops;
 use crate::parts;
 
@@ -75,6 +76,7 @@ pub struct DockView {
     render_empty: Option<EmptyViewFn>,
     menu_hook: Option<DockMenuHook>,
     styles: DockStyles,
+    group_motion: Duration,
     after: Vec<Box<dyn FnOnce(Element) -> Element>>,
 }
 
@@ -92,11 +94,20 @@ pub fn dock_view<V: View>(dock: Dock, render_panel: impl Fn(PanelHandle) -> V + 
         render_empty: None,
         menu_hook: None,
         styles: DockStyles::default(),
+        group_motion: Duration::ZERO,
         after: Vec::new(),
     }
 }
 
 impl DockView {
+    /// 收起或恢复主网格的一组时，其余组过渡到新位置的时长，默认立即到位。
+    /// 那一组在过渡期间停在原处，由相邻组的边缘盖住或让开，内容不会随高度重排。
+    /// 系统打开"减少动态效果"时立即到位，拖动分隔线和改变窗口大小始终跟手。
+    pub fn group_motion(mut self, duration: Duration) -> Self {
+        self.group_motion = duration;
+        self
+    }
+
     /// 覆写工作台根容器（[`parts::ROOT`]）的实例级样式（同步应用于衍生的独立系统窗口）。
     pub fn style(mut self, style: &Style) -> Self {
         self.styles.root = self.styles.root.extend(style);
@@ -207,7 +218,8 @@ impl DockView {
 
     /// 构建成 [`Element`]。通常无需手动调用，直接放进 `.child(..)` 即可。
     pub fn build(self) -> Element {
-        let DockView { dock, render_panel, render_tab, render_group_actions, render_ghost, render_empty, menu_hook, styles, after } = self;
+        let DockView { dock, render_panel, render_tab, render_group_actions, render_ghost, render_empty, menu_hook, styles, group_motion, after } = self;
+        dock.inner.group_motion.set(group_motion);
         let slots = Rc::new(RenderSlots { render_panel, render_tab, render_group_actions, render_ghost, render_empty, menu_hook, styles });
 
         // 0. 登记主工作台所在窗口句柄，供跨窗实时拖出/拖回做屏幕坐标映射
@@ -244,7 +256,15 @@ impl DockView {
         };
         let grid_group_ids = {
             let d = dock.clone();
-            memo(move || d.inner.solution.with(|sol| sol.groups.iter().map(|g| g.id.clone()).collect::<Vec<_>>()))
+            memo(move || {
+                let mut ids = d.inner.solution.with(|sol| sol.groups.iter().map(|g| g.id.clone()).collect::<Vec<_>>());
+                d.inner.reveal.with(|r| {
+                    if let Some(gone) = r.as_ref().and_then(|r| r.leaving.as_ref()).filter(|g| !ids.contains(&g.id)) {
+                        ids.push(gone.id.clone());
+                    }
+                });
+                ids
+            })
         };
         let sash_keys = {
             let d = dock.clone();
@@ -269,7 +289,7 @@ impl DockView {
         };
         let mounted_panel_ids = {
             let d = dock.clone();
-            memo(move || mounted_panels(&d.inner.state.get(), &Surface::Main, d.inner.options.get().render_mode))
+            memo(move || d.inner.state.with(|s| mounted_panels(s, &Surface::Main, d.inner.options.with(|o| o.render_mode))))
         };
 
         // 4. 拖放高亮预览与浮标覆盖层（passthrough = true，绝不阻挡指针命中）
@@ -301,6 +321,8 @@ impl DockView {
         let d_esc = dock.clone();
         let d_root_drag = dock.clone();
         let d_stale = dock.clone();
+        let d_reveal = dock.clone();
+        let d_reveal_view = dock.clone();
 
         let root = rect()
             .name("dock:root")
@@ -318,6 +340,10 @@ impl DockView {
                     e.prevent_builtin(Builtin::DISMISS);
                 }
             })
+            .child_keyed(
+                move || d_reveal.inner.reveal.with(|r| r.as_ref().map(|r| (r.group.clone(), r.leaving.is_some()))),
+                move |active: Option<(String, bool)>| if active.is_some() { build_reveal_driver(&d_reveal_view) } else { rect().position(px(0.0), px(0.0)).size(0, 0) },
+            )
             // 层 0：空状态
             .child_when(move || is_empty.get(), move || build_empty_view(&d_empty, &slots_empty))
             // 层 10/20：主网格组框架与标签栏
@@ -370,6 +396,29 @@ impl View for DockView {
     }
 }
 
+/// 用一个看不见的元素的宽度过渡来推进进度：跟着统一动画时钟，暂停、慢放和测试里的虚拟时间都照样生效
+fn build_reveal_driver(dock: &Dock) -> Element {
+    const SPAN: f32 = 1000.0;
+    let inner = dock.inner.clone();
+    let started = signal(false);
+    let bounds = signal(Rect::default());
+    Effect::new(move || {
+        let t = (bounds.get().width / SPAN).clamp(0.0, 1.0);
+        inner.reveal_progress.set_if_changed(t);
+        if t >= 1.0 {
+            inner.reveal.set(None);
+        }
+    });
+    rect()
+        .position(px(-2.0 * SPAN), px(0.0))
+        .height(1)
+        .width(move || if started.get() { SPAN } else { 0.0 })
+        .transition(Property::Width, Tween::new(dock.inner.group_motion.get()).ease_out())
+        .hit_test(HitTest::None)
+        .report_bounds(bounds)
+        .on_mount(move || started.set(true))
+}
+
 fn build_empty_view(dock: &Dock, slots: &Rc<RenderSlots>) -> Element {
     let inner = if let Some(custom) = &slots.render_empty {
         custom()
@@ -396,31 +445,35 @@ fn build_keepalive_panel_slot(dock: Dock, slots: Rc<RenderSlots>, panel_id: Stri
     let slot_geometry = {
         let d = dock.clone();
         let pid = panel_id.clone();
-        memo(move || {
-            let layout = d.inner.state.get();
-            let sol = d.inner.solution.get();
-            let pop_sols = d.inner.popout_solutions.get();
-            let opts = d.inner.options.get();
-            let group = ops::group_of_panel(&layout, &pid)?;
-            if group.active.as_deref() != Some(pid.as_str()) || !ops::is_group_visible(&layout, &group.id) {
+        memo(move || d.inner.state.with(|layout| {
+            let entry = ops::locate_panel(layout, &pid)?;
+            if entry.group.active.as_ref() != Some(&pid) {
                 return None;
             }
-            let rect = panel_content_rect(&layout, &sol, &pop_sols, &opts, &pid)?;
-            let metrics = parts::reactive_metrics();
-            let (z, radius) = match ops::location_of(&layout, &group.id)? {
-                GroupLocation::Grid => {
-                    let z = if layout.maximized.as_deref() == Some(group.id.as_str()) { 22 } else { 12 };
-                    (z, (opts.resolved_group_radius(&metrics) - group_border_inset(&opts)).max(0.0))
-                }
-                GroupLocation::Floating => {
-                    let idx = layout.floating.iter().position(|f| f.group.id == group.id).unwrap_or(0) as i32;
-                    let r = (metrics.panel_radius - floating_border_inset(&opts)).max(0.0);
-                    (100 + idx * 10 + 2, r)
-                }
-                GroupLocation::Popout => return None,
-            };
-            Some((rect, z, radius))
-        })
+            let reveal = d.inner.reveal.with(|r| r.clone().filter(|r| r.group == entry.group.id));
+            if reveal.as_ref().is_none_or(|r| r.leaving.is_none()) && !entry.visible(layout) {
+                return None;
+            }
+            d.inner.options.with(|opts| {
+                let metrics = parts::reactive_metrics();
+                let (z, radius) = match entry.owner {
+                    ops::Owner::Grid => {
+                        let z = if reveal.is_some() { 9 } else if layout.maximized.as_ref() == Some(&entry.group.id) { 22 } else { 12 };
+                        (z, (opts.resolved_group_radius(&metrics) - group_border_inset(opts)).max(0.0))
+                    }
+                    ops::Owner::Floating(index, _) => {
+                        (100 + index as i32 * 10 + 2, (metrics.panel_radius - floating_border_inset(opts)).max(0.0))
+                    }
+                    ops::Owner::Popout(_) => return None,
+                };
+                let rect = if matches!(entry.owner, ops::Owner::Grid) {
+                    d.shown_groups().into_iter().find(|g| g.id == entry.group.id)?.content
+                } else {
+                    d.inner.solution.with(|sol| crate::interaction::located_rect(layout, sol, opts, entry))?
+                };
+                Some((rect, z, radius))
+            })
+        }))
     };
 
     let panel_title = {

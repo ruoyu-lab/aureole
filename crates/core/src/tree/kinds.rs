@@ -200,8 +200,9 @@ impl Tree {
     }
 
     fn tick_kind(&mut self, id: NodeId, now: f64, focused: bool) {
+        let anim_seconds = self.anim.time();
         let Some(kind) = self.nodes.element_kind_mut(id) else { return };
-        let dirty = kind.tick(&TickContext { seconds: now, focused });
+        let dirty = kind.tick(&TickContext { seconds: now, anim_seconds, focused });
         if !dirty.is_empty() {
             self.apply_dirty(id, dirty);
         }

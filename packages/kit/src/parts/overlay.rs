@@ -21,7 +21,7 @@ pub mod dialog {
             .radius(overlay_radius(m))
             .background(tone(|p| p.surface))
             .shadow(m.overlay_shadow)
-    });
+    }).unstyled(crate::parts::overlay_surface);
     /// 自定义内容对话框外框（头部 + 滚动内容 + 底部动作条）
     pub static CUSTOM: Part = Part::new("kit.dialog.custom", |m: &Metrics| {
         Style::new()
@@ -30,7 +30,7 @@ pub mod dialog {
             .border(1, tone(|p| p.line))
             .shadow(m.overlay_shadow)
             .clip(true)
-    });
+    }).unstyled(crate::parts::overlay_surface);
     /// 自定义对话框顶部标题栏
     pub static HEADER: Part = Part::new("kit.dialog.header", |m| {
         Style::new()
@@ -75,7 +75,7 @@ pub mod popover {
             .shadow(m.overlay_shadow)
             .color(tone(|p| p.text))
             .font_size(m.font_size)
-    });
+    }).unstyled(crate::parts::overlay_surface);
 }
 
 /// 轻提示（[`crate::toast`]、[`crate::Toast`]）
@@ -103,7 +103,7 @@ pub mod toast {
             .color(tone(|p| p.background))
             .font_size(m.font_size - 1.0)
             .shadow(m.overlay_shadow)
-    });
+    }).unstyled(crate::parts::overlay_surface);
     /// 强调语义轻提示（叠在 `ROOT` 之上）
     pub static TONE_ACCENT: Part = Part::new("kit.toast.tone_accent", |_| {
         Style::new().background(tone(|p| p.surface)).color(tone(|p| p.text)).border(1, tone(|p| p.accent))
@@ -158,7 +158,7 @@ pub mod drawer {
     use super::*;
 
     /// 整块：贴着窗口右边，从上到下。宽度由 `Drawer::width` 定
-    pub static ROOT: Part = Part::new("kit.drawer", |m: &Metrics| Style::new().max_width(pct(100)).background(tone(|p| p.surface)).shadow(m.overlay_shadow));
+    pub static ROOT: Part = Part::new("kit.drawer", |m: &Metrics| Style::new().max_width(pct(100)).background(tone(|p| p.surface)).shadow(m.overlay_shadow)).unstyled(crate::parts::overlay_surface);
     /// 顶上：标题、说明、叉
     pub static HEADER: Part = Part::new("kit.drawer.header", |m| Style::new().shrink(0).padding_left(lerp(m, 20.0, 28.0)).padding_right(16).padding_top(lerp(m, 14.0, 18.0)).padding_bottom(6).gap(12).align(Align::Center));
     /// 标题
@@ -187,7 +187,7 @@ pub mod menu {
             .shadow(m.overlay_shadow)
             .color(tone(|p| p.text))
             .font_size(m.font_size)
-    });
+    }).unstyled(crate::parts::overlay_surface);
     /// 一项：悬停、键盘焦点在上面或子菜单展开（`selected`）时铺中性的底（内圆角与菜单框同心）
     pub static ITEM: Part = Part::new("kit.menu.item", |m| {
         let faded = m.disabled_opacity;
@@ -230,7 +230,7 @@ pub mod palette {
     /// 整块：窗口上方中间
     pub static ROOT: Part = Part::new("kit.palette", |m: &Metrics| {
         Style::new().width(560).max_width(pct(100)).radius(overlay_radius(m)).background(tone(|p| p.surface)).border(1, tone(|p| p.line)).shadow(m.overlay_shadow).clip(true)
-    });
+    }).unstyled(crate::parts::overlay_surface);
     /// 顶上输入的一行
     pub static SEARCH: Part = Part::new("kit.palette.search", |m| Style::new().height(lerp(m, 40.0, 48.0)).shrink(0).padding_x(lerp(m, 12.0, 16.0)).gap(10).align(Align::Center));
     /// 输入框：没有自己的底和描边
@@ -263,7 +263,7 @@ pub mod palette {
             .color(tone(|p| p.text))
             .font_size(m.font_size)
             .selected(|s| s.background(tone(|p| p.fill)))
-    });
+    }).unstyled(crate::parts::selection);
     /// 命令的图标
     pub static ICON: Part = Part::new("kit.palette.icon", |_| Style::new().size(16, 16).shrink(0).align(Align::Center).justify(Justify::Center).color(tone(|p| p.muted)));
     /// 命令的名字

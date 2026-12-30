@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::ops;
 
-use super::{Dock, panel_content_rect};
+use super::Dock;
 
 pub(super) type ChangeListener = Rc<dyn Fn(&LayoutState)>;
 pub(super) type PanelListener = Rc<dyn Fn(&PanelState)>;
@@ -149,50 +149,48 @@ impl Dock {
     }
 
     pub(super) fn sync_hosts_initial(&self) {
-        let layout = self.inner.state.get_untracked();
-        let visible = ops::visible_panels(&layout);
-        let active = ops::active_panel_of(&layout);
-        let mut hosts = self.inner.hosts.borrow_mut();
-        for id in layout.panels.keys() {
-            let loc = ops::group_of_panel(&layout, id).and_then(|g| ops::location_of(&layout, &g.id));
-            hosts.insert(
-                id.clone(),
-                PanelHost {
-                    last_visible: visible.contains(id),
-                    last_active: active == Some(id.as_str()),
-                    last_location: loc,
-                    ..Default::default()
-                },
-            );
-        }
+        self.inner.state.with_untracked(|layout| self.sync_panel_host_states(layout));
     }
 
     pub(super) fn sync_panel_host_states(&self, layout: &LayoutState) {
-        let visible = ops::visible_panels(layout);
         let active = ops::active_panel_of(layout);
         let mut hosts = self.inner.hosts.borrow_mut();
         hosts.retain(|id, _| layout.panels.contains_key(id));
-        for id in layout.panels.keys() {
-            let loc = ops::group_of_panel(layout, id).and_then(|g| ops::location_of(layout, &g.id));
-            let host = hosts.entry(id.clone()).or_default();
-            host.last_visible = visible.contains(id);
-            host.last_active = active == Some(id.as_str());
-            host.last_location = loc;
-        }
+        ops::each_group(layout, |entry| {
+            let visible = entry.visible(layout);
+            for id in &entry.group.panels {
+                let host = hosts.entry(id.clone()).or_default();
+                host.last_visible = visible && entry.group.active.as_ref() == Some(id);
+                host.last_active = active == Some(id.as_str());
+                host.last_location = Some(entry.location());
+            }
+        });
     }
 
     pub(super) fn emit_panel_sizes(&self, layout: &LayoutState) {
-        let sol = self.inner.solution.get_untracked();
-        let pop_sols = self.inner.popout_solutions.get_untracked();
-        let opts = self.inner.options.get_untracked();
+        // 同组面板共享内容区域。先算每组，再按面板编号派发，允许回调重入。
+        let mut sizes = BTreeMap::new();
+        self.inner.solution.with_untracked(|grid| {
+            self.inner.popout_solutions.with_untracked(|popouts| {
+                self.inner.options.with_untracked(|opts| {
+                    ops::each_group(layout, |entry| {
+                        let solution = match entry.owner {
+                            ops::Owner::Popout(win) => popouts.get(&win.id).unwrap_or(grid),
+                            _ => grid,
+                        };
+                        let size = crate::interaction::located_rect(layout, solution, opts, entry).map_or(DockSize::ZERO, |r| r.size());
+                        for id in &entry.group.panels {
+                            sizes.insert(id.as_str(), size);
+                        }
+                    });
+                });
+            });
+        });
         let mut pending: Vec<(Vec<SizeListener>, DockSize)> = Vec::new();
         {
             let mut hosts = self.inner.hosts.borrow_mut();
             for (id, host) in hosts.iter_mut() {
-                if !layout.panels.contains_key(id) {
-                    continue;
-                }
-                let size = panel_content_rect(layout, &sol, &pop_sols, &opts, id).map_or(DockSize::ZERO, |r| r.size());
+                let Some(&size) = sizes.get(id.as_str()) else { continue };
                 if (size.width - host.last_size.width).abs() > 0.25 || (size.height - host.last_size.height).abs() > 0.25 {
                     host.last_size = size;
                     if !host.resize.is_empty() {
@@ -202,9 +200,7 @@ impl Dock {
             }
         }
         for (listeners, size) in pending {
-            for f in listeners {
-                f(size);
-            }
+            for f in listeners { f(size); }
         }
     }
 
@@ -254,7 +250,7 @@ impl Dock {
                             f(panel);
                         }
                     }
-                    if let (Some(from_g), Some(to_g)) = (ops::group_of_panel(previous, id), ops::group_of_panel(next, id))
+                    if !on_move.is_empty() && let (Some(from_g), Some(to_g)) = (ops::group_of_panel(previous, id), ops::group_of_panel(next, id))
                         && let (Some(from_loc), Some(to_loc)) = (ops::location_of(previous, &from_g.id), ops::location_of(next, &to_g.id))
                         && (from_g.id != to_g.id || from_loc != to_loc)
                     {

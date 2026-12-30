@@ -688,9 +688,11 @@ impl Globe3DChart {
                     .gap(4)
                     .padding_x(5)
                     .padding_y(2)
-                    .radius(4)
+                    .radius(if aureole::theme::is_unstyled() { 0 } else { 4 })
                     .background(move || {
-                        if palette().background.is_dark() || aureole::appearance() == Appearance::Dark {
+                        if aureole::theme::is_unstyled() {
+                            palette().surface
+                        } else if palette().background.is_dark() || aureole::appearance() == Appearance::Dark {
                             Color::rgba(16, 20, 28, 0.78)
                         } else {
                             Color::rgba(255, 255, 255, 0.88)

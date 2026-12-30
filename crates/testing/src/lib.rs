@@ -21,7 +21,8 @@ use render::Gpu;
 use scene::{Angle, AtlasUpdate, Color, DisplayList, LayerTransform, Quad, Viewport};
 
 use aureole_core::host::{self, Compositor, DragOutRequest, HostWindow, IDLE_FRAMES, Recorder, RenderFrame, WindowHost, WindowTree};
-use aureole_core::internal::{Chord, Recording, TreeProbe, animation_time_at, restart_virtual_time, set_virtual_time, settle as settle_tasks, wait_image_idle};
+use aureole_core::Chord;
+use aureole_core::internal::{Recording, TreeProbe, animation_time_at, restart_virtual_time, set_virtual_time, settle as settle_tasks, wait_image_idle};
 use aureole_core::kinds::NextFrame;
 use aureole_core::testing::{Source, typed};
 use aureole_core::{
@@ -277,6 +278,10 @@ impl Harness {
     /// 不受同一个线程里之前的测试工具影响。`view` 在调用之前就构建好了，构建时建的定时器也一样：
     /// 还没到期的定时器跟着时钟一起拨回去，剩下的等待时间不变，和先拨好钟再构建视图一样
     pub fn new(width: f32, height: f32, view: impl View) -> Self {
+        Self::mount(width, height, view, false)
+    }
+
+    fn mount(width: f32, height: f32, view: impl View, capture_styles: bool) -> Self {
         // 虚拟时间归零：定时器表和时钟是线程局部的，先建的测试工具会把时钟留在它推进到的地方。
         // 参数里构建视图时建的定时器是按旧的时钟定的到期时间，一起挪过来
         restart_virtual_time();
@@ -288,12 +293,13 @@ impl Harness {
         aureole_core::host::set_motion_reduced(false);
         aureole_core::host::set_system_accent_color(None);
         let tree = WindowTree::new([width, height]);
+        let probe = TreeProbe::new(&tree);
+        if capture_styles { probe.enable_style_report(); }
         let scope = Scope::new();
         scope.run(|| {
             tree.attach_metrics(None);
             tree.mount(view.into_element());
         });
-        let probe = TreeProbe::new(&tree);
         let headless = Headless {
             probe: probe.clone(),
             compositor: RefCell::new(Compositor::new(Some(tree.handback()))),
@@ -541,7 +547,14 @@ impl Harness {
         while self.time.get() + self.frame_seconds.get() <= end + 1e-9 {
             if quiet < IDLE_FRAMES {
                 let stats = self.frame();
-                if stats.laid_out || stats.repainted || self.wants_frames() {
+                let next = self.next_frame();
+                if matches!(next, NextFrame::At(_)) {
+                    // 只有按时刻唤醒的帧（带上限的动画、插入点闪烁）：立刻进入等待，不空转 8 帧
+                    quiet = IDLE_FRAMES;
+                    still = None;
+                    continue;
+                }
+                if stats.laid_out || stats.repainted || next == NextFrame::Continuous {
                     quiet = 0;
                     still = None;
                     continue;
@@ -1106,6 +1119,11 @@ impl Harness {
         self.send(InputKind::Ime(Ime::Commit(text.to_owned())));
     }
 
+    /// 听写、自动纠错替换指定字节范围的文字（走 `TextInputClient::replace_range`）
+    pub fn ime_replace_range(&self, range: std::ops::Range<usize>, text: &str) {
+        self.send(InputKind::Ime(Ime::ReplaceRange { range, text: text.to_owned() }));
+    }
+
     /// 所有输入框累计整形过多少段（输入框按段排版，编辑时只重排改动的那一段）
     pub fn shaped_paragraph_count(&self) -> usize {
         self.probe.shaped_paragraph_count()
@@ -1325,7 +1343,7 @@ impl Harness {
 
     /// 按一个组合键，写法同 [`aureole_core::shortcut`]（`"CmdOrCtrl+K"`、`"Shift+Tab"`、`"Escape"`）；返回是否被处理
     pub fn chord(&self, chord: &str) -> bool {
-        let (key, modifiers) = Chord::parse(chord).unwrap_or_else(|| panic!("组合键写法不对：{chord}")).key();
+        let (key, modifiers) = Chord::parse(chord).unwrap_or_else(|| panic!("组合键写法不对：{chord}")).resolve();
         // 单个可打印字符（没有 Cmd / Ctrl）也带上输入的文字，和真实键盘一样
         let typed = match &key {
             Key::Character(c) if !modifiers.has_super() && !modifiers.has_control() => Some(c.to_string()),

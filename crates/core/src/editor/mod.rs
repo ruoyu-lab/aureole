@@ -368,6 +368,11 @@ impl EditorBlock {
         self.placeholder.invalidate();
     }
 
+    pub(crate) fn font_metrics(&self) -> [f32; 2] {
+        let style = self.doc.style();
+        [style.size, style.weight]
+    }
+
     pub fn line_height(&self) -> f32 {
         let style = self.doc.style();
         (style.size * style.line_height).ceil()

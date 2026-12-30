@@ -113,3 +113,9 @@ impl Cancel for crate::KeyUpListener {
         crate::KeyUpListener::cancel(self);
     }
 }
+
+impl Cancel for crate::GlobalShortcut {
+    fn cancel(self) {
+        crate::GlobalShortcut::cancel(self);
+    }
+}

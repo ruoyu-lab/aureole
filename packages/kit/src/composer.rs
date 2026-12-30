@@ -380,7 +380,12 @@ impl Composer {
                     .accessibility_role(Role::Button)
                     .accessibility_name(|| crate::texts::with_kit_texts(|t| t.stop.clone()))
                     .on_click(move || state.stop())
-                    .child(rect().size(9, 9).radius(2).background(aureole::theme::tone(|p| p.on_danger)))
+                    .child(if aureole::theme::is_unstyled() {
+                        // 停止标记继承按钮前景，不能在透明底上继续用反白色。
+                        path(VectorPath::svg("M0 0H9V9H0Z").view_box(0., 0., 9., 9.)).size(9, 9)
+                    } else {
+                        rect().size(9, 9).radius(2).background(aureole::theme::tone(|p| p.on_danger))
+                    })
             } else {
                 let can = move || state.can_submit();
                 row()

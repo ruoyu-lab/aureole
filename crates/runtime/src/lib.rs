@@ -17,6 +17,8 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 mod app;
+#[cfg(feature = "session")]
+pub mod session_store;
 pub mod clipboard;
 mod debug_log;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -28,12 +30,18 @@ pub mod gpu_surface;
 mod android;
 #[cfg(target_os = "android")]
 mod android_keys;
+#[cfg(target_os = "android")]
+mod edit_queue;
 #[cfg(target_os = "ios")]
 mod ios;
+#[cfg(target_os = "macos")]
+mod macos_accessibility;
 #[cfg(target_os = "ios")]
 mod ios_text;
 #[cfg(any(target_os = "ios", target_os = "android"))]
 mod ios_touch;
+#[cfg(any(target_os = "ios", target_os = "android"))]
+mod mobile;
 #[cfg(feature = "menus")]
 mod menu;
 mod native_window;
@@ -82,4 +90,4 @@ pub use render::{GpuError, GpuPreference, GpuRequirements, PresentMode};
 pub use platform::{Capabilities, FrameClockKind, PlatformError, TitleBar, WindowMaterial, resource_dir};
 pub use system::{appearance, beep, capabilities, displays, haptic, notify, open_path, open_url, is_low_power_mode, is_motion_reduced, preferred_language, reveal_path, system_accent_color, system_appearance};
 pub use latency::{InputLatency, InputLatencySample};
-pub use window::{CloseRequest, Window, WindowHandle, current_window, quit, windows};
+pub use window::{CloseReason, CloseRequest, Window, WindowHandle, current_window, quit, windows};

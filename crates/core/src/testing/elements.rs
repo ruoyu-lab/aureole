@@ -116,8 +116,10 @@ pub struct PaintInfo {
     pub background: crate::Fill,
     /// 文字和路径的颜色（继承之后的）
     pub color: crate::Fill,
-    /// 圆角半径
+    /// 圆角半径（左上角；四个角相同时等于全部四角，四角分别看 [`Self::radii`]）
     pub radius: f32,
+    /// 四个角的圆角半径：`[左上, 右上, 右下, 左下]`
+    pub radii: [f32; 4],
     /// 边框宽度
     pub border_width: f32,
     /// 边框颜色：纯色或渐变
@@ -182,4 +184,26 @@ pub struct ElementInfo {
     pub stack_order: i32,
     /// 声明的属性动画
     pub animations: Vec<AnimationInfo>,
+}
+
+/// 测试代理采集的同帧元素信息。只在显式请求调试报告的树内记录来源。
+#[doc(hidden)]
+pub struct StyleSnapshot {
+    pub info: ElementInfo,
+    pub tag: Option<String>,
+    pub part: Option<String>,
+    pub classes: Vec<String>,
+    pub sources: Vec<(&'static str, &'static str)>,
+    pub rules: Vec<CascadeRule>,
+}
+
+/// 选择器、条件和状态均命中的规则，按层叠顺序排列。
+#[doc(hidden)]
+pub struct CascadeRule {
+    pub selector: String,
+    pub depth: usize,
+    pub order: u32,
+    pub specificity: (u16, u16),
+    pub properties: Vec<&'static str>,
+    pub applied: Vec<&'static str>,
 }

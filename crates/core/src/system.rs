@@ -395,6 +395,8 @@ thread_local! {
     static ACCENT: Cell<Option<Signal<Option<Color>>>> = const { Cell::new(None) };
     /// [`with_appearance`] 期间固定的外观
     static FIXED: Cell<Option<Appearance>> = const { Cell::new(None) };
+    /// 有没有哪里用过 [`provide_appearance`]：没用过时不用沿作用域找
+    static HAS_LOCAL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// 这个线程的设置信号：第一次用到时建好，初值问 `detect`（读可能在某个作用域里：建在所有作用域之外，不随它释放）
@@ -449,11 +451,42 @@ pub fn appearance() -> Appearance {
     if let Some(fixed) = FIXED.with(Cell::get) {
         return fixed;
     }
+    if let Some(local) = local_appearance().and_then(|local| local.0.get()) {
+        return local;
+    }
     match mode {
         AppearanceMode::Light => Appearance::Light,
         AppearanceMode::Dark => Appearance::Dark,
         AppearanceMode::System => system_appearance(),
     }
+}
+
+/// 一棵子树自己的外观
+#[derive(Clone, Copy)]
+pub(crate) struct LocalAppearance(reactive::Memo<Option<Appearance>>);
+
+/// 当前作用域属于哪块自己定外观的子树
+pub(crate) fn local_appearance() -> Option<LocalAppearance> {
+    HAS_LOCAL.with(Cell::get).then(reactive::context).flatten()
+}
+
+/// 当前作用域和它里面以后建的一切按 `value` 的外观显示，不管应用是浅色还是深色：[`appearance`]、
+/// [`crate::theme::palette`]、样式表里的 `@media (dark)` 都读到它；返回 `None` 时跟应用一样。
+/// 在一个组件（或者 `child_keyed` 的闭包）里先调用它，再建里面的内容。预览、设计工具用它在浅色的应用里看深色的样子。
+/// 弹到外面的浮层也算在里面，窗口背景、系统控件不算
+///
+/// ```
+/// # use aureole::prelude::*;
+/// let dark = signal(true);
+/// let stage = column().child_keyed(|| (), move |_| {
+///     aureole::provide_appearance(move || dark.get().then_some(Appearance::Dark));
+///     text("在这里总是深色").color(|| aureole::theme::palette().text)
+/// });
+/// # let _ = stage;
+/// ```
+pub fn provide_appearance(value: impl Fn() -> Option<Appearance> + 'static) {
+    HAS_LOCAL.with(|on| on.set(true));
+    reactive::provide_context(LocalAppearance(reactive::memo(value)));
 }
 
 /// 在 `f` 期间 [`appearance`]（和按它选的 [`crate::theme::palette`]）固定读到 `appearance`，不管应用的外观设置。

@@ -31,7 +31,7 @@ pub mod message_feed {
             .font_weight(500.0)
             .hovered(|s| s.background(tone(|p| p.fill)))
             .pressed(|s| s.background(tone(|p| p.fill_pressed)))
-    });
+    }).unstyled(crate::parts::overlay_surface);
 }
 
 /// 自适应多行输入栏（[`crate::composer`]）

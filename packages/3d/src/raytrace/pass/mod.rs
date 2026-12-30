@@ -422,6 +422,61 @@ struct PtTargets {
     blit_bg_denoised: wgpu::BindGroup,
 }
 
+/// 加速结构同步的结果
+struct AccelSync {
+    rebind: bool,
+    instances_rebuilt: bool,
+    /// 运动实例（硬件）或整个场景（软件）的 BVH 根
+    tlas_bvh_root: u32,
+}
+
+/// 一帧路径追踪定下来的参数
+struct TraceParams {
+    size: [u32; 2],
+    target_samples: u32,
+    lens_radius: f32,
+    focus_dist: f32,
+    prev_camera: Camera3D,
+    camera_has_motion: bool,
+    /// 快门占帧间隔的比例；什么都没动时是 0
+    motion_span: f32,
+    fog_active: bool,
+    has_volume_mats: bool,
+    tlas_bvh_root: u32,
+    /// 自适应采样的噪声阈值，0 表示不开
+    adaptive_threshold: f32,
+    features: PtShaderFeatures,
+}
+
+/// 决定累积还能不能接着用的键
+fn accum_key(rt: &SharedRtAccel, input: &PathTraceFrameInput<'_>, trace: &TraceParams) -> AccumKey {
+    let any_custom_vertex = input.frame.nodes.iter().any(|n| {
+        rt.pool.anim_slices.contains_key(&n.id)
+            && input
+                .gpu_materials
+                .get(&n.mat)
+                .and_then(|m| m.cached.shader)
+                .and_then(|sid| input.frame.shaders.get(&sid))
+                .is_some_and(|(_, _, hv)| *hv)
+    });
+    AccumKey {
+        cam_rev: input.cam_rev,
+        scene_rev: input.frame.revision,
+        env_version: input.frame.env_version,
+        size: trace.size,
+        max_bounces: input.options.max_bounces,
+        clamp_indirect_bits: input.options.clamp_indirect.to_bits(),
+        origin_bits: [input.frame.origin.x.to_bits(), input.frame.origin.y.to_bits(), input.frame.origin.z.to_bits()],
+        lens_radius_bits: trace.lens_radius.to_bits(),
+        focus_dist_bits: trace.focus_dist.to_bits(),
+        motion_span_bits: trace.motion_span.to_bits(),
+        motion_gen: if trace.motion_span > 0.0 { input.motion.motion_gen } else { 0 },
+        noise_threshold_bits: trace.adaptive_threshold.to_bits(),
+        debug_bits: input.debug_flags.bits(),
+        deform_time_bits: if any_custom_vertex { input.time.to_bits() } else { 0 },
+    }
+}
+
 impl PathTracer {
     /// 按需初始化路径追踪管线、布局与初始占位资源（共享 `rt` 中的几何池与硬件加速结构）
     pub(crate) fn new(
@@ -651,7 +706,7 @@ impl PathTracer {
         let size = [input.size[0].max(1), input.size[1].max(1)];
         let target_samples = input.options.target_samples.max(1);
 
-        // 1 & 2. 同步共享几何池、材质、贴图绑定数组与环境 CDF
+        // 同步共享几何池、材质、贴图绑定数组与环境 CDF
         let (pool_rebuilt, data_sync, tex_bgl_rebuilt) = rt.sync_pool_and_data(
             device,
             queue,
@@ -667,22 +722,88 @@ impl PathTracer {
             self.compute_pipelines.clear();
         }
 
-        // 快门区间有效比例：shutter <= 0 关闭；有帧间隔时按 min(shutter / dt, 1)，同时间戳回退 1.0
         let shutter_active = input.options.shutter > 1e-6 && !input.is_preview;
-        let motion_span = if shutter_active {
-            if input.motion.motion_dt > 1e-5 {
-                (input.options.shutter / input.motion.motion_dt).clamp(0.0, 1.0)
-            } else {
-                1.0
-            }
-        } else {
-            0.0
+        let Some(accel) = self.sync_accel(device, queue, encoder, rt, input, shutter_active) else {
+            return PathTraceOutcome::BuildingBvh;
         };
+        let light_rebind = self.sync_lights(device, queue, rt, input, accel.instances_rebuilt);
 
-        // 3. 软件路径先检查后台 BVH 构建状态：交互视口构建中时不阻塞，直接返回让渲染器显示光栅画面
-        let mut sw_rebind = false;
-        let mut sw_instances_rebuilt = false;
-        let mut tlas_bvh_root = u32::MAX;
+        // 先推进异步自适应回读，再按尺寸重建累积、辅助图与降噪输出目标
+        self.poll_adaptive_readback(device, false);
+        let targets_rebuilt = self.ensure_targets(device, size);
+        self.ensure_bind_groups(
+            device,
+            rt,
+            input,
+            targets_rebuilt || data_sync.rebind_frame,
+            pool_rebuilt || data_sync.rebind_scene || accel.rebind || light_rebind,
+        );
+        self.write_blit_uniform(queue, input.camera);
+
+        let trace = self.resolve_trace(rt, input, size, target_samples, shutter_active, accel.tlas_bvh_root);
+        self.ensure_pipeline(device, rt, trace.features);
+        if input.prepare_only {
+            if shutter_active {
+                self.ensure_pipeline(device, rt, PtShaderFeatures { motion: true, ..trace.features });
+            }
+            if input.options.denoise {
+                self.default_denoiser.prepare(device, size);
+            }
+            return PathTraceOutcome::Prepared;
+        }
+
+        let adaptive_on = trace.adaptive_threshold > 0.0;
+        self.adaptive_enabled = adaptive_on;
+        self.reset_stale_accumulation(queue, rt, input, &trace, targets_rebuilt);
+
+        // 未收敛且未达目标样本数时派发本帧路径追踪计算通道
+        let need_trace =
+            input.is_preview || (self.accumulated < target_samples && (!adaptive_on || !self.all_tiles_converged));
+        if need_trace {
+            let prev_samples = self.accumulated;
+            self.encode_trace(queue, encoder, rt, input, &trace, timer);
+            // 开启自适应采样时，每隔 16 个样本（以及达到目标样本上限时）按 8×8 块统计相对标准误差并标记收敛块
+            let crossed_check = (prev_samples / ADAPTIVE_CHECK_INTERVAL) < (self.accumulated / ADAPTIVE_CHECK_INTERVAL)
+                || self.accumulated >= target_samples;
+            if adaptive_on && crossed_check {
+                self.encode_adaptive_check(queue, encoder, &trace, timer);
+            }
+        }
+
+        // 显示前降噪（不改动累积缓冲；仅在开启 denoise 且结果有更新或降噪参数/降噪器切换时执行）
+        self.show_denoised = input.options.denoise && self.accumulated > 0;
+        if self.show_denoised {
+            self.encode_denoise(device, queue, encoder, input.options, size, need_trace);
+        }
+
+        let (converged_ratio, avg_samples, all_converged) = if adaptive_on {
+            let avg = if self.avg_samples > 0.0 { self.avg_samples } else { self.accumulated as f32 };
+            (self.converged_ratio, avg, self.all_tiles_converged || self.accumulated >= target_samples)
+        } else {
+            let done = !input.is_preview && self.accumulated >= target_samples;
+            (if done { 1.0 } else { 0.0 }, self.accumulated as f32, done)
+        };
+        PathTraceOutcome::Rendered {
+            accumulated: self.accumulated,
+            target: target_samples,
+            hardware: self.hardware_rt,
+            converged_ratio,
+            avg_samples,
+            all_converged,
+        }
+    }
+
+    /// 动画变形，同步软件 BVH 或硬件 BLAS/TLAS；软件 BVH 还在后台构建时是 `None`（交互视口不等它，先显示光栅画面）
+    fn sync_accel(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        rt: &mut SharedRtAccel,
+        input: &PathTraceFrameInput<'_>,
+        shutter_active: bool,
+    ) -> Option<AccelSync> {
+        let mut sync = AccelSync { rebind: false, instances_rebuilt: false, tlas_bvh_root: u32::MAX };
         if let Some(sw) = self.sw_bvh.as_mut() {
             match sw.sync(
                 device,
@@ -697,18 +818,16 @@ impl PathTracer {
                 input.motion.motion_gen,
                 &input.motion.prev_transforms,
             ) {
-                SwBvhStatus::Building => return PathTraceOutcome::BuildingBvh,
+                SwBvhStatus::Building => return None,
                 SwBvhStatus::Ready { rebind, instances_rebuilt } => {
-                    sw_rebind = rebind;
-                    sw_instances_rebuilt = instances_rebuilt;
-                    tlas_bvh_root = sw.tlas_root;
+                    sync.rebind = rebind;
+                    sync.instances_rebuilt = instances_rebuilt;
+                    sync.tlas_bvh_root = sw.tlas_root;
                 }
             }
         }
-
-        // 4 & 5. 动画变形并同步硬件 BLAS/TLAS（软件模式只运行 deform）
-        let (hw_rebind, hw_instances_rebuilt) = if rt.hw_accel.is_some() {
-            let res = rt.sync_hardware_accel(
+        if rt.hw_accel.is_some() {
+            let (rebind, instances_rebuilt) = rt.sync_hardware_accel(
                 device,
                 queue,
                 encoder,
@@ -719,60 +838,63 @@ impl PathTracer {
                 input.motion.motion_gen,
                 &input.motion.prev_transforms,
             );
+            sync.rebind |= rebind;
+            sync.instances_rebuilt |= instances_rebuilt;
             if let Some(hw) = rt.hw_accel.as_ref() {
-                tlas_bvh_root = hw.motion_tlas_root;
+                sync.tlas_bvh_root = hw.motion_tlas_root;
             }
-            res
         } else {
+            // 软件模式只运行变形
             let _ = rt.deform.encode(device, queue, encoder, &rt.pool, input.frame, input.gpu_materials, input.time);
-            (false, false)
-        };
+        }
+        Some(sync)
+    }
 
-        // 5.5 同步大量局部光源 Light BVH 与自发光三角形采样表
-        let (emissive_instances, has_volume_mats, has_sss_mats, has_moving_insts) = if let Some(hw) = rt.hw_accel.as_ref() {
-            (
-                hw.emissive_instances.as_slice(),
-                hw.has_volume_materials,
-                hw.has_sss_materials,
-                hw.has_moving_instances,
-            )
-        } else {
-            let sw = self.sw_bvh.as_ref().expect("软件模式应持有 SoftwareBvhState");
-            (
-                sw.emissive_instances.as_slice(),
-                sw.has_volume_materials,
-                sw.has_sss_materials,
-                sw.has_moving_instances,
-            )
+    /// 同步大量局部光源的 Light BVH 与自发光三角形采样表。返回要不要重建绑定组
+    fn sync_lights(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rt: &SharedRtAccel,
+        input: &PathTraceFrameInput<'_>,
+        instances_rebuilt: bool,
+    ) -> bool {
+        if self.last_light_sync_rev == input.frame.revision && !instances_rebuilt {
+            return false;
+        }
+        self.last_light_sync_rev = input.frame.revision;
+        let emissive_instances = match rt.hw_accel.as_ref() {
+            Some(hw) => hw.emissive_instances.as_slice(),
+            None => self.sw_bvh.as_ref().expect("软件模式应持有 SoftwareBvhState").emissive_instances.as_slice(),
         };
-        let light_rebind = if self.last_light_sync_rev != input.frame.revision || hw_instances_rebuilt || sw_instances_rebuilt {
-            self.last_light_sync_rev = input.frame.revision;
-            self.light_accel.sync(
-                device,
-                queue,
-                &input.frame.point_lights,
-                &input.frame.spot_lights,
-                emissive_instances,
-                input.gpu_materials,
-                &input.frame.mesh_data,
-            )
-        } else {
-            false
-        };
+        self.light_accel.sync(
+            device,
+            queue,
+            &input.frame.point_lights,
+            &input.frame.spot_lights,
+            emissive_instances,
+            input.gpu_materials,
+            &input.frame.mesh_data,
+        )
+    }
 
-        // 6. 先推进异步自适应回读，再按尺寸重建累积、辅助图与降噪输出目标
-        self.poll_adaptive_readback(device, false);
-        let targets_rebuilt = self.ensure_targets(device, size);
-
-        // 7. 按需重建 `@group(0)` 与 `@group(1)` 绑定组
-        if (targets_rebuilt || data_sync.rebind_frame || self.frame_bgs.is_none())
+    /// 按需重建 `@group(0)` 与 `@group(1)` 绑定组
+    fn ensure_bind_groups(
+        &mut self,
+        device: &wgpu::Device,
+        rt: &SharedRtAccel,
+        input: &PathTraceFrameInput<'_>,
+        rebind_frame: bool,
+        rebind_scene: bool,
+    ) {
+        if (rebind_frame || self.frame_bgs.is_none())
             && let Some(targets) = &self.targets
         {
             self.frame_bgs = Some(build_frame_bgs(device, &self.frame_bgl, &self.uniform_buf, targets, input.ibl, &rt.scene_data));
         }
         let accel_bind_gen = rt.hw_accel.as_ref().map_or(0, |h| h.bind_generation);
         let shared_changed = self.last_pool_gen != rt.pool.generation || self.last_accel_bind_gen != accel_bind_gen;
-        if pool_rebuilt || shared_changed || data_sync.rebind_scene || hw_rebind || sw_rebind || light_rebind || self.scene_bg.is_none() {
+        if rebind_scene || shared_changed || self.scene_bg.is_none() {
             self.last_pool_gen = rt.pool.generation;
             self.last_accel_bind_gen = accel_bind_gen;
             self.scene_bg = Some(build_scene_bg(
@@ -785,9 +907,11 @@ impl PathTracer {
                 &self.light_accel,
             ));
         }
+    }
 
-        // 8. 更新合成通道投影参数（供线性深度换算回 Reversed-Z）
-        let (near, far, is_ortho) = match input.camera.projection {
+    /// 更新合成通道投影参数（供线性深度换算回 Reversed-Z）
+    fn write_blit_uniform(&self, queue: &wgpu::Queue, camera: Camera3D) {
+        let (near, far, is_ortho) = match camera.projection {
             Projection3D::Perspective { near, .. } => (near, 0.0_f32, 0.0_f32),
             Projection3D::Orthographic { near, far, .. } => (near, far, 1.0_f32),
         };
@@ -796,259 +920,268 @@ impl PathTracer {
             blit_bytes[i * 4..(i + 1) * 4].copy_from_slice(&f.to_ne_bytes());
         }
         queue.write_buffer(&self.blit_uniform_buf, 0, &blit_bytes);
+    }
 
-        // 计算景深薄透镜参数与相机运动状态（用于累积重置键与着色器特性位）
+    /// 定下这一帧怎么追：快门、镜头、着色器特性、自适应阈值
+    fn resolve_trace(
+        &self,
+        rt: &SharedRtAccel,
+        input: &PathTraceFrameInput<'_>,
+        size: [u32; 2],
+        target_samples: u32,
+        shutter_active: bool,
+        tlas_bvh_root: u32,
+    ) -> TraceParams {
+        let (has_volume_mats, has_sss_mats, has_moving_insts) = match rt.hw_accel.as_ref() {
+            Some(hw) => (hw.has_volume_materials, hw.has_sss_materials, hw.has_moving_instances),
+            None => {
+                let sw = self.sw_bvh.as_ref().expect("软件模式应持有 SoftwareBvhState");
+                (sw.has_volume_materials, sw.has_sss_materials, sw.has_moving_instances)
+            }
+        };
+        // 快门区间有效比例：关了快门为 0；有帧间隔时按 min(shutter / dt, 1)，同时间戳回退 1.0
+        let motion_span = if !shutter_active {
+            0.0
+        } else if input.motion.motion_dt > 1e-5 {
+            (input.options.shutter / input.motion.motion_dt).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        // 景深薄透镜参数与相机运动状态（用于累积重置键与着色器特性位）
         let (lens_radius, focus_dist) = resolve_dof_lens(input.camera, size, input.options, &input.frame.environment);
         let prev_camera = input.motion.prev_camera.unwrap_or(input.camera);
         let camera_has_motion = shutter_active && cameras_differ(prev_camera, input.camera);
-        let effective_motion_span = if camera_has_motion || has_moving_insts { motion_span } else { 0.0 };
+        let motion_span = if camera_has_motion || has_moving_insts { motion_span } else { 0.0 };
         let fog_active = input.frame.environment.fog.enabled && input.frame.environment.fog.density > 1e-6;
-        let shader_features = PtShaderFeatures {
-            motion: effective_motion_span > 0.0,
-            volume: has_volume_mats || fog_active,
-            sss: has_sss_mats,
-            glass: input.gpu_materials.values().any(|m| m.cached.transmission > 0.001),
-        };
-
-        // 共享同一个特性键和纹理布局。预热阶段不会改变随机序列、累积计数或调用外部降噪器。
-        let mut ensure = |features| {
-            self.compute_pipelines.entry(features).or_insert_with(|| {
-                compile_compute_pipeline(device, self.hardware_rt, rt.supports_binding_array, features,
-                    &self.frame_bgl, &self.scene_bgl, &rt.tex_bgl)
-            });
-        };
-        ensure(shader_features);
-        if input.prepare_only {
-            if shutter_active {
-                ensure(PtShaderFeatures { motion: true, ..shader_features });
-            }
-            if input.options.denoise {
-                self.default_denoiser.prepare(device, size);
-            }
-            return PathTraceOutcome::Prepared;
+        TraceParams {
+            size,
+            target_samples,
+            lens_radius,
+            focus_dist,
+            prev_camera,
+            camera_has_motion,
+            motion_span,
+            fog_active,
+            has_volume_mats,
+            tlas_bvh_root,
+            adaptive_threshold: if !input.is_preview && input.options.noise_threshold.is_finite() {
+                input.options.noise_threshold.max(0.0)
+            } else {
+                0.0
+            },
+            features: PtShaderFeatures {
+                motion: motion_span > 0.0,
+                volume: has_volume_mats || fog_active,
+                sss: has_sss_mats,
+                glass: input.gpu_materials.values().any(|m| m.cached.transmission > 0.001),
+            },
         }
+    }
 
-        let adaptive_threshold = if !input.is_preview && input.options.noise_threshold.is_finite() {
-            input.options.noise_threshold.max(0.0)
+    /// 共享同一个特性键和纹理布局。预热阶段不会改变随机序列、累积计数或调用外部降噪器
+    fn ensure_pipeline(&mut self, device: &wgpu::Device, rt: &SharedRtAccel, features: PtShaderFeatures) {
+        self.compute_pipelines.entry(features).or_insert_with(|| {
+            compile_compute_pipeline(device, self.hardware_rt, rt.supports_binding_array, features,
+                &self.frame_bgl, &self.scene_bgl, &rt.tex_bgl)
+        });
+    }
+
+    /// 检查累积重置条件（相机移动预览模式每帧清零；静止模式仅在相机/场景/环境/尺寸/光学参数变化时重置）
+    fn reset_stale_accumulation(
+        &mut self,
+        queue: &wgpu::Queue,
+        rt: &SharedRtAccel,
+        input: &PathTraceFrameInput<'_>,
+        trace: &TraceParams,
+        targets_rebuilt: bool,
+    ) {
+        let key = if input.is_preview {
+            None
         } else {
-            0.0
+            let key = accum_key(rt, input, trace);
+            let stale = targets_rebuilt
+                || input.force_reset
+                || input.ui_textures_changed
+                || self.accum_key != Some(key)
+                || trace.target_samples < self.accumulated;
+            if !stale {
+                return;
+            }
+            Some(key)
         };
-        let adaptive_on = adaptive_threshold > 0.0;
-        self.adaptive_enabled = adaptive_on;
+        self.accum_key = key;
+        self.accumulated = 0;
+        self.accum_ping = 0;
+        self.last_denoise_sig = None;
+        self.reset_tile_state(queue);
+    }
 
-        // 9. 检查累积重置条件（相机移动预览模式每帧清零；静止模式仅在相机/场景/环境/尺寸/光学参数变化时重置）
+    /// 这一帧每个像素追几条
+    fn samples_this_frame(&mut self, input: &PathTraceFrameInput<'_>, target_samples: u32) -> u32 {
         if input.is_preview {
-            self.accum_key = None;
-            self.accumulated = 0;
-            self.accum_ping = 0;
-            self.last_denoise_sig = None;
-            self.reset_tile_state(queue);
+            return 1;
+        }
+        let prev_samples = self.accumulated;
+        let remaining = target_samples - prev_samples;
+        if input.options.samples_per_frame > 0 {
+            input.options.samples_per_frame.clamp(1, 16)
+        } else if input.offscreen_mode {
+            16
+        } else if prev_samples == 0 {
+            1
         } else {
-            let any_custom_vertex = input.frame.nodes.iter().any(|n| {
-                rt.pool.anim_slices.contains_key(&n.id)
-                    && input
-                        .gpu_materials
-                        .get(&n.mat)
-                        .and_then(|m| m.cached.shader)
-                        .and_then(|sid| input.frame.shaders.get(&sid))
-                        .is_some_and(|(_, _, hv)| *hv)
+            if input.last_frame_dt > 1e-4 {
+                if input.last_frame_dt < 0.008 {
+                    self.auto_spp = (self.auto_spp + 1).min(8);
+                } else if input.last_frame_dt > 0.022 {
+                    self.auto_spp = (self.auto_spp / 2).max(1);
+                }
+            }
+            self.auto_spp
+        }
+        .min(remaining)
+        .max(1)
+    }
+
+    fn encode_trace(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        rt: &SharedRtAccel,
+        input: &PathTraceFrameInput<'_>,
+        trace: &TraceParams,
+        timer: &mut crate::renderer::gpu_timer::FramePassRecorder<'_>,
+    ) {
+        let spp = self.samples_this_frame(input, trace.target_samples);
+        let uniform_bytes = pack_pt_uniform(
+            input.camera,
+            trace.prev_camera,
+            trace.camera_has_motion,
+            input.aspect,
+            input.view_proj,
+            input.inv_view_proj,
+            trace.size,
+            self.accumulated,
+            spp,
+            input.options,
+            trace.adaptive_threshold,
+            trace.lens_radius,
+            trace.focus_dist,
+            trace.motion_span,
+            &input.frame.environment,
+            input.frame.directional_light,
+            &self.light_accel,
+            trace.has_volume_mats,
+            rt.scene_data.env_has_cdf,
+            trace.tlas_bvh_root,
+            input.debug_flags,
+            &input.frame.clip_planes,
+        );
+        queue.write_buffer(&self.uniform_buf, 0, &uniform_bytes);
+
+        let pipeline = &self.compute_pipelines[&trace.features];
+
+        if let (Some(frame_bgs), Some(scene_bg), Some(tex_bg)) =
+            (&self.frame_bgs, &self.scene_bg, &rt.scene_data.tex_bind_group)
+        {
+            let ts = timer.compute_pass_writes("路径追踪");
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("scene3d.pt_compute_pass"),
+                timestamp_writes: ts,
             });
-            let key = AccumKey {
-                cam_rev: input.cam_rev,
-                scene_rev: input.frame.revision,
-                env_version: input.frame.env_version,
-                size,
-                max_bounces: input.options.max_bounces,
-                clamp_indirect_bits: input.options.clamp_indirect.to_bits(),
-                origin_bits: [input.frame.origin.x.to_bits(), input.frame.origin.y.to_bits(), input.frame.origin.z.to_bits()],
-                lens_radius_bits: lens_radius.to_bits(),
-                focus_dist_bits: focus_dist.to_bits(),
-                motion_span_bits: effective_motion_span.to_bits(),
-                motion_gen: if effective_motion_span > 0.0 { input.motion.motion_gen } else { 0 },
-                noise_threshold_bits: adaptive_threshold.to_bits(),
-                debug_bits: input.debug_flags.bits(),
-                deform_time_bits: if any_custom_vertex { input.time.to_bits() } else { 0 },
-            };
-            if targets_rebuilt || input.force_reset || input.ui_textures_changed || self.accum_key != Some(key) || target_samples < self.accumulated {
-                self.accum_key = Some(key);
-                self.accumulated = 0;
-                self.accum_ping = 0;
-                self.last_denoise_sig = None;
-                self.reset_tile_state(queue);
-            }
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &frame_bgs[self.accum_ping][self.tile_ping], &[]);
+            pass.set_bind_group(1, scene_bg, &[]);
+            pass.set_bind_group(2, tex_bg, &[]);
+            pass.dispatch_workgroups(trace.size[0].div_ceil(8), trace.size[1].div_ceil(8), 1);
         }
 
-        // 10. 未收敛且未达目标样本数时派发本帧路径追踪计算通道
-        let mut did_trace = false;
-        let need_trace = input.is_preview || (self.accumulated < target_samples && (!adaptive_on || !self.all_tiles_converged));
-        if need_trace {
-            let prev_samples = self.accumulated;
-            let spp = if input.is_preview {
-                1
-            } else {
-                let remaining = target_samples - prev_samples;
-                if input.options.samples_per_frame > 0 {
-                    input.options.samples_per_frame.clamp(1, 16)
-                } else if input.offscreen_mode {
-                    16
-                } else if prev_samples == 0 {
-                    1
-                } else {
-                    if input.last_frame_dt > 1e-4 {
-                        if input.last_frame_dt < 0.008 {
-                            self.auto_spp = (self.auto_spp + 1).min(8);
-                        } else if input.last_frame_dt > 0.022 {
-                            self.auto_spp = (self.auto_spp / 2).max(1);
-                        }
-                    }
-                    self.auto_spp
-                }
-                .min(remaining)
-                .max(1)
-            };
+        // 写入了 accum[1 - ping]，翻转后 accum_ping 即指向最新累积结果
+        self.accum_ping = 1 - self.accum_ping;
+        self.accumulated = self.accumulated.saturating_add(spp);
+    }
 
-            let uniform_bytes = pack_pt_uniform(
-                input.camera,
-                prev_camera,
-                camera_has_motion,
-                input.aspect,
-                input.view_proj,
-                input.inv_view_proj,
-                size,
-                prev_samples,
-                spp,
-                input.options,
-                adaptive_threshold,
-                lens_radius,
-                focus_dist,
-                effective_motion_span,
-                &input.frame.environment,
-                input.frame.directional_light,
-                &self.light_accel,
-                has_volume_mats,
-                rt.scene_data.env_has_cdf,
-                tlas_bvh_root,
-                input.debug_flags,
-                &input.frame.clip_planes,
-            );
-            queue.write_buffer(&self.uniform_buf, 0, &uniform_bytes);
-
-            let pipeline = &self.compute_pipelines[&shader_features];
-
-            if let (Some(frame_bgs), Some(scene_bg), Some(tex_bg)) =
-                (&self.frame_bgs, &self.scene_bg, &rt.scene_data.tex_bind_group)
-            {
-                let ts = timer.compute_pass_writes("路径追踪");
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("scene3d.pt_compute_pass"),
-                    timestamp_writes: ts,
-                });
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &frame_bgs[self.accum_ping][self.tile_ping], &[]);
-                pass.set_bind_group(1, scene_bg, &[]);
-                pass.set_bind_group(2, tex_bg, &[]);
-                pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-            }
-
-            // 写入了 accum[1 - ping]，翻转后 accum_ping 即指向最新累积结果
-            self.accum_ping = 1 - self.accum_ping;
-            self.accumulated = prev_samples.saturating_add(spp);
-            did_trace = true;
-
-            // 10.5 开启自适应采样时，每隔 16 个样本（以及达到目标样本上限时）按 8×8 块统计相对标准误差并标记收敛块
-            let crossed_check = (prev_samples / ADAPTIVE_CHECK_INTERVAL) < (self.accumulated / ADAPTIVE_CHECK_INTERVAL)
-                || self.accumulated >= target_samples;
-            if adaptive_on
-                && crossed_check
-                && let Some(targets) = &self.targets
-            {
-                let tiles = targets.tiles;
-                let total_tiles = tiles[0] * tiles[1];
-                let min_bg = (ADAPTIVE_CHECK_INTERVAL.min(target_samples)) as f32;
-                let min_fg = ((ADAPTIVE_CHECK_INTERVAL * 2).min(target_samples)) as f32;
-                let mut ap_bytes = [0u8; ADAPTIVE_PARAM_SIZE as usize];
-                for (i, u) in [size[0], size[1], tiles[0], tiles[1]].into_iter().enumerate() {
-                    ap_bytes[i * 4..(i + 1) * 4].copy_from_slice(&u.to_ne_bytes());
-                }
-                let fog_f = if fog_active { 1.0_f32 } else { 0.0_f32 };
-                for (i, f) in [adaptive_threshold, min_bg, min_fg, fog_f].into_iter().enumerate() {
-                    ap_bytes[16 + i * 4..16 + (i + 1) * 4].copy_from_slice(&f.to_ne_bytes());
-                }
-                queue.write_buffer(&self.adaptive_param_buf, 0, &ap_bytes);
-                encoder.clear_buffer(&self.adaptive_stats_buf, 0, None);
-                {
-                    let ts = timer.compute_pass_writes("路径追踪");
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("scene3d.pt_adaptive_check_pass"),
-                        timestamp_writes: ts,
-                    });
-                    pass.set_pipeline(&self.adaptive_pipeline);
-                    pass.set_bind_group(0, &targets.adaptive_bgs[self.accum_ping][self.tile_ping], &[]);
-                    pass.dispatch_workgroups(tiles[0], tiles[1], 1);
-                }
-                self.tile_ping = 1 - self.tile_ping;
-                if let Some(slot) = self.adaptive_readback.iter_mut().find(|s| s.phase == ReadbackPhase::Idle) {
-                    encoder.copy_buffer_to_buffer(&self.adaptive_stats_buf, 0, &slot.buf, 0, ADAPTIVE_STATS_SIZE);
-                    slot.phase = ReadbackPhase::CopiedPendingMap;
-                    slot.accum_gen = self.accum_gen;
-                    slot.total_tiles = total_tiles;
-                }
-            }
+    /// 按块统计误差、标出收敛的块，结果排进回读
+    fn encode_adaptive_check(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        trace: &TraceParams,
+        timer: &mut crate::renderer::gpu_timer::FramePassRecorder<'_>,
+    ) {
+        let Some(targets) = &self.targets else { return };
+        let tiles = targets.tiles;
+        let total_tiles = tiles[0] * tiles[1];
+        let min_bg = (ADAPTIVE_CHECK_INTERVAL.min(trace.target_samples)) as f32;
+        let min_fg = ((ADAPTIVE_CHECK_INTERVAL * 2).min(trace.target_samples)) as f32;
+        let mut ap_bytes = [0u8; ADAPTIVE_PARAM_SIZE as usize];
+        for (i, u) in [trace.size[0], trace.size[1], tiles[0], tiles[1]].into_iter().enumerate() {
+            ap_bytes[i * 4..(i + 1) * 4].copy_from_slice(&u.to_ne_bytes());
         }
+        let fog_f = if trace.fog_active { 1.0_f32 } else { 0.0_f32 };
+        for (i, f) in [trace.adaptive_threshold, min_bg, min_fg, fog_f].into_iter().enumerate() {
+            ap_bytes[16 + i * 4..16 + (i + 1) * 4].copy_from_slice(&f.to_ne_bytes());
+        }
+        queue.write_buffer(&self.adaptive_param_buf, 0, &ap_bytes);
+        encoder.clear_buffer(&self.adaptive_stats_buf, 0, None);
+        {
+            let ts = timer.compute_pass_writes("路径追踪");
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("scene3d.pt_adaptive_check_pass"),
+                timestamp_writes: ts,
+            });
+            pass.set_pipeline(&self.adaptive_pipeline);
+            pass.set_bind_group(0, &targets.adaptive_bgs[self.accum_ping][self.tile_ping], &[]);
+            pass.dispatch_workgroups(tiles[0], tiles[1], 1);
+        }
+        self.tile_ping = 1 - self.tile_ping;
+        if let Some(slot) = self.adaptive_readback.iter_mut().find(|s| s.phase == ReadbackPhase::Idle) {
+            encoder.copy_buffer_to_buffer(&self.adaptive_stats_buf, 0, &slot.buf, 0, ADAPTIVE_STATS_SIZE);
+            slot.phase = ReadbackPhase::CopiedPendingMap;
+            slot.accum_gen = self.accum_gen;
+            slot.total_tiles = total_tiles;
+        }
+    }
 
-        // 11. 显示前降噪（不改动累积缓冲；仅在开启 denoise 且结果有更新或降噪参数/降噪器切换时执行）
-        if input.options.denoise && self.accumulated > 0 {
-            let custom_ptr = input.options.custom_denoiser.as_ref().map_or(0usize, |d| Arc::as_ptr(d) as *const () as usize);
-            let denoise_thr = if input.options.denoise_threshold.is_finite() {
-                input.options.denoise_threshold.max(0.0)
-            } else {
-                0.015
-            };
-            let sig = (self.accumulated, size, custom_ptr, denoise_thr.to_bits());
-            if (did_trace || self.last_denoise_sig != Some(sig))
-                && let Some(targets) = &self.targets
-            {
-                let mut dcx = DenoiseContext {
-                    device,
-                    queue,
-                    encoder,
-                    color_view: &targets.color_view,
-                    normal_view: &targets.normal_view,
-                    depth_view: &targets.depth_view,
-                    albedo_view: &targets.albedo_view,
-                    output_view: &targets.denoised_view,
-                    size,
-                    samples: self.accumulated,
-                    moments_view: &targets.accum_moments_views[self.accum_ping],
-                    denoise_threshold: denoise_thr,
-                };
-                if let Some(custom) = &input.options.custom_denoiser {
-                    crate::lock(custom).denoise(&mut dcx);
-                } else {
-                    self.default_denoiser.denoise(&mut dcx);
-                }
-                self.last_denoise_sig = Some(sig);
-            }
-            self.show_denoised = true;
+    fn encode_denoise(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        options: &PathTraceOptions,
+        size: [u32; 2],
+        did_trace: bool,
+    ) {
+        let custom_ptr = options.custom_denoiser.as_ref().map_or(0usize, |d| Arc::as_ptr(d) as *const () as usize);
+        let denoise_thr = if options.denoise_threshold.is_finite() {
+            options.denoise_threshold.max(0.0)
         } else {
-            self.show_denoised = false;
-        }
-
-        let (converged_ratio, avg_samples, all_converged) = if adaptive_on {
-            let avg = if self.avg_samples > 0.0 { self.avg_samples } else { self.accumulated as f32 };
-            (self.converged_ratio, avg, self.all_tiles_converged || self.accumulated >= target_samples)
-        } else {
-            let done = !input.is_preview && self.accumulated >= target_samples;
-            (if done { 1.0 } else { 0.0 }, self.accumulated as f32, done)
+            0.015
         };
-
-        PathTraceOutcome::Rendered {
-            accumulated: self.accumulated,
-            target: target_samples,
-            hardware: self.hardware_rt,
-            converged_ratio,
-            avg_samples,
-            all_converged,
+        let sig = (self.accumulated, size, custom_ptr, denoise_thr.to_bits());
+        if (did_trace || self.last_denoise_sig != Some(sig))
+            && let Some(targets) = &self.targets
+        {
+            let mut dcx = DenoiseContext {
+                device,
+                queue,
+                encoder,
+                color_view: &targets.color_view,
+                normal_view: &targets.normal_view,
+                depth_view: &targets.depth_view,
+                albedo_view: &targets.albedo_view,
+                output_view: &targets.denoised_view,
+                size,
+                samples: self.accumulated,
+                moments_view: &targets.accum_moments_views[self.accum_ping],
+                denoise_threshold: denoise_thr,
+            };
+            if let Some(custom) = &options.custom_denoiser {
+                crate::lock(custom).denoise(&mut dcx);
+            } else {
+                self.default_denoiser.denoise(&mut dcx);
+            }
+            self.last_denoise_sig = Some(sig);
         }
     }
 

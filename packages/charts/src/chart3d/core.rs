@@ -1142,6 +1142,8 @@ pub(crate) fn build_chart3d_shell(cfg: Chart3DShellConfig) -> Element {
             let dark = p.background.is_dark() || aureole::appearance() == Appearance::Dark;
             if let Some(ref f) = stage_bg {
                 f(dark)
+            } else if aureole::theme::is_unstyled() {
+                Color::TRANSPARENT
             } else if p.surface.0[3] > 0 {
                 p.surface
             } else if dark {
@@ -1233,26 +1235,14 @@ fn build_camera_toolbar(state: Chart3DState, handle: GpuSurfaceHandle) -> Elemen
         h.request_redraw();
     };
     let pill_btn = move |label: &'static str, name: &'static str, on_click: Box<dyn Fn()>| -> Element {
-        let st = Style::new()
-            .background(Color::TRANSPARENT)
-            .hovered(|s| {
-                s.background(|| {
-                    if palette().background.is_dark() {
-                        Color::rgba(255, 255, 255, 0.10)
-                    } else {
-                        Color::rgba(15, 23, 42, 0.07)
-                    }
-                })
-            });
         rect()
             .name(name)
             .height(22)
             .padding_x(7)
-            .radius(5)
             .align(Align::Center)
             .justify(Justify::Center)
             .cursor(Cursor::Pointer)
-            .style(&st)
+            .style(&parts::CAMERA_ACTION.style())
             .on_pointer_down(|e: &PointerEvent| e.stop_propagation())
             .on_click(move |e: &ClickEvent| {
                 e.stop_propagation();
@@ -1270,21 +1260,6 @@ fn build_camera_toolbar(state: Chart3DState, handle: GpuSurfaceHandle) -> Elemen
     let h3 = handle.clone();
     let h4 = handle;
 
-    let toolbar_bg = move || {
-        if palette().background.is_dark() {
-            Color::rgba(28, 28, 30, 0.82)
-        } else {
-            Color::rgba(255, 255, 255, 0.86)
-        }
-    };
-    let toolbar_border = move || {
-        if palette().background.is_dark() {
-            Color::rgba(255, 255, 255, 0.10)
-        } else {
-            Color::rgba(15, 23, 42, 0.09)
-        }
-    };
-
     row()
         .name("charts3d:toolbar")
         .inset_right(px(10))
@@ -1292,9 +1267,7 @@ fn build_camera_toolbar(state: Chart3DState, handle: GpuSurfaceHandle) -> Elemen
         .stack_order(15)
         .padding(3)
         .gap(2)
-        .radius(8)
-        .background(toolbar_bg)
-        .border(1.0, toolbar_border)
+        .style(&parts::CAMERA_TOOLBAR.style())
         .on_pointer_down(|e: &PointerEvent| e.stop_propagation())
         .child(pill_btn("透视", "charts3d:preset-persp", Box::new(move || {
             state.set_preset(ViewPreset::Perspective);
@@ -1331,23 +1304,8 @@ fn build_colorbar_overlay(cb: ColorBarSpec) -> Element {
         }
     })
     .size(104, 8)
-    .radius(4)
+    .radius(if aureole::theme::is_unstyled() { 0 } else { 4 })
     .clip(true);
-
-    let bg = move || {
-        if palette().background.is_dark() {
-            Color::rgba(28, 28, 30, 0.78)
-        } else {
-            Color::rgba(255, 255, 255, 0.82)
-        }
-    };
-    let border = move || {
-        if palette().background.is_dark() {
-            Color::rgba(255, 255, 255, 0.08)
-        } else {
-            Color::rgba(15, 23, 42, 0.08)
-        }
-    };
 
     let mut card = column()
         .name("charts3d:colorbar")
@@ -1357,9 +1315,7 @@ fn build_colorbar_overlay(cb: ColorBarSpec) -> Element {
         .padding_x(8)
         .padding_y(6)
         .gap(4)
-        .radius(7)
-        .background(bg)
-        .border(1.0, border)
+        .style(&parts::COLORBAR.style())
         .hit_test(HitTest::None);
 
     if let Some(title) = cb.title {

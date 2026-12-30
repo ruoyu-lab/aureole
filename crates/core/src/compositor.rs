@@ -245,6 +245,8 @@ pub struct LayerTimeline {
     pub(crate) playhead: Playhead,
     /// 空的表示这条时间线不再动这个窗口的合成层
     pub(crate) targets: Arc<[LayerTarget]>,
+    /// 这条时间线的帧率上限（其中最高上限，若任一目标不限则为 `None`）
+    pub(crate) max_frame_rate: Option<f32>,
 }
 
 /// 时间线动的一个合成层属性：它在时间线上的几段关键帧（减少动态效果时直接是最后的值）
@@ -336,6 +338,8 @@ pub struct Handback {
     snapshot: Mutex<Option<Snapshot>>,
     /// 交给系统闪烁的插入点退回来了（见 [`Handback::return_caret`]）
     caret_returned: AtomicBool,
+    /// 渲染线程的局部重画需要主线程下一帧顺带补一份此刻的显示列表（见 [`Handback::request_display_list`]）
+    display_list_requested: AtomicBool,
 }
 
 /// 渲染线程某一刻的滚动状态
@@ -359,6 +363,18 @@ impl Handback {
     /// 主线程：渲染线程退回过插入点
     pub(crate) fn take_returned_caret(&self) -> bool {
         self.caret_returned.swap(false, Ordering::AcqRel)
+    }
+
+    /// 渲染线程：局部重画丢弃列表副本后连着几帧未再收到新列表或修补（如只剩合成层动画在动），
+    /// 请主线程下一帧顺带附上此刻的显示列表重建变化追踪历史；不为此叫醒空闲的主线程
+    pub fn request_display_list(&self) {
+        self.display_list_requested.store(true, Ordering::Release);
+    }
+
+    /// 主线程：取走并清除渲染线程的显示列表补给请求（未请求时只读一次，不做原子写）
+    pub fn take_display_list_request(&self) -> bool {
+        self.display_list_requested.load(Ordering::Relaxed)
+            && self.display_list_requested.swap(false, Ordering::AcqRel)
     }
 
     /// 渲染线程：放进最新的状态（覆盖上一份）
@@ -616,13 +632,15 @@ struct RenderTimeline {
     animated: bool,
     /// 推进到的那一刻播放头的位置
     position: f64,
+    /// 这条时间线的帧率上限（`None` 表示不限）
+    max_frame_rate: Option<f32>,
 }
 
 impl RenderTimeline {
     fn new(update: LayerTimeline, time: f64) -> Self {
-        let LayerTimeline { id, playhead, targets } = update;
+        let LayerTimeline { id, playhead, targets, max_frame_rate } = update;
         let animated = targets.iter().any(|t| !t.reduced);
-        Self { id, targets, playhead, animated, position: playhead.position_at(time) }
+        Self { id, targets, playhead, animated, position: playhead.position_at(time), max_frame_rate }
     }
 
     /// 动画时间 `time` 还在动
@@ -885,6 +903,42 @@ impl Compositor {
     /// 还要每帧推进：合成层动画在动，或者有视口在滚（或者滚动条还显示着）
     pub fn is_animating(&self) -> bool {
         self.has_moving_layers() || self.scrolls.values().any(|s| s.physics.needs_frames())
+    }
+
+    /// 合成层与滚动当前的出帧需求：
+    /// - `None`：没有在动的东西
+    /// - `Some(None)`：有滚动或不限帧率的合成层动画，按显示器刷新率出帧
+    /// - `Some(Some(fps))`：只有带帧率上限的合成层动画在动，按其中最高的上限 `fps` 出帧
+    pub fn animation_rate(&self) -> Option<Option<f32>> {
+        if self.scrolls.values().any(|s| s.physics.needs_frames()) {
+            return Some(None);
+        }
+        if !self.clock.is_running() {
+            return None;
+        }
+        let mut cap: Option<f32> = None;
+        for &i in &self.active {
+            let Some(fps) = self.tracks[i as usize].track.curve().max_frame_rate() else {
+                return Some(None);
+            };
+            cap = Some(cap.map_or(fps, |c| c.max(fps)));
+        }
+        let time = self.animation_time();
+        for timeline in &self.timelines {
+            if !timeline.is_moving(time) {
+                continue;
+            }
+            let Some(fps) = timeline.max_frame_rate else {
+                return Some(None);
+            };
+            cap = Some(cap.map_or(fps, |c| c.max(fps)));
+        }
+        cap.map(Some)
+    }
+
+    /// 动画时钟当前的倍速（用于把动画帧率上限换算成真实墙钟间隔）
+    pub fn clock_speed(&self) -> f64 {
+        self.clock.speed()
     }
 
     /// 合成层动画在动（含时间线、3D 和飞行）。动画时钟停着时什么都不会动

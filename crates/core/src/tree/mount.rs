@@ -104,7 +104,12 @@ impl Drop for SheetMountGuard<'_> {
 
 /// 挂载一个元素及其子树，返回还没挂到父节点上的节点。
 /// 绑定建立在当前作用域里；动态子元素各自有作用域，卸载时一起释放
-pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
+pub(crate) fn mount(tree: &TreeRef, element: Element) -> NodeId {
+    mount_node(tree, element, crate::theme::claim_root())
+}
+
+// 静态孩子与父级共享作用域，不必逐节点沿响应式拥有者链找局部主题。
+fn mount_node(tree: &TreeRef, mut element: Element, theme_root: bool) -> NodeId {
     let value = element.kind::<EditorBlock>().map(|editor| editor.value);
     // 多行输入框自己带滚动：滚动句柄挂载时交给元素树
     let own_scroll = element.kind_mut::<EditorBlock>().filter(|e| e.multiline()).map(|e| e.scroll_handle.take());
@@ -116,6 +121,7 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
     {
         crate::style::wire_disabled(states, &mut element.props);
     }
+    let shown_state = interaction.as_deref_mut().and_then(|i| i.shown_state.take());
     let accessibility = element.accessibility.take();
     let flow = element.flow.take();
     let mut sheet_props = element.sheet.take();
@@ -150,6 +156,15 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
         .kind::<crate::char_grid::CharGridBlock>()
         .map(|block| (block.grid.version_signal(), block.grid.cell_size_signal()));
     let id = tree.borrow_mut().insert(&mut element);
+    if theme_root {
+        bind(tree, Some(Prop::Dynamic(Box::new(crate::theme::palette))), move |t, palette| {
+            let colors = super::DefaultColors::new(&palette);
+            if t.theme_roots.insert(id, colors).is_some_and(|before| before != colors) {
+                t.layout.restyle();
+                t.paint.invalidate();
+            }
+        });
+    }
     // 建节点时按它们定内容的种类，建好以后再取走
     let rich = element.rich.take();
     let image = element.image.take();
@@ -196,6 +211,9 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
         t.note_mount(id, node_kind_mask, element.location, own_states, std::mem::take(&mut element.styles));
     }
     stylesheet::attach(tree, id, part, sheet_props, applied_styles, inline_props, default_direction, node_kind_mask, own_states);
+    if let Some(shown) = shown_state {
+        stylesheet::show_state(tree, id, shown);
+    }
     let late = bind_props(tree, id, element.props, arrangement);
     #[cfg(feature = "char-grid")]
     if let Some((version, cell_size)) = grid {
@@ -216,9 +234,12 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
     };
     // 视口：托架是第一个子元素，内容挂在托架里（先托架后内容，和写成子元素时建节点的顺序一样）
     let scroll = scroll.map(|config| {
-        let ScrollOptions { axes, handle, surface, holder, content } = *config;
-        let holder = mount(tree, *holder);
-        let content = mount(tree, *content);
+        let ScrollOptions { axes, handle, surface, holder, content, text_rows } = *config;
+        if let Some(source) = text_rows {
+            tree.borrow_mut().selection_roots.attach_rows(id, source);
+        }
+        let holder = mount_node(tree, *holder, false);
+        let content = mount_node(tree, *content, false);
         {
             let mut t = tree.borrow_mut();
             if axes[0] {
@@ -239,7 +260,7 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
     let mut dynamic = Vec::new();
     for child in element.children {
         match child {
-            Child::Static(child) => push_static(&mut slots, mount(tree, *child)),
+            Child::Static(child) => push_static(&mut slots, mount_node(tree, *child, false)),
             Child::Dynamic(children) => {
                 dynamic.push((slots.len(), children));
                 slots.push(ChildSlot::Dynamic(Vec::new()));
@@ -247,7 +268,7 @@ pub(crate) fn mount(tree: &TreeRef, mut element: Element) -> NodeId {
         }
     }
     if !inlines.is_empty() {
-        let mounted: Vec<(usize, NodeId)> = inlines.into_iter().map(|(span, element)| (span, mount(tree, element))).collect();
+        let mounted: Vec<(usize, NodeId)> = inlines.into_iter().map(|(span, element)| (span, mount_node(tree, element, false))).collect();
         slots.extend(mounted.iter().map(|&(_, node)| ChildSlot::Static(node)));
         inline::attach(tree, id, &mounted);
     }

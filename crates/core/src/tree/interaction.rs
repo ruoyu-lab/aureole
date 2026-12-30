@@ -588,10 +588,13 @@ impl Tree {
         let grow = ring.offset + ring.width;
         let b = node.bounds;
         let rect = Rect { x: b.x - grow, y: b.y - grow, width: b.width + grow * 2.0, height: b.height + grow * 2.0 };
-        let radius = ring.radius.unwrap_or(node.paint.radius + grow).max(0.0);
+        let radii = match ring.radius {
+            Some(r) => [r.max(0.0); 4],
+            None => node.paint.radii.map(|r| if r > 0.0 { (r + grow).max(0.0) } else { 0.0 }),
+        };
         let [cx, cy] = local.apply(rect.center());
         let mut quad = Quad::new(cx - rect.width * 0.5, cy - rect.height * 0.5, rect.width, rect.height)
-            .radius(radius)
+            .radii(radii[0], radii[1], radii[2], radii[3])
             .fill(scene::Color::TRANSPARENT)
             .border(ring.width, ring.color)
             .opacity(opacity);
@@ -620,8 +623,10 @@ pub(super) fn attach(tree: &TreeRef, id: NodeId, interaction: Interaction) -> Ve
         focus_handle,
         overlays,
         measure,
+        window_measure,
         drag_drop,
         states: _,
+        shown_state: _,
         memo: _,
         field_handle,
         element_handle,
@@ -640,6 +645,9 @@ pub(super) fn attach(tree: &TreeRef, id: NodeId, interaction: Interaction) -> Ve
     }
     for signal in measure {
         tree.borrow_mut().measures.add(id, signal);
+    }
+    for signal in window_measure {
+        tree.borrow_mut().measures.add_window(id, signal);
     }
     overlays
 }

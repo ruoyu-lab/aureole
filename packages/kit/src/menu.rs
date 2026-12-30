@@ -332,8 +332,8 @@ impl MenuState {
         if shared.focusables.is_empty() {
             return None;
         }
-        let at = shared.focusables.iter().position(|(_, h)| h.is_focused()).map_or(if delta > 0 { -1 } else { 0 }, |i| i as isize);
-        let next = (at + delta).rem_euclid(shared.focusables.len() as isize) as usize;
+        let at = shared.focusables.iter().position(|(_, h)| h.is_focused());
+        let next = crate::cycle_index(at, delta, shared.focusables.len());
         let (idx, handle) = shared.focusables[next];
         handle.focus();
         Some(idx)
@@ -341,6 +341,7 @@ impl MenuState {
 
     /// 处理菜单列表键盘导航（↑↓ 移动焦点，子菜单中 ← / Esc 退回上级）；消费按键时返回 `true`
     pub fn handle_key(self, e: &KeyEvent) -> bool {
+        if e.composing { return false; }
         if self.is_submenu() && (e.is("ArrowLeft") || e.is("Escape")) {
             return self.close_self();
         }
@@ -734,7 +735,7 @@ impl Menu {
                             } else {
                                 row().style(&part::ICON.style()).style(&self.styles.icon)
                             };
-                            if danger {
+                            if danger && !aureole::theme::is_unstyled() {
                                 lead = lead.color(aureole::theme::tone(|p| p.danger));
                             }
                             item = item.child(lead);

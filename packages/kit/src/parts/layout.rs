@@ -9,19 +9,23 @@ use super::{clamped_radius, icon_button, inner_radius, lerp, words};
 pub mod page {
     use super::*;
 
-    /// 页头横向间距，供 [`crate::Page`] 包装动作区时与页头保持同一密度梯度
+    /// 页头内多个动作之间的间距。
     pub(crate) fn header_gap(m: &Metrics) -> f32 {
         lerp(m, 10.0, 12.0)
+    }
+
+    fn title_size(m: &Metrics) -> f32 {
+        lerp(m, 20., 24.)
     }
 
     /// 整页：窗口底色，占满
     pub static ROOT: Part = Part::new("kit.page", |_| Style::new().grow(1).min_height(0).min_width(0).background(tone(|p| p.background)));
     /// 滚动的内容：四边的留白、块之间的间距
     pub static BODY: Part = Part::new("kit.page.body", |m| Style::new().padding_x(lerp(m, 20.0, 28.0)).padding_y(lerp(m, 16.0, 22.0)).gap(lerp(m, 14.0, 18.0)));
-    /// 页头：标题、说明、右上角的动作（一行放不下时动作自动换到下一行左对齐）
-    pub static HEADER: Part = Part::new("kit.page.header", |m| Style::new().gap(header_gap(m)).gap_y(lerp(m, 8.0, 10.0)).wrap(true).align(Align::Center));
+    /// 标题和操作区之间至少留一个标题字宽。空间不足时，整组操作换到下一行左对齐。
+    pub static HEADER: Part = Part::new("kit.page.header", |m| Style::new().gap_x(title_size(m)).gap_y(lerp(m, 8.0, 10.0)).wrap(true).align(Align::Center));
     /// 标题
-    pub static TITLE: Part = Part::new("kit.page.title", |m| words(lerp(m, 20.0, 24.0), 650.0).color(tone(|p| p.text)));
+    pub static TITLE: Part = Part::new("kit.page.title", |m| words(title_size(m), 650.0).color(tone(|p| p.text)));
     /// 标题下面的说明
     pub static NOTE: Part = Part::new("kit.page.note", |m| words(lerp(m, 12.0, 13.0), 400.0).color(tone(|p| p.muted)));
     /// 顶上的提示横幅外面的留白：左右和内容对齐
@@ -97,7 +101,7 @@ pub mod shell {
     pub static SIDEBAR: Part = Part::new("kit.shell.sidebar", |m: &Metrics| {
         let shadow = m.overlay_shadow;
         Style::new().padding_x(lerp(m, 6.0, 8.0)).padding_bottom(lerp(m, 6.0, 8.0)).gap(2).background(tone(|p| p.fill)).open(|s| s.background(tone(|p| p.surface)).shadow(shadow))
-    });
+    }).unstyled(|s, _| s.open(|s| s.background(tone(|p| p.surface))));
     /// 侧栏盖在内容上面时，内容上的一层遮罩
     pub static SCRIM: Part = Part::new("kit.shell.scrim", |_| Style::new().background(Color::rgba(0, 0, 0, 0.16)));
     /// 侧栏和内容区之间的细线
@@ -137,7 +141,7 @@ pub mod shell {
             .font_size(m.font_size)
             .hovered(|s| s.background(tone(|p| p.fill_pressed)))
             .selected(|s| s.background(tone(|p| p.surface)).font_weight(600.0).shadow(Shadow::new(0.0, 1.0, 2.0, Color::rgba(0, 0, 0, 0.06))))
-    });
+    }).unstyled(crate::parts::selection);
     /// 一项的图标：选中时强调色
     pub static ICON: Part = Part::new("kit.shell.icon", |m| {
         let icon = lerp(m, 14.0, 16.0);
@@ -185,7 +189,7 @@ pub mod split {
             .background(tone(|p| p.line))
             .hovered(|s| s.background(tone(|p| p.border)))
             .selected(|s| s.background(tone(|p| p.accent)))
-    });
+    }).unstyled(|s, _| s.background(tone(|p| p.border)));
 }
 
 /// 窗口顶上单独的标题栏（[`crate::top_bar`]）

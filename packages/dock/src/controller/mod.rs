@@ -3,9 +3,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use aureole::prelude::*;
-use aureole::{FocusHandle, Key, KeyEvent, NamedKey, ScrollHandle, detached, signal, without_animation};
+use aureole::{FocusHandle, Key, KeyEvent, NamedKey, OwnedScope, ScrollHandle, signal, without_animation};
 use aureole_kit::{Menu, menu};
 
 use crate::codec::{self, CodecError};
@@ -20,10 +21,10 @@ use crate::history::History;
 use crate::interaction::{DragSnapshot, ResizeEdge};
 use crate::menus;
 use crate::model::{
-    DockPlacement, DockRect, Side, DockSize, GroupLocation, LayoutNode, LayoutState, PanelPatch, PanelState,
+    DockPlacement, DockRect, Side, DockSize, LayoutNode, LayoutState, PanelPatch, PanelState,
 };
 use crate::ops;
-use crate::solver::{self, GridSolution, SolvedSash, SolvedSplit};
+use crate::solver::{self, GridSolution, SolvedGroup, SolvedSash, SolvedSplit};
 
 mod events;
 mod handles;
@@ -40,6 +41,7 @@ type GlobalCloseGuard = Rc<dyn Fn(&PanelState) -> bool>;
 type CanDropFn = Rc<dyn Fn(&DropContext<'_>) -> bool>;
 
 pub(crate) struct DockInner {
+    pub(crate) scope: OwnedScope,
     pub(crate) options: Signal<DockOptions>,
     pub(crate) state: Signal<LayoutState>,
     pub(crate) root_bounds: Signal<DockRect>,
@@ -68,6 +70,11 @@ pub(crate) struct DockInner {
     tab_focus_gen: RefCell<BTreeMap<String, u64>>,
     tab_scroll_gen: RefCell<BTreeMap<String, u64>>,
     pub(crate) tab_menu_open: Signal<Option<(Surface, String, [f32; 2])>>,
+    /// 收起、恢复一组时其余组过渡到新位置的时长，视图创建时写入，零表示立即到位
+    pub(crate) group_motion: Cell<Duration>,
+    pub(crate) reveal: Signal<Option<Reveal>>,
+    /// 过渡走到哪了，0 到 1，由视图里的驱动元素逐帧写入
+    pub(crate) reveal_progress: Signal<f32>,
     /// 在标签栏里拖着的标签跟手的水平偏移（相对它自己的布局位置）：(面板 ID, 偏移)
     pub(crate) tab_follow: Signal<Option<(String, f32)>>,
     /// 给拖着的标签让位的标签的水平偏移，按面板 ID
@@ -80,6 +87,16 @@ pub(crate) struct DockInner {
     pub(crate) main_window_origin_override: Cell<Option<[f32; 2]>>,
     /// 独立窗口句柄表，按 `PopoutWindow::id` 索引
     pub(crate) popout_windows: RefCell<BTreeMap<String, WindowHandle>>,
+}
+
+/// 收起或恢复主网格的一组时的过渡。那一组垫在下面，由相邻组的边缘盖住或让开
+#[derive(Clone, PartialEq)]
+pub(crate) struct Reveal {
+    pub(crate) group: String,
+    /// 起步那一刻画面上的矩形，途中反向时从当前位置接着走
+    from: Vec<SolvedGroup>,
+    /// 收起前的矩形。布局里已经没有这一组，过渡期间仍按它画
+    pub(crate) leaving: Option<SolvedGroup>,
 }
 
 impl DockInner {
@@ -109,7 +126,8 @@ impl Dock {
     pub fn with_layout(layout: LayoutState, options: DockOptions) -> Self {
         let clean = ops::sanitize(layout, false);
         let history_limit = options.history_limit;
-        let (tab_follow, tab_shifts, popout_solutions, ghost_pos) = detached(|| {
+        let scope = OwnedScope::new();
+        let (tab_follow, tab_shifts, popout_solutions, ghost_pos) = scope.run(|| {
             (
                 signal(None::<(String, f32)>),
                 signal(BTreeMap::<String, f32>::new()),
@@ -117,19 +135,22 @@ impl Dock {
                 signal(None::<(Surface, [f32; 2])>),
             )
         });
-        let (options_sig, state_sig, root_bounds, solution, drag, history_rev, tab_menu_open) = detached(|| {
+        let (options_sig, state_sig, root_bounds, solution, drag, history_rev, tab_menu_open, reveal, reveal_progress) = scope.run(|| {
             (
                 signal(options),
-                signal(clean.clone()),
+                signal(clean),
                 signal(DockRect::ZERO),
                 signal(GridSolution::default()),
                 signal(None::<ActiveDrag>),
                 signal(0u64),
                 signal(None::<(Surface, String, [f32; 2])>),
+                signal(None::<Reveal>),
+                signal(0.0f32),
             )
         });
         let dock = Self {
             inner: Rc::new(DockInner {
+                scope,
                 options: options_sig,
                 state: state_sig,
                 root_bounds,
@@ -157,6 +178,9 @@ impl Dock {
                 tab_focus_gen: RefCell::new(BTreeMap::new()),
                 tab_scroll_gen: RefCell::new(BTreeMap::new()),
                 tab_menu_open,
+                group_motion: Cell::new(Duration::ZERO),
+                reveal,
+                reveal_progress,
                 tab_follow,
                 tab_shifts,
                 edge_scroll: Cell::new(None),
@@ -282,11 +306,22 @@ impl Dock {
 
     /// 查询单个面板在当前工作台中的内容尺寸（逻辑像素）。
     pub fn panel_size(&self, id: &str) -> DockSize {
-        let layout = self.inner.state.get();
-        let sol = self.inner.solution.get();
-        let pop_sols = self.inner.popout_solutions.get();
-        let opts = self.inner.options.get();
-        panel_content_rect(&layout, &sol, &pop_sols, &opts, id).map_or(DockSize::ZERO, |r| r.size())
+        self.inner.state.with(|layout| {
+            let entry = ops::locate_panel(layout, id)?;
+            self.inner.options.with(|opts| {
+                let content = |solution: &GridSolution| crate::interaction::located_rect(layout, solution, opts, entry);
+                match entry.owner {
+                    ops::Owner::Popout(window) => self.inner.popout_solutions.with(|all| {
+                        if let Some(solution) = all.get(&window.id) {
+                            content(solution)
+                        } else {
+                            self.inner.solution.with(content)
+                        }
+                    }),
+                    _ => self.inner.solution.with(content),
+                }
+            })
+        }).map_or(DockSize::ZERO, |rect| rect.size())
     }
 
     // ── 动态修改运行期配置 ───────────────────────────────────────────────────
@@ -343,13 +378,13 @@ impl Dock {
 
     /// 添加面板（同 ID 已存在则直接激活）。
     pub fn add_panel(&self, panel: PanelState, placement: Option<DockPlacement>) {
-        let next = ops::add_panel(&self.inner.state.get_untracked(), panel, placement);
+        let next = self.inner.state.with_untracked(|layout| ops::add_panel(layout, panel, placement));
         self.commit(next, false, true);
     }
 
     /// 立即移除面板（跳过关闭守卫）。
     pub fn remove_panel(&self, id: &str) {
-        let next = ops::remove_panel(&self.inner.state.get_untracked(), id);
+        let next = self.inner.state.with_untracked(|layout| ops::remove_panel(layout, id));
         self.commit(next, false, true);
     }
 
@@ -397,32 +432,38 @@ impl Dock {
 
     /// 移动单个面板到指定位置。
     pub fn move_panel(&self, id: &str, placement: DockPlacement) {
-        let next = ops::move_panel(&self.inner.state.get_untracked(), id, &placement);
+        let next = self.inner.state.with_untracked(|layout| ops::move_panel(layout, id, &placement));
         self.commit(next, false, true);
     }
 
     /// 移动整个面板组到指定位置。
     pub fn move_group(&self, id: &str, placement: DockPlacement) {
-        let next = ops::move_group(&self.inner.state.get_untracked(), id, &placement);
+        let next = self.inner.state.with_untracked(|layout| ops::move_group(layout, id, &placement));
         self.commit(next, false, true);
     }
 
     /// 局部更新面板属性或自定义参数。
     pub fn update_panel(&self, id: &str, patch: PanelPatch) {
-        let next = ops::update_panel(&self.inner.state.get_untracked(), id, &patch);
+        let next = self.inner.state.with_untracked(|layout| ops::update_panel(layout, id, &patch));
         self.commit(next, false, true);
     }
 
     /// 激活指定面板（切到组前景并提亮/置顶所在组）。
     pub fn set_active_panel(&self, id: &str) {
-        let next = ops::set_active_panel(&self.inner.state.get_untracked(), id);
-        self.commit(next, false, true);
+        let next = self.inner.state.with_untracked(|layout| {
+            if layout.active_group.as_deref().is_some_and(|g| ops::front_group(layout, g)) && ops::active_panel_of(layout) == Some(id) { return None; }
+            Some(ops::set_active_panel(layout, id))
+        });
+        if let Some(next) = next { self.commit(next, false, false); }
     }
 
     /// 激活指定组（若是浮动组则提至最顶层）。
     pub fn set_active_group(&self, id: &str) {
-        let next = ops::set_active_group(&self.inner.state.get_untracked(), id);
-        self.commit(next, false, true);
+        let next = self.inner.state.with_untracked(|layout| {
+            if ops::front_group(layout, id) { return None; }
+            Some(ops::set_active_group(layout, id))
+        });
+        if let Some(next) = next { self.commit(next, false, false); }
     }
 
     /// 将整组转为浮动窗口（不传矩形时按当前组位置自动计算）。
@@ -431,7 +472,7 @@ impl Dock {
             return;
         }
         let target = rect.unwrap_or_else(|| self.default_float_rect(id));
-        let next = ops::float_group(&self.inner.state.get_untracked(), id, target);
+        let next = self.inner.state.with_untracked(|layout| ops::float_group(layout, id, target));
         self.commit(next, false, true);
     }
 
@@ -454,7 +495,7 @@ impl Dock {
             return;
         }
         let target = rect.unwrap_or_else(|| self.default_popout_rect(id));
-        let next = ops::popout_group(&self.inner.state.get_untracked(), id, target);
+        let next = self.inner.state.with_untracked(|layout| ops::popout_group(layout, id, target));
         self.commit(next, false, true);
     }
 
@@ -479,7 +520,7 @@ impl Dock {
         let root = self.inner.root_bounds.get_untracked();
         let preferred = self.inner.options.get_untracked().dock_size;
         let share = if root.is_empty() { 0.35 } else { share_of(DockRect::new(0.0, 0.0, root.width, root.height), side, preferred) };
-        let next = ops::dock_group(&self.inner.state.get_untracked(), id, side, Some(share));
+        let next = self.inner.state.with_untracked(|layout| ops::dock_group(layout, id, side, Some(share)));
         self.commit(next, false, true);
     }
 
@@ -488,25 +529,66 @@ impl Dock {
         let root = self.inner.root_bounds.get_untracked();
         let preferred = self.inner.options.get_untracked().dock_size;
         let share = if root.is_empty() { 0.35 } else { share_of(DockRect::new(0.0, 0.0, root.width, root.height), side, preferred) };
-        let next = ops::dock_window(&self.inner.state.get_untracked(), window_id, side, Some(share));
+        let next = self.inner.state.with_untracked(|layout| ops::dock_window(layout, window_id, side, Some(share)));
         self.commit(next, false, true);
     }
 
     /// 隐藏或恢复主网格中的组。
     pub fn set_group_hidden(&self, id: &str, hidden: bool) {
-        let next = ops::set_group_hidden(&self.inner.state.get_untracked(), id, hidden);
+        let next = self.inner.state.with_untracked(|layout| ops::set_group_hidden(layout, id, hidden));
+        if self.inner.state.with_untracked(|layout| *layout != next) {
+            self.begin_reveal(id, hidden, &next);
+        }
         self.commit(next, false, true);
+    }
+
+    fn begin_reveal(&self, id: &str, hidden: bool, next: &LayoutState) {
+        let from = aureole::untracked(|| self.shown_groups());
+        // 只有右侧、底部的组能靠相邻组的边缘盖住。其余组的起点也要移动时直接到位，避免内容横着滑过屏幕
+        let new = self.solve_grid(next);
+        let anchored = from.iter().all(|g| new.group(&g.id).is_none_or(|n| n.rect.x == g.rect.x && n.rect.y == g.rect.y));
+        if self.inner.group_motion.get().is_zero() || !anchored || aureole::untracked(aureole::is_motion_reduced) {
+            self.inner.reveal.set(None);
+            return;
+        }
+        let leaving = if hidden { from.iter().find(|g| g.id == id).cloned() } else { None };
+        self.inner.reveal_progress.set(0.0);
+        self.inner.reveal.set(Some(Reveal { group: id.to_owned(), from, leaving }));
+    }
+
+    /// 主网格此刻画出来的各组矩形（响应式）。没有过渡时就是求解结果
+    pub(crate) fn shown_groups(&self) -> Vec<SolvedGroup> {
+        let mut groups = self.inner.solution.with(|s| s.groups.clone());
+        self.inner.reveal.with(|r| {
+            let Some(r) = r else { return };
+            let t = self.inner.reveal_progress.get();
+            for g in groups.iter_mut().filter(|g| g.id != r.group) {
+                if let Some(old) = r.from.iter().find(|o| o.id == g.id) {
+                    let mix = |to: &mut DockRect, from: DockRect| {
+                        to.width = from.width + (to.width - from.width) * t;
+                        to.height = from.height + (to.height - from.height) * t;
+                    };
+                    mix(&mut g.rect, old.rect);
+                    mix(&mut g.content, old.content);
+                    if let (Some(to), Some(from)) = (&mut g.header, old.header) {
+                        mix(to, from);
+                    }
+                }
+            }
+            groups.extend(r.leaving.clone().filter(|l| !groups.iter().any(|g| g.id == l.id)));
+        });
+        groups
     }
 
     /// 最大化主网格组。
     pub fn maximize_group(&self, id: &str) {
-        let next = ops::set_maximized(&self.inner.state.get_untracked(), Some(id));
+        let next = self.inner.state.with_untracked(|layout| ops::set_maximized(layout, Some(id)));
         self.commit(next, false, true);
     }
 
     /// 还原最大化的主网格组（没有最大化的组时什么也不做）。
     pub fn restore_maximized(&self) {
-        let next = ops::set_maximized(&self.inner.state.get_untracked(), None);
+        let next = self.inner.state.with_untracked(|layout| ops::set_maximized(layout, None));
         self.commit(next, false, true);
     }
 
@@ -521,7 +603,7 @@ impl Dock {
 
     /// 设置分割节点各子项的比例份额。
     pub fn set_split_sizes(&self, split_id: &str, sizes: &[f32]) {
-        let next = ops::set_sizes(&self.inner.state.get_untracked(), split_id, sizes);
+        let next = self.inner.state.with_untracked(|layout| ops::set_sizes(layout, split_id, sizes));
         self.commit(next, false, true);
     }
 
@@ -561,12 +643,12 @@ impl Dock {
 
     /// 将当前布局序列化为易读 JSON 字符串。
     pub fn to_json_pretty(&self) -> String {
-        codec::layout_to_json_pretty(&self.inner.state.get_untracked())
+        self.inner.state.with_untracked(codec::layout_to_json_pretty)
     }
 
     /// 将当前布局序列化为紧凑 JSON 字符串。
     pub fn to_json(&self) -> String {
-        codec::layout_to_json(&self.inner.state.get_untracked())
+        self.inner.state.with_untracked(codec::layout_to_json)
     }
 
     /// 从 JSON 字符串解析并应用布局（弹出窗口默认降级为浮动窗口以免重启时突发多个系统窗）。
@@ -614,10 +696,7 @@ impl Dock {
     }
 
     pub(crate) fn commit(&self, next: LayoutState, silent: bool, record: bool) {
-        let previous = self.inner.state.get_untracked();
-        if previous == next {
-            return;
-        }
+        let Some(previous) = self.inner.state.with_untracked(|s| (s != &next).then(|| s.clone())) else { return };
         if record && !ops::same_substance(&previous, &next) {
             self.inner.history.borrow_mut().record(previous.clone());
             self.bump_history();
@@ -1186,19 +1265,26 @@ impl Dock {
     }
 
     pub(crate) fn recompute_solution(&self) {
-        let layout = self.inner.state.get_untracked();
-        let rect = self.inner.root_bounds.get_untracked();
+        self.inner.state.with_untracked(|layout| self.solve_layout(layout));
+    }
+
+    fn solve_grid(&self, layout: &LayoutState) -> GridSolution {
         let opts = self.inner.options.get_untracked();
-        let border = group_border_inset(&opts);
-        let sol = solver::solve_grid_with_tab_width(
-            &layout,
-            rect.size(),
+        solver::solve_grid_with_tab_width(
+            layout,
+            self.inner.root_bounds.get_untracked().size(),
             opts.limits,
             opts.single_tab_header,
             opts.tab_position,
             opts.vertical_tab_width,
-            border,
-        );
+            group_border_inset(&opts),
+        )
+    }
+
+    fn solve_layout(&self, layout: &LayoutState) {
+        let opts = self.inner.options.get_untracked();
+        let border = group_border_inset(&opts);
+        let sol = self.solve_grid(layout);
         *self.inner.prev_splits.borrow_mut() = sol.splits.clone();
         self.inner.solution.set_if_changed(sol);
 
@@ -1211,7 +1297,7 @@ impl Dock {
                 let wsol = solver::solve_popout_with_tab_width(
                     window,
                     size,
-                    &layout,
+                    layout,
                     opts.limits,
                     opts.single_tab_header,
                     opts.tab_position,
@@ -1225,7 +1311,7 @@ impl Dock {
         self.inner.popout_bounds.borrow_mut().retain(|id, _| pop_sols.contains_key(id));
         *self.inner.popout_prev_splits.borrow_mut() = next_prev;
         self.inner.popout_solutions.set_if_changed(pop_sols);
-        self.emit_panel_sizes(&layout);
+        self.emit_panel_sizes(layout);
     }
 
     pub(crate) fn default_float_rect(&self, group_id: &str) -> DockRect {
@@ -1368,22 +1454,4 @@ fn floating_size_bounds(layout: &LayoutState, opts: &DockOptions, group_id: &str
     let max_w = panel_max.0.map(|v| (v + border).max(min_w));
     let max_h = panel_max.1.map(|v| (v + border).max(min_h));
     (DockSize::new(min_w, min_h), (max_w, max_h))
-}
-
-/// 计算指定面板当前所在槽位的内容区域矩形（工作台局部坐标；弹出窗口面板优先查其窗口求解缓存）。
-pub(crate) fn panel_content_rect(
-    layout: &LayoutState,
-    sol: &GridSolution,
-    popout_sols: &BTreeMap<String, GridSolution>,
-    opts: &DockOptions,
-    panel_id: &str,
-) -> Option<DockRect> {
-    let group = ops::group_of_panel(layout, panel_id)?;
-    if ops::location_of(layout, &group.id) == Some(GroupLocation::Popout)
-        && let Some(win) = ops::window_of(layout, &group.id)
-        && let Some(wsol) = popout_sols.get(&win.id)
-    {
-        return crate::interaction::panel_content_rect(layout, wsol, panel_id, opts);
-    }
-    crate::interaction::panel_content_rect(layout, sol, panel_id, opts)
 }

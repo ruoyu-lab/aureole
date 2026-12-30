@@ -73,7 +73,7 @@ fn main() {
         });
         aureole::spawn_local(async move {
             aureole::sleep(Duration::from_millis(300)).await;
-            let n = aureole::spawn(async { 6 * 7 }).await;
+            let Ok(n) = aureole::spawn(async { 6 * 7 }).await else { return };
             status.set(format!("sleep 醒了，后台算出 {n}"));
         });
         let c = c.clone();

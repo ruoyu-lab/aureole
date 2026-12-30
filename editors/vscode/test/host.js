@@ -12,6 +12,11 @@ module.exports.run = async function () {
     const {client} = await extension.activate();
     trace({trusted:vscode.workspace.isTrusted,activated:!!client});
     assert.ok(client.isRunning());
+    const names = await vscode.commands.getCommands();
+    for (const id of ["aureole.doctor","aureole.installTools","aureole.newProject"]) assert.ok(names.includes(id));
+    const tools = await vscode.commands.executeCommand("aureole.doctor");
+    assert.ok(tools.every(tool => tool.ok),JSON.stringify(tools));
+    trace({tools:true});
     const symbols = await vscode.commands.executeCommand("vscode.executeDocumentSymbolProvider",doc.uri);
     trace({symbols:symbols?.length});
     assert.ok(symbols.length);

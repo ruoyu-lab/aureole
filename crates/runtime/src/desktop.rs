@@ -154,6 +154,8 @@ struct OpenWindow {
     /// 窗口事件换算成输入事件的状态（修饰键、指针、拖进来的文件）
     translate: Rc<RefCell<TranslateState>>,
     on_close_request: Option<crate::window::OnCloseRequest>,
+    /// 窗口自己设的帧率上限（`Window::max_frame_rate` / `WindowHandle::set_max_frame_rate`）
+    max_frame_rate: Option<f32>,
 }
 
 /// 真实窗口这一半：渲染线程、系统输入法和指针、无障碍适配器、表面的颜色输出
@@ -196,12 +198,14 @@ struct WinitWindow {
     /// Linux：指针在窗口边缘（指针形状是调整大小的）
     #[cfg(target_os = "linux")]
     on_resize_edge: Cell<bool>,
+    #[cfg(target_os = "macos")]
+    _macos_ax: RefCell<Option<crate::macos_accessibility::WindowRegistration>>,
 }
 
 impl WinitWindow {
     /// 再把输入法的位置交给系统一次（缩放比例变了）
     fn refresh_ime_area(&self) {
-        if let Some(r) = self.ime.get().filter(|_| ime_allowed(self.ime.get())) {
+        if let Some(r) = self.ime.get().filter(|r| r.purpose != ImePurpose::Password) {
             let a = r.area;
             self.window.set_ime_cursor_area(LogicalPosition::new(a.x, a.y), LogicalSize::new(a.width, a.height));
         }
@@ -311,11 +315,11 @@ impl HostWindow for WinitWindow {
         let external = render::external_revision();
         let input = self.input_latency.as_ref().and_then(crate::InputLatency::submit);
         match frame {
-            Some(RenderFrame { scene, layers, atlas, caret, .. }) => {
+            Some(RenderFrame { scene, supply, layers, atlas, caret, .. }) => {
                 self.last_external.set(external);
                 // 表面的颜色输出要在这一帧的内容之前定下来：第一次出现广色域的颜色时就画在扩展范围的表面上
                 self.output().update(scene.as_ref().map(|s| s.list.extended), &self.sender);
-                let _ = self.sender.send(RenderMsg::Frame { scene, layers, atlas, caret, input });
+                let _ = self.sender.send(RenderMsg::Frame { scene, supply, layers, atlas, caret, input });
             }
             None => {
                 self.output().update(None, &self.sender);
@@ -339,11 +343,9 @@ impl HostWindow for WinitWindow {
         {
             self.window.set_ime_purpose(winit_purpose(r.purpose));
         }
-        if let Some(r) = ime.filter(|_| ime_allowed(ime))
-            && last.map(|l| l.area) != Some(r.area)
-        {
-            let a = r.area;
-            self.window.set_ime_cursor_area(LogicalPosition::new(a.x, a.y), LogicalSize::new(a.width, a.height));
+        // 密码框没有向系统提交过位置。切回同一位置的普通输入框时也必须通知输入法。
+        if last != ime {
+            self.refresh_ime_area();
         }
         self.update_secure_input();
     }
@@ -369,6 +371,8 @@ impl HostWindow for WinitWindow {
 
     fn accessibility(&self, update: accesskit::TreeUpdate) {
         self.accessibility.borrow_mut().update_if_active(|| update);
+        #[cfg(target_os = "macos")]
+        let _ = crate::macos_accessibility::install();
     }
 
     /// 交给系统的拖动会话，结束时的结果下一帧交给源元素；开始不了（其他平台）时直接以 `false` 结束。
@@ -404,6 +408,8 @@ impl HostWindow for WinitWindow {
         // "减少动态效果"在系统设置里改，回到应用时重新读
         if focused {
             crate::system::refresh_settings();
+            // 系统在切走、休眠或重新连接输入法后可能已经丢弃候选框位置。
+            self.refresh_ime_area();
         }
     }
 
@@ -429,7 +435,7 @@ impl HostWindow for WinitWindow {
     /// 双击了拖动区域：按系统设置缩放或最小化窗口
     fn perform_title_bar_double_click(&self) {
         match crate::system::backend().window().title_bar_action() {
-            TitleBarAction::Zoom => self.handle.set_maximized(!self.window.is_maximized()),
+            TitleBarAction::Zoom => self.handle.set_maximized(!self.handle.is_maximized()),
             TitleBarAction::Minimize => self.handle.set_minimized(true),
             _ => {}
         }
@@ -525,8 +531,8 @@ impl ApplicationHandler<UserEvent> for Runner {
                     w.host.window().output.borrow_mut().repoll();
                 }
                 if monitor.is_some() && (recheck || monitor != w.rate_monitor) {
-                    w.pacer.set_rate_hint(frame_rate(monitor.as_ref(), self.low_power, self.rate_cap));
                     w.rate_monitor = monitor;
+                    apply_window_rate(w, self.low_power, self.rate_cap);
                 }
             }
             window::with_current(handle, || w.handle_event(event, stopped));
@@ -598,6 +604,23 @@ struct Deferral {
     events: Vec<Deferred>,
 }
 
+// 同步调窗时原生回调可能重入，用户的布局函数也可能 panic。只让最外层持有延期标记。
+struct ResizeGuard;
+
+impl ResizeGuard {
+    fn enter() -> Option<Self> {
+        DEFERRAL.with(|d| {
+            if std::mem::replace(&mut d.borrow_mut().active, true) { None } else { Some(Self) }
+        })
+    }
+}
+
+impl Drop for ResizeGuard {
+    fn drop(&mut self) {
+        DEFERRAL.with(|d| d.borrow_mut().active = false);
+    }
+}
+
 /// 攒着的窗口库事件
 enum Deferred {
     User(UserEvent),
@@ -639,7 +662,10 @@ impl Runner {
         self.wake_dirty();
         let now = Instant::now();
         for w in self.windows.values_mut() {
-            window::with_current(w.handle, || w.drop_files());
+            window::with_current(w.handle, || {
+                w.sync_pending_scale();
+                w.drop_files();
+            });
             // 计时器、等刷新的后台线程送来的帧在这里交（显示链接的帧由系统的运行循环直接回调）
             w.pacer.dispatch(now);
         }
@@ -655,7 +681,7 @@ impl Runner {
                 self.low_power = low_power;
                 tracing::info!("低电量模式{}，窗口的帧率跟着换", if low_power { "开了" } else { "关了" });
                 for w in self.windows.values() {
-                    w.pacer.set_rate_hint(frame_rate(w.rate_monitor.as_ref(), low_power, self.rate_cap));
+                    apply_window_rate(w, low_power, self.rate_cap);
                 }
             }
         }
@@ -666,7 +692,7 @@ impl Runner {
             if cap != self.rate_cap {
                 self.rate_cap = cap;
                 for w in self.windows.values() {
-                    w.pacer.set_rate_hint(frame_rate(w.rate_monitor.as_ref(), self.low_power, cap));
+                    apply_window_rate(w, self.low_power, cap);
                 }
             }
         }
@@ -755,18 +781,24 @@ impl Runner {
 
     /// 用户要关窗口（系统标题栏上的关闭按钮、关闭快捷键，框架画的标题栏上的关闭按钮）：先问 `on_close_request`，没拦下才关
     fn ask_to_close(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
-        let veto = self.windows.get(&id).and_then(|w| w.on_close_request.clone());
-        let close = match (veto, self.windows.get(&id)) {
-            (Some(ask), Some(w)) => {
-                let request = window::CloseRequest::default();
-                window::with_current(w.handle, || ask(&request));
-                !request.is_builtin_prevented(aureole_core::Builtin::CLOSE)
-            }
-            _ => true,
-        };
-        if close {
+        if self.may_close(id, window::CloseReason::Window) {
             self.close(event_loop, id);
         }
+    }
+
+    /// 问窗口的 `on_close_request`：没拦下就是可以关
+    fn may_close(&self, id: WindowId, reason: window::CloseReason) -> bool {
+        let Some(w) = self.windows.get(&id) else { return true };
+        evaluate_close_request(w.handle, w.on_close_request.as_ref(), reason)
+    }
+
+    fn quit(&mut self, event_loop: &ActiveEventLoop) {
+        cancel_drag_out();
+        let ids: Vec<WindowId> = self.windows.keys().copied().collect();
+        for id in ids {
+            self.close(event_loop, id);
+        }
+        event_loop.exit();
     }
 
     /// 处理窗口请求（打开、关闭、退出）。处理器里可能又发出请求，处理到没有为止
@@ -789,17 +821,23 @@ impl Runner {
                             self.ask_to_close(event_loop, id);
                         }
                     }
-                    Request::Quit => {
-                        cancel_drag_out();
+                    Request::Quit => self.quit(event_loop),
+                    Request::AskQuit => {
+                        // 拦下的那个窗口会自己问用户，后面的就不用再问了
                         let ids: Vec<WindowId> = self.windows.keys().copied().collect();
-                        for id in ids {
-                            self.close(event_loop, id);
+                        if ids.into_iter().all(|id| self.may_close(id, window::CloseReason::Quit)) {
+                            self.quit(event_loop);
                         }
-                        event_loop.exit();
                     }
                     Request::Backdrop(handle, backdrop) => {
                         if let Some(w) = self.ids.get(&handle).and_then(|id| self.windows.get(id)) {
                             w.host.window().set_backdrop(backdrop);
+                        }
+                    }
+                    Request::MaxFrameRate(handle, fps) => {
+                        if let Some(w) = self.ids.get(&handle).and_then(|id| self.windows.get_mut(id)) {
+                            w.max_frame_rate = fps;
+                            apply_window_rate(w, self.low_power, self.rate_cap);
                         }
                     }
                     Request::TitleBarChanged(handle) => {
@@ -836,6 +874,7 @@ impl Runner {
             backdrop,
             present_mode,
             max_frame_latency,
+            max_frame_rate,
             input_latency,
         } = options;
         let initial_title = match &title {
@@ -1042,7 +1081,8 @@ impl Runner {
         self.low_power = cfg!(target_os = "macos") && crate::system::is_low_power_mode();
         self.low_power_checked = Some(Instant::now());
         let rate_monitor = window.current_monitor();
-        let clock_options = FrameClockOptions { rate: frame_rate(rate_monitor.as_ref(), self.low_power, self.rate_cap), waker: Some(frame_waker(self.proxy.clone())) };
+        let initial_cap = min_cap(max_frame_rate, self.rate_cap);
+        let clock_options = FrameClockOptions { rate: frame_rate(rate_monitor.as_ref(), self.low_power, initial_cap), waker: Some(frame_waker(self.proxy.clone())) };
         let StartedRender { sender, output, refill, clock, render_thread } = match session::start_render_session(RenderSessionConfig {
             handle,
             native: &*native,
@@ -1099,9 +1139,20 @@ impl Runner {
             presized: Cell::new(None),
             #[cfg(target_os = "linux")]
             on_resize_edge: Cell::new(false),
+            #[cfg(target_os = "macos")]
+            _macos_ax: RefCell::new(None),
         };
         let translate = Rc::new(RefCell::new(TranslateState::new(window.scale_factor())));
         let host = Rc::new(WindowHost::new(tree, host_window));
+        #[cfg(target_os = "macos")]
+        {
+            *host.window()._macos_ax.borrow_mut() = crate::macos_accessibility::register_window(
+                &window,
+                window.id(),
+                host.tree().downgrade(),
+                self.proxy.clone(),
+            );
+        }
         // 应用的外观换了：窗口的外框（标题栏、材质）和没设背景色时的底色跟着换（元素树里的颜色由树自己换）
         session::attach_appearance_effect(&scope, &host, WinitWindow::apply_appearance);
         session::attach_recorder(&host, self.record.take(), viewport);
@@ -1159,7 +1210,9 @@ impl Runner {
             render_thread: Some(render_thread),
             translate,
             on_close_request,
+            max_frame_rate,
         };
+        apply_window_rate(&open, self.low_power, self.rate_cap);
         if !self.warned_low_power
             && let Some(warning) = low_power_warning(cfg!(target_os = "macos"), self.low_power)
         {
@@ -1237,6 +1290,8 @@ impl Runner {
             AccessibilityEvent::InitialTreeRequested => {
                 let update = w.tree().activate_accessibility();
                 w.host.window().accessibility.borrow_mut().update_if_active(|| update);
+                #[cfg(target_os = "macos")]
+                let _ = crate::macos_accessibility::install();
             }
             AccessibilityEvent::ActionRequested(request) => w.tree().perform_accessibility_action(request),
             AccessibilityEvent::AccessibilityDeactivated => w.tree().deactivate_accessibility(),
@@ -1314,11 +1369,38 @@ impl OpenWindow {
         self.pacer.maybe_sleep(self.translate.borrow().file_hovering());
     }
 
+    /// 缩放后可能收不到尺寸通知。在首次按坐标路由或本轮出帧前同步新视口。
+    fn sync_pending_scale(&mut self) {
+        let pending = self.translate.borrow_mut().take_pending_scale();
+        if !pending { return; }
+        let size = self.window().inner_size();
+        if size.width > 0 && size.height > 0 {
+            self.handle_event(WindowEvent::Resized(size), false);
+        }
+    }
+
     /// 窗口事件：和输入有关的换算成输入事件交给窗口宿主（插件吃掉了的，`stopped`，不换算），
     /// 其余的（移动、外观、遮挡）在这里处理
     fn handle_event(&mut self, event: WindowEvent, stopped: bool) {
+        if coordinate_input(&event) { self.sync_pending_scale(); }
         let w = self.host.window();
+        if stopped && let WindowEvent::Focused(focused) = &event {
+            // 插件可以截断事件分发，但不能让旧修饰键、组字或密码框的安全输入状态遗留在后台。
+            let mut state = self.translate.borrow_mut();
+            state.time = host::clock::now_duration();
+            state.focus_changed(*focused);
+            drop(state);
+            w.focused.set(*focused);
+            w.update_secure_input();
+        }
         w.accessibility.borrow_mut().process_event(&w.window, &event);
+        if matches!(event, WindowEvent::Resized(_)) {
+            // 插件消费的尺寸事件不应由下一次 turn 重新投送。
+            self.translate.borrow_mut().take_pending_scale();
+        } else if matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
+            // 先前在交互缩放时呈现过的同尺寸帧使用的是旧比例。
+            w.presized.set(None);
+        }
         // Windows 用 WM_SIZE 报告最小化和还原，不会发 Occluded。还原的第一帧由下方的
         // Resized 路径提交，最小化时不把系统的零尺寸交给布局、录制和渲染表面。
         #[cfg(target_os = "windows")]
@@ -1337,7 +1419,8 @@ impl OpenWindow {
         }
         #[cfg(target_os = "linux")]
         let stopped = stopped || ((w.hidden_title_bar || w.drawn_title_bar) && self.resize_at_edge(&event));
-        if !stopped {
+        // 缩放事件只更新物理坐标换算比例，即使插件拦截，也不能让后续输入沿用旧比例。
+        if !stopped || matches!(event, WindowEvent::ScaleFactorChanged { .. }) {
             let inputs = {
                 let mut state = self.translate.borrow_mut();
                 state.time = host::clock::now_duration();
@@ -1397,11 +1480,12 @@ impl OpenWindow {
             // 就是此刻的样子，不是看不见时最后那一帧。渲染线程知道挡住了，主线程隔得久不是卡住
             WindowEvent::Occluded(occluded) => {
                 // 看不见时动图不换帧
+                let changed = self.pacer.set_hidden(occluded);
                 self.tree().set_occluded(occluded);
-                self.pacer.set_hidden(occluded);
-                if !occluded && !self.pacer.frame_now_handle().run() {
+                if changed && !occluded && !self.pacer.frame_now_handle().run() {
                     tracing::debug!("窗口露出来发生在一帧里面：此刻的样子下一帧才到");
                 }
+                // 即使可见性没变，交换链仍有可能在首帧超时后等待这次可见通知。
                 let _ = w.sender.send(RenderMsg::Occluded(occluded));
                 // 最小化、还原没有自己的事件（macOS 上大小也不变）：窗口挡没挡住、有没有焦点变了时问一次
                 sync_state(self.handle, &WinitNativeWindow(w.window.clone()));
@@ -1464,6 +1548,13 @@ fn frame_for_new_size(window: &WinitWindow, frame_now: &FrameNow) {
     }
 }
 
+fn coordinate_input(event: &WindowEvent) -> bool {
+    matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::CursorEntered { .. }
+        | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } | WindowEvent::Touch(_)
+        | WindowEvent::PinchGesture { .. } | WindowEvent::RotationGesture { .. }
+        | WindowEvent::HoveredFile(_) | WindowEvent::DroppedFile(_))
+}
+
 /// 窗口的大小真正变之前（Windows：系统改大小的那次调用里面），先按新大小出一帧、等它呈现了再让系统改：
 /// 合成器看到的总是旧大小加旧画面，或者新大小加新画面，不会把旧画面拉伸到新大小。
 /// 正在处理窗口库的事件时（应用在处理器里改了窗口大小）、缩放比例在变时不提前，照旧在 `Resized` 里出帧。
@@ -1475,6 +1566,7 @@ fn watch_live_resize(os_window: &winit::window::Window, host: &Rc<WindowHost<Win
             return;
         }
         let (Some(host), Some(state)) = (host.upgrade(), state.upgrade()) else { return };
+        let Some(_resize) = ResizeGuard::enter() else { return };
         let w = host.window();
         let size = PhysicalSize::new(width, height);
         let inputs = {
@@ -1485,7 +1577,6 @@ fn watch_live_resize(os_window: &winit::window::Window, host: &Rc<WindowHost<Win
             state.time = host::clock::now_duration();
             translate(&WindowEvent::Resized(size), &mut state)
         };
-        DEFERRAL.with(|deferral| deferral.borrow_mut().active = true);
         let _ = w.sender.send(RenderMsg::Resize(physical_viewport([size.width, size.height], w.window.scale_factor())));
         window::with_current(w.handle, || {
             for input in inputs {
@@ -1494,7 +1585,6 @@ fn watch_live_resize(os_window: &winit::window::Window, host: &Rc<WindowHost<Win
             frame_for_new_size(w, &frame_now);
         });
         w.presized.set(Some(size));
-        DEFERRAL.with(|deferral| deferral.borrow_mut().active = false);
     };
     if let Err(error) = crate::system::backend().window().watch_live_resize(os_window, Box::new(on_resize)) {
         tracing::debug!("改窗口大小时不能先出帧，改了以后再出：{error}");
@@ -1537,6 +1627,24 @@ fn display_rate(mhz: Option<u32>, fallback: f32, apple: bool, low_power: bool) -
         // 回调已由合成器或垂直消隐同步，不能因初始读数偏低再隔帧。计时器用 preferred。
         FrameRateRange::new(refresh.min(60.0), 1000.0, refresh).sanitized()
     }
+}
+
+/// 两个可选上限取较小的那个（都不设时为 `None`）
+fn min_cap(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+/// 同步一个窗口的帧时钟提示、节拍器门控与渲染线程限帧（窗口上限、开发工具上限、macOS 低电量取最小）
+fn apply_window_rate(w: &OpenWindow, low_power: bool, devtools_cap: Option<f32>) {
+    let explicit_cap = min_cap(w.max_frame_rate, devtools_cap);
+    let range = frame_rate(w.rate_monitor.as_ref(), low_power, explicit_cap);
+    w.pacer.set_rate_hint(range);
+    let effective_cap = min_cap(explicit_cap, (cfg!(target_os = "macos") && low_power).then_some(60.0));
+    w.pacer.set_max_frame_rate(explicit_cap);
+    let _ = w.host.window().sender.send(RenderMsg::MaxFrameRate(effective_cap));
 }
 
 /// 帧率范围压到每秒最多 `cap` 帧
@@ -1653,6 +1761,14 @@ fn is_packaged_linux_exe(exe: &std::path::Path, has_appimage_env: bool) -> bool 
         return true;
     }
     exe.parent().is_some_and(|dir| dir.join("icon.png").is_file())
+}
+
+/// 问单个窗口的 `on_close_request`：按原因构造请求并在该窗口上下文中调用，没取消 `Builtin::CLOSE` 才放行
+fn evaluate_close_request(handle: WindowHandle, handler: Option<&window::OnCloseRequest>, reason: window::CloseReason) -> bool {
+    let Some(ask) = handler.cloned() else { return true };
+    let request = window::CloseRequest::new(reason);
+    window::with_current(handle, || ask(&request));
+    !request.is_builtin_prevented(aureole_core::Builtin::CLOSE)
 }
 
 /// 打开窗口失败后摘除窗口句柄并记录错误；返回是否需要退出事件循环（仍有其他窗口打开时绝不退出）

@@ -276,8 +276,9 @@ impl Scene3D {
         let scene = self.clone();
         let task = aureole::spawn_blocking(move || parse_file_for_import(&path));
         aureole::spawn_local(async move {
-            let result = task.await.map(|parsed| parsed.instantiate(&scene));
-            on_done(result);
+            if let Ok(result) = task.await {
+                on_done(result.map(|parsed| parsed.instantiate(&scene)));
+            }
         })
     }
 

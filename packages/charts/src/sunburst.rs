@@ -4,21 +4,21 @@
 //! - 点击任意有子节点的扇区下钻为新根层级，点击中心圆盘一键返回上一级；
 //! - 扇区弧长或径向空间充足时自动渲染正向清晰内字，悬停同路径双向高亮 + 无边框滑行浮卡 + 矢量 SVG 导出。
 
-use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::rc::Rc;
 
 use aureole::prelude::*;
 use aureole::theme::palette as theme_palette;
 use aureole::{
-    Canvas, CanvasTextStyle, Cursor, ElementMethods, Key, KeyEvent, NamedKey, PointerEvent, Rect, Role, View, canvas,
+    Canvas, CanvasTextStyle, ElementMethods, Key, KeyEvent, NamedKey, PointerEvent, Rect, View, canvas,
     effect, memo, rad, signal, untracked,
 };
 
-use crate::anim::{AnimLoop, brighten, clock_secs, ease_out_cubic, ease_out_quart, exp_approach};
+use crate::anim::{DrillAnim, brighten, ease_out_cubic, ease_out_quart};
 use crate::color_scale::ColorScale;
 use crate::curve::donut_sector_path;
 use crate::export::{SvgBuilder, sector_svg_d};
+use crate::frame::{self, ChartFrame};
 use crate::parts::{self, ChartPalette};
 use crate::scale::{format_compact_number, format_precise_number};
 use crate::state::{ChartHover, ChartHoverItem, SunburstState};
@@ -625,419 +625,283 @@ impl SunburstChart {
 
     /// 构建旭日图元素树。
     pub fn build(self) -> Element {
-        let SunburstChart {
-            source,
-            title,
-            subtitle,
-            root_label,
-            max_depth,
-            center_ratio,
-            pad_angle,
-            ring_gap,
-            show_labels,
-            show_breadcrumb,
-            state,
-            palette: custom_palette,
-            animated,
-            interactive,
-            tooltip_view,
-            overlay_draw,
-            on_click,
-            root_style,
-            tooltip_style,
-            empty_text,
-            aria_label,
-            after,
-        } = self;
+        let scene = SunburstScene::new(&self);
+        let canvas = scene.canvas(self.overlay_draw);
+        let card = scene.clone();
+        let size = frame::stage_size(scene.stage_bounds);
+        let tooltip = build_tooltip_layer(move || card.hover_card(), size, self.tooltip_style, self.tooltip_view, self.animated);
+        let SunburstScene { state, layout, .. } = scene;
+        let has_data = memo(move || !layout.with(|l| l.sectors.is_empty()));
+        let empty = frame::empty_layer("charts:sunburst-empty", has_data, self.empty_text);
+        let label = self.aria_label.or_else(|| self.title.clone()).unwrap_or_else(|| "旭日图".to_owned());
+        let stage = scene.stage(label, self.on_click).child(canvas).child(tooltip).child(empty);
+        let crumbs = self.show_breadcrumb.then(|| {
+            let crumbs = move || layout.with(|l| l.breadcrumbs.clone());
+            frame::breadcrumb("charts:sunburst-breadcrumb", "charts:sunburst-crumb", crumbs, move |path| state.drill_to(path))
+        });
+        ChartFrame {
+            name: "charts:sunburst-root",
+            style: self.root_style,
+            title: self.title,
+            subtitle: self.subtitle,
+            after: self.after,
+        }
+        .stack(crumbs.into_iter().chain([stage]))
+    }
+}
 
-        let state = state.unwrap_or_default();
+impl ElementMethods for SunburstChart {
+    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
+        self.after.push(Box::new(f));
+        self
+    }
+}
+
+impl View for SunburstChart {
+    fn into_element(self) -> Element {
+        self.build()
+    }
+}
+
+/// 一张旭日图里各部分共用的句柄与选项。
+#[derive(Clone)]
+struct SunburstScene {
+    state: SunburstState,
+    root_label: Rc<String>,
+    shape: SunburstShape,
+    show_labels: bool,
+    interactive: bool,
+    stage_bounds: Signal<Rect>,
+    pointer_pos: Signal<[f32; 2]>,
+    hover_center: Signal<bool>,
+    palette: Memo<ChartPalette>,
+    nodes: Memo<Vec<HierarchyNode>>,
+    layout: Memo<SunburstLayout>,
+    anim: DrillAnim,
+}
+
+/// 决定扇区几何的选项。
+#[derive(Clone, Copy)]
+struct SunburstShape {
+    max_depth: usize,
+    center_ratio: f32,
+    pad_angle: f32,
+    ring_gap: f32,
+}
+
+impl SunburstShape {
+    fn solve(self, size: [f32; 2], nodes: &[HierarchyNode], drill: &[usize], root_label: &str, pal: &ChartPalette) -> SunburstLayout {
+        let Self { max_depth, center_ratio, pad_angle, ring_gap } = self;
+        solve_sunburst(size, nodes, drill, root_label, max_depth, center_ratio, pad_angle, ring_gap, pal)
+    }
+}
+
+impl SunburstScene {
+    fn new(chart: &SunburstChart) -> Self {
+        let state = chart.state.unwrap_or_default();
+        let shape = SunburstShape {
+            max_depth: chart.max_depth,
+            center_ratio: chart.center_ratio,
+            pad_angle: chart.pad_angle,
+            ring_gap: chart.ring_gap,
+        };
         let stage_bounds = signal(Rect { x: 0.0, y: 0.0, width: 360.0, height: 300.0 });
         let pointer_pos = signal([0.0_f32, 0.0]);
         let hover_center = signal(false);
-        let root_label_rc = Rc::new(root_label);
-
-        let pal_memo = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
-        let nodes_memo = memo(move || source());
-        let root_lbl_layout = Rc::clone(&root_label_rc);
-        let layout_memo = memo(move || {
-            let nodes = nodes_memo.get();
+        let root_label = Rc::new(chart.root_label.clone());
+        let custom_palette = chart.palette.clone();
+        let palette = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
+        let source = Rc::clone(&chart.source);
+        let nodes = memo(move || source());
+        let label = Rc::clone(&root_label);
+        let layout = memo(move || {
+            let nodes = nodes.get();
             let drill = state.drill_path();
             let b = stage_bounds.get();
             let sz = [b.width.max(120.0), b.height.max(120.0)];
-            let pal = pal_memo.get();
-            solve_sunburst(sz, &nodes, &drill, &root_lbl_layout, max_depth, center_ratio, pad_angle, ring_gap, &pal)
+            shape.solve(sz, &nodes, &drill, &label, &palette.get())
         });
-
-        let anim_loop = AnimLoop::new(animated);
-        let anim_state = Rc::new(RefCell::new(SunburstAnimState {
-            bloom_t: if anim_loop.is_enabled() { 0.0 } else { 1.0 },
-            bloom_start: clock_secs(),
-            bloom_active: false,
-            focus_w: Vec::new(),
-            last_time: clock_secs(),
-            last_drill: Vec::new(),
-            mounted: false,
-        }));
-
-        let kick_anim = {
-            let anim_loop = anim_loop.clone();
-            let anim_state = Rc::clone(&anim_state);
-            Rc::new(move || {
-                if !anim_loop.is_running() {
-                    anim_state.borrow_mut().last_time = clock_secs();
-                }
-                let anim_state = Rc::clone(&anim_state);
-                let enabled = anim_loop.is_enabled();
-                anim_loop.ensure_running(move || {
-                    let now = clock_secs();
-                    let hovered = untracked(|| state.hovered());
-                    let mut st = anim_state.borrow_mut();
-                    let dt = (now - st.last_time).clamp(0.0, 0.05) as f32;
-                    st.last_time = now;
-                    let mut active = false;
-                    if st.bloom_active {
-                        if !enabled {
-                            st.bloom_t = 1.0;
-                            st.bloom_active = false;
-                        } else {
-                            let raw = ((now - st.bloom_start) / 0.56).clamp(0.0, 1.0) as f32;
-                            st.bloom_t = raw;
-                            if raw >= 1.0 {
-                                st.bloom_active = false;
-                            } else {
-                                active = true;
-                            }
-                        }
-                    }
-                    for (idx, fw) in st.focus_w.iter_mut().enumerate() {
-                        let tgt = if hovered == Some(idx) { 1.0_f32 } else { 0.0_f32 };
-                        if !enabled {
-                            *fw = tgt;
-                        } else {
-                            let (next, moving) = exp_approach(*fw, tgt, dt, 0.04, 0.002);
-                            *fw = next;
-                            if moving {
-                                active = true;
-                            }
-                        }
-                    }
-                    active
-                });
-            })
+        let scene = Self {
+            state,
+            root_label,
+            shape,
+            show_labels: chart.show_labels,
+            interactive: chart.interactive,
+            stage_bounds,
+            pointer_pos,
+            hover_center,
+            palette,
+            nodes,
+            layout,
+            anim: DrillAnim::new(chart.animated, 0.56, 0.04),
         };
+        scene.watch_drill();
+        scene.register_exporter();
+        scene
+    }
 
-        {
-            let anim_state = Rc::clone(&anim_state);
-            let kick_anim = Rc::clone(&kick_anim);
-            let enabled = anim_loop.is_enabled();
-            effect(move || {
-                let drill = state.drill_path();
-                let _ = state.hovered();
-                let sec_count = layout_memo.with(|l| l.sectors.len());
-                let now = clock_secs();
-                let mut st = anim_state.borrow_mut();
-                st.focus_w.resize(sec_count, 0.0);
-                if st.mounted {
-                    if st.last_drill != drill {
-                        st.last_drill = drill;
-                        st.focus_w.fill(0.0);
-                        if enabled {
-                            st.bloom_t = 0.0;
-                            st.bloom_start = now;
-                            st.bloom_active = true;
-                        } else {
-                            st.bloom_t = 1.0;
-                            st.bloom_active = false;
-                        }
-                    }
-                    drop(st);
-                    kick_anim();
-                } else {
-                    st.last_drill = drill;
-                }
-            });
-        }
+    /// 换层级时重新展开，悬停变化时淡入淡出。
+    fn watch_drill(&self) {
+        let Self { state, layout, .. } = *self;
+        let anim = self.anim.clone();
+        effect(move || {
+            let drill = state.drill_path();
+            let _ = state.hovered();
+            let count = layout.with(|l| l.sectors.len());
+            anim.update(drill, count, move || state.hovered());
+        });
+    }
 
-        state.set_exporter(Rc::new(move || {
+    fn register_exporter(&self) {
+        let Self { layout, palette, .. } = *self;
+        self.state.set_exporter(Rc::new(move || {
             untracked(|| {
-                let layout = layout_memo.get();
-                let pal = pal_memo.get();
+                let layout = layout.get();
+                let pal = palette.get();
                 export_sunburst_svg(&layout, &pal)
             })
         }));
+    }
 
-        let anim_loop_draw = anim_loop.clone();
-        let anim_state_draw = Rc::clone(&anim_state);
-        let root_lbl_draw = Rc::clone(&root_label_rc);
-        let overlay_draw_c = overlay_draw.clone();
-        let sunburst_canvas = canvas(move |cx: &mut Canvas| {
-            let _tick = anim_loop_draw.subscribe();
-            let sz = cx.size();
-            if sz[0] <= 2.0 || sz[1] <= 2.0 {
-                return;
-            }
-            let nodes = nodes_memo.get();
-            let drill = state.drill_path();
-            let pal = pal_memo.get();
-            let layout = solve_sunburst(sz, &nodes, &drill, &root_lbl_draw, max_depth, center_ratio, pad_angle, ring_gap, &pal);
-            if layout.sectors.is_empty() {
-                return;
-            }
-
-            let hovered = state.hovered();
-            let on_center = hover_center.get();
-            let anim = anim_state_draw.borrow();
-            let raw_t = anim.bloom_t;
-            let sweep_limit = -FRAC_PI_2 + TAU * ease_out_quart(raw_t);
-            let cr = if pal.bar_radius > 0.0 { pal.bar_radius.min(4.0) } else { 0.0 };
-            let [cx0, cy0] = layout.center;
-
-            for (idx, sec) in layout.sectors.iter().enumerate() {
-                let end_a = sec.end_angle.min(sweep_limit);
-                if end_a <= sec.start_angle + 0.0015 {
-                    continue;
-                }
-                let depth_delay = (sec.depth as f32) * 0.14;
-                let radial_t = ease_out_cubic(((raw_t - depth_delay) / (1.0 - depth_delay).max(0.25)).clamp(0.0, 1.0));
-                if radial_t <= 0.005 {
-                    continue;
-                }
-                let fw = anim.focus_w.get(idx).copied().unwrap_or(0.0);
-                let in_lineage = hovered.is_none_or(|h| layout.is_same_lineage(idx, h));
-                let alpha = if in_lineage { 0.94 + 0.06 * fw } else { 0.30 };
-                let fill_col = if fw > 0.01 { brighten(sec.color, 0.04 * fw) } else { sec.color };
-
-                let dr = (sec.outer_r - sec.inner_r) * radial_t;
-                let r_in = sec.inner_r;
-                let pop = if sec.depth + 1 < layout.ring_count {
-                    (ring_gap * 0.6).min(1.8) * fw
-                } else {
-                    3.5 * fw
-                };
-                let r_out = r_in + dr + pop;
-
-                let path = donut_sector_path(cx0, cy0, r_in, r_out, sec.start_angle, end_a, cr);
-                cx.fill_path(&path, fill_col.with_alpha(alpha));
-
-                if show_labels && radial_t > 0.70 && end_a >= sec.end_angle - 0.01 {
-                    let fade = ((radial_t - 0.70) / 0.30).clamp(0.0, 1.0) * if in_lineage { 1.0 } else { 0.35 };
-                    let sweep = sec.end_angle - sec.start_angle;
-                    let mid_r = (r_in + r_out) * 0.5;
-                    let arc_len = mid_r * sweep;
-                    let base_sz = (pal.tick_font_size - if sec.depth >= 2 { 1.0 } else { 0.0 }).clamp(9.5, 11.5);
-                    let fg = ColorScale::contrast_text(sec.color).with_alpha(fade);
-                    let weight = if sec.depth == 0 { 600.0 } else { 500.0 };
-                    let measure = |s: &str, sz: f32| {
-                        let st = CanvasTextStyle::new(sz).font_weight(weight);
-                        cx.text_metrics(s, &st).map_or_else(|| estimate_text_width(s, sz), |m| m.width)
-                    };
-
-                    let (sin_m, cos_m) = sec.mid_angle.sin_cos();
-                    let tx = cx0 + mid_r * cos_m;
-                    let ty = cy0 + mid_r * sin_m;
-
-                    let tan_avail = (arc_len - 8.0).max(0.0);
-                    let rad_avail = (dr - 8.0).max(0.0);
-                    let tw = measure(&sec.name, base_sz);
-
-                    if dr >= 17.0 && tan_avail >= tw {
-                        let lbl_style = CanvasTextStyle::new(base_sz).color(fg).font_weight(weight).align(Align::Center, Align::Center);
-                        let rot = normalize_upright_angle(sec.mid_angle + FRAC_PI_2);
-                        cx.save();
-                        cx.translate(tx, ty);
-                        cx.rotate(rad(rot));
-                        cx.text(0.0, 0.0, sec.name.as_str(), &lbl_style);
-                        cx.restore();
-                    } else if arc_len >= 15.0 && rad_avail >= tw {
-                        let lbl_style = CanvasTextStyle::new(base_sz).color(fg).font_weight(weight).align(Align::Center, Align::Center);
-                        let rot = normalize_upright_angle(sec.mid_angle);
-                        cx.save();
-                        cx.translate(tx, ty);
-                        cx.rotate(rad(rot));
-                        cx.text(0.0, 0.0, sec.name.as_str(), &lbl_style);
-                        cx.restore();
-                    } else if dr >= 17.0 && tan_avail >= 24.0 {
-                        let small_sz = 9.5;
-                        let truncated = crate::treemap::truncate_to_width(&sec.name, tan_avail, small_sz, |s| measure(s, small_sz));
-                        if !truncated.is_empty() {
-                            let lbl_style = CanvasTextStyle::new(small_sz).color(fg).font_weight(weight).align(Align::Center, Align::Center);
-                            let rot = normalize_upright_angle(sec.mid_angle + FRAC_PI_2);
-                            cx.save();
-                            cx.translate(tx, ty);
-                            cx.rotate(rad(rot));
-                            cx.text(0.0, 0.0, truncated.as_str(), &lbl_style);
-                            cx.restore();
-                        }
-                    }
-                }
-            }
-
-            // 中心圆盘：显示当前层级汇总或悬停扇区速览；下钻时点击返回上级
-            let dark = theme_palette().background.is_dark();
-            let can_back = !drill.is_empty();
-            let disc_r = (layout.center_radius - 2.0).max(12.0);
-            cx.fill_circle(cx0, cy0, disc_r, pal.surface);
-            if on_center && can_back {
-                let hover_factor = if dark { 0.9 } else { 1.8 };
-                cx.fill_circle(cx0, cy0, disc_r, parts::scale_alpha(pal.bar_track, hover_factor));
-                cx.stroke_circle(cx0, cy0, disc_r, 1.25, pal.axis);
-            }
-
-            let (center_title, center_val, sub_hint) = match hovered.and_then(|i| layout.sectors.get(i)) {
-                Some(sec) => (
-                    sec.name.clone(),
-                    format!("{}{}", format_compact_number(sec.value), sec.unit),
-                    Some(format!("{:.1}%", sec.ratio * 100.0)),
-                ),
-                None => (
-                    layout.focus_name.clone(),
-                    format!("{}{}", format_compact_number(layout.focus_total), layout.focus_unit),
-                    if can_back { Some("点击返回".to_owned()) } else { None },
-                ),
-            };
-
-            let val_sz = (disc_r * 0.34).clamp(10.0, 17.0);
-            let title_sz = (disc_r * 0.24).clamp(9.0, 12.0);
-            let val_style = CanvasTextStyle::new(val_sz)
-                .color(pal.text)
-                .font_weight(700.0)
-                .align(Align::Center, Align::Center);
-            let title_style = CanvasTextStyle::new(title_sz)
-                .color(pal.label)
-                .font_weight(500.0)
-                .align(Align::Center, Align::Center);
-
-            if disc_r >= 18.0 {
-                if let Some(hint) = sub_hint {
-                    let hint_style = CanvasTextStyle::new((title_sz - 1.0).max(9.0))
-                        .color(if can_back && hovered.is_none() { pal.color_at(0) } else { pal.label })
-                        .font_weight(500.0)
-                        .align(Align::Center, Align::Center);
-                    cx.text(cx0, cy0 - val_sz * 0.78, center_title, &title_style);
-                    cx.text(cx0, cy0 + 1.0, center_val, &val_style);
-                    if disc_r >= 34.0 {
-                        cx.text(cx0, cy0 + val_sz * 0.85, hint, &hint_style);
-                    }
-                } else {
-                    cx.text(cx0, cy0 - title_sz * 0.65, center_title, &title_style);
-                    cx.text(cx0, cy0 + val_sz * 0.45, center_val, &val_style);
-                }
-            }
-
-            if let Some(draw) = &overlay_draw_c {
-                draw(cx, &layout);
-            }
-        })
-        .name("charts:sunburst-canvas")
-        .position(px(0.0), px(0.0))
-        .full_size(true);
-
-        let tooltip_layer = build_tooltip_layer(
-            move || {
-                if !interactive {
-                    return None;
-                }
-                let idx = state.hovered()?;
-                let layout = layout_memo.get();
-                let sec = layout.sectors.get(idx)?;
-                let p = pointer_pos.get();
-                let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { sec.mid_point(layout.center) };
-                let mut items = vec![
-                    ChartHoverItem {
-                        series_index: idx,
-                        name: "数值".to_owned(),
-                        color: sec.color,
-                        value: sec.value,
-                        formatted_value: format!("{}{}", format_precise_number(sec.value), sec.unit),
-                        point: sec.mid_point(layout.center),
-                        point_label: None,
-                    },
-                    ChartHoverItem {
-                        series_index: idx,
-                        name: "上级占比".to_owned(),
-                        color: sec.color,
-                        value: sec.parent_ratio * 100.0,
-                        formatted_value: format!("{:.1}%", sec.parent_ratio * 100.0),
-                        point: sec.mid_point(layout.center),
-                        point_label: None,
-                    },
-                    ChartHoverItem {
-                        series_index: idx,
-                        name: "当前视图占比".to_owned(),
-                        color: sec.color,
-                        value: sec.ratio * 100.0,
-                        formatted_value: format!("{:.1}%", sec.ratio * 100.0),
-                        point: sec.mid_point(layout.center),
-                        point_label: None,
-                    },
-                ];
-                if sec.has_children {
-                    items.push(ChartHoverItem {
-                        series_index: idx,
-                        name: "交互".to_owned(),
-                        color: sec.color,
-                        value: 0.0,
-                        formatted_value: "点击下钻聚焦".to_owned(),
-                        point: sec.mid_point(layout.center),
-                        point_label: None,
-                    });
-                }
-                Some(ChartHover {
-                    title: sec.name.clone(),
-                    x_value: idx as f64,
-                    anchor,
-                    items,
-                })
-            },
-            move || {
-                let b = stage_bounds.get();
-                [b.width, b.height]
-            },
-            tooltip_style,
-            tooltip_view,
-            animated,
-        );
-
-        let has_data = memo(move || !layout_memo.with(|l| l.sectors.is_empty()));
-        let empty_layer = rect()
+    fn canvas(&self, overlay_draw: Option<SunburstOverlayDrawFn>) -> Element {
+        let scene = self.clone();
+        canvas(move |cx: &mut Canvas| scene.paint(cx, overlay_draw.as_ref()))
+            .name("charts:sunburst-canvas")
             .position(px(0.0), px(0.0))
             .full_size(true)
-            .stack_order(15)
-            .child_when(move || !has_data.get(), move || {
-                row().name("charts:sunburst-empty").style(&parts::EMPTY.style()).full_size(true).child(text(empty_text.clone()))
+    }
+
+    fn paint(&self, cx: &mut Canvas, overlay_draw: Option<&SunburstOverlayDrawFn>) {
+        self.anim.subscribe();
+        let sz = cx.size();
+        if sz[0] <= 2.0 || sz[1] <= 2.0 {
+            return;
+        }
+        let nodes = self.nodes.get();
+        let drill = self.state.drill_path();
+        let pal = self.palette.get();
+        let layout = self.shape.solve(sz, &nodes, &drill, &self.root_label, &pal);
+        if layout.sectors.is_empty() {
+            return;
+        }
+
+        let hovered = self.state.hovered();
+        let on_center = self.hover_center.get();
+        self.paint_sectors(cx, &layout, &pal, hovered);
+        paint_sunburst_center(cx, &layout, &pal, hovered, on_center, !drill.is_empty());
+
+        if let Some(draw) = overlay_draw {
+            draw(cx, &layout);
+        }
+    }
+
+    /// 各层扇区（顺时针扫开、由内向外伸展）与扇区内的名字。
+    fn paint_sectors(&self, cx: &mut Canvas, layout: &SunburstLayout, pal: &ChartPalette, hovered: Option<usize>) {
+        let ring_gap = self.shape.ring_gap;
+        let anim = self.anim.progress();
+        let raw_t = anim.bloom;
+        let sweep_limit = -FRAC_PI_2 + TAU * ease_out_quart(raw_t);
+        let cr = if pal.bar_radius > 0.0 { pal.bar_radius.min(4.0) } else { 0.0 };
+        let [cx0, cy0] = layout.center;
+
+        for (idx, sec) in layout.sectors.iter().enumerate() {
+            let end_a = sec.end_angle.min(sweep_limit);
+            if end_a <= sec.start_angle + 0.0015 {
+                continue;
+            }
+            let depth_delay = (sec.depth as f32) * 0.14;
+            let radial_t = ease_out_cubic(((raw_t - depth_delay) / (1.0 - depth_delay).max(0.25)).clamp(0.0, 1.0));
+            if radial_t <= 0.005 {
+                continue;
+            }
+            let fw = anim.focus_of(idx);
+            let in_lineage = hovered.is_none_or(|h| layout.is_same_lineage(idx, h));
+            let alpha = if in_lineage { 0.94 + 0.06 * fw } else { 0.30 };
+            let fill_col = if fw > 0.01 { brighten(sec.color, 0.04 * fw) } else { sec.color };
+
+            let dr = (sec.outer_r - sec.inner_r) * radial_t;
+            let r_in = sec.inner_r;
+            let pop = if sec.depth + 1 < layout.ring_count {
+                (ring_gap * 0.6).min(1.8) * fw
+            } else {
+                3.5 * fw
+            };
+            let r_out = r_in + dr + pop;
+
+            let path = donut_sector_path(cx0, cy0, r_in, r_out, sec.start_angle, end_a, cr);
+            cx.fill_path(&path, fill_col.with_alpha(alpha));
+
+            if self.show_labels && radial_t > 0.70 && end_a >= sec.end_angle - 0.01 {
+                let fade = ((radial_t - 0.70) / 0.30).clamp(0.0, 1.0) * if in_lineage { 1.0 } else { 0.35 };
+                paint_sector_label(cx, layout.center, sec, [r_in, r_out], dr, fade, pal);
+            }
+        }
+    }
+
+    /// 当前悬停扇区的浮卡内容。
+    fn hover_card(&self) -> Option<ChartHover> {
+        if !self.interactive {
+            return None;
+        }
+        let idx = self.state.hovered()?;
+        let layout = self.layout.get();
+        let sec = layout.sectors.get(idx)?;
+        let p = self.pointer_pos.get();
+        let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { sec.mid_point(layout.center) };
+        let mut items = vec![
+            ChartHoverItem {
+                series_index: idx,
+                name: "数值".to_owned(),
+                color: sec.color,
+                value: sec.value,
+                formatted_value: format!("{}{}", format_precise_number(sec.value), sec.unit),
+                point: sec.mid_point(layout.center),
+                point_label: None,
+            },
+            ChartHoverItem {
+                series_index: idx,
+                name: "上级占比".to_owned(),
+                color: sec.color,
+                value: sec.parent_ratio * 100.0,
+                formatted_value: format!("{:.1}%", sec.parent_ratio * 100.0),
+                point: sec.mid_point(layout.center),
+                point_label: None,
+            },
+            ChartHoverItem {
+                series_index: idx,
+                name: "当前视图占比".to_owned(),
+                color: sec.color,
+                value: sec.ratio * 100.0,
+                formatted_value: format!("{:.1}%", sec.ratio * 100.0),
+                point: sec.mid_point(layout.center),
+                point_label: None,
+            },
+        ];
+        if sec.has_children {
+            items.push(ChartHoverItem {
+                series_index: idx,
+                name: "交互".to_owned(),
+                color: sec.color,
+                value: 0.0,
+                formatted_value: "点击下钻聚焦".to_owned(),
+                point: sec.mid_point(layout.center),
+                point_label: None,
             });
+        }
+        Some(ChartHover {
+            title: sec.name.clone(),
+            x_value: idx as f64,
+            anchor,
+            items,
+        })
+    }
 
-        let anim_mount = Rc::clone(&anim_state);
-        let kick_mount = Rc::clone(&kick_anim);
-        let enabled = anim_loop.is_enabled();
-        let on_click_c = on_click.clone();
-        let a11y_title = aria_label.or_else(|| title.clone()).unwrap_or_else(|| "旭日图".to_owned());
-
-        let stage = rect()
-            .name("charts:sunburst-stage")
-            .grow(1)
-            .min_width(180)
-            .min_height(180)
-            .report_bounds(stage_bounds)
-            .focusable(interactive)
-            .cursor(if interactive { Cursor::Pointer } else { Cursor::Default })
-            .accessibility_role(Role::Region)
-            .accessibility_name(a11y_title)
-            .on_mount(move || {
-                {
-                    let mut st = anim_mount.borrow_mut();
-                    st.mounted = true;
-                    if enabled {
-                        st.bloom_t = 0.0;
-                        st.bloom_start = clock_secs();
-                        st.bloom_active = true;
-                    } else {
-                        st.bloom_t = 1.0;
-                        st.bloom_active = false;
-                    }
-                }
-                kick_mount();
-            })
+    /// 互动舞台：指针、点击与键盘。
+    fn stage(&self, label: String, on_click: Option<SunburstClickFn>) -> Element {
+        let Self { state, interactive, pointer_pos, hover_center, stage_bounds, layout: layout_memo, .. } = *self;
+        let anim = self.anim.clone();
+        frame::stage("charts:sunburst-stage", [180.0, 180.0], stage_bounds, interactive, label)
+            .on_mount(move || anim.mount(move || state.hovered()))
             .on_pointer_move(move |ev: &PointerEvent| {
                 if !interactive {
                     return;
@@ -1075,7 +939,7 @@ impl SunburstChart {
                     }
                     Some(SunburstHit::Sector(idx)) => {
                         let sec = &layout.sectors[idx];
-                        if let Some(cb) = &on_click_c {
+                        if let Some(cb) = &on_click {
                             cb(sec);
                         }
                         if sec.has_children {
@@ -1128,85 +992,101 @@ impl SunburstChart {
                     _ => {}
                 }
             })
-            .child(sunburst_canvas)
-            .child(tooltip_layer)
-            .child(empty_layer);
+    }
+}
 
-        let mut root = column().name("charts:sunburst-root").style(&parts::ROOT.style()).style(&root_style);
-        let has_header = title.is_some() || subtitle.is_some();
-        if has_header {
-            let mut hdr = column().style(&parts::HEADER.style());
-            if let Some(t) = title {
-                hdr = hdr.child(text(t).style(&parts::TITLE.style()));
-            }
-            if let Some(sub) = subtitle {
-                hdr = hdr.child(text(sub).style(&parts::SUBTITLE.style()));
-            }
-            root = root.child(hdr);
+/// 扇区里的名字：先试沿弧线放，再试沿半径放，都放不下就缩小字号截断，再不行不画。
+fn paint_sector_label(cx: &mut Canvas, center: [f32; 2], sec: &SunburstSector, [r_in, r_out]: [f32; 2], dr: f32, fade: f32, pal: &ChartPalette) {
+    let sweep = sec.end_angle - sec.start_angle;
+    let mid_r = (r_in + r_out) * 0.5;
+    let arc_len = mid_r * sweep;
+    let base_sz = (pal.tick_font_size - if sec.depth >= 2 { 1.0 } else { 0.0 }).clamp(9.5, 11.5);
+    let fg = ColorScale::contrast_text(sec.color).with_alpha(fade);
+    let weight = if sec.depth == 0 { 600.0 } else { 500.0 };
+    let measure = |s: &str, sz: f32| {
+        let st = CanvasTextStyle::new(sz).font_weight(weight);
+        cx.text_metrics(s, &st).map_or_else(|| estimate_text_width(s, sz), |m| m.width)
+    };
+
+    let tan_avail = (arc_len - 8.0).max(0.0);
+    let rad_avail = (dr - 8.0).max(0.0);
+    let tw = measure(&sec.name, base_sz);
+    let (label, size, angle) = if dr >= 17.0 && tan_avail >= tw {
+        (sec.name.clone(), base_sz, sec.mid_angle + FRAC_PI_2)
+    } else if arc_len >= 15.0 && rad_avail >= tw {
+        (sec.name.clone(), base_sz, sec.mid_angle)
+    } else if dr >= 17.0 && tan_avail >= 24.0 {
+        let small_sz = 9.5;
+        let truncated = crate::treemap::truncate_to_width(&sec.name, tan_avail, small_sz, |s| measure(s, small_sz));
+        if truncated.is_empty() {
+            return;
         }
+        (truncated, small_sz, sec.mid_angle + FRAC_PI_2)
+    } else {
+        return;
+    };
 
-        if show_breadcrumb {
-            let crumb_bar = rect().name("charts:sunburst-breadcrumb").child_keyed(
-                move || layout_memo.with(|l| l.breadcrumbs.clone()),
-                move |crumbs| {
-                    let mut bar = row().style(&parts::BREADCRUMB.style());
-                    let last = crumbs.len().saturating_sub(1);
-                    for (ci, (label, path)) in crumbs.into_iter().enumerate() {
-                        if ci > 0 {
-                            bar = bar.child(text("/").font_size(11.0).color(aureole::theme::tone(|p| p.muted)));
-                        }
-                        let is_cur = ci == last;
-                        let target_path = path.clone();
-                        let mut item = row()
-                            .name(format!("charts:sunburst-crumb:{ci}"))
-                            .style(&parts::BREADCRUMB_ITEM.style())
-                            .cursor(if is_cur { Cursor::Default } else { Cursor::Pointer })
-                            .child(
-                                text(label)
-                                    .font_weight(if is_cur { 600.0 } else { 400.0 })
-                                    .color(if is_cur {
-                                        aureole::theme::tone(|p| p.text)
-                                    } else {
-                                        aureole::theme::tone(|p| p.muted)
-                                    }),
-                            );
-                        if !is_cur {
-                            item = item.on_click(move || state.drill_to(target_path.clone()));
-                        }
-                        bar = bar.child(item);
-                    }
-                    bar
-                },
-            );
-            root = root.child(crumb_bar);
+    let (sin_m, cos_m) = sec.mid_angle.sin_cos();
+    let style = CanvasTextStyle::new(size).color(fg).font_weight(weight).align(Align::Center, Align::Center);
+    cx.save();
+    cx.translate(center[0] + mid_r * cos_m, center[1] + mid_r * sin_m);
+    cx.rotate(rad(normalize_upright_angle(angle)));
+    cx.text(0.0, 0.0, label.as_str(), &style);
+    cx.restore();
+}
+
+/// 中心圆盘：显示当前层级汇总或悬停扇区速览；下钻时点击返回上级。
+fn paint_sunburst_center(cx: &mut Canvas, layout: &SunburstLayout, pal: &ChartPalette, hovered: Option<usize>, on_center: bool, can_back: bool) {
+    let [cx0, cy0] = layout.center;
+    let dark = theme_palette().background.is_dark();
+    let disc_r = (layout.center_radius - 2.0).max(12.0);
+    cx.fill_circle(cx0, cy0, disc_r, pal.surface);
+    if on_center && can_back {
+        let hover_factor = if dark { 0.9 } else { 1.8 };
+        cx.fill_circle(cx0, cy0, disc_r, parts::scale_alpha(pal.bar_track, hover_factor));
+        cx.stroke_circle(cx0, cy0, disc_r, 1.25, pal.axis);
+    }
+
+    let (center_title, center_val, sub_hint) = match hovered.and_then(|i| layout.sectors.get(i)) {
+        Some(sec) => (
+            sec.name.clone(),
+            format!("{}{}", format_compact_number(sec.value), sec.unit),
+            Some(format!("{:.1}%", sec.ratio * 100.0)),
+        ),
+        None => (
+            layout.focus_name.clone(),
+            format!("{}{}", format_compact_number(layout.focus_total), layout.focus_unit),
+            if can_back { Some("点击返回".to_owned()) } else { None },
+        ),
+    };
+
+    let val_sz = (disc_r * 0.34).clamp(10.0, 17.0);
+    let title_sz = (disc_r * 0.24).clamp(9.0, 12.0);
+    let val_style = CanvasTextStyle::new(val_sz)
+        .color(pal.text)
+        .font_weight(700.0)
+        .align(Align::Center, Align::Center);
+    let title_style = CanvasTextStyle::new(title_sz)
+        .color(pal.label)
+        .font_weight(500.0)
+        .align(Align::Center, Align::Center);
+
+    if disc_r >= 18.0 {
+        if let Some(hint) = sub_hint {
+            let hint_style = CanvasTextStyle::new((title_sz - 1.0).max(9.0))
+                .color(if can_back && hovered.is_none() { pal.color_at(0) } else { pal.label })
+                .font_weight(500.0)
+                .align(Align::Center, Align::Center);
+            cx.text(cx0, cy0 - val_sz * 0.78, center_title, &title_style);
+            cx.text(cx0, cy0 + 1.0, center_val, &val_style);
+            if disc_r >= 34.0 {
+                cx.text(cx0, cy0 + val_sz * 0.85, hint, &hint_style);
+            }
+        } else {
+            cx.text(cx0, cy0 - title_sz * 0.65, center_title, &title_style);
+            cx.text(cx0, cy0 + val_sz * 0.45, center_val, &val_style);
         }
-
-        root = root.child(stage);
-        after.into_iter().fold(root, |el, f| f(el))
     }
-}
-
-impl ElementMethods for SunburstChart {
-    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
-        self.after.push(Box::new(f));
-        self
-    }
-}
-
-impl View for SunburstChart {
-    fn into_element(self) -> Element {
-        self.build()
-    }
-}
-
-struct SunburstAnimState {
-    bloom_t: f32,
-    bloom_start: f64,
-    bloom_active: bool,
-    focus_w: Vec<f32>,
-    last_time: f64,
-    last_drill: Vec<usize>,
-    mounted: bool,
 }
 
 /// 将任意角度规整到 `(-PI/2, PI/2]` 区间，确保旋转文字永远正向可读、绝不倒置。

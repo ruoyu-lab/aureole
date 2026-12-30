@@ -103,14 +103,15 @@ impl Tree {
     fn inside_shape(&self, id: NodeId, point: [f32; 2]) -> bool {
         let node = &self.nodes[id];
         let path = self.nodes.kind::<PathBlock>(id);
-        let radius = node.paint.radius;
-        if radius <= 0.0 && path.is_none() {
+        let radii = node.paint.radii;
+        let has_radius = radii.iter().any(|&r| r > 0.0);
+        if !has_radius && path.is_none() {
             return true;
         }
         let Some(local) = node.world_invert(point) else { return true };
         let b = node.bounds;
         let p = [local[0] - b.x, local[1] - b.y];
-        if radius > 0.0 && !in_rounded_rect([b.width, b.height], radius, p) {
+        if has_radius && !in_rounded_rect([b.width, b.height], radii, p) {
             return false;
         }
         match (path, self.target_geometry(id)) {
@@ -120,11 +121,9 @@ impl Tree {
     }
 }
 
-/// 元素坐标里的一点在 `size` 大、圆角 `radius` 的圆角矩形里吗：和着色器画圆角用同一个距离场（`sd_rounded_rect`），
-/// 圆角大过短边的一半时也和画出来的一样
-fn in_rounded_rect(size: [f32; 2], radius: f32, p: [f32; 2]) -> bool {
+/// 元素坐标里的一点在 `size` 大、四角圆角 `radii` 的圆角矩形里吗：和着色器、CPU 光栅共用同一个距离场，
+/// 相邻两角之和超过边长时按比例缩小，与画出来的形状一致
+fn in_rounded_rect(size: [f32; 2], radii: [f32; 4], p: [f32; 2]) -> bool {
     let half = [size[0] * 0.5, size[1] * 0.5];
-    let q = [(p[0] - half[0]).abs() - half[0] + radius, (p[1] - half[1]).abs() - half[1] + radius];
-    let outside = (q[0].max(0.0).powi(2) + q[1].max(0.0).powi(2)).sqrt();
-    outside + q[0].max(q[1]).min(0.0) - radius <= 0.0
+    scene::sd_rounded_rect([p[0] - half[0], p[1] - half[1]], half, radii) <= 0.0
 }

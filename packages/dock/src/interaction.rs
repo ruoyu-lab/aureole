@@ -292,20 +292,21 @@ pub fn panel_content_rect(
     panel_id: &str,
     options: &DockOptions,
 ) -> Option<DockRect> {
-    let group = ops::group_of_panel(layout, panel_id)?;
-    let border = floating_border_inset(options);
-    match ops::location_of(layout, &group.id)? {
-        GroupLocation::Grid => solution.group(&group.id).map(|g| g.content),
-        GroupLocation::Floating => layout
-            .floating
-            .iter()
-            .find(|f| f.group.id == group.id)
-            .map(|f| solver::solve_floating(f, options.tab_bar_extent(), options.tab_position, border).content),
-        GroupLocation::Popout => {
+    let entry = ops::locate_panel(layout, panel_id)?;
+    located_rect(layout, solution, options, entry)
+}
+
+pub(crate) fn located_rect(layout: &LayoutState, solution: &GridSolution, options: &DockOptions, entry: ops::Located<'_>) -> Option<DockRect> {
+    let group = entry.group;
+    match entry.owner {
+        ops::Owner::Grid => solution.group(&group.id).map(|g| g.content),
+        ops::Owner::Floating(_, floating) => {
+            Some(solver::solve_floating(floating, options.tab_bar_extent(), options.tab_position, floating_border_inset(options)).content)
+        }
+        ops::Owner::Popout(win) => {
             if let Some(solved) = solution.group(&group.id) {
                 return Some(solved.content);
             }
-            let win = ops::window_of(layout, &group.id)?;
             let fallback = solver::solve_popout_with_tab_width(
                 win,
                 win.rect.size(),

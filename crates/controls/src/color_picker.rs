@@ -227,7 +227,7 @@ struct PanelOptions {
     formats: Vec<ColorFormat>,
     format: ColorFormat,
     format_signal: Option<Signal<ColorFormat>>,
-    tile_radius: f32,
+    tile_radius: Option<f32>,
     view: Option<ColorView>,
     panel: Style,
     area: Style,
@@ -252,7 +252,7 @@ impl Default for PanelOptions {
             formats: ColorFormat::ALL.to_vec(),
             format: ColorFormat::Hex,
             format_signal: None,
-            tile_radius: 3.0,
+            tile_radius: None,
             view: None,
             panel: Style::new(),
             area: Style::new(),
@@ -305,14 +305,16 @@ fn checkerboard() -> Element {
 }
 
 /// 一小块颜色：透明的地方露出棋盘格，最上面一圈自适应半透明细线，浅色和深色背景下都看得出边
-fn color_tile(color: impl IntoProp<Color>, radius: f32) -> Element {
-    row()
+fn color_tile(color: impl IntoProp<Color>, radius: Option<f32>) -> Element {
+    let plain = aureole_core::theme::is_unstyled();
+    let radius = radius.unwrap_or(if plain { 0. } else { 3. });
+    let tile = row()
         .size(pct(100), pct(100))
         .radius(radius)
         .clip(true)
         .child(layer(checkerboard(), 0.0))
-        .child(layer(rect().background(color), 0.0))
-        .child(layer(rect().border(1, swatch_border_color), radius))
+        .child(layer(rect().background(color), 0.0));
+    if plain { tile } else { tile.child(layer(rect().border(1, swatch_border_color), radius)) }
 }
 
 /// 铺满父元素的一层
@@ -587,7 +589,7 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
         state.set_saturation_brightness(s + saturation, b + brightness, ChangeSource::Keyboard);
         state.commit(ChangeSource::Keyboard);
     };
-    let area_radius = aureole_core::theme::metrics().radius;
+    let area_radius = if aureole_core::theme::is_unstyled() { 0. } else { aureole_core::theme::metrics().radius };
     let white = layer(rect().background(Gradient::linear(deg(90.0), [(0.0, Color::WHITE), (1.0, Color::WHITE.with_alpha(0.0))]).color_space(ColorSpace::Srgb)), area_radius);
     let black = layer(rect().background(Gradient::linear(deg(180.0), [(0.0, Color::BLACK.with_alpha(0.0)), (1.0, Color::BLACK)]).color_space(ColorSpace::Srgb)), area_radius);
     let knob = signal(Rect::default());
@@ -693,7 +695,8 @@ fn default_panel(options: &PanelOptions, state: ColorState, focus_now: bool) -> 
         let shell = part(row(), &parts::color::HUE.style(), &options.hue, &States::new());
         track_slider(options, slider, options.texts.hue.clone(), rect().background(hue_gradient()), shell)
     };
-    let mut body = part(column(), &parts::color::PANEL.style(), &options.panel, &States::new()).child(top).child(hue);
+    let panel = if focus_now { column().style(&parts::picker::POPUP.style()) } else { column() };
+    let mut body = part(panel, &parts::color::PANEL.style(), &options.panel, &States::new()).child(top).child(hue);
 
     // 预览、编码类型、输入框
     if options.value_field {
@@ -817,7 +820,7 @@ macro_rules! panel_options {
 
         /// 色块的圆角：常用颜色、预览（默认 3）。色块里面是几层叠起来的，圆角要一起改，所以单独一个设置
         pub fn tile_radius(mut self, radius: impl Number) -> Self {
-            self.options.tile_radius = radius.to_f32().max(0.0);
+            self.options.tile_radius = Some(radius.to_f32().max(0.0));
             self
         }
 
@@ -1064,7 +1067,7 @@ impl ColorPicker {
         let changes = Rc::new(changes);
         let icon_name = options.texts.open.clone();
         let tile_radius = options.tile_radius;
-        let options = Rc::new(PanelOptions { panel: Style::new().shadow(aureole_core::theme::metrics().overlay_shadow).extend(&options.panel), ..options });
+        let options = Rc::new(options);
         // 状态放在外面：编码类型、色相在几次打开之间留着，外框的输入框也用它
         let state = {
             let (for_change, for_commit) = (changes.clone(), changes.clone());

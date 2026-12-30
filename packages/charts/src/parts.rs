@@ -74,6 +74,7 @@ impl ChartPalette {
         let m = reactive_metrics();
         let dark = p.background.is_dark();
         let series = build_harmonic_series(p.accent, dark);
+        let bare = aureole::theme::is_unstyled();
         let bar_radius = if m.radius <= 0.0 {
             0.0
         } else {
@@ -81,11 +82,11 @@ impl ChartPalette {
         };
         Self {
             series,
-            grid: if dark { Color::rgba(255, 255, 255, 0.075) } else { Color::rgba(15, 23, 42, 0.07) },
+            grid: if bare { Color::TRANSPARENT } else if dark { Color::rgba(255, 255, 255, 0.075) } else { Color::rgba(15, 23, 42, 0.07) },
             axis: if dark { Color::rgba(255, 255, 255, 0.16) } else { Color::rgba(15, 23, 42, 0.15) },
             label: p.muted,
             crosshair: if dark { Color::rgba(255, 255, 255, 0.28) } else { Color::rgba(15, 23, 42, 0.26) },
-            bar_track: if dark { Color::rgba(255, 255, 255, 0.035) } else { Color::rgba(15, 23, 42, 0.035) },
+            bar_track: if bare { Color::TRANSPARENT } else if dark { Color::rgba(255, 255, 255, 0.035) } else { Color::rgba(15, 23, 42, 0.035) },
             surface: p.surface,
             text: p.text,
             mark: p.warning,
@@ -94,6 +95,15 @@ impl ChartPalette {
             bar_radius,
             tick_font_size: (m.small_font_size - 1.0).clamp(10.0, 13.0),
             axis_title_size: m.small_font_size.clamp(11.0, 14.0),
+        }
+    }
+
+    /// 当前主题色板；给了 `series` 就换掉系列配色。
+    pub(crate) fn themed(series: Option<&Vec<Color>>) -> Self {
+        let pal = Self::from_theme();
+        match series {
+            Some(colors) => pal.with_series(colors.clone()),
+            None => pal,
         }
     }
 
@@ -213,7 +223,7 @@ pub static TOOLTIP: Part = Part::new("charts.tooltip", |m: &Metrics| {
         .radius(r)
         .background(tone(|p| p.surface))
         .shadow(shadow)
-});
+}).unstyled(|s, _| s.background(tone(|p| p.surface)).color(tone(|p| p.text)));
 
 /// 悬停数据浮卡的头部标题（当前 X 类目或时间戳）。
 pub static TOOLTIP_TITLE: Part = Part::new("charts.tooltip.title", |m: &Metrics| {
@@ -246,7 +256,7 @@ pub static ZOOM_SELECTION: Part = Part::new("charts.zoom.selection", |_| {
     Style::new()
         .background(tone(|p| p.accent.with_alpha(0.14)))
         .border(1, tone(|p| p.accent.with_alpha(0.55)))
-});
+}).unstyled(|s, _| s.border(1, tone(|p| p.text)));
 
 /// 底部缩略范围滑块左右边缘拖拽手柄。
 pub static ZOOM_HANDLE: Part = Part::new("charts.zoom.handle", |m: &Metrics| {
@@ -257,7 +267,7 @@ pub static ZOOM_HANDLE: Part = Part::new("charts.zoom.handle", |m: &Metrics| {
         .background(tone(|p| p.surface))
         .border(1, tone(|p| p.accent))
         .hovered(|s| s.background(tone(|p| p.accent_soft)))
-});
+}).unstyled(|s, _| s.background(tone(|p| p.muted)).hovered(|s| s.background(tone(|p| p.text))));
 
 /// 环形图中心默认指标区容器。
 pub static PIE_CENTER: Part = Part::new("charts.pie.center", |_| {
@@ -308,3 +318,34 @@ pub static EMPTY: Part = Part::new("charts.empty", |m: &Metrics| {
         .font_size(m.small_font_size)
         .color(tone(|p| p.muted))
 });
+
+#[cfg(feature = "3d")]
+fn overlay(s: Style, _: &Metrics) -> Style {
+    s.background(tone(|p| p.surface)).color(tone(|p| p.text))
+}
+
+/// 三维图表的视角按钮。
+#[cfg(feature = "3d")]
+pub static CAMERA_ACTION: Part = Part::new("charts.camera.action", |_| {
+    Style::new().radius(5).hovered(|s| s.background(tone(|p| {
+        if p.background.is_dark() { Color::rgba(255, 255, 255, 0.10) } else { Color::rgba(15, 23, 42, 0.07) }
+    })))
+});
+
+/// 三维图表的悬浮视角工具栏。
+#[cfg(feature = "3d")]
+pub static CAMERA_TOOLBAR: Part = Part::new("charts.camera.toolbar", |_| {
+    Style::new()
+        .radius(8)
+        .background(tone(|p| if p.background.is_dark() { Color::rgba(28, 28, 30, 0.82) } else { Color::rgba(255, 255, 255, 0.86) }))
+        .border(1.0, tone(|p| if p.background.is_dark() { Color::rgba(255, 255, 255, 0.10) } else { Color::rgba(15, 23, 42, 0.09) }))
+}).unstyled(overlay);
+
+/// 三维图表的连续色阶图例面板。
+#[cfg(feature = "3d")]
+pub static COLORBAR: Part = Part::new("charts.colorbar", |_| {
+    Style::new()
+        .radius(7)
+        .background(tone(|p| if p.background.is_dark() { Color::rgba(28, 28, 30, 0.78) } else { Color::rgba(255, 255, 255, 0.82) }))
+        .border(1.0, tone(|p| if p.background.is_dark() { Color::rgba(255, 255, 255, 0.08) } else { Color::rgba(15, 23, 42, 0.08) }))
+}).unstyled(overlay);

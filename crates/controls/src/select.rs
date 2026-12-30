@@ -1,16 +1,19 @@
 //! 下拉选择：点开（或按 ↓ ↑、回车、空格）弹出选项列表，↑ ↓ 移动、回车选中、Esc 关闭，打字跳到以这些字开头的选项。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use reactive::{Signal, signal, untracked};
 
 use super::parts;
+use aureole_core::{ScrollHandle, measured, virtual_list};
 use super::{Changes, Flag, Press, Stored, Typeahead, part};
 use aureole_core::{
-    Builtin, ChangeSource, ClickEvent, Direction, Dismiss, Element, FieldValue, FocusHandle, FocusRing, IntoProp, KeyEvent, Overlay, VectorPath, Placement, Prop, Rect, Role, State, States, Stroke, Style, View, column, path, row, text, IntoChangeHandler,
+    Builtin, ChangeSource, ClickEvent, Direction, Dismiss, Element, FieldValue, FocusHandle, FocusRing, IntoProp, KeyEvent, Overlay, Placement, Prop, Rect, Role, State, States, Stroke, Style, View, column, path, row, text, IntoChangeHandler,
 };
 
-/// 下拉选择的构建器；[`select`] 是简写。按钮按当前文字的宽度（至少 120），弹出的列表至少和按钮一样宽，
+/// 下拉选择的构建器；[`select`] 是简写。按钮默认宽度为控件高度的四倍，窄栏内可缩小，弹出的列表至少和按钮一样宽，
 /// 比 300 高时在里面滚动。
 ///
 /// ```no_run
@@ -193,15 +196,6 @@ impl<V: Clone + PartialEq + 'static> SelectState<V> {
     }
 }
 
-/// 箭头和勾（24 的画布）
-fn chevron() -> VectorPath {
-    VectorPath::svg("M6 9 L12 15 L18 9").view_box(0.0, 0.0, 24.0, 24.0)
-}
-
-fn check() -> VectorPath {
-    VectorPath::svg("M5 12.5 L10 17 L19 7").view_box(0.0, 0.0, 24.0, 24.0)
-}
-
 element_methods!([V: Clone + PartialEq + 'static] Select<V>);
 
 impl<V: Clone + PartialEq + 'static> Select<V> {
@@ -339,9 +333,9 @@ impl<V: Clone + PartialEq + 'static> Select<V> {
         let label = row()
             .grow(1)
             .min_width(0)
-            .child_when(move || state.selected_index().is_some(), move || text(move || state.shown_text()).max_lines(1))
-            .child_when(move || state.selected_index().is_none(), move || text(move || state.shown_text()).max_lines(1).color(|| aureole_core::theme::palette().placeholder));
-        let arrow = part(path(chevron()).stroke(Stroke::new(2.0).round()), &parts::select::ARROW.style(), &arrow, &base);
+            .child_when(move || state.selected_index().is_some(), move || text(move || state.shown_text()).min_width(0).max_lines(1))
+            .child_when(move || state.selected_index().is_none(), move || text(move || state.shown_text()).min_width(0).max_lines(1).color(|| aureole_core::theme::palette().placeholder));
+        let arrow = part(path(crate::icons::DOWN.clone()).stroke(Stroke::new(2.0).round()), &parts::select::ARROW.style(), &arrow, &base);
         let mut el = press.attach(row()).accessibility_role(Role::ComboBox).field_handle(field);
         el = disabled.apply(el);
         part(el, &parts::select::ROOT.style(), &style, &base)
@@ -396,44 +390,18 @@ struct Parts {
 }
 
 /// 弹出的选项列表。打开时焦点在当前选中的那项上；指针经过也把焦点移过去（键盘和指针不会各亮一项）
-fn option_list<V: Clone + PartialEq + 'static>(parts: &Parts, state: SelectState<V>, anchor: Signal<Rect>) -> Element {
-    let labels: Vec<String> = (0..state.count()).map(|i| state.label(i)).collect();
+fn option_list<V: Clone + PartialEq + 'static>(parts: &Rc<Parts>, state: SelectState<V>, anchor: Signal<Rect>) -> Element {
+    let row_height = parts::select::option_height(&aureole_core::theme::metrics());
+    // 小列表按内容定宽。超过两屏时，只为视口及其余量创建控件和焦点句柄。
+    if state.count() as f32 * row_height > 2.0 * parts::select::MAX_LIST_HEIGHT {
+        return virtual_options(parts, state, anchor, row_height);
+    }
     let selected = state.selected_index();
-    let handles: Rc<[FocusHandle]> = labels.iter().map(|_| FocusHandle::new()).collect();
+    let handles: Rc<[FocusHandle]> = (0..state.count()).map(|_| FocusHandle::new()).collect();
     let active = signal(selected.unwrap_or(0));
     let mut list = column().focus_arrows(Direction::Column).accessibility_role(Role::ListBox);
-    for (i, label) in labels.iter().enumerate() {
-        let focus = handles[i];
-        let chosen = Some(i) == selected;
-        let states = States::new().focused(move || focus.is_focused()).selected(chosen);
-        let tick = path(check()).size(12, 12).shrink(0).stroke(Stroke::new(2.4).round()).style_with(&parts.mark, &states);
-        let item = row()
-            .name(label.clone())
-            .accessibility_role(Role::ListBoxOption)
-            .accessibility_name(move || state.label(i))
-            .accessibility_selected(chosen)
-            .focus_handle(focus)
-            .focus_ring(FocusRing::NONE)
-            .on_hover(move |inside| {
-                if inside {
-                    focus.focus();
-                }
-            })
-            .on_focus(move |f| {
-                if f {
-                    active.set(i);
-                }
-            })
-            .builtin_handlers(|el| {
-                el.on_click(move |e: &ClickEvent| {
-                    if !e.is_builtin_prevented(Builtin::ACTIVATE) {
-                        state.choose(i, e.source.into());
-                        state.close(true);
-                    }
-                    e.stop_propagation();
-                })
-            });
-        list = list.child(item.style_with(&parts.option, &states).child(text(move || state.label(i)).grow(1).max_lines(1)).child(tick));
+    for (i, &focus) in handles.iter().enumerate() {
+        list = list.child(option_row(parts, state, active, selected, i, focus));
     }
     let first = handles.clone();
     let body = list.on_mount(move || {
@@ -463,4 +431,121 @@ fn option_list<V: Clone + PartialEq + 'static>(parts: &Parts, state: SelectState
             }
         }))
         .child(body)
+}
+
+fn option_row<V: Clone + PartialEq + 'static>(
+    parts: &Parts, state: SelectState<V>, active: Signal<usize>, selected: Option<usize>, i: usize, focus: FocusHandle,
+) -> Element {
+    let chosen = Some(i) == selected;
+    let states = States::new().focused(move || focus.is_focused()).selected(chosen);
+    let tick = path(crate::icons::CHECK.clone()).size(12, 12).shrink(0).stroke(Stroke::new(2.4).round()).style_with(&parts.mark, &states);
+    let item = row()
+        .name(state.label(i))
+        .accessibility_role(Role::ListBoxOption)
+        .accessibility_name(move || state.label(i))
+        .accessibility_selected(chosen)
+        .focus_handle(focus)
+        .focus_ring(FocusRing::NONE)
+        // 键盘跳转会让新行出现在静止的指针下面。只有指针实际移动才接管焦点。
+        .on_pointer_move(move || {
+            if !focus.is_focused() {
+                focus.focus();
+            }
+        })
+        .on_focus(move |f| {
+            if f {
+                active.set(i);
+            }
+        })
+        .builtin_handlers(|el| {
+            el.on_click(move |e: &ClickEvent| {
+                if !e.is_builtin_prevented(Builtin::ACTIVATE) {
+                    state.choose(i, e.source.into());
+                    state.close(true);
+                }
+                e.stop_propagation();
+            })
+        });
+    item.style_with(&parts.option, &states)
+        .child(text(move || state.label(i)).grow(1).min_width(0).max_lines(1))
+        .child(tick)
+}
+
+/// 焦点在可见项上。滚出挂载范围时临时交还给列表，跳到远处后由目标行接手。
+fn virtual_options<V: Clone + PartialEq + 'static>(
+    parts: &Rc<Parts>, state: SelectState<V>, anchor: Signal<Rect>, row_height: f32,
+) -> Element {
+    let count = state.count();
+    let selected = state.selected_index();
+    let active = signal(selected.unwrap_or(0));
+    let viewport = FocusHandle::new();
+    let scroll = ScrollHandle::new();
+    let handles = Rc::new(RefCell::new(HashMap::new()));
+    let mounted = handles.clone();
+    let styles = parts.clone();
+    let first = selected.unwrap_or(0);
+    // 上方保留一行，避免获得焦点时又为焦点环滚出余量。
+    scroll.jump_to_index(first.saturating_sub(1));
+    let list = virtual_list(signal((0..count).collect::<Vec<_>>()), |&i| i, measured().estimate(row_height), move |i| {
+        let focus = FocusHandle::new();
+        mounted.borrow_mut().insert(i, focus);
+        let mounted = mounted.clone();
+        reactive::on_cleanup(move || {
+            mounted.borrow_mut().remove(&i);
+            if state.open.try_get() == Some(true) && focus.is_focused() {
+                viewport.focus();
+            }
+        });
+        option_row(&styles, state, active, selected, i, focus)
+            .accessibility_row_position([i, count])
+            .on_mount(move || {
+                if active.get_untracked() == i {
+                    focus.focus();
+                }
+            })
+    })
+    .scroll_handle(scroll)
+    .accessibility_role(Role::ListBox)
+    .focus_handle(viewport)
+    .focus_ring(FocusRing::NONE)
+    .height(parts::select::MAX_LIST_HEIGHT)
+    .min_height(0);
+    column()
+        .name("select-list")
+        .style(&parts.list)
+        .min_width(move || anchor.get().width)
+        .builtin_handlers(|el| el.on_key_down(move |e: &KeyEvent| {
+            let current = active.get_untracked();
+            let next = if e.is("Home") {
+                Some(0)
+            } else if e.is("End") {
+                Some(count - 1)
+            } else if e.is("ArrowDown") && !e.is_builtin_prevented(Builtin::ARROWS) {
+                Some((current + 1) % count)
+            } else if e.is("ArrowUp") && !e.is_builtin_prevented(Builtin::ARROWS) {
+                Some((current + count - 1) % count)
+            } else if (e.is("Enter") || e.is("Space")) && !e.is_builtin_prevented(Builtin::ACTIVATE) {
+                // 连按 End、回车时，目标行可能还没挂载。
+                state.choose(current, ChangeSource::Keyboard);
+                state.close(true);
+                e.stop_propagation();
+                return;
+            } else {
+                state.type_ahead(e, current)
+            };
+            if let Some(index) = next {
+                active.set(index);
+                let handle = handles.borrow().get(&index).copied();
+                if let Some(focus) = handle {
+                    focus.focus();
+                } else {
+                    viewport.focus();
+                    scroll.jump_to_index(index.saturating_sub(1));
+                }
+                e.stop_propagation();
+            } else if typed_char(e) {
+                e.stop_propagation();
+            }
+        }))
+        .child(list)
 }

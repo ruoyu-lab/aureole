@@ -82,6 +82,18 @@ pub(crate) fn time_at(host: f64) -> f64 {
     clock().now(host)
 }
 
+/// 统一动画时钟上严格晚于宿主时刻 `host` 的下一个 `fps` 格子，换算回宿主时刻（秒）。
+/// 多个同上限的动画无论何时开始，都对齐到同一批格子
+pub(crate) fn next_grid_host_time(host: f64, fps: f32) -> f64 {
+    let clock = clock();
+    let speed = clock.speed();
+    let anim_t = clock.now(host);
+    let fps = f64::from(fps);
+    let next_slot = (anim_t * fps + 1e-3).floor() + 1.0;
+    let next_anim_t = next_slot / fps;
+    host + (next_anim_t - anim_t).max(0.0) / speed
+}
+
 /// 测试工具：虚拟时钟从 0 重新开始时，动画时钟也回到起点（正常速度、在走），忘掉最近一帧的时刻。
 /// 时钟本来就是这样（没人停过、拨过）时不算改过：同一个测试里再建一个测试工具，不打扰前一个
 pub(crate) fn reset() {

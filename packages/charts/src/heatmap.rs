@@ -7,12 +7,13 @@ use std::rc::Rc;
 use aureole::prelude::*;
 use aureole::{
     Canvas, CanvasTextStyle, ClickEvent, Cursor, ElementMethods, Gradient, Key, KeyEvent, NamedKey, PointerEvent,
-    Rect, Role, View, canvas, deg, memo, signal,
+    Rect, View, canvas, deg, memo, signal,
 };
 
 use crate::anim::{MountIntro, ease_out_quart, stagger_by_ratio};
 use crate::color_scale::ColorScale;
 use crate::export::SvgBuilder;
+use crate::frame::{self, ChartFrame};
 use crate::layout::PlotRect;
 use crate::parts::{self, ChartPalette};
 use crate::scale::{format_compact_number, format_precise_number};
@@ -383,408 +384,27 @@ impl HeatmapChart {
 
     /// 构建最终 [`Element`]。
     pub fn build(self) -> Element {
-        let state = self.state.unwrap_or_default();
-        let intro = MountIntro::new(self.animated, 620);
-        let snapshot: Rc<RefCell<Option<HeatmapSnapshot>>> = Rc::new(RefCell::new(None));
-        let stage_bounds = signal(Rect::default());
-        let x_labels = Rc::new(self.x_labels);
-        let y_labels = Rc::new(self.y_labels);
-        let unit = Rc::new(self.unit);
-
-        let color_scale_ov = self.color_scale;
-        let domain_ov = self.domain;
-        let cell_gap = self.cell_gap;
-        let cell_radius_ov = self.cell_radius;
-        let show_values = self.show_values;
-        let interactive = self.interactive;
-        let animated = self.animated;
-
-        // 1. 底层热力矩阵画布（不订阅 hovered，指针扫过矩阵时底层 0 重绘）
-        let data_canvas = {
-            let source = Rc::clone(&self.source);
-            let xl = Rc::clone(&x_labels);
-            let yl = Rc::clone(&y_labels);
-            let cs_ov = color_scale_ov.clone();
-            let snap_write = Rc::clone(&snapshot);
-            let intro_draw = intro.clone();
-            let overlay_draw = self.overlay_draw;
-            canvas(move |cx| {
-                let size = cx.size();
-                if size[0] < 32.0 || size[1] < 32.0 {
-                    return;
-                }
-                let cells = source();
-                let raw_intro = intro_draw.raw();
-                let hi_ratio = state.highlight_ratio();
-                let pal = ChartPalette::from_theme();
-                let cs = cs_ov.clone().unwrap_or_else(ColorScale::from_theme);
-
-                let tick_st = CanvasTextStyle::new(pal.tick_font_size).color(pal.label).tabular_numbers(true);
-                let layout = solve_heatmap(
-                    size,
-                    &cells,
-                    &xl,
-                    &yl,
-                    cell_gap,
-                    domain_ov,
-                    pal.tick_font_size,
-                    |s| cx.text_metrics(s, &tick_st).map_or_else(|| (s.chars().count() as f32) * pal.tick_font_size * 0.6, |m| m.width),
-                );
-                let cr = cell_radius_ov.unwrap_or_else(|| (pal.bar_radius * 0.75).min(layout.cell_w.min(layout.cell_h) * 0.35));
-
-                // 左侧 Y 轴行标签
-                let y_st = CanvasTextStyle::new(pal.tick_font_size).color(pal.label).align(Align::End, Align::Center);
-                for (r, lbl) in yl.iter().enumerate() {
-                    if r >= layout.rows {
-                        break;
-                    }
-                    let cy = layout.plot.y + (r as f32) * (layout.cell_h + layout.gap) + layout.cell_h * 0.5;
-                    cx.text(layout.plot.x - 8.0, cy, lbl.as_str(), &y_st);
-                }
-
-                // 底部 X 轴列标签（自动按宽度防重叠抽稀）
-                let x_st = CanvasTextStyle::new(pal.tick_font_size).color(pal.label).align(Align::Center, Align::Start);
-                let max_xl_w = xl.iter().map(|s| cx.text_metrics(s, &x_st).map_or(20.0, |m| m.width)).fold(16.0_f32, f32::max);
-                let x_step = (((max_xl_w + 10.0) / (layout.cell_w + layout.gap).max(1.0)).ceil() as usize).max(1);
-                for (c, lbl) in xl.iter().enumerate() {
-                    if c >= layout.cols || (c % x_step != 0 && c + 1 != xl.len()) {
-                        continue;
-                    }
-                    let cx_pos = layout.plot.x + (c as f32) * (layout.cell_w + layout.gap) + layout.cell_w * 0.5;
-                    cx.text(cx_pos, layout.plot.bottom() + 6.0, lbl.as_str(), &x_st);
-                }
-
-                // 绘制全部热力单元格（自左向右按列波浪入场）
-                let span = (layout.domain.1 - layout.domain.0).abs().max(1e-12);
-                let val_font = (pal.tick_font_size - 1.0).clamp(9.0, 12.0);
-                for rect_c in &layout.cells {
-                    let col_ratio = if layout.cols <= 1 { 0.0 } else { (rect_c.col as f32) / ((layout.cols - 1) as f32) };
-                    let t = ease_out_quart(stagger_by_ratio(raw_intro, col_ratio, 0.42));
-                    if t <= 0.01 {
-                        continue;
-                    }
-                    let norm = ((rect_c.value - layout.domain.0) / span).clamp(0.0, 1.0) as f32;
-                    let mut fill = cs.sample(norm);
-                    if let Some(hr) = hi_ratio
-                        && (norm - hr).abs() > 0.16
-                    {
-                        fill = fill.with_alpha(0.22);
-                    }
-                    let sw = rect_c.width * (0.65 + 0.35 * t);
-                    let sh = rect_c.height * (0.65 + 0.35 * t);
-                    let sx = rect_c.x + (rect_c.width - sw) * 0.5;
-                    let sy = rect_c.y + (rect_c.height - sh) * 0.5;
-                    if cr > 0.25 {
-                        cx.fill_round_rect(sx, sy, sw, sh, cr, fill.with_alpha(t));
-                    } else {
-                        cx.fill_rect(sx, sy, sw, sh, fill.with_alpha(t));
-                    }
-
-                    if show_values && t > 0.7 && rect_c.width >= 26.0 && rect_c.height >= 18.0 {
-                        let txt_col = ColorScale::contrast_text(fill).with_alpha(((t - 0.7) / 0.3).clamp(0.0, 1.0));
-                        let vst = CanvasTextStyle::new(val_font)
-                            .color(txt_col)
-                            .font_weight(500.0)
-                            .tabular_numbers(true)
-                            .align(Align::Center, Align::Center);
-                        cx.text(rect_c.x + rect_c.width * 0.5, rect_c.y + rect_c.height * 0.5, format_compact_number(rect_c.value), &vst);
-                    }
-                }
-
-                if let Some(custom) = &overlay_draw {
-                    custom(cx, &layout);
-                }
-
-                *snap_write.borrow_mut() = Some(HeatmapSnapshot { layout, cells, color_scale: cs, palette: pal });
-            })
-            .name("charts:heatmap-canvas")
-            .position(px(0.0), px(0.0))
-            .full_size(true)
-        };
-
-        // 2. 顶层轻量覆盖画布（悬停 / 选中单元锐利高亮框，底层 0 重绘）
-        let snap_ov = Rc::clone(&snapshot);
-        let overlay_canvas = canvas(move |cx| {
-            if !interactive {
-                return;
-            }
-            let hovered = state.hovered();
-            let selected = state.selected();
-            if hovered.is_none() && selected.is_none() {
-                return;
-            }
-            let guard = snap_ov.borrow();
-            let Some(snap) = guard.as_ref() else {
-                return;
-            };
-            let draw_ring = |cx: &mut Canvas, target: (usize, usize), width: f32, col: Color| {
-                if let Some(rc) = snap.layout.cells.iter().find(|c| (c.col, c.row) == target) {
-                    cx.stroke_rect(rc.x, rc.y, rc.width, rc.height, width, col);
-                }
-            };
-            if let Some(sel) = selected {
-                draw_ring(cx, sel, 2.0, snap.palette.color_at(0));
-            }
-            if let Some(hov) = hovered {
-                draw_ring(cx, hov, 2.0, snap.palette.text);
-            }
-        })
-        .name("charts:heatmap-overlay")
-        .position(px(0.0), px(0.0))
-        .full_size(true)
-        .stack_order(10);
-
-        // 3. 原生无边框浮卡
-        let snap_tip = Rc::clone(&snapshot);
-        let xl_tip = Rc::clone(&x_labels);
-        let yl_tip = Rc::clone(&y_labels);
-        let unit_tip = Rc::clone(&unit);
-        let tooltip_layer = build_tooltip_layer(
-            move || {
-                if !interactive {
-                    return None;
-                }
-                let (c, r) = state.hovered()?;
-                let guard = snap_tip.borrow();
-                let snap = guard.as_ref()?;
-                let rc = snap.layout.cells.iter().find(|x| x.col == c && x.row == r)?;
-                let cell = snap.cells.iter().find(|x| x.col == c && x.row == r);
-                let col_name = xl_tip.get(c).cloned().unwrap_or_else(|| format!("列 {}", c + 1));
-                let row_name = yl_tip.get(r).cloned().unwrap_or_else(|| format!("行 {}", r + 1));
-                let swatch = snap.color_scale.sample_value(rc.value, snap.layout.domain);
-                let fmt = if unit_tip.is_empty() {
-                    format_precise_number(rc.value)
-                } else {
-                    format!("{}{}", format_precise_number(rc.value), unit_tip.as_str())
-                };
-                Some(ChartHover {
-                    title: format!("{row_name} · {col_name}"),
-                    x_value: c as f64,
-                    anchor: [rc.x + rc.width * 0.5, rc.y + rc.height * 0.5],
-                    items: vec![ChartHoverItem {
-                        series_index: 0,
-                        name: "数值".to_owned(),
-                        color: swatch,
-                        value: rc.value,
-                        formatted_value: fmt,
-                        point: [rc.x + rc.width * 0.5, rc.y + rc.height * 0.5],
-                        point_label: cell.and_then(|x| x.label.clone()),
-                    }],
-                })
-            },
-            move || {
-                let r = stage_bounds.get();
-                [r.width, r.height]
-            },
-            self.tooltip_style,
-            self.tooltip_view,
-            animated,
-        );
-
-        // 登记 SVG 导出
-        {
-            let snap_exp = Rc::clone(&snapshot);
-            let xl_exp = Rc::clone(&x_labels);
-            let yl_exp = Rc::clone(&y_labels);
-            state.set_exporter(Rc::new(move || {
-                let guard = snap_exp.borrow();
-                match guard.as_ref() {
-                    Some(snap) => export_heatmap_svg(&snap.layout, &xl_exp, &yl_exp, &snap.color_scale, &snap.palette),
-                    None => String::new(),
-                }
-            }));
+        let scene = HeatmapScene::new(&self);
+        let data_canvas = scene.data_canvas(self.overlay_draw);
+        let overlay_canvas = scene.overlay_canvas();
+        let card = scene.clone();
+        let size = frame::stage_size(scene.stage_bounds);
+        let tooltip = build_tooltip_layer(move || card.hover_card(), size, self.tooltip_style, self.tooltip_view, self.animated);
+        scene.register_exporter();
+        let source = Rc::clone(&self.source);
+        let has_data = memo(move || source().iter().any(HeatmapCell::is_valid));
+        let empty = frame::empty_layer("charts:heatmap-empty", has_data, self.empty_text);
+        let label = self.title.clone().unwrap_or_else(|| "热力图".to_owned());
+        let stage = scene.stage(label).child(data_canvas).child(overlay_canvas).child(tooltip).child(empty);
+        let visual_map = self.show_visual_map.then(|| scene.visual_map());
+        ChartFrame {
+            name: "charts:heatmap-root",
+            style: self.root_style,
+            title: self.title,
+            subtitle: self.subtitle,
+            after: self.after,
         }
-
-        let has_data = {
-            let src = Rc::clone(&self.source);
-            memo(move || src().iter().any(HeatmapCell::is_valid))
-        };
-        let empty_text = self.empty_text;
-        let empty_layer = rect()
-            .position(px(0.0), px(0.0))
-            .full_size(true)
-            .stack_order(15)
-            .child_when(move || !has_data.get(), move || {
-                row().name("charts:heatmap-empty").style(&parts::EMPTY.style()).full_size(true).child(text(empty_text.clone()))
-            });
-
-        let snap_move = Rc::clone(&snapshot);
-        let snap_click = Rc::clone(&snapshot);
-        let snap_key = Rc::clone(&snapshot);
-        let intro_mount = intro;
-        let a11y_title = self.title.clone().unwrap_or_else(|| "热力图".to_owned());
-
-        let stage = rect()
-            .name("charts:heatmap-stage")
-            .grow(1)
-            .min_width(140)
-            .min_height(120)
-            .report_bounds(stage_bounds)
-            .on_mount(move || intro_mount.start())
-            .focusable(interactive)
-            .accessibility_role(Role::Region)
-            .accessibility_name(a11y_title)
-            .cursor(move || if interactive && state.hovered().is_some() { Cursor::Pointer } else { Cursor::Default })
-            .on_pointer_move(move |e: &PointerEvent| {
-                if !interactive {
-                    return;
-                }
-                let hit = snap_move.borrow().as_ref().and_then(|s| hit_test_heatmap(&s.layout, e.position));
-                state.set_hovered(hit);
-            })
-            .on_pointer_leave(move |_: &PointerEvent| {
-                state.set_hovered(None);
-            })
-            .on_click(move |e: &ClickEvent| {
-                if !interactive {
-                    return;
-                }
-                if let Some(cell) = snap_click.borrow().as_ref().and_then(|s| hit_test_heatmap(&s.layout, e.position)) {
-                    state.toggle_selected(cell);
-                }
-            })
-            .on_key_down(move |e: &KeyEvent| {
-                if !interactive {
-                    return;
-                }
-                let guard = snap_key.borrow();
-                let Some(snap) = guard.as_ref() else {
-                    return;
-                };
-                let (cols, rows) = (snap.layout.cols, snap.layout.rows);
-                let (c, r) = state.hovered().unwrap_or((0, 0));
-                match &e.key {
-                    Key::Named(NamedKey::ArrowRight) => {
-                        state.set_hovered(Some(((c + 1).min(cols - 1), r)));
-                        e.stop_propagation();
-                    }
-                    Key::Named(NamedKey::ArrowLeft) => {
-                        state.set_hovered(Some((c.saturating_sub(1), r)));
-                        e.stop_propagation();
-                    }
-                    Key::Named(NamedKey::ArrowDown) => {
-                        state.set_hovered(Some((c, (r + 1).min(rows - 1))));
-                        e.stop_propagation();
-                    }
-                    Key::Named(NamedKey::ArrowUp) => {
-                        state.set_hovered(Some((c, r.saturating_sub(1))));
-                        e.stop_propagation();
-                    }
-                    Key::Named(NamedKey::Enter | NamedKey::Space) => {
-                        state.toggle_selected((c, r));
-                        e.stop_propagation();
-                    }
-                    Key::Named(NamedKey::Escape) => {
-                        state.set_hovered(None);
-                        e.stop_propagation();
-                    }
-                    _ => {}
-                }
-            })
-            .child(data_canvas)
-            .child(overlay_canvas)
-            .child(tooltip_layer)
-            .child(empty_layer);
-
-        // 4. 底部交互式连续色阶图例条（悬停色带即高亮同档位数值区间）
-        let visual_map_row = if self.show_visual_map {
-            let src_vm = Rc::clone(&self.source);
-            let cs_vm = color_scale_ov;
-            let unit_lo = Rc::clone(&unit);
-            let unit_hi = Rc::clone(&unit);
-            let domain_memo = memo(move || {
-                if let Some((lo, hi)) = domain_ov {
-                    return (lo.to_bits(), hi.to_bits());
-                }
-                let mut lo = f64::INFINITY;
-                let mut hi = f64::NEG_INFINITY;
-                for c in src_vm() {
-                    if c.is_valid() {
-                        lo = lo.min(c.value);
-                        hi = hi.max(c.value);
-                    }
-                }
-                if !lo.is_finite() || !hi.is_finite() {
-                    (0.0_f64.to_bits(), 100.0_f64.to_bits())
-                } else {
-                    (lo.to_bits(), hi.to_bits())
-                }
-            });
-            let bar_bounds = signal(Rect::default());
-            let bar_canvas = canvas(move |cx| {
-                let [w, h] = cx.size();
-                if w < 16.0 || h < 4.0 {
-                    return;
-                }
-                let cs = cs_vm.clone().unwrap_or_else(ColorScale::from_theme);
-                let stops: Vec<(f32, Color)> = (0..=8).map(|i| {
-                    let t = (i as f32) / 8.0;
-                    (t, cs.sample(t))
-                }).collect();
-                let grad = Gradient::linear(deg(90), stops);
-                cx.fill_round_rect(0.0, 0.0, w, h, h * 0.5, grad);
-                if let Some(hr) = state.highlight_ratio() {
-                    let x = hr * w;
-                    let pal = ChartPalette::from_theme();
-                    cx.fill_circle(x.clamp(h * 0.5, w - h * 0.5), h * 0.5, h * 0.45, pal.surface);
-                }
-            })
-            .position(px(0.0), px(0.0))
-            .full_size(true);
-
-            let bar = rect()
-                .name("charts:visual-map-bar")
-                .size(148, 10)
-                .report_bounds(bar_bounds)
-                .cursor(if interactive { Cursor::Pointer } else { Cursor::Default })
-                .on_pointer_move(move |e: &PointerEvent| {
-                    if !interactive {
-                        return;
-                    }
-                    let w = bar_bounds.get_untracked().width.max(1.0);
-                    state.set_highlight_ratio(Some((e.position[0] / w).clamp(0.0, 1.0)));
-                })
-                .on_pointer_leave(move |_: &PointerEvent| {
-                    state.set_highlight_ratio(None);
-                })
-                .child(bar_canvas);
-
-            Some(
-                row()
-                    .name("charts:visual-map")
-                    .style(&parts::VISUAL_MAP.style())
-                    .justify(Justify::End)
-                    .width(pct(100))
-                    .child(text(move || {
-                        let lo = f64::from_bits(domain_memo.get().0);
-                        format!("{}{}", format_compact_number(lo), unit_lo.as_str())
-                    }))
-                    .child(bar)
-                    .child(text(move || {
-                        let hi = f64::from_bits(domain_memo.get().1);
-                        format!("{}{}", format_compact_number(hi), unit_hi.as_str())
-                    })),
-            )
-        } else {
-            None
-        };
-
-        let mut root = column().name("charts:heatmap-root").style(&parts::ROOT.style()).style(&self.root_style);
-        if self.title.is_some() || self.subtitle.is_some() {
-            let mut hdr = column().style(&parts::HEADER.style());
-            if let Some(t) = self.title {
-                hdr = hdr.child(text(t).style(&parts::TITLE.style()));
-            }
-            if let Some(sub) = self.subtitle {
-                hdr = hdr.child(text(sub).style(&parts::SUBTITLE.style()));
-            }
-            root = root.child(hdr);
-        }
-        root = root.child(stage);
-        if let Some(vm) = visual_map_row {
-            root = root.child(vm);
-        }
-        self.after.into_iter().fold(root, |el, f| f(el))
+        .stack(std::iter::once(stage).chain(visual_map))
     }
 }
 
@@ -845,4 +465,388 @@ pub fn export_heatmap_svg(
         svg.fill_rect(rc.x, rc.y, rc.width, rc.height, cr, col);
     }
     svg.finish()
+}
+
+/// 一张热力图里各部分共用的句柄与选项。
+#[derive(Clone)]
+struct HeatmapScene {
+    state: HeatmapState,
+    source: HeatmapSource,
+    x_labels: Rc<Vec<String>>,
+    y_labels: Rc<Vec<String>>,
+    unit: Rc<String>,
+    color_scale: Option<ColorScale>,
+    domain: Option<(f64, f64)>,
+    cell_gap: f32,
+    cell_radius: Option<f32>,
+    show_values: bool,
+    interactive: bool,
+    intro: MountIntro,
+    /// 最近一次绘制的结果，给覆盖层、浮卡、命中与导出用。
+    snapshot: Rc<RefCell<Option<HeatmapSnapshot>>>,
+    stage_bounds: Signal<Rect>,
+}
+
+impl HeatmapScene {
+    fn new(chart: &HeatmapChart) -> Self {
+        Self {
+            state: chart.state.unwrap_or_default(),
+            source: Rc::clone(&chart.source),
+            x_labels: Rc::new(chart.x_labels.clone()),
+            y_labels: Rc::new(chart.y_labels.clone()),
+            unit: Rc::new(chart.unit.clone()),
+            color_scale: chart.color_scale.clone(),
+            domain: chart.domain,
+            cell_gap: chart.cell_gap,
+            cell_radius: chart.cell_radius,
+            show_values: chart.show_values,
+            interactive: chart.interactive,
+            intro: MountIntro::new(chart.animated, 620),
+            snapshot: Rc::new(RefCell::new(None)),
+            stage_bounds: signal(Rect::default()),
+        }
+    }
+
+    /// 底层热力矩阵画布（不订阅 hovered，指针扫过矩阵时底层 0 重绘）。
+    fn data_canvas(&self, overlay_draw: Option<HeatmapOverlayDrawFn>) -> Element {
+        let scene = self.clone();
+        canvas(move |cx| scene.paint(cx, overlay_draw.as_ref()))
+            .name("charts:heatmap-canvas")
+            .position(px(0.0), px(0.0))
+            .full_size(true)
+    }
+
+    fn paint(&self, cx: &mut Canvas, overlay_draw: Option<&HeatmapOverlayDrawFn>) {
+        let size = cx.size();
+        if size[0] < 32.0 || size[1] < 32.0 {
+            return;
+        }
+        let cells = (self.source)();
+        let raw_intro = self.intro.raw();
+        let hi_ratio = self.state.highlight_ratio();
+        let pal = ChartPalette::from_theme();
+        let cs = self.color_scale.clone().unwrap_or_else(ColorScale::from_theme);
+        let tick_st = CanvasTextStyle::new(pal.tick_font_size).color(pal.label).tabular_numbers(true);
+        let layout = solve_heatmap(
+            size,
+            &cells,
+            &self.x_labels,
+            &self.y_labels,
+            self.cell_gap,
+            self.domain,
+            pal.tick_font_size,
+            |s| cx.text_metrics(s, &tick_st).map_or_else(|| (s.chars().count() as f32) * pal.tick_font_size * 0.6, |m| m.width),
+        );
+        paint_heatmap_labels(cx, &layout, &self.x_labels, &self.y_labels, &pal);
+        self.paint_cells(cx, &layout, &cs, &pal, raw_intro, hi_ratio);
+
+        if let Some(custom) = overlay_draw {
+            custom(cx, &layout);
+        }
+
+        *self.snapshot.borrow_mut() = Some(HeatmapSnapshot { layout, cells, color_scale: cs, palette: pal });
+    }
+
+    /// 全部热力单元格（自左向右按列波浪入场）。`hi_ratio` 是色阶条上悬停的档位，离它远的单元格压淡。
+    fn paint_cells(&self, cx: &mut Canvas, layout: &HeatmapLayout, cs: &ColorScale, pal: &ChartPalette, raw_intro: f32, hi_ratio: Option<f32>) {
+        let show_values = self.show_values;
+        let cr = self.cell_radius.unwrap_or_else(|| (pal.bar_radius * 0.75).min(layout.cell_w.min(layout.cell_h) * 0.35));
+        let span = (layout.domain.1 - layout.domain.0).abs().max(1e-12);
+        let val_font = (pal.tick_font_size - 1.0).clamp(9.0, 12.0);
+        for rect_c in &layout.cells {
+            let col_ratio = if layout.cols <= 1 { 0.0 } else { (rect_c.col as f32) / ((layout.cols - 1) as f32) };
+            let t = ease_out_quart(stagger_by_ratio(raw_intro, col_ratio, 0.42));
+            if t <= 0.01 {
+                continue;
+            }
+            let norm = ((rect_c.value - layout.domain.0) / span).clamp(0.0, 1.0) as f32;
+            let mut fill = cs.sample(norm);
+            if let Some(hr) = hi_ratio
+                && (norm - hr).abs() > 0.16
+            {
+                fill = fill.with_alpha(0.22);
+            }
+            let sw = rect_c.width * (0.65 + 0.35 * t);
+            let sh = rect_c.height * (0.65 + 0.35 * t);
+            let sx = rect_c.x + (rect_c.width - sw) * 0.5;
+            let sy = rect_c.y + (rect_c.height - sh) * 0.5;
+            if cr > 0.25 {
+                cx.fill_round_rect(sx, sy, sw, sh, cr, fill.with_alpha(t));
+            } else {
+                cx.fill_rect(sx, sy, sw, sh, fill.with_alpha(t));
+            }
+
+            if show_values && t > 0.7 && rect_c.width >= 26.0 && rect_c.height >= 18.0 {
+                let txt_col = ColorScale::contrast_text(fill).with_alpha(((t - 0.7) / 0.3).clamp(0.0, 1.0));
+                let vst = CanvasTextStyle::new(val_font)
+                    .color(txt_col)
+                    .font_weight(500.0)
+                    .tabular_numbers(true)
+                    .align(Align::Center, Align::Center);
+                cx.text(rect_c.x + rect_c.width * 0.5, rect_c.y + rect_c.height * 0.5, format_compact_number(rect_c.value), &vst);
+            }
+        }
+    }
+
+    /// 顶层轻量覆盖画布（悬停 / 选中单元锐利高亮框，底层 0 重绘）。
+    fn overlay_canvas(&self) -> Element {
+        let Self { state, interactive, .. } = *self;
+        let snapshot = Rc::clone(&self.snapshot);
+        canvas(move |cx| {
+            if !interactive {
+                return;
+            }
+            let hovered = state.hovered();
+            let selected = state.selected();
+            if hovered.is_none() && selected.is_none() {
+                return;
+            }
+            let guard = snapshot.borrow();
+            let Some(snap) = guard.as_ref() else {
+                return;
+            };
+            let draw_ring = |cx: &mut Canvas, target: (usize, usize), width: f32, col: Color| {
+                if let Some(rc) = snap.layout.cells.iter().find(|c| (c.col, c.row) == target) {
+                    cx.stroke_rect(rc.x, rc.y, rc.width, rc.height, width, col);
+                }
+            };
+            if let Some(sel) = selected {
+                draw_ring(cx, sel, 2.0, snap.palette.color_at(0));
+            }
+            if let Some(hov) = hovered {
+                draw_ring(cx, hov, 2.0, snap.palette.text);
+            }
+        })
+        .name("charts:heatmap-overlay")
+        .position(px(0.0), px(0.0))
+        .full_size(true)
+        .stack_order(10)
+    }
+
+    /// 当前悬停单元格的浮卡内容。
+    fn hover_card(&self) -> Option<ChartHover> {
+        if !self.interactive {
+            return None;
+        }
+        let (c, r) = self.state.hovered()?;
+        let unit = self.unit.as_str();
+        let guard = self.snapshot.borrow();
+        let snap = guard.as_ref()?;
+        let rc = snap.layout.cells.iter().find(|x| x.col == c && x.row == r)?;
+        let cell = snap.cells.iter().find(|x| x.col == c && x.row == r);
+        let col_name = self.x_labels.get(c).cloned().unwrap_or_else(|| format!("列 {}", c + 1));
+        let row_name = self.y_labels.get(r).cloned().unwrap_or_else(|| format!("行 {}", r + 1));
+        let swatch = snap.color_scale.sample_value(rc.value, snap.layout.domain);
+        let fmt = if unit.is_empty() {
+            format_precise_number(rc.value)
+        } else {
+            format!("{}{}", format_precise_number(rc.value), unit)
+        };
+        Some(ChartHover {
+            title: format!("{row_name} · {col_name}"),
+            x_value: c as f64,
+            anchor: [rc.x + rc.width * 0.5, rc.y + rc.height * 0.5],
+            items: vec![ChartHoverItem {
+                series_index: 0,
+                name: "数值".to_owned(),
+                color: swatch,
+                value: rc.value,
+                formatted_value: fmt,
+                point: [rc.x + rc.width * 0.5, rc.y + rc.height * 0.5],
+                point_label: cell.and_then(|x| x.label.clone()),
+            }],
+        })
+    }
+
+    fn register_exporter(&self) {
+        let snapshot = Rc::clone(&self.snapshot);
+        let x_labels = Rc::clone(&self.x_labels);
+        let y_labels = Rc::clone(&self.y_labels);
+        self.state.set_exporter(Rc::new(move || {
+            let guard = snapshot.borrow();
+            match guard.as_ref() {
+                Some(snap) => export_heatmap_svg(&snap.layout, &x_labels, &y_labels, &snap.color_scale, &snap.palette),
+                None => String::new(),
+            }
+        }));
+    }
+
+    /// 互动舞台：指针、点击与键盘。
+    fn stage(&self, label: String) -> Element {
+        let Self { state, interactive, stage_bounds, .. } = *self;
+        let snap_move = Rc::clone(&self.snapshot);
+        let snap_click = Rc::clone(&self.snapshot);
+        let snap_key = Rc::clone(&self.snapshot);
+        let intro = self.intro.clone();
+        frame::stage("charts:heatmap-stage", [140.0, 120.0], stage_bounds, interactive, label)
+            .on_mount(move || intro.start())
+            .cursor(move || if interactive && state.hovered().is_some() { Cursor::Pointer } else { Cursor::Default })
+            .on_pointer_move(move |e: &PointerEvent| {
+                if !interactive {
+                    return;
+                }
+                let hit = snap_move.borrow().as_ref().and_then(|s| hit_test_heatmap(&s.layout, e.position));
+                state.set_hovered(hit);
+            })
+            .on_pointer_leave(move |_: &PointerEvent| {
+                state.set_hovered(None);
+            })
+            .on_click(move |e: &ClickEvent| {
+                if !interactive {
+                    return;
+                }
+                if let Some(cell) = snap_click.borrow().as_ref().and_then(|s| hit_test_heatmap(&s.layout, e.position)) {
+                    state.toggle_selected(cell);
+                }
+            })
+            .on_key_down(move |e: &KeyEvent| {
+                if !interactive {
+                    return;
+                }
+                let guard = snap_key.borrow();
+                let Some(snap) = guard.as_ref() else {
+                    return;
+                };
+                let (cols, rows) = (snap.layout.cols, snap.layout.rows);
+                let (c, r) = state.hovered().unwrap_or((0, 0));
+                match &e.key {
+                    Key::Named(NamedKey::ArrowRight) => {
+                        state.set_hovered(Some(((c + 1).min(cols - 1), r)));
+                        e.stop_propagation();
+                    }
+                    Key::Named(NamedKey::ArrowLeft) => {
+                        state.set_hovered(Some((c.saturating_sub(1), r)));
+                        e.stop_propagation();
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        state.set_hovered(Some((c, (r + 1).min(rows - 1))));
+                        e.stop_propagation();
+                    }
+                    Key::Named(NamedKey::ArrowUp) => {
+                        state.set_hovered(Some((c, r.saturating_sub(1))));
+                        e.stop_propagation();
+                    }
+                    Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                        state.toggle_selected((c, r));
+                        e.stop_propagation();
+                    }
+                    Key::Named(NamedKey::Escape) => {
+                        state.set_hovered(None);
+                        e.stop_propagation();
+                    }
+                    _ => {}
+                }
+            })
+    }
+
+    /// 数据（或指定的）取值范围；用位模式比较，避免浮点相等判断。
+    fn domain_memo(&self) -> Memo<(u64, u64)> {
+        let source = Rc::clone(&self.source);
+        let domain = self.domain;
+        memo(move || {
+            if let Some((lo, hi)) = domain {
+                return (lo.to_bits(), hi.to_bits());
+            }
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for c in source() {
+                if c.is_valid() {
+                    lo = lo.min(c.value);
+                    hi = hi.max(c.value);
+                }
+            }
+            if !lo.is_finite() || !hi.is_finite() {
+                (0.0_f64.to_bits(), 100.0_f64.to_bits())
+            } else {
+                (lo.to_bits(), hi.to_bits())
+            }
+        })
+    }
+
+    /// 底部交互式连续色阶图例条（悬停色带即高亮同档位数值区间）。
+    fn visual_map(&self) -> Element {
+        let domain = self.domain_memo();
+        let bar = self.visual_map_bar();
+        let (unit_lo, unit_hi) = (Rc::clone(&self.unit), Rc::clone(&self.unit));
+        row()
+            .name("charts:visual-map")
+            .style(&parts::VISUAL_MAP.style())
+            .justify(Justify::End)
+            .width(pct(100))
+            .child(text(move || {
+                let lo = f64::from_bits(domain.get().0);
+                format!("{}{}", format_compact_number(lo), unit_lo.as_str())
+            }))
+            .child(bar)
+            .child(text(move || {
+                let hi = f64::from_bits(domain.get().1);
+                format!("{}{}", format_compact_number(hi), unit_hi.as_str())
+            }))
+    }
+
+    /// 色带本体。
+    fn visual_map_bar(&self) -> Element {
+        let Self { state, interactive, .. } = *self;
+        let color_scale = self.color_scale.clone();
+        let bar_bounds = signal(Rect::default());
+        let gradient = canvas(move |cx| {
+            let [w, h] = cx.size();
+            if w < 16.0 || h < 4.0 {
+                return;
+            }
+            let cs = color_scale.clone().unwrap_or_else(ColorScale::from_theme);
+            let stops: Vec<(f32, Color)> = (0..=8).map(|i| {
+                let t = (i as f32) / 8.0;
+                (t, cs.sample(t))
+            }).collect();
+            let grad = Gradient::linear(deg(90), stops);
+            cx.fill_round_rect(0.0, 0.0, w, h, h * 0.5, grad);
+            if let Some(hr) = state.highlight_ratio() {
+                let x = hr * w;
+                let pal = ChartPalette::from_theme();
+                cx.fill_circle(x.clamp(h * 0.5, w - h * 0.5), h * 0.5, h * 0.45, pal.surface);
+            }
+        })
+        .position(px(0.0), px(0.0))
+        .full_size(true);
+        rect()
+            .name("charts:visual-map-bar")
+            .size(148, 10)
+            .report_bounds(bar_bounds)
+            .cursor(if interactive { Cursor::Pointer } else { Cursor::Default })
+            .on_pointer_move(move |e: &PointerEvent| {
+                if !interactive {
+                    return;
+                }
+                let w = bar_bounds.get_untracked().width.max(1.0);
+                state.set_highlight_ratio(Some((e.position[0] / w).clamp(0.0, 1.0)));
+            })
+            .on_pointer_leave(move |_: &PointerEvent| {
+                state.set_highlight_ratio(None);
+            })
+            .child(gradient)
+    }
+}
+
+/// 左侧行标签与底部列标签（列标签按宽度防重叠抽稀）。
+fn paint_heatmap_labels(cx: &mut Canvas, layout: &HeatmapLayout, xl: &[String], yl: &[String], pal: &ChartPalette) {
+    let y_st = CanvasTextStyle::new(pal.tick_font_size).color(pal.label).align(Align::End, Align::Center);
+    for (r, lbl) in yl.iter().enumerate() {
+        if r >= layout.rows {
+            break;
+        }
+        let cy = layout.plot.y + (r as f32) * (layout.cell_h + layout.gap) + layout.cell_h * 0.5;
+        cx.text(layout.plot.x - 8.0, cy, lbl.as_str(), &y_st);
+    }
+
+    let x_st = CanvasTextStyle::new(pal.tick_font_size).color(pal.label).align(Align::Center, Align::Start);
+    let max_xl_w = xl.iter().map(|s| cx.text_metrics(s, &x_st).map_or(20.0, |m| m.width)).fold(16.0_f32, f32::max);
+    let x_step = (((max_xl_w + 10.0) / (layout.cell_w + layout.gap).max(1.0)).ceil() as usize).max(1);
+    for (c, lbl) in xl.iter().enumerate() {
+        if c >= layout.cols || (c % x_step != 0 && c + 1 != xl.len()) {
+            continue;
+        }
+        let cx_pos = layout.plot.x + (c as f32) * (layout.cell_w + layout.gap) + layout.cell_w * 0.5;
+        cx.text(cx_pos, layout.plot.bottom() + 6.0, lbl.as_str(), &x_st);
+    }
 }

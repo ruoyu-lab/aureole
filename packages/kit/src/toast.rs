@@ -414,12 +414,11 @@ pub(crate) fn render_default(state: ToastState) -> Element {
         .accessibility_live(state.live());
 
     if let Some(icon) = state.icon() {
-        let tint = tone_accent(state.tone());
-        let mut slot = row().style(&part::ICON.style()).style(&styles.icon);
-        if let Some(color) = tint {
+        let mut slot = row();
+        if !aureole::theme::is_unstyled() && let Some(color) = tone_accent(state.tone()) {
             slot = slot.color(color);
         }
-        el = el.child(slot.child(icon));
+        el = el.child(slot.style(&part::ICON.style()).style(&styles.icon).child(icon));
     }
 
     el = el.child(text(state.text()).style(&part::TEXT.style()).style(&styles.text).name("toast:text"));

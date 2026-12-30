@@ -27,7 +27,7 @@ pub mod tabs {
             .selected(|s| s.color(tone(|p| p.text)).font_weight(600.0))
     });
     /// 选中那个标签下面的一条：换标签时滑过去
-    pub static INK: Part = Part::new("kit.tabs.ink", |_| Style::new().height(2).radius(1).background(tone(|p| p.accent)));
+    pub static INK: Part = Part::new("kit.tabs.ink", |_| Style::new().height(2).radius(1).background(tone(|p| p.accent))).unstyled(|s, _| s.background(tone(|p| p.text)));
 }
 
 /// 折叠面板（[`crate::collapsible`]）

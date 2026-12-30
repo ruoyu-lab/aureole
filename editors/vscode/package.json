@@ -3,7 +3,7 @@
   "displayName": "Aureole",
   "description": "Aureole 声明式视图、样式和交互预览",
   "publisher": "ruoyu-lab",
-  "version": "0.0.1-beta.8",
+  "version": "0.0.1-beta.9",
   "repository": "https://github.com/ruoyu-lab/aureole",
   "license": "Apache-2.0",
   "engines": {
@@ -55,6 +55,9 @@
       }
     ],
     "commands": [
+      { "command": "aureole.newProject", "title": "Aureole · 新建项目" },
+      { "command": "aureole.doctor", "title": "Aureole · 检查开发环境" },
+      { "command": "aureole.installTools", "title": "Aureole · 安装匹配的开发工具" },
       {
         "command": "aureole.preview",
         "title": "Aureole · 打开交互预览",
@@ -85,6 +88,12 @@
     "configuration": {
       "title": "Aureole",
       "properties": {
+        "aureole.cliPath": {
+          "type": "string",
+          "default": "cargo-aureole",
+          "scope": "machine",
+          "description": "项目工具命令或绝对路径"
+        },
         "aureole.serverPath": {
           "type": "string",
           "default": "aureole-lsp",

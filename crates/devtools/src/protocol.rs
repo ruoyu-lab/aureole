@@ -17,7 +17,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 /// 协议的版本：两端不一样时不连（改了消息就加一）
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 
 /// 单条工具发往应用的请求允许的最大字节长度（防止异常或恶意超大单行耗尽内存）
 pub const MAX_REQUEST_LINE: usize = 1024 * 1024;
@@ -1443,9 +1443,26 @@ pub struct WriteInfo {
     pub ago: f64,
 }
 
-/// 选中的信号
+/// 直接关系之外的一条依赖边，方向始终是数据源到读取者。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SignalEdge {
+    /// 距离选中节点的层数。
+    pub depth: u8,
+    /// 选中节点的下游。
+    pub downstream: bool,
+    /// 被读取的信号或派生值。
+    pub source: SignalLink,
+    /// 读它的派生值、副作用或绑定。
+    pub reader: SignalLink,
+}
+
+/// 选中的信号和一次快照中采集的依赖路径。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SignalDetail {
+    /// 第二至第四层的依赖边。直接关系由 sources 和 readers 给出。
+    pub edges: Vec<SignalEdge>,
+    /// 达到层数或边数上限，还有未显示的关系。
+    pub truncated: bool,
     /// 概况（值是完整的）
     pub info: SignalInfo,
     /// 读它的

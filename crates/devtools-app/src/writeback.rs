@@ -50,6 +50,7 @@ pub(crate) fn changed<'a>(detail: &'a ElementDetail, name: &str) -> Option<&'a P
         "padding" => &["padding_top", "padding_right", "padding_bottom", "padding_left"],
         "margin" => &["margin_top", "margin_right", "margin_bottom", "margin_left"],
         "inset" => &["inset_top", "inset_right", "inset_bottom", "inset_left"],
+        "radius" | "radii" => &["radius_top_left", "radius_top_right", "radius_bottom_right", "radius_bottom_left"],
         "gap" => &["gap_y", "gap_x"],
         "size" => &["width", "height"],
         "border" => &["border_width", "border_color"],
@@ -73,6 +74,7 @@ fn compose(site: &DeclarationSite, name: &str, value: &str, old: &str) -> Result
     if parts.is_empty() {
         let keys: &[&str] = match site.property.as_str() {
             "padding" => &["padding_top", "padding_right", "padding_bottom", "padding_left"],
+            "radius" | "radii" => &["radius_top_left", "radius_top_right", "radius_bottom_right", "radius_bottom_left"],
             "gap" => &["gap_y", "gap_x"],
             _ => return Err("不能拆开该声明".into()),
         };

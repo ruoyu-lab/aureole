@@ -58,7 +58,21 @@ const stop = mountApp(canvas, { backend: "cpu", workers: "auto" });
 
 可用[全屏换色示例](http://127.0.0.1:8080/?scene=repaint&backend=cpu&workers=4)测试。子线程共享已编译的 WASM 模块，分别实例化，接收同一份场景与图集增量，按完整视口中的行号绘制。收齐所有分块后再写入画布，最多一帧在途。每次提交的像素使用可转移的缓冲区交还，支持静态目录和单文件，无需共享内存。子线程无法启动、超时或渲染异常时，宿主会在原窗口上切回本地 CPU，并重建图集。停止挂载时释放子线程。
 
-自动模式下，连续使用同一个线程组且图元、裁剪、分组与图片引用都未变化时，只发送帧参数、层变换、渐变表和图集增量。换线程组、调整视口或经过本地绘制后会重新发送完整几何。固定分块始终发送完整几何。自动模式会按需保留可滚动画面的底图，以便下一帧切回局部绘制。固定分块模式下，低于 128 Ki 像素的画布回到本地 CPU。多份 WASM 内存和纹理、场景传输、线程启动都有开销。分组缓存的 64 MiB 预算按分块数均分，效果缓存与纹理由各实例分别持有。逐帧分析里的 WASM 耗时包含子线程往返，分组计数是各块之和，首帧包含子线程启动。目录版部署时请包含 `band-worker.js`。在逐帧分析页运行 `playwright-cli run-code --filename crates/web/bands-smoke.js` 可检查两种宿主、调整大小和子线程禁用回退。
+自动模式下，连续使用同一个线程组且图元、裁剪、分组与图片引用都未变化时，只发送帧参数、层变换、渐变表和图集增量。换线程组、调整视口或经过本地绘制后会重新发送完整几何。固定分块始终发送完整几何。自动模式会按需保留可滚动画面的底图，以便下一帧切回局部绘制。固定分块模式下，低于 128 Ki 像素的画布回到本地 CPU。多份 WASM 内存和纹理、场景传输、线程启动都有开销。分组缓存的 32 MiB 预算按分块数均分，效果缓存与纹理由各实例分别持有。逐帧分析里的 WASM 耗时包含子线程往返，分组计数是各块之和，首帧包含子线程启动。目录版部署时请包含 `band-worker.js`。在逐帧分析页运行 `playwright-cli run-code --filename crates/web/bands-smoke.js` 可检查两种宿主、调整大小和子线程禁用回退。
+
+### 嵌入、触摸与坐标
+
+`mountApp` 在画布获得非零布局尺寸后才创建窗口和线程。还没显示就卸载的容器不会再启动。应用已经显示后收起容器时暂停绘制，再次显示时沿用原状态。轴向缩放的画布按实际显示矩形换算到布局坐标，像素比只用于绘制。任意旋转或倾斜变换不在这套坐标换算的范围内。
+
+每个触点独立跟踪。取消、丢失捕获、窗口失焦和容器隐藏都会清理相应触点。向 Worker 转发移动事件时只合并同一根手指的连续移动。需要应用独占平移手势时，可以像示例一样设置 `touch-action: none`。
+
+### 挂起和恢复
+
+浏览器隐藏页面或触发 `pagehide` 时，宿主取消帧请求和定时唤醒，释放闲置分块线程、底图及可重建的光栅缓存。正在绘制的分块先完成。页面重新显示后补画一次，保留应用信号和图集。窗口失焦会清空正在组字的串，迟到的提交不写进输入框。
+
+首帧前的 Worker 准备与绘制各有 15 秒超时。已准备好的隐藏页面等待重新可见才开始计算首帧超时。首帧前失败时换回主线程。首帧后 Worker 异常会通知 `onError`，由应用决定怎样恢复业务状态。单独的 GPU 设备丢失可在原实例中换到 CPU 绘制。
+
+构建脚本移除 WASM 的名称和构建工具信息段，减少下载体积。排查需要函数名称的问题时可在本地调用 wasm-bindgen 时保留名称段。
 
 ## 选择与验证后端
 
@@ -156,15 +170,15 @@ const stop = mountApp(canvas, { backend: "cpu", workers: "auto" });
 使用本章开头的 Rust 目标和 wasm-bindgen CLI，从仓库根目录执行以下命令。
 
 ```sh
-sh crates/web/studio.sh
-python3 -m http.server 8080 --bind 127.0.0.1 --directory target/aureole-studio
+sh crates/web/playground.sh
+python3 -m http.server 8080 --bind 127.0.0.1 --directory target/aureole-playground
 ```
 
-打开 `http://127.0.0.1:8080/`。也可以直接双击 `target/Aureole-Studio.html` 离线使用。部署时复制整个 `target/aureole-studio` 目录，服务器需要以 `application/wasm` 提供模块。所有资源均使用相对路径，允许部署在子目录。预览启用 `studio` 特性，使用单线程 CPU 画布，不需要编译服务。
+打开 `http://127.0.0.1:8080/`。也可以直接双击 `target/Aureole-Playground.html` 离线使用。部署时复制整个 `target/aureole-playground` 目录，服务器需要以 `application/wasm` 提供模块。所有资源均使用相对路径，允许部署在子目录。预览启用 `playground` 特性，使用单线程 CPU 画布，不需要编译服务。
 
 1. 在组件目录搜索中文或控件名。修改右侧初始参数，点击画布中的控件，切换深浅色和设备宽度。Alt 点击跳回声明。
 2. 在下方编辑 `main.aur`、`main.aurs` 或 `main.preview.json`。按 Ctrl 或 Command 加回车立即刷新。示例动作与[编辑器预览](31-声明式视图与样式表.md#编辑器扩展与交互预览)一致。状态栏时间从提交源码计到预览窗口接收更新，不包含下一帧显示时间。
-3. 「在 Playground 打开」将示例复制到本机草稿。导出文件可以在其他设备导入。站点的复制链接功能把源码和初值编码在地址片段中，拿到链接的人都能读到，请勿填入密钥。离线时使用导出文件分享。
+3. 「复制到草稿」将示例复制到本机草稿。导出文件可以在其他设备导入。站点的复制链接功能把源码和初值编码在地址片段中，拿到链接的人都能读到，请勿填入密钥。离线时使用导出文件分享。
 
 随包提供 Fira Sans 及 [Noto Sans SC](https://github.com/google/fonts/tree/main/ofl/notosanssc) 常规字重的简体中文子集 Aureole Preview SC。两份字体的许可证随站点、离线文件和编辑器扩展分发。缺字时可在使用说明里载入本地字体。
 
@@ -179,4 +193,12 @@ npm test
 npm run package
 ```
 
-扩展宿主回归可在仓库根目录运行 `sh editors/vscode/test/run.sh`，用 `AUREOLE_EDITOR` 指定编辑器启动命令。测试使用临时项目和隔离的用户目录。目录中的 `crates/web/studio-smoke.js` 是可在独立 Playwright 页面执行的交互回归，起始页为运行中的组件站。
+扩展宿主回归可在仓库根目录运行 `sh editors/vscode/test/run.sh`，用 `AUREOLE_EDITOR` 指定编辑器启动命令。测试使用临时项目和隔离的用户目录。目录中的 `crates/web/playground-smoke.js` 是可在独立 Playwright 页面执行的交互回归，起始页为运行中的组件站。
+
+## 跨平台回归
+
+构建后执行 `node crates/web/smoke.mjs`，随后用已安装的 Playwright CLI 运行 `python3 crates/web/check.py --browser chrome`。将参数改为 `msedge`、`firefox` 或 `webkit` 可验证其他引擎。测试启动仅监听本机的临时服务和独立浏览器会话，关闭时自动释放。脚本使用实际页面截图检查合成后的进度条，并在有 WebGPU 的环境中销毁测试设备，检查回退后是否保留进度且仍可交互。
+
+桌面测试还覆盖先隐藏后挂载、显示时缩放和多个指针的路由。使用 `python3 crates/web/check.py --browser chrome --mobile` 或把引擎改为 `webkit` 验证移动上下文的高像素比和连续触控。模拟触控不能代替真机上的系统键盘和辅助功能验收。
+
+要比较两份构建，在同一静态服务器的 `base/` 和 `next/` 放入完整产物，打开 `next/`，执行 `playwright-cli run-code --filename crates/web/compare-frames.js`。先预热，再按轮交替顺序测量。对照脚本需要 WebGPU，输出的 `ms` 是日记列表逐帧绘制至提交的耗时。

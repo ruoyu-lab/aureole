@@ -407,6 +407,13 @@ pub(crate) struct PreparedSurface {
     device_changed: bool,
 }
 
+impl PreparedSurface {
+    /// 这个表面对应的外部纹理编号
+    pub(crate) fn id(&self) -> u32 {
+        self.handle.id
+    }
+}
+
 /// 渲染帧开始、[`crate::external::sync`] 之前调用：
 /// 仅针对本帧显示列表实际引用的零拷贝 GPU 表面，按需创建/复用目标纹理并登记进外部纹理表。
 /// 多窗口/多设备彼此完全隔离；被隐藏的表面自动跳过；空闲表面走无锁快路径。

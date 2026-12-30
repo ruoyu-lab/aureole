@@ -91,12 +91,13 @@ fn expand<T: Clone>(name: &str, parts: &[T]) -> Result<Vec<(&'static str, T)>, S
         _ => Err(format!("`{name}` 需要 1 个值，实际 {} 个", parts.len())),
     };
     match name {
-        "padding" | "gap" if parts.len() == 1 => Ok(Vec::new()),
-        "padding" | "margin" | "inset" => {
+        "padding" | "gap" | "radius" if parts.len() == 1 => Ok(Vec::new()),
+        "padding" | "margin" | "inset" | "radius" | "radii" => {
             let edges = match name {
                 "padding" => ["padding_top", "padding_right", "padding_bottom", "padding_left"],
                 "margin" => ["margin_top", "margin_right", "margin_bottom", "margin_left"],
-                _ => ["inset_top", "inset_right", "inset_bottom", "inset_left"],
+                "inset" => ["inset_top", "inset_right", "inset_bottom", "inset_left"],
+                _ => ["radius_top_left", "radius_top_right", "radius_bottom_right", "radius_bottom_left"],
             };
             let values = match parts {
                 [a] => [a, a, a, a],
@@ -128,7 +129,7 @@ fn expand<T: Clone>(name: &str, parts: &[T]) -> Result<Vec<(&'static str, T)>, S
 
 /// 将样式简写或视图里的字符串简写拆为普通属性。空列表表示单值属性。
 pub fn expand_text<'a>(name: &str, text: &'a str) -> Result<Vec<(&'static str, &'a str)>, String> {
-    if !matches!(name, "padding" | "gap") && !crate::schema::is_shorthand_prop(name) {
+    if !matches!(name, "padding" | "gap" | "radius") && !crate::schema::is_shorthand_prop(name) {
         return Ok(Vec::new());
     }
     if matches!(name, "full_width" | "full_height" | "full_size") {
@@ -157,7 +158,7 @@ pub fn expand_text<'a>(name: &str, text: &'a str) -> Result<Vec<(&'static str, &
 pub fn expand_attr(attr: &crate::AttrIr) -> Result<Vec<crate::AttrIr>, String> {
     use crate::{AttrIr, ExprIr, LiteralIr};
     let name = attr.name.as_str();
-    if !matches!(name, "padding" | "gap") && !crate::schema::is_shorthand_prop(name) {
+    if !matches!(name, "padding" | "gap" | "radius") && !crate::schema::is_shorthand_prop(name) {
         return Ok(Vec::new());
     }
     if name == "grid_area" {
@@ -168,7 +169,7 @@ pub fn expand_attr(attr: &crate::AttrIr) -> Result<Vec<crate::AttrIr>, String> {
         return expand_text(name, text.trim())?.into_iter().map(|(field, raw)| {
             let expr = if let Some(token) = raw.strip_prefix('$') {
                 ExprIr::Token(token.to_owned(), *span)
-            } else if prop_spec(field).is_some_and(|p| p.kind == PropKind::Float) {
+            } else if !raw.contains("var(") && prop_spec(field).is_some_and(|p| p.kind == PropKind::Float) {
                 let n = scalar(field, raw).parse().map_err(|_| format!("`{field}` 需要数值"))?;
                 ExprIr::Literal(LiteralIr::Float(n), *span)
             } else {
@@ -184,9 +185,9 @@ pub fn expand_attr(attr: &crate::AttrIr) -> Result<Vec<crate::AttrIr>, String> {
     Ok(expand(name, parts)?.into_iter().map(|(field, expr)| make(field, expr)).collect())
 }
 
-/// 宏生成器和运行时共用的已校验曲线参数。
+/// 宏生成器和运行时共用的已校验曲线种类。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum CurveSpec {
+pub enum CurveKind {
     /// 匀速补间。
     Linear(Duration),
     /// 缓入补间。
@@ -207,6 +208,39 @@ pub enum CurveSpec {
     Spring(Duration, f32),
 }
 
+/// 宏生成器和运行时共用的已校验曲线参数（含可选延迟）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CurveSpec {
+    /// 曲线种类
+    pub kind: CurveKind,
+    /// 开始前的延迟时长
+    pub delay: Duration,
+}
+
+impl CurveSpec {
+    /// 不带延迟的曲线参数
+    pub const fn new(kind: CurveKind) -> Self {
+        Self { kind, delay: Duration::ZERO }
+    }
+
+    /// 格式化成样式表里的曲线写法（支持往返解析）
+    pub fn format(self) -> String {
+        let dur = |d: Duration| format!("{}ms", (d.as_secs_f64() * 1000.0));
+        let base = match self.kind {
+            CurveKind::Linear(d) => format!("{} linear", dur(d)),
+            CurveKind::EaseIn(d) => format!("{} ease_in", dur(d)),
+            CurveKind::EaseOut(d) => format!("{} ease_out", dur(d)),
+            CurveKind::EaseInOut(d) => format!("{} ease_in_out", dur(d)),
+            CurveKind::CubicBezier(d, [a, b, c, e]) => format!("{} cubic_bezier({a}, {b}, {c}, {e})", dur(d)),
+            CurveKind::Smooth => "smooth".into(),
+            CurveKind::Snappy => "snappy".into(),
+            CurveKind::Bouncy => "bouncy".into(),
+            CurveKind::Spring(d, ratio) => format!("spring({}, {ratio})", dur(d)),
+        };
+        if self.delay.is_zero() { base } else { format!("{base} delay {}", dur(self.delay)) }
+    }
+}
+
 fn duration(raw: &str) -> Result<Duration, String> {
     let raw = raw.trim();
     let (number, scale) = if let Some(ms) = raw.strip_suffix("ms") {
@@ -221,14 +255,36 @@ fn duration(raw: &str) -> Result<Duration, String> {
     Duration::try_from_secs_f64(v / scale).map_err(|_| invalid())
 }
 
-/// 默认补间为 160ms ease_out。弹簧只使用预设名或显式的响应时长和阻尼比。
+/// 默认补间为 160ms ease_out。弹簧只使用预设名或显式的响应时长和阻尼比；末尾可附带 `delay 80ms` 或 `delay(80ms)`。
 pub fn curve(parts: &[&str]) -> Result<CurveSpec, String> {
-    use CurveSpec::*;
-    match parts {
-        [] => Ok(EaseOut(Duration::from_millis(160))),
-        ["smooth"] => Ok(Smooth),
-        ["snappy"] => Ok(Snappy),
-        ["bouncy"] => Ok(Bouncy),
+    use CurveKind::*;
+    let mut delay = None;
+    let mut rest = Vec::with_capacity(parts.len());
+    let mut i = 0;
+    while i < parts.len() {
+        let token = parts[i];
+        if token == "delay" {
+            if delay.is_some() || i + 1 >= parts.len() {
+                return Err("delay 需要一个带单位的时长且不能重复".into());
+            }
+            delay = Some(duration(parts[i + 1])?);
+            i += 2;
+        } else if let Some(inner) = token.strip_prefix("delay(").and_then(|s| s.strip_suffix(')')) {
+            if delay.is_some() {
+                return Err("delay 不能重复".into());
+            }
+            delay = Some(duration(inner)?);
+            i += 1;
+        } else {
+            rest.push(token);
+            i += 1;
+        }
+    }
+    let kind = match rest.as_slice() {
+        [] => EaseOut(Duration::from_millis(160)),
+        ["smooth"] => Smooth,
+        ["snappy"] => Snappy,
+        ["bouncy"] => Bouncy,
         [item] if item.starts_with("spring(") => {
             let (time, ratio) = item
                 .strip_prefix("spring(")
@@ -241,7 +297,7 @@ pub fn curve(parts: &[&str]) -> Result<CurveSpec, String> {
                 .ok()
                 .filter(|n| n.is_finite() && *n >= 0.)
                 .ok_or("阻尼比必须是非负有限值")?;
-            Ok(Spring(duration(time)?, ratio))
+            Spring(duration(time)?, ratio)
         }
         [time, spec] if spec.starts_with("cubic_bezier(") => {
             let invalid = "cubic_bezier(x1, y1, x2, y2) 需要四个有限数，横坐标在 0 到 1 之间";
@@ -253,17 +309,18 @@ pub fn curve(parts: &[&str]) -> Result<CurveSpec, String> {
             if values.next().is_some() || !(0.0..=1.0).contains(&points[0]) || !(0.0..=1.0).contains(&points[2]) {
                 return Err(invalid.into());
             }
-            Ok(CubicBezier(duration(time)?, points))
+            CubicBezier(duration(time)?, points)
         }
-        [time] | [time, "ease_out"] => Ok(EaseOut(duration(time)?)),
-        [time, "linear"] => Ok(Linear(duration(time)?)),
-        [time, "ease_in"] => Ok(EaseIn(duration(time)?)),
-        [time, "ease_in_out"] => Ok(EaseInOut(duration(time)?)),
-        _ => Err(format!(
+        [time] | [time, "ease_out"] => EaseOut(duration(time)?),
+        [time, "linear"] => Linear(duration(time)?),
+        [time, "ease_in"] => EaseIn(duration(time)?),
+        [time, "ease_in_out"] => EaseInOut(duration(time)?),
+        _ => return Err(format!(
             "无效的过渡曲线 `{}`，请使用带单位的补间、弹簧预设或 spring(时长, 阻尼比)",
             parts.join(" ")
         )),
-    }
+    };
+    Ok(CurveSpec { kind, delay: delay.unwrap_or(Duration::ZERO) })
 }
 
 /// 一条关键帧轨道。位置已归一化，首尾分别是 0、1。
@@ -303,8 +360,15 @@ impl AnimationIr {
         let mut iterations = None;
         let mut alternate = false;
         let mut easing = None;
-        for &option in options {
+        let mut idx = 0;
+        while idx < options.len() {
+            let option = options[idx];
             let call = |prefix| option.strip_prefix(prefix).and_then(|v| v.strip_suffix(')'));
+            if option == "delay" && delay.is_none() && idx + 1 < options.len() {
+                delay = Some(duration(options[idx + 1])?);
+                idx += 2;
+                continue;
+            }
             if let Some(raw) = call("delay(") && delay.is_none() {
                 delay = Some(duration(raw)?);
             } else if let Some(raw) = call("times(") && iterations.is_none() {
@@ -323,8 +387,9 @@ impl AnimationIr {
             } else {
                 return Err(format!("动画选项重复或未知 `{option}`"));
             }
+            idx += 1;
         }
-        Ok(Self { tracks, duration: length, curve: easing.unwrap_or(CurveSpec::EaseOut(length)),
+        Ok(Self { tracks, duration: length, curve: easing.unwrap_or(CurveSpec::new(CurveKind::EaseOut(length))),
             delay: delay.unwrap_or_default(), iterations: iterations.unwrap_or(Some(1)), alternate })
     }
 }
@@ -351,4 +416,70 @@ pub fn exit_segment(seg: &str) -> Result<(&str, &str, Option<CurveSpec>), String
     check_frame_value(name, value)?;
     let curve = (!args.is_empty()).then(|| curve(args)).transpose()?;
     Ok((name, value, curve))
+}
+
+/// 应用定义的设计变量。备用值只能是颜色、有限的像素数值或同类主题令牌。
+pub struct Variable<'a> {
+    /// 包含整个 var(...) 的 UTF-8 字节范围。
+    pub range: std::ops::Range<usize>,
+    /// 不含双连字符的名称。
+    pub name: &'a str,
+    /// 设计变量不存在时要使用的值。
+    pub fallback: &'a str,
+}
+
+/// 保留渐变、阴影和简写内部每个变量的位置。字符串字面量不进行替换。
+pub fn variables(input: &str) -> Result<Vec<Variable<'_>>, String> {
+    let mut out = Vec::new();
+    if !input.contains("var(") { return Ok(out); }
+    let mut it = input.char_indices();
+    let mut quote = None;
+    while let Some((start, c)) = it.next() {
+        if let Some(q) = quote {
+            if c == '\\' { it.next(); } else if c == q { quote = None; }
+            continue;
+        }
+        if matches!(c, '\'' | '"') {
+            quote = Some(c);
+            continue;
+        }
+        if c != 'v' || !input[start..].starts_with("var(")
+            || input[..start].ends_with(crate::lexer::is_ident_continue)
+        {
+            continue;
+        }
+        let mut depth = 0;
+        let mut close = None;
+        for (pos, ch) in it.by_ref() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(pos);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = close.ok_or("设计变量缺少右括号")?;
+        let (key, val) = input[start+4..end].split_once(',').ok_or("设计变量需要备用值，例如 var(--gap, 8px)")?;
+        let name = key.trim().strip_prefix("--").ok_or("设计变量名称应以 -- 开头")?;
+        if !name.starts_with(|c:char| c.is_alphabetic() || c == '_')
+            || !name.chars().all(|c| c.is_alphanumeric() || matches!(c,'_'|'-'))
+        {
+            return Err(format!("无效的设计变量名称 `--{name}`"));
+        }
+        let fallback = val.trim();
+        let valid = if let Some(key) = fallback.strip_prefix('$') {
+            crate::schema::theme_token_kind(key).is_some()
+        } else {
+            fallback.strip_suffix("px").unwrap_or(fallback).parse::<f32>().is_ok_and(f32::is_finite)
+                || crate::validate::color_text_problem(fallback).is_none()
+        };
+        if !valid { return Err(format!("设计变量 `--{name}` 需要颜色、像素数值或主题令牌作为备用值")); }
+        out.push(Variable { range: start..end+1, name, fallback });
+    }
+    Ok(out)
 }

@@ -13,7 +13,7 @@ use crate::host::WindowTree;
 use crate::input::ImeRequest;
 use crate::interaction::Cursor;
 use crate::kinds::NextFrame;
-use crate::property::Property;
+use crate::property::{AnyValue, PropId, Property};
 use crate::kinds::KindInfo;
 use crate::text::TextBlock;
 use crate::testing::{AnimationInfo, Edges, ElementFlags, ElementInfo, ElementNode, ElementTree, PaintInfo};
@@ -66,9 +66,13 @@ probes! {
         fn window_bounds(name: &str) -> Option<Rect>;
         fn window_corners(name: &str) -> Option<[[f32; 2]; 4]>;
         fn element_tree() -> ElementTree;
+        fn style_snapshot() -> Vec<crate::testing::StyleSnapshot>;
         fn element_info(name: &str) -> Option<ElementInfo>;
     }
     borrow_mut {
+        fn enable_style_report();
+        fn clear_snapshot(name: &str, props: &[PropId]);
+        fn override_snapshot(name: &str, values: &[(PropId, AnyValue)]) -> Result<(), String>;
         fn layer_transforms() -> Vec<scene::LayerTransform>;
         fn take_drag_out() -> Option<DragOutRequest>;
         fn forget_glyphs();
@@ -173,13 +177,73 @@ impl Tree {
         let groups: HashSet<u64> = self.paint.layers().iter().filter(|l| l.group).map(|l| l.key).collect();
         let overlays: Vec<NodeId> = self.overlays.hosts().collect();
         let mut nodes = Vec::with_capacity(self.nodes.len());
-        let mut stack: Vec<(NodeId, usize)> = self.nodes.roots().iter().chain(&overlays).rev().map(|&id| (id, 0)).collect();
+        self.walk_snapshot(|id, depth| nodes.push(self.describe(id, depth, &groups, &overlays)), &overlays);
+        ElementTree { nodes }
+    }
+
+    fn walk_snapshot(&self, mut visit: impl FnMut(NodeId, usize), overlays: &[NodeId]) {
+        let mut stack: Vec<(NodeId, usize)> = self.nodes.roots().iter().chain(overlays).rev().map(|&id| (id, 0)).collect();
         while let Some((id, depth)) = stack.pop() {
             let Some(node) = self.nodes.get(id) else { continue };
-            nodes.push(self.describe(id, depth, &groups, &overlays));
+            visit(id, depth);
             stack.extend(node.children.iter().rev().map(|&child| (child, depth + 1)));
         }
-        ElementTree { nodes }
+    }
+
+    fn enable_style_report(&mut self) {
+        self.stylesheets.reports = Some(Box::default());
+    }
+
+    fn clear_snapshot(&mut self, name: &str, props: &[PropId]) {
+        let ids: Vec<_> = self.overrides.keys().copied().filter(|(id, prop)| {
+            self.nodes.name(*id) == Some(name) && props.iter().any(|p| p.targets().contains(prop))
+        }).collect();
+        for (id, prop) in ids {
+            self.override_prop(id, prop, None);
+        }
+    }
+
+    /// 测试限定的临时覆盖，要求批量校验完成后才改动本棵树。
+    fn override_snapshot(&mut self, name: &str, values: &[(PropId, AnyValue)]) -> Result<(), String> {
+        if self.stylesheets.reports.is_none() { return Err("未启用样式报告".into()); }
+        let mut matches = Vec::new();
+        let overlays: Vec<_> = self.overlays.hosts().collect();
+        self.walk_snapshot(|id, _| {
+            if self.nodes.name(id) == Some(name) { matches.push(id); }
+        }, &overlays);
+        let [id] = matches.as_slice() else {
+            return Err(format!("需要唯一元素 {name}，找到 {} 个", matches.len()));
+        };
+        let id = *id;
+        let mut writes = Vec::new();
+        for (key, value) in values {
+            for &prop in key.targets() {
+                if !prop.metadata().styleable || !prop.metadata().accepts(value) || self.overrides.contains_key(&(id, prop)) {
+                    return Err(format!("属性 {} 不允许覆盖", key.name()));
+                }
+                writes.push((prop, value.clone()));
+            }
+        }
+        for (index, (prop, value)) in writes.iter().enumerate() {
+            if !self.override_prop(id, *prop, Some(value.clone())) {
+                for (old, _) in &writes[..=index] { self.override_prop(id, *old, None); }
+                return Err(format!("无法覆盖属性 {}", prop.name()));
+            }
+        }
+        Ok(())
+    }
+
+    fn style_snapshot(&self) -> Vec<crate::testing::StyleSnapshot> {
+        let groups = self.paint.layers().iter().filter(|l| l.group).map(|l| l.key).collect();
+        let overlays: Vec<_> = self.overlays.hosts().collect();
+        let mut report = Vec::with_capacity(self.nodes.len());
+        let mut inherited = Vec::new();
+        reactive::untracked(|| self.walk_snapshot(|id, depth| {
+            let node = self.describe(id, depth, &groups, &overlays);
+            let info = self.info_by_id(id, node);
+            report.push(self.cascade_snapshot(id, info, &mut inherited));
+        }, &overlays));
+        report
     }
 
     pub(super) fn describe(&self, id: NodeId, depth: usize, groups: &HashSet<u64>, overlays: &[NodeId]) -> ElementNode {
@@ -241,10 +305,17 @@ impl Tree {
         let groups: HashSet<u64> = self.paint.layers().iter().filter(|l| l.group).map(|l| l.key).collect();
         let overlays: Vec<NodeId> = self.overlays.hosts().collect();
         let depth = std::iter::successors(node.parent, |&p| self.nodes.get(p)?.parent).count();
-        let layout = self.layout.try_get(node.layout)?;
+        self.layout.try_get(node.layout)?;
+        Some(self.info_by_id(id, self.describe(id, depth, &groups, &overlays)))
+    }
+
+    fn info_by_id(&self, id: NodeId, description: ElementNode) -> ElementInfo {
+        let node = &self.nodes[id];
+        let layout = self.layout.try_get(node.layout);
         let edges = |r: crate::layout_types::Rect<f32>| Edges { top: r.top, right: r.right, bottom: r.bottom, left: r.left };
         let p = &node.paint;
-        let font = self.nodes.kind::<TextBlock>(id).map(|block| [block.style().size, block.style().weight]);
+        let font = self.nodes.kind::<TextBlock>(id).map(|block| [block.style().size, block.style().weight])
+            .or_else(|| self.nodes.kind::<crate::editor::EditorBlock>(id).map(|editor| editor.font_metrics()));
         let scroll_offset = node.scroll.as_ref().map(|s| s.offset);
         let animations = node
             .animations
@@ -269,15 +340,16 @@ impl Tree {
                 }
             })
             .collect();
-        Some(ElementInfo {
-            node: self.describe(id, depth, &groups, &overlays),
+        ElementInfo {
+            node: description,
             window_bounds: self.screen_rect(id).unwrap_or(node.bounds),
-            margin: edges(layout.margin),
-            padding: edges(layout.padding),
+            margin: layout.map(|l| edges(l.margin)).unwrap_or_default(),
+            padding: layout.map(|l| edges(l.padding)).unwrap_or_default(),
             paint: PaintInfo {
                 background: p.background.clone(),
                 color: p.color.clone(),
-                radius: p.radius,
+                radius: p.radii[0],
+                radii: p.radii,
                 border_width: p.border_width,
                 border_color: p.border_fill(),
                 shadow: p.shadows(),
@@ -289,12 +361,12 @@ impl Tree {
                 translation: p.translate,
                 blur: p.blur,
                 backdrop_blur: p.backdrop_blur,
-                has_shader: p.shader > 0,
+                has_shader: p.shader_id() > 0,
             },
             font,
             scroll_offset,
             stack_order: node.input.as_ref().map_or(0, |i| i.z),
             animations,
-        })
+        }
     }
 }

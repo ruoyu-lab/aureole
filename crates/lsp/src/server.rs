@@ -12,11 +12,13 @@ use crate::analysis::{self, LspColor, TextEdit};
 use crate::diagnostics::{self, LspDiagnostic};
 use crate::format::{self, SEMANTIC_TOKEN_TYPES};
 use crate::position::{Position, Range, TextIndex, uri_to_path};
+use crate::rename;
 use crate::workspace::{DocKind, Workspace};
 
 /// LSP JSON-RPC 调度服务器。
 pub struct Server {
     workspace: Workspace,
+    snippets: bool,
     shutdown_requested: bool,
     exit_code: Option<i32>,
 }
@@ -32,6 +34,7 @@ impl Server {
     pub fn new() -> Self {
         Self {
             workspace: Workspace::new(),
+            snippets: false,
             shutdown_requested: false,
             exit_code: None,
         }
@@ -87,6 +90,7 @@ impl Server {
         }
         match method {
             "initialize" => {
+                self.snippets = params["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"] == true;
                 self.load_workspace_roots(&params);
                 vec![ok_response(id, initialize_result())]
             }
@@ -94,11 +98,26 @@ impl Server {
                 self.shutdown_requested = true;
                 vec![ok_response(id, Value::Null)]
             }
+            "textDocument/diagnostic" => {
+                let uri = params["textDocument"]["uri"].as_str().unwrap_or_default();
+                match self.workspace.diagnose_tracked(uri) {
+                    Some((_, items)) => vec![ok_response(id, json!({"kind":"full","items":items}))],
+                    None => vec![error_response(id, -32602, "请先打开需要诊断的文档")],
+                }
+            }
             "textDocument/completion" => {
-                let items = self
+                let mut items = self
                     .doc_and_pos(&params)
                     .map(|(uri, kind, text, pos)| analysis::complete(&self.workspace, &uri, kind, &text, pos))
                     .unwrap_or_default();
+                if !self.snippets {
+                    for item in &mut items {
+                        if item.insert_text_format == Some(2) {
+                            item.insert_text = None;
+                            item.insert_text_format = None;
+                        }
+                    }
+                }
                 vec![ok_response(id, json!({ "isIncomplete": false, "items": items }))]
             }
             "textDocument/hover" => {
@@ -118,6 +137,28 @@ impl Server {
                     serde_json::to_value(locs).unwrap_or(Value::Null)
                 };
                 vec![ok_response(id, payload)]
+            }
+            "textDocument/references" => {
+                let declarations = params["context"]["includeDeclaration"].as_bool().unwrap_or(false);
+                let found = self.doc_and_pos(&params)
+                    .ok_or_else(|| "没有打开这个文件".to_owned())
+                    .and_then(|(uri, _, text, pos)| rename::references(&self.workspace, &uri, &text, pos, declarations));
+                vec![match found {
+                    Ok(locations) => ok_response(id, json!(locations)),
+                    Err(why) => error_response(id, -32803, &why),
+                }]
+            }
+            "textDocument/rename" => {
+                let new = params.get("newName").and_then(Value::as_str).unwrap_or_default();
+                let found = self
+                    .doc_and_pos(&params)
+                    .ok_or_else(|| "没有打开这个文件".to_owned())
+                    .and_then(|(uri, _, text, pos)| rename::rename(&self.workspace, &uri, &text, pos, new));
+                vec![match found {
+                    Ok(found) => ok_response(id, rename::workspace_edit(&found, new)),
+                    // 请求本身没问题，这个名字改不了
+                    Err(why) => error_response(id, -32803, &why),
+                }]
             }
             "textDocument/documentSymbol" => {
                 let syms = self
@@ -216,13 +257,24 @@ impl Server {
                 let Some(uri) = td.get("uri").and_then(Value::as_str) else {
                     return Vec::new();
                 };
-                let version = td.get("version").and_then(Value::as_i64).unwrap_or(0) as i32;
-                if let Some(changes) = params.get("contentChanges").and_then(Value::as_array) {
-                    for ch in changes {
-                        let range = ch.get("range").and_then(|r| serde_json::from_value::<Range>(r.clone()).ok());
-                        let text = ch.get("text").and_then(Value::as_str).unwrap_or("");
-                        self.workspace.apply_change(uri, version, range, text);
-                    }
+                let Some(version) = td.get("version").and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok()) else { return Vec::new() };
+                if self.workspace.get(uri).is_none_or(|doc| version <= doc.version) { return Vec::new(); }
+                let Some(changes) = params.get("contentChanges").and_then(Value::as_array) else { return Vec::new() };
+                // 先验证整批结构，损坏的区间不能退化为覆盖全文。
+                let mut edits = Vec::with_capacity(changes.len());
+                for ch in changes {
+                    let Some(text) = ch.get("text").and_then(Value::as_str) else { return Vec::new() };
+                    let range = match ch.get("range") {
+                        None => None,
+                        Some(value) => match serde_json::from_value::<Range>(value.clone()) {
+                            Ok(range) if range.start <= range.end => Some(range),
+                            _ => return Vec::new(),
+                        },
+                    };
+                    edits.push((range, text));
+                }
+                for (range, text) in edits {
+                    self.workspace.apply_change(uri, version, range, text);
                 }
                 self.publish_for_uri_and_dependents(uri)
             }
@@ -243,7 +295,18 @@ impl Server {
                     return Vec::new();
                 };
                 self.workspace.close(uri);
-                vec![publish_diagnostics_notification(uri, None, Vec::new())]
+                let mut notes = vec![publish_diagnostics_notification(uri, None, Vec::new())];
+                notes.extend(self.publish_for_uri_and_dependents(uri));
+                notes
+            }
+            "workspace/didChangeWatchedFiles" => {
+                let mut affected = std::collections::BTreeSet::new();
+                for change in params["changes"].as_array().into_iter().flatten() {
+                    if let Some(uri) = change["uri"].as_str() {
+                        affected.extend(self.workspace.affected(uri));
+                    }
+                }
+                affected.into_iter().filter_map(|uri| self.publish_one(&uri)).collect()
             }
             _ => Vec::new(),
         }
@@ -284,28 +347,16 @@ impl Server {
         Some((uri, kind, text, pos))
     }
 
-    fn publish_for_uri_and_dependents(&self, changed_uri: &str) -> Vec<Value> {
-        let mut notes = Vec::new();
-        let Some(doc) = self.workspace.get(changed_uri) else {
-            return notes;
-        };
-        let changed_kind = doc.kind;
-        let diags = diagnostics::diagnose(&self.workspace, &doc.uri, doc.kind, &doc.text);
-        notes.push(publish_diagnostics_notification(&doc.uri, Some(doc.version), diags));
+    fn publish_one(&mut self, uri: &str) -> Option<Value> {
+        let (version, diagnostics) = self.workspace.diagnose_tracked(uri)?;
+        Some(publish_diagnostics_notification(uri, Some(version), diagnostics))
+    }
 
-        // 修改 `.aurs` 时自动重检同工作区其他已打开的 `.aurs` / `.aur`（例如新增 `$var` 后消除引用文件红线）
-        if changed_kind == DocKind::Aurs {
-            for other_uri in self.workspace.open_uris() {
-                if other_uri == changed_uri {
-                    continue;
-                }
-                if let Some(other) = self.workspace.get(&other_uri)
-                    && matches!(other.kind, DocKind::Aur | DocKind::Aurs)
-                {
-                    let d = diagnostics::diagnose(&self.workspace, &other.uri, other.kind, &other.text);
-                    notes.push(publish_diagnostics_notification(&other.uri, Some(other.version), d));
-                }
-            }
+    fn publish_for_uri_and_dependents(&mut self, changed_uri: &str) -> Vec<Value> {
+        let mut notes = Vec::new();
+        if let Some(note) = self.publish_one(changed_uri) { notes.push(note); }
+        for uri in self.workspace.affected(changed_uri) {
+            if let Some(note) = self.publish_one(&uri) { notes.push(note); }
         }
         notes
     }
@@ -320,12 +371,15 @@ fn initialize_result() -> Value {
                 "change": 2,
                 "save": { "includeText": true }
             },
+            "diagnosticProvider": {"interFileDependencies":true,"workspaceDiagnostics":false},
             "completionProvider": {
                 "resolveProvider": false,
                 "triggerCharacters": ["$", ".", ":", "(", "<", "/", "\"", "="]
             },
             "hoverProvider": true,
             "definitionProvider": true,
+            "renameProvider": true,
+            "referencesProvider": true,
             "documentSymbolProvider": true,
             "colorProvider": true,
             "codeActionProvider": {

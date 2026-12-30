@@ -7,13 +7,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use reactive::{Memo, Scope, Signal, on_cleanup, signal};
+use reactive::{CleanupRegistration, Memo, Scope, Signal, signal};
 use scene::Color;
 
 use crate::element::Element;
 use crate::event::{ClickEvent, DragEvent, IntoHandler, KeyEvent, PinchEvent, PointerEvent, RotateEvent, ScrollEvent, WheelEvent};
 use crate::handlers::{EventType, Handler, owned};
-use crate::input::{Key, Modifiers, NamedKey};
+use crate::input::{Key, KeyText, Modifiers, NamedKey};
 use crate::overlay::OverlaySpec;
 use crate::property::registry::identity;
 use crate::property::{IntoProp, Prop};
@@ -268,10 +268,14 @@ pub(crate) struct Interaction {
     pub overlays: Vec<OverlaySpec>,
     /// 布局之后把位置和大小写进这些信号（见 `measure.rs`）
     pub measure: Vec<Signal<Rect>>,
+    /// 每帧把画在窗口里的位置写进这些信号，算上滚动和变换（见 `measure.rs`）
+    pub window_measure: Vec<Signal<Rect>>,
     /// 拖放：拖动源、放置目标、拖到应用外面（见 `drag_drop.rs`）
     pub drag_drop: Option<Box<crate::drag_drop::DragDropSpec>>,
     /// 样式对象、控件记的状态（悬停、焦点、按下、禁用，见 `style.rs`）：挂载时把禁用写进去
     pub states: Option<crate::style::OwnStates>,
+    /// 固定显示的状态（见 [`Element::show_state`]）
+    pub shown_state: Option<Box<dyn Fn() -> Option<crate::State>>>,
     /// 样式对象建的有状态的属性：后面再用样式对象时按状态合起来（只在构建时用）
     pub memo: Option<Box<crate::style::StyleMemo>>,
     /// 报告用户改值的句柄（见 `field.rs`）：挂载时记下节点
@@ -596,12 +600,15 @@ impl Element {
 
 /// 窗口的按键松开监听，见 [`key_up_listener`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KeyUpListener(u64);
+pub struct KeyUpListener(u64, std::marker::PhantomData<*const ()>);
 
 impl KeyUpListener {
     /// 取消；已经取消的不做任何事
     pub fn cancel(self) {
-        let _ = KEY_UP_LISTENERS.try_with(|l| l.borrow_mut().entries.retain(|e| e.0 != self.0));
+        let _ = KEY_UP_LISTENERS.try_with(|l| {
+            let mut list = l.borrow_mut();
+            list.entries.iter().position(|e| e.0 == self.0).map(|i| list.entries.remove(i))
+        });
     }
 }
 
@@ -620,29 +627,26 @@ pub fn key_up_listener<R>(handler: impl Fn(&KeyEvent) -> R + 'static) -> KeyUpLi
         }),
     };
     let window = current_window_id();
-    let listener = KEY_UP_LISTENERS.with(|l| {
+    KEY_UP_LISTENERS.with(|l| {
         let mut l = l.borrow_mut();
         l.next += 1;
         let id = l.next;
-        l.entries.push((id, window, callback));
-        KeyUpListener(id)
-    });
-    if Scope::current().is_some() {
-        on_cleanup(move || listener.cancel());
-    }
-    listener
+        l.entries.push((id, window, callback, CleanupRegistration::new(move || KeyUpListener(id, std::marker::PhantomData).cancel())));
+        KeyUpListener(id, std::marker::PhantomData)
+    })
 }
 
 /// 窗口的松开监听（这个窗口的和全应用的）
-pub(crate) fn key_up_listeners() -> Vec<OnKeyUp> {
+pub(crate) fn key_up_listeners() -> Vec<PendingKeyUp> {
     let window = current_window_id();
     KEY_UP_LISTENERS.with(|l| {
-        l.borrow().entries.iter().filter(|(_, w, _)| w.is_none() || *w == window).map(|(.., f)| f.clone()).collect()
+        l.borrow().entries.iter().filter(|(_, w, ..)| w.is_none() || *w == window).map(|(_, _, f, _)| Rc::downgrade(f)).collect()
     })
 }
 
 type OnKeyUp = Rc<dyn Fn(&KeyEvent)>;
-type KeyUpEntry = (u64, Option<WindowId>, OnKeyUp);
+type PendingKeyUp = std::rc::Weak<dyn Fn(&KeyEvent)>;
+type KeyUpEntry = (u64, Option<WindowId>, OnKeyUp, Option<CleanupRegistration>);
 
 #[derive(Default)]
 struct KeyUpListeners {
@@ -672,13 +676,7 @@ pub(crate) fn set_held(key: &Key, down: bool) {
 /// 修饰键也可以单独问）。在窗口里（处理器、绑定）问的是这个窗口，在窗口之外问的是所有窗口。
 /// 不是响应式的（不订阅），按键时读一下很便宜：拖动时按住空格平移、按住 Option 复制这类
 pub fn is_key_down(name: &str) -> bool {
-    let modifier = match name.to_ascii_lowercase().as_str() {
-        "shift" => Some(NamedKey::Shift),
-        "ctrl" | "control" => Some(NamedKey::Control),
-        "alt" | "option" => Some(NamedKey::Alt),
-        "cmd" | "command" | "super" | "meta" => Some(NamedKey::Super),
-        _ => None,
-    };
+    let modifier = modifier_key(name.trim()).map(|(key, _)| key);
     let chord = match modifier {
         Some(_) => None,
         None => match Chord::parse(name) {
@@ -724,33 +722,56 @@ impl Eq for Chord {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ChordKey {
     /// 小写的字符
-    Char(String),
+    Char(KeyText),
     Named(NamedKey),
+}
+
+// 登记、键位表与按键事件必须用同一套大小写规则。单字节按键直接放进内联存储。
+pub(crate) fn folded_key(text: &str) -> KeyText {
+    match text.as_bytes() {
+        [byte] => char::from(byte.to_ascii_lowercase()).into(),
+        _ if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) => text.into(),
+        _ => text.to_lowercase().into(),
+    }
+}
+
+// 修饰键查询、注册和录制共用相同拼法。避免每次按键都分配小写字符串。
+fn modifier_key(name: &str) -> Option<(NamedKey, Modifiers)> {
+    const NAMES: &[(&[&str], NamedKey, Modifiers)] = &[
+        (&["ctrl", "control"], NamedKey::Control, Modifiers::CONTROL),
+        (&["shift"], NamedKey::Shift, Modifiers::SHIFT),
+        (&["alt", "option"], NamedKey::Alt, Modifiers::ALT),
+        (&["cmd", "command", "super", "meta"], NamedKey::Super, Modifiers::SUPER),
+    ];
+    NAMES.iter().find_map(|(names, key, mask)| {
+        names.iter().any(|n| name.eq_ignore_ascii_case(n)).then_some((*key, *mask))
+    })
 }
 
 impl Chord {
     /// `"CmdOrCtrl+K"`、`"Shift+Alt+ArrowUp"`、`"Escape"`、`"F5"`。修饰键：`Cmd`（`Command`、`Super`、`Meta`）、
     /// `Ctrl`（`Control`）、`CmdOrCtrl`（macOS 上是 Cmd，其他平台是 Ctrl）、`Alt`（`Option`）、`Shift`。
-    /// 加号本身写 `Plus`，空格写 `Space`
+    /// 加号本身写 `Plus`，空格写 `Space`。功能键范围为 F1 至 F35。
+    ///
+    /// ```
+    /// use aureole_core::{Chord, Key, Modifiers, NamedKey};
+    /// let chord = Chord::parse("Ctrl+F13").unwrap();
+    /// assert_eq!(chord.resolve(), (Key::Named(NamedKey::F13), Modifiers::CONTROL));
+    /// assert!(Chord::parse("Ctrl+").is_none());
+    /// ```
     pub fn parse(spec: &str) -> Option<Self> {
         let mut modifiers = Modifiers::empty();
         let mut primary = false;
-        let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
-        let (last, mods) = parts.split_last()?;
-        for m in mods {
-            modifiers |= match m.to_ascii_lowercase().as_str() {
-                "cmd" | "command" | "super" | "meta" => Modifiers::SUPER,
-                "ctrl" | "control" => Modifiers::CONTROL,
-                "cmdorctrl" | "commandorcontrol" | "primary" => {
-                    primary = true;
-                    Modifiers::empty()
-                }
-                "alt" | "option" => Modifiers::ALT,
-                "shift" => Modifiers::SHIFT,
-                _ => return None,
-            };
+        let mut parts = spec.split('+').map(str::trim);
+        let last = parts.next_back()?;
+        for m in parts {
+            if ["cmdorctrl", "commandorcontrol", "primary"].iter().any(|n| m.eq_ignore_ascii_case(n)) {
+                primary = true;
+            } else {
+                modifiers |= modifier_key(m)?.1;
+            }
         }
-        let lower = last.to_ascii_lowercase();
+        let lower = folded_key(last);
         let named = match lower.as_str() {
             "enter" | "return" => Some(NamedKey::Enter),
             "escape" | "esc" => Some(NamedKey::Escape),
@@ -789,7 +810,7 @@ impl Chord {
         if modifiers & mask != self.modifiers() {
             return false;
         }
-        self.matches_key(key) || self.matches_key(base)
+        self.matches_key(key) || (key != base && self.matches_key(base))
     }
 
     /// 只比较按键，不管修饰键
@@ -797,7 +818,7 @@ impl Chord {
         match (&self.key, key) {
             (ChordKey::Named(a), Key::Named(b)) => a == b,
             (ChordKey::Named(NamedKey::Space), Key::Character(c)) => c.as_str() == " ",
-            (ChordKey::Char(a), Key::Character(c)) => c.to_lowercase() == *a,
+            (ChordKey::Char(a), Key::Character(c)) => folded_key(c) == *a,
             _ => false,
         }
     }
@@ -806,28 +827,7 @@ impl Chord {
     /// 认不出位置的字符（`+`、中文）是 `None`
     pub fn physical_key(&self) -> Option<crate::input::PhysicalKey> {
         let name: String = match &self.key {
-            ChordKey::Named(named) => match named {
-                NamedKey::Enter => "Enter".into(),
-                NamedKey::Escape => "Escape".into(),
-                NamedKey::Tab => "Tab".into(),
-                NamedKey::Space => "Space".into(),
-                NamedKey::Backspace => "Backspace".into(),
-                NamedKey::Delete => "Delete".into(),
-                NamedKey::ArrowUp => "ArrowUp".into(),
-                NamedKey::ArrowDown => "ArrowDown".into(),
-                NamedKey::ArrowLeft => "ArrowLeft".into(),
-                NamedKey::ArrowRight => "ArrowRight".into(),
-                NamedKey::Home => "Home".into(),
-                NamedKey::End => "End".into(),
-                NamedKey::PageUp => "PageUp".into(),
-                NamedKey::PageDown => "PageDown".into(),
-                NamedKey::Insert => "Insert".into(),
-                other => {
-                    let text = format!("{other:?}");
-                    let number = text.strip_prefix('F').filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))?;
-                    format!("F{number}")
-                }
-            },
+            ChordKey::Named(named) => named.name().into(),
             ChordKey::Char(c) => {
                 let mut chars = c.chars();
                 let (Some(c), None) = (chars.next(), chars.next()) else { return None };
@@ -852,33 +852,22 @@ impl Chord {
         Some(crate::input::PhysicalKey::new(name))
     }
 
-    /// 测试工具：按下这个组合键时窗口会给的按键和修饰键
-    pub fn key(&self) -> (Key, Modifiers) {
+    /// 按当前平台惯例解析为逻辑键和修饰键。用于按键提示、键位表与输入合成。
+    pub fn resolve(&self) -> (Key, Modifiers) {
         let key = match &self.key {
             ChordKey::Named(named) => Key::Named(*named),
-            ChordKey::Char(c) => Key::Character(c.as_str().into()),
+            ChordKey::Char(c) => Key::Character(c.clone()),
         };
         (key, self.modifiers())
     }
 }
 
 fn function_key(name: &str) -> Option<NamedKey> {
-    const KEYS: [NamedKey; 12] = [
-        NamedKey::F1,
-        NamedKey::F2,
-        NamedKey::F3,
-        NamedKey::F4,
-        NamedKey::F5,
-        NamedKey::F6,
-        NamedKey::F7,
-        NamedKey::F8,
-        NamedKey::F9,
-        NamedKey::F10,
-        NamedKey::F11,
-        NamedKey::F12,
-    ];
-    let n: usize = name.strip_prefix('f')?.parse().ok()?;
-    KEYS.get(n.checked_sub(1)?).copied()
+    let digits = name.strip_prefix('f')?;
+    if digits.len() > 2 || digits.starts_with('0') || !digits.bytes().all(|d| d.is_ascii_digit()) { return None; }
+    let n: u8 = digits.parse().ok()?;
+    if !(1..=35).contains(&n) { return None; }
+    NamedKey::from_name(&format!("F{n}"))
 }
 
 /// 平台的主修饰键（平台惯例里的）：macOS 上是 Command，其他平台是 Control
@@ -888,12 +877,15 @@ pub(crate) fn primary() -> Modifiers {
 
 /// 快捷键的句柄
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Shortcut(u64);
+pub struct Shortcut(u64, std::marker::PhantomData<*const ()>);
 
 impl Shortcut {
     /// 取消；已经取消的不做任何事
     pub fn cancel(self) {
-        let _ = SHORTCUTS.try_with(|s| s.borrow_mut().entries.retain(|e| e.id != self.0));
+        let _ = SHORTCUTS.try_with(|s| {
+            let mut list = s.borrow_mut();
+            list.entries.iter().position(|e| e.id == self.0).map(|i| list.entries.remove(i))
+        });
     }
 
     /// 抢先：在所有元素之前处理（全局搜索、命令面板这类不管焦点在哪都要生效的），有焦点的输入框、
@@ -937,22 +929,20 @@ pub fn shortcut<R>(chord: &str, f: impl Fn() -> R + 'static) -> Shortcut {
         }),
     };
     let window = current_window_id();
-    let shortcut = SHORTCUTS.with(|s| {
+    SHORTCUTS.with(|s| {
         let mut s = s.borrow_mut();
         s.next += 1;
         let id = s.next;
         if let Some(chord) = parsed {
-            s.entries.push(Entry { id, chord, window, callback, preemptive: false });
+            let registration = CleanupRegistration::new(move || Shortcut(id, std::marker::PhantomData).cancel());
+            s.entries.push(Entry { id, chord, window, callback, preemptive: false, _registration: registration });
         }
-        Shortcut(id)
-    });
-    if Scope::current().is_some() {
-        on_cleanup(move || shortcut.cancel());
-    }
-    shortcut
+        Shortcut(id, std::marker::PhantomData)
+    })
 }
 
 struct Entry {
+    _registration: Option<CleanupRegistration>,
     id: u64,
     chord: Chord,
     window: Option<WindowId>,

@@ -893,6 +893,7 @@ pub struct ViewBindings {
     components: Rc<Factories>,
     page: Option<PageScope>,
     inspect: Option<InspectSource>,
+    source_map: Option<crate::SourceMap>,
     editors: Option<Rc<RefCell<Editors>>>,
     locals: Vec<(String, Val)>,
 }
@@ -1003,9 +1004,21 @@ impl ViewBindings {
         self
     }
 
+    /// 把预览里每个声明的元素登记到 `map`：编辑器从光标找到控件、从屏幕上的一点找到声明。
+    pub fn source_map(mut self, map: crate::SourceMap) -> Self {
+        self.source_map = Some(map);
+        self
+    }
+
     pub(crate) fn track_source(&self, el: Element, locate: impl Fn() -> Option<markup_syntax::Span> + 'static) -> Element {
-        let (Some(inspect), Some(page)) = (&self.inspect, &self.page) else { return el };
-        let (inspect, path) = (inspect.clone(), page.path.clone());
+        let Some(page) = &self.page else { return el };
+        let locate = Rc::new(locate);
+        let el = match self.source_map {
+            Some(map) => map.track(el, page.path.clone(), { let locate = locate.clone(); move || locate() }),
+            None => el,
+        };
+        let Some(inspect) = self.inspect.clone() else { return el };
+        let path = page.path.clone();
         el.on_pointer_down_capture(move |_: &aureole_core::PointerEvent| {
             if let Some(span) = locate() { inspect(&path, span.start, span.end); }
         })
@@ -1048,6 +1061,7 @@ impl ViewBindings {
             components: self.components.clone(),
             page: Some(page),
             inspect: self.inspect.clone(),
+            source_map: self.source_map,
             editors: self.editors.clone(),
             ..Self::default()
         }
@@ -1188,7 +1202,7 @@ pub fn apply_transition_spec(mut el: Element, raw: &str) -> Element {
     for seg in markup_syntax::values::motion_segments(raw) {
         let parts = markup_syntax::values::split_value_items(seg);
         if let Some((name, args)) = parts.split_first()
-            && let Some(prop) = PropId::from_name(name).and_then(Property::from_id)
+            && let Some(prop) = Property::from_name(name)
             && let Ok(curve) = crate::sheet::parse_curve(args)
         {
             el = el.transition(prop, curve);
@@ -1203,7 +1217,7 @@ pub fn apply_transition_spec(mut el: Element, raw: &str) -> Element {
 pub fn apply_exit_spec(mut el: Element, raw: &str) -> Element {
     for seg in markup_syntax::values::motion_segments(raw) {
         let item = markup_syntax::values::exit_segment(seg).and_then(|(name, raw, curve)| {
-            let prop = PropId::from_name(name).and_then(Property::from_id).ok_or_else(|| format!("无效属性 {name}"))?;
+            let prop = Property::from_name(name).ok_or_else(|| format!("无效属性 {name}"))?;
             let value = crate::sheet::frame_value(prop.id(), raw)?;
             Ok((prop, value, curve.map(crate::sheet::compile_curve)))
         });

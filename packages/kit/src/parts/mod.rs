@@ -19,10 +19,19 @@ use aureole::theme::Metrics;
 pub use chat::{composer, message_feed};
 pub use controls::{button, combobox, field, icon_button, search, shortcut, tag_input, text, toolbar};
 pub use data::{check_list, empty, list, sortable, tree};
-pub use feedback::{avatar, badge, banner, loading, tag};
+pub use feedback::{avatar, badge, banner, loading, rolling_number, tag};
 pub use layout::{actions, group, page, setting, shell, split, status_bar, top_bar, window};
 pub use navigation::{breadcrumb, collapsible, pagination, stepper, tabs};
 pub use overlay::{dialog, drawer, menu, palette, popover, toast};
+
+// 浮层遮挡下方文字，选中行保留方向键的操作目标。仅填充缺省部位，以便应用覆盖。
+fn overlay_surface(s: Style, _: &Metrics) -> Style {
+    s.background(aureole::theme::tone(|p| p.surface)).color(aureole::theme::tone(|p| p.text))
+}
+
+fn selection(s: Style, _: &Metrics) -> Style {
+    s.selected(|s| s.background(aureole::theme::tone(|p| p.fill_pressed)))
+}
 
 /// 文字的样子：字号、粗细
 pub(super) fn words(size: f32, weight: f32) -> Style {

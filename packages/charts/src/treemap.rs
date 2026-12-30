@@ -4,21 +4,21 @@
 //! - 点击分组下钻聚焦 + 顶部内置简洁面包屑路径条一键返回上层/根层级；
 //! - 120Hz 展开与悬停动效、无边框滑行浮卡、键盘导航与矢量 SVG 导出。
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use aureole::prelude::*;
 use aureole::theme::palette as theme_palette;
 use aureole::{
-    Canvas, CanvasTextStyle, Cursor, ElementMethods, Key, KeyEvent, NamedKey, PointerEvent, Rect, Role, Stroke, View,
+    Canvas, CanvasTextStyle, ElementMethods, Key, KeyEvent, NamedKey, PointerEvent, Rect, View,
     canvas, effect, memo, signal, untracked,
 };
 
-use crate::anim::{AnimLoop, brighten, clock_secs, ease_out_cubic, ease_out_quart, exp_approach};
+use crate::anim::{DrillAnim, brighten, ease_out_cubic, ease_out_quart};
 use crate::color_scale::ColorScale;
 use crate::export::SvgBuilder;
+use crate::frame::{self, ChartFrame};
 use crate::layout::PlotRect;
-use crate::parts::{self, ChartPalette};
+use crate::parts::ChartPalette;
 use crate::scale::{format_compact_number, format_precise_number};
 use crate::state::{ChartHover, ChartHoverItem, TreemapState};
 use crate::tooltip::{TooltipViewFn, build_tooltip_layer};
@@ -883,413 +883,244 @@ impl TreemapChart {
 
     /// 构建矩形树图元素树。
     pub fn build(self) -> Element {
-        let TreemapChart {
-            source,
-            title,
-            subtitle,
-            root_label,
-            max_depth,
-            gap,
-            header_height,
-            show_breadcrumb,
-            show_labels,
-            state,
-            palette: custom_palette,
-            animated,
-            interactive,
-            tooltip_view,
-            overlay_draw,
-            on_click,
-            root_style,
-            tooltip_style,
-            empty_text,
-            aria_label,
-            after,
-        } = self;
+        let scene = TreemapScene::new(&self);
+        let canvas = scene.canvas(self.overlay_draw);
+        let card = scene.clone();
+        let size = frame::stage_size(scene.stage_bounds);
+        let tooltip = build_tooltip_layer(move || card.hover_card(), size, self.tooltip_style, self.tooltip_view, self.animated);
+        let TreemapScene { state, layout, .. } = scene;
+        let has_data = memo(move || !layout.with(|l| l.tiles.is_empty()));
+        let empty = frame::empty_layer("charts:treemap-empty", has_data, self.empty_text);
+        let label = self.aria_label.or_else(|| self.title.clone()).unwrap_or_else(|| "矩形树图".to_owned());
+        let stage = scene.stage(label, self.on_click).child(canvas).child(tooltip).child(empty);
+        let crumbs = self.show_breadcrumb.then(|| {
+            let crumbs = move || layout.with(|l| l.breadcrumbs.clone());
+            frame::breadcrumb("charts:treemap-breadcrumb", "charts:treemap-crumb", crumbs, move |path| state.drill_to(path))
+        });
+        ChartFrame {
+            name: "charts:treemap-root",
+            style: self.root_style,
+            title: self.title,
+            subtitle: self.subtitle,
+            after: self.after,
+        }
+        .stack(crumbs.into_iter().chain([stage]))
+    }
+}
 
-        let state = state.unwrap_or_default();
+impl ElementMethods for TreemapChart {
+    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
+        self.after.push(Box::new(f));
+        self
+    }
+}
+
+impl View for TreemapChart {
+    fn into_element(self) -> Element {
+        self.build()
+    }
+}
+
+/// 一张矩形树图里各部分共用的句柄与选项。
+#[derive(Clone)]
+struct TreemapScene {
+    state: TreemapState,
+    root_label: Rc<String>,
+    shape: TreemapShape,
+    show_labels: bool,
+    interactive: bool,
+    stage_bounds: Signal<Rect>,
+    pointer_pos: Signal<[f32; 2]>,
+    palette: Memo<ChartPalette>,
+    nodes: Memo<Vec<HierarchyNode>>,
+    layout: Memo<TreemapLayout>,
+    anim: DrillAnim,
+}
+
+/// 决定各块几何的选项。
+#[derive(Clone, Copy)]
+struct TreemapShape {
+    max_depth: usize,
+    gap: f32,
+    header_height: f32,
+}
+
+impl TreemapShape {
+    fn solve(self, size: [f32; 2], nodes: &[HierarchyNode], drill: &[usize], root_label: &str, pal: &ChartPalette) -> TreemapLayout {
+        let Self { max_depth, gap, header_height } = self;
+        solve_treemap(size, nodes, drill, root_label, max_depth, gap, header_height, pal)
+    }
+}
+
+impl TreemapScene {
+    fn new(chart: &TreemapChart) -> Self {
+        let state = chart.state.unwrap_or_default();
+        let shape = TreemapShape { max_depth: chart.max_depth, gap: chart.gap, header_height: chart.header_height };
         let stage_bounds = signal(Rect { x: 0.0, y: 0.0, width: 480.0, height: 280.0 });
         let pointer_pos = signal([0.0_f32, 0.0]);
-        let root_label_rc = Rc::new(root_label);
-
-        let pal_memo = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
-        let nodes_memo = memo(move || source());
-        let root_lbl_layout = Rc::clone(&root_label_rc);
-        let layout_memo = memo(move || {
-            let nodes = nodes_memo.get();
+        let root_label = Rc::new(chart.root_label.clone());
+        let custom_palette = chart.palette.clone();
+        let palette = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
+        let source = Rc::clone(&chart.source);
+        let nodes = memo(move || source());
+        let label = Rc::clone(&root_label);
+        let layout = memo(move || {
+            let nodes = nodes.get();
             let drill = state.drill_path();
             let b = stage_bounds.get();
             let sz = [b.width.max(120.0), b.height.max(120.0)];
-            let pal = pal_memo.get();
-            solve_treemap(sz, &nodes, &drill, &root_lbl_layout, max_depth, gap, header_height, &pal)
+            shape.solve(sz, &nodes, &drill, &label, &palette.get())
         });
-
-        let anim_loop = AnimLoop::new(animated);
-        let anim_state = Rc::new(RefCell::new(TreemapAnimState {
-            bloom_t: if anim_loop.is_enabled() { 0.0 } else { 1.0 },
-            bloom_start: clock_secs(),
-            bloom_active: false,
-            focus_w: Vec::new(),
-            last_time: clock_secs(),
-            last_drill: Vec::new(),
-            mounted: false,
-        }));
-
-        let kick_anim = {
-            let anim_loop = anim_loop.clone();
-            let anim_state = Rc::clone(&anim_state);
-            Rc::new(move || {
-                if !anim_loop.is_running() {
-                    anim_state.borrow_mut().last_time = clock_secs();
-                }
-                let anim_state = Rc::clone(&anim_state);
-                let enabled = anim_loop.is_enabled();
-                anim_loop.ensure_running(move || {
-                    let now = clock_secs();
-                    let hovered = untracked(|| state.hovered());
-                    let mut st = anim_state.borrow_mut();
-                    let dt = (now - st.last_time).clamp(0.0, 0.05) as f32;
-                    st.last_time = now;
-                    let mut active = false;
-                    if st.bloom_active {
-                        if !enabled {
-                            st.bloom_t = 1.0;
-                            st.bloom_active = false;
-                        } else {
-                            let raw = ((now - st.bloom_start) / 0.44).clamp(0.0, 1.0) as f32;
-                            st.bloom_t = raw;
-                            if raw >= 1.0 {
-                                st.bloom_active = false;
-                            } else {
-                                active = true;
-                            }
-                        }
-                    }
-                    for (idx, fw) in st.focus_w.iter_mut().enumerate() {
-                        let tgt = if hovered == Some(idx) { 1.0_f32 } else { 0.0_f32 };
-                        if !enabled {
-                            *fw = tgt;
-                        } else {
-                            let (next, moving) = exp_approach(*fw, tgt, dt, 0.045, 0.002);
-                            *fw = next;
-                            if moving {
-                                active = true;
-                            }
-                        }
-                    }
-                    active
-                });
-            })
+        let scene = Self {
+            state,
+            root_label,
+            shape,
+            show_labels: chart.show_labels,
+            interactive: chart.interactive,
+            stage_bounds,
+            pointer_pos,
+            palette,
+            nodes,
+            layout,
+            anim: DrillAnim::new(chart.animated, 0.44, 0.045),
         };
+        scene.watch_drill();
+        scene.register_exporter();
+        scene
+    }
 
-        // 监听下钻切换与悬停变化，驱动 120Hz 展开与悬停高亮
-        {
-            let anim_state = Rc::clone(&anim_state);
-            let kick_anim = Rc::clone(&kick_anim);
-            let enabled = anim_loop.is_enabled();
-            effect(move || {
-                let drill = state.drill_path();
-                let _ = state.hovered();
-                let tile_count = layout_memo.with(|l| l.tiles.len());
-                let now = clock_secs();
-                let mut st = anim_state.borrow_mut();
-                st.focus_w.resize(tile_count, 0.0);
-                if st.mounted {
-                    if st.last_drill != drill {
-                        st.last_drill = drill;
-                        st.focus_w.fill(0.0);
-                        if enabled {
-                            st.bloom_t = 0.0;
-                            st.bloom_start = now;
-                            st.bloom_active = true;
-                        } else {
-                            st.bloom_t = 1.0;
-                            st.bloom_active = false;
-                        }
-                    }
-                    drop(st);
-                    kick_anim();
-                } else {
-                    st.last_drill = drill;
-                }
-            });
-        }
+    /// 换层级时重新展开，悬停变化时淡入淡出。
+    fn watch_drill(&self) {
+        let Self { state, layout, .. } = *self;
+        let anim = self.anim.clone();
+        effect(move || {
+            let drill = state.drill_path();
+            let _ = state.hovered();
+            let count = layout.with(|l| l.tiles.len());
+            anim.update(drill, count, move || state.hovered());
+        });
+    }
 
-        // 注册 SVG 导出闭包
-        state.set_exporter(Rc::new(move || {
+    fn register_exporter(&self) {
+        let Self { layout, palette, .. } = *self;
+        self.state.set_exporter(Rc::new(move || {
             untracked(|| {
-                let layout = layout_memo.get();
-                let pal = pal_memo.get();
+                let layout = layout.get();
+                let pal = palette.get();
                 export_treemap_svg(&layout, &pal)
             })
         }));
+    }
 
-        // 主画布绘制
-        let anim_loop_draw = anim_loop.clone();
-        let anim_state_draw = Rc::clone(&anim_state);
-        let root_lbl_draw = Rc::clone(&root_label_rc);
-        let overlay_draw_c = overlay_draw.clone();
-        let treemap_canvas = canvas(move |cx: &mut Canvas| {
-            let _tick = anim_loop_draw.subscribe();
-            let sz = cx.size();
-            if sz[0] <= 2.0 || sz[1] <= 2.0 {
-                return;
-            }
-            let nodes = nodes_memo.get();
-            let drill = state.drill_path();
-            let pal = pal_memo.get();
-            let dark = theme_palette().background.is_dark();
-            let layout = solve_treemap(sz, &nodes, &drill, &root_lbl_draw, max_depth, gap, header_height, &pal);
-            if layout.tiles.is_empty() {
-                return;
-            }
-
-            let hovered = state.hovered();
-            let anim = anim_state_draw.borrow();
-            let raw_bloom = anim.bloom_t;
-            let n = layout.tiles.len().max(1);
-
-            for (idx, tile) in layout.tiles.iter().enumerate() {
-                let delay = ((idx as f32) / (n as f32)) * 0.22;
-                let local_t = ease_out_quart(((raw_bloom - delay) / (1.0 - delay).max(0.2)).clamp(0.0, 1.0));
-                if local_t <= 0.004 {
-                    continue;
-                }
-                let fw = anim.focus_w.get(idx).copied().unwrap_or(0.0);
-                let scale = 0.90 + 0.10 * ease_out_cubic(local_t);
-                let cx_t = tile.x + tile.width * 0.5;
-                let cy_t = tile.y + tile.height * 0.5;
-                let tw = tile.width * scale;
-                let th = tile.height * scale;
-                let tx = cx_t - tw * 0.5;
-                let ty = cy_t - th * 0.5;
-
-                let r = treemap_tile_radius(tile, layout.group_padding, &pal);
-                let hdr_pad_x = layout.group_padding.max(6.0);
-
-                if tile.is_group {
-                    let body_alpha = (if dark { 0.20 } else { 0.12 } + 0.08 * fw) * local_t;
-                    let hdr_alpha = (if dark { 0.34 } else { 0.22 } + 0.12 * fw) * local_t;
-                    cx.fill_round_rect(tx, ty, tw, th, r, tile.color.with_alpha(body_alpha));
-
-                    cx.save();
-                    cx.clip_round_rect(tx, ty, tw, th, r);
-                    cx.fill_rect(tx, ty, tw, tile.header_height * scale, tile.color.with_alpha(hdr_alpha));
-                    if show_labels && local_t > 0.35 && tw >= 48.0 {
-                        let fade = ((local_t - 0.35) / 0.65).clamp(0.0, 1.0);
-                        let text_col = if dark {
-                            Color::rgba(248, 250, 252, 0.95 * fade)
-                        } else {
-                            Color::rgba(15, 23, 42, 0.90 * fade)
-                        };
-                        let hdr_style = CanvasTextStyle::new(pal.tick_font_size)
-                            .color(text_col)
-                            .font_weight(600.0)
-                            .align(Align::Start, Align::Center);
-                        let full = format!("{} · {}{}", tile.name, format_compact_number(tile.value), tile.unit);
-                        let full_w = cx
-                            .text_metrics(&full, &hdr_style)
-                            .map_or_else(|| estimate_text_width(&full, pal.tick_font_size), |m| m.width);
-                        let label = if full_w + hdr_pad_x * 2.0 <= tw { full.as_str() } else { tile.name.as_str() };
-                        cx.text(tx + hdr_pad_x, ty + tile.header_height * scale * 0.5, label, &hdr_style);
-                    }
-                    cx.restore();
-
-                    if fw > 0.02 {
-                        cx.stroke_round_rect(tx + 0.5, ty + 0.5, (tw - 1.0).max(1.0), (th - 1.0).max(1.0), r, 1.5, tile.color.with_alpha(0.75 * fw));
-                    }
-                } else {
-                    let dimmed = hovered.is_some() && hovered != Some(idx);
-                    let base_alpha = if dimmed { 0.72 } else { 0.94 + 0.06 * fw };
-                    let fill_col = if fw > 0.01 {
-                        brighten(tile.color, 0.045 * fw)
-                    } else {
-                        tile.color
-                    };
-                    cx.fill_round_rect(tx, ty, tw, th, r, fill_col.with_alpha(base_alpha * local_t));
-
-                    if fw > 0.02 {
-                        let ring = if dark { Color::rgba(255, 255, 255, 0.55 * fw) } else { Color::rgba(15, 23, 42, 0.26 * fw) };
-                        cx.stroke_round_rect(tx + 0.75, ty + 0.75, (tw - 1.5).max(1.0), (th - 1.5).max(1.0), r, 1.5, ring);
-                    }
-
-                    if show_labels && local_t > 0.50 && tw >= 34.0 && th >= 20.0 {
-                        let fade = ((local_t - 0.50) / 0.50).clamp(0.0, 1.0);
-                        let fg = ColorScale::contrast_text(fill_col);
-                        let display_name = if tile.has_children {
-                            format!("{} ▸", tile.name)
-                        } else {
-                            tile.name.clone()
-                        };
-                        let base_size = pal.axis_title_size.clamp(11.0, 12.5);
-                        let measure = |s: &str, sz: f32| {
-                            let st = CanvasTextStyle::new(sz).font_weight(600.0);
-                            cx.text_metrics(s, &st).map_or_else(|| estimate_text_width(s, sz), |m| m.width)
-                        };
-                        let avail_w = (tw - 10.0).max(8.0);
-                        let (chosen_name, chosen_size) = if measure(&display_name, base_size) <= avail_w {
-                            (display_name, base_size)
-                        } else if measure(&tile.name, base_size) <= avail_w {
-                            (tile.name.clone(), base_size)
-                        } else if measure(&tile.name, 10.0) <= avail_w {
-                            (tile.name.clone(), 10.0)
-                        } else {
-                            (truncate_to_width(&tile.name, avail_w, 10.0, |s| measure(s, 10.0)), 10.0)
-                        };
-
-                        let name_style = CanvasTextStyle::new(chosen_size)
-                            .color(fg.with_alpha(fade))
-                            .font_weight(600.0)
-                            .align(Align::Center, Align::Center);
-
-                        cx.save();
-                        cx.clip_round_rect(tx + 3.0, ty + 2.0, (tw - 6.0).max(1.0), (th - 4.0).max(1.0), (r - 1.0).max(0.0));
-                        if !chosen_name.is_empty() {
-                            let val_txt = format!("{}{}", format_compact_number(tile.value), tile.unit);
-                            let pct_txt = format!("{:.1}%", tile.parent_ratio * 100.0);
-                            let sub_size = (pal.tick_font_size - 0.5).clamp(9.5, 11.0);
-                            let sub_style = CanvasTextStyle::new(sub_size)
-                                .color(fg.with_alpha(0.84 * fade))
-                                .font_weight(500.0)
-                                .align(Align::Center, Align::Center);
-                            let sub_full = format!("{val_txt} · {pct_txt}");
-                            let sub_full_w = cx
-                                .text_metrics(&sub_full, &sub_style)
-                                .map_or_else(|| estimate_text_width(&sub_full, sub_size), |m| m.width);
-                            let sub_short_w = cx
-                                .text_metrics(&val_txt, &sub_style)
-                                .map_or_else(|| estimate_text_width(&val_txt, sub_size), |m| m.width);
-
-                            if th >= 42.0 && sub_full_w <= avail_w {
-                                cx.text(cx_t, cy_t - 7.5, chosen_name.as_str(), &name_style);
-                                cx.text(cx_t, cy_t + 8.5, sub_full, &sub_style);
-                            } else if th >= 40.0 && sub_short_w <= avail_w {
-                                cx.text(cx_t, cy_t - 7.0, chosen_name.as_str(), &name_style);
-                                cx.text(cx_t, cy_t + 8.0, val_txt, &sub_style);
-                            } else {
-                                cx.text(cx_t, cy_t, chosen_name.as_str(), &name_style);
-                            }
-                        }
-                        cx.restore();
-                    }
-                }
-            }
-
-            if let Some(draw) = &overlay_draw_c {
-                draw(cx, &layout);
-            }
-            let _ = Stroke::new(1.0);
-        })
-        .name("charts:treemap-canvas")
-        .position(px(0.0), px(0.0))
-        .full_size(true);
-
-        let tooltip_layer = build_tooltip_layer(
-            move || {
-                if !interactive {
-                    return None;
-                }
-                let idx = state.hovered()?;
-                let layout = layout_memo.get();
-                let tile = layout.tiles.get(idx)?;
-                let p = pointer_pos.get();
-                let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { tile.center() };
-                let mut items = vec![
-                    ChartHoverItem {
-                        series_index: idx,
-                        name: "数值".to_owned(),
-                        color: tile.color,
-                        value: tile.value,
-                        formatted_value: format!("{}{}", format_precise_number(tile.value), tile.unit),
-                        point: tile.center(),
-                        point_label: None,
-                    },
-                    ChartHoverItem {
-                        series_index: idx,
-                        name: "父级占比".to_owned(),
-                        color: tile.color,
-                        value: tile.parent_ratio * 100.0,
-                        formatted_value: format!("{:.1}%", tile.parent_ratio * 100.0),
-                        point: tile.center(),
-                        point_label: None,
-                    },
-                    ChartHoverItem {
-                        series_index: idx,
-                        name: "全局占比".to_owned(),
-                        color: tile.color,
-                        value: tile.total_ratio * 100.0,
-                        formatted_value: format!("{:.1}%", tile.total_ratio * 100.0),
-                        point: tile.center(),
-                        point_label: None,
-                    },
-                ];
-                if tile.has_children {
-                    items.push(ChartHoverItem {
-                        series_index: idx,
-                        name: "交互".to_owned(),
-                        color: tile.color,
-                        value: 0.0,
-                        formatted_value: "点击下钻聚焦".to_owned(),
-                        point: tile.center(),
-                        point_label: None,
-                    });
-                }
-                Some(ChartHover {
-                    title: tile.name.clone(),
-                    x_value: idx as f64,
-                    anchor,
-                    items,
-                })
-            },
-            move || {
-                let b = stage_bounds.get();
-                [b.width, b.height]
-            },
-            tooltip_style,
-            tooltip_view,
-            animated,
-        );
-
-        let has_data = memo(move || !layout_memo.with(|l| l.tiles.is_empty()));
-        let empty_layer = rect()
+    fn canvas(&self, overlay_draw: Option<TreemapOverlayDrawFn>) -> Element {
+        let scene = self.clone();
+        canvas(move |cx: &mut Canvas| scene.paint(cx, overlay_draw.as_ref()))
+            .name("charts:treemap-canvas")
             .position(px(0.0), px(0.0))
             .full_size(true)
-            .stack_order(15)
-            .child_when(move || !has_data.get(), move || {
-                row().name("charts:treemap-empty").style(&parts::EMPTY.style()).full_size(true).child(text(empty_text.clone()))
+    }
+
+    fn paint(&self, cx: &mut Canvas, overlay_draw: Option<&TreemapOverlayDrawFn>) {
+        self.anim.subscribe();
+        let sz = cx.size();
+        if sz[0] <= 2.0 || sz[1] <= 2.0 {
+            return;
+        }
+        let nodes = self.nodes.get();
+        let drill = self.state.drill_path();
+        let pal = self.palette.get();
+        let dark = theme_palette().background.is_dark();
+        let layout = self.shape.solve(sz, &nodes, &drill, &self.root_label, &pal);
+        if layout.tiles.is_empty() {
+            return;
+        }
+
+        let hovered = self.state.hovered();
+        let anim = self.anim.progress();
+        let n = layout.tiles.len().max(1);
+        for (idx, tile) in layout.tiles.iter().enumerate() {
+            let delay = ((idx as f32) / (n as f32)) * 0.22;
+            let local_t = ease_out_quart(((anim.bloom - delay) / (1.0 - delay).max(0.2)).clamp(0.0, 1.0));
+            if local_t <= 0.004 {
+                continue;
+            }
+            let painter = TilePainter::new(tile, &layout, &pal, local_t, anim.focus_of(idx), dark, self.show_labels);
+            if tile.is_group {
+                painter.paint_group(cx);
+            } else {
+                painter.paint_leaf(cx, hovered.is_some() && hovered != Some(idx));
+            }
+        }
+
+        if let Some(draw) = overlay_draw {
+            draw(cx, &layout);
+        }
+    }
+
+    /// 当前悬停块的浮卡内容。
+    fn hover_card(&self) -> Option<ChartHover> {
+        if !self.interactive {
+            return None;
+        }
+        let idx = self.state.hovered()?;
+        let layout = self.layout.get();
+        let tile = layout.tiles.get(idx)?;
+        let p = self.pointer_pos.get();
+        let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { tile.center() };
+        let mut items = vec![
+            ChartHoverItem {
+                series_index: idx,
+                name: "数值".to_owned(),
+                color: tile.color,
+                value: tile.value,
+                formatted_value: format!("{}{}", format_precise_number(tile.value), tile.unit),
+                point: tile.center(),
+                point_label: None,
+            },
+            ChartHoverItem {
+                series_index: idx,
+                name: "父级占比".to_owned(),
+                color: tile.color,
+                value: tile.parent_ratio * 100.0,
+                formatted_value: format!("{:.1}%", tile.parent_ratio * 100.0),
+                point: tile.center(),
+                point_label: None,
+            },
+            ChartHoverItem {
+                series_index: idx,
+                name: "全局占比".to_owned(),
+                color: tile.color,
+                value: tile.total_ratio * 100.0,
+                formatted_value: format!("{:.1}%", tile.total_ratio * 100.0),
+                point: tile.center(),
+                point_label: None,
+            },
+        ];
+        if tile.has_children {
+            items.push(ChartHoverItem {
+                series_index: idx,
+                name: "交互".to_owned(),
+                color: tile.color,
+                value: 0.0,
+                formatted_value: "点击下钻聚焦".to_owned(),
+                point: tile.center(),
+                point_label: None,
             });
+        }
+        Some(ChartHover {
+            title: tile.name.clone(),
+            x_value: idx as f64,
+            anchor,
+            items,
+        })
+    }
 
-        let anim_mount = Rc::clone(&anim_state);
-        let kick_mount = Rc::clone(&kick_anim);
-        let enabled = anim_loop.is_enabled();
-        let on_click_c = on_click.clone();
-        let a11y_title = aria_label.or_else(|| title.clone()).unwrap_or_else(|| "矩形树图".to_owned());
-
-        let stage = rect()
-            .name("charts:treemap-stage")
-            .grow(1)
-            .min_width(180)
-            .min_height(160)
-            .report_bounds(stage_bounds)
-            .focusable(interactive)
-            .cursor(if interactive { Cursor::Pointer } else { Cursor::Default })
-            .accessibility_role(Role::Region)
-            .accessibility_name(a11y_title)
-            .on_mount(move || {
-                {
-                    let mut st = anim_mount.borrow_mut();
-                    st.mounted = true;
-                    if enabled {
-                        st.bloom_t = 0.0;
-                        st.bloom_start = clock_secs();
-                        st.bloom_active = true;
-                    } else {
-                        st.bloom_t = 1.0;
-                        st.bloom_active = false;
-                    }
-                }
-                kick_mount();
-            })
+    /// 互动舞台：指针、点击与键盘。
+    fn stage(&self, label: String, on_click: Option<TreemapClickFn>) -> Element {
+        let Self { state, interactive, pointer_pos, stage_bounds, layout: layout_memo, .. } = *self;
+        let anim = self.anim.clone();
+        frame::stage("charts:treemap-stage", [180.0, 160.0], stage_bounds, interactive, label)
+            .on_mount(move || anim.mount(move || state.hovered()))
             .on_pointer_move(move |ev: &PointerEvent| {
                 if !interactive {
                     return;
@@ -1311,7 +1142,7 @@ impl TreemapChart {
                     return;
                 };
                 let tile = &layout.tiles[idx];
-                if let Some(cb) = &on_click_c {
+                if let Some(cb) = &on_click {
                     cb(tile);
                 }
                 if tile.has_children {
@@ -1367,85 +1198,169 @@ impl TreemapChart {
                     _ => {}
                 }
             })
-            .child(treemap_canvas)
-            .child(tooltip_layer)
-            .child(empty_layer);
+    }
+}
 
-        let mut root = column().name("charts:treemap-root").style(&parts::ROOT.style()).style(&root_style);
-        let has_header = title.is_some() || subtitle.is_some();
-        if has_header {
-            let mut hdr = column().style(&parts::HEADER.style());
-            if let Some(t) = title {
-                hdr = hdr.child(text(t).style(&parts::TITLE.style()));
-            }
-            if let Some(sub) = subtitle {
-                hdr = hdr.child(text(sub).style(&parts::SUBTITLE.style()));
-            }
-            root = root.child(hdr);
+/// 画一块：几何已按入场进度缩放好。
+struct TilePainter<'a> {
+    tile: &'a TreemapTile,
+    pal: &'a ChartPalette,
+    /// 缩放后的左上角、宽高与圆角。
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+    scale: f32,
+    header_pad: f32,
+    /// 这一块自己的展开进度。
+    local_t: f32,
+    /// 悬停权重。
+    fw: f32,
+    dark: bool,
+    show_labels: bool,
+}
+
+impl<'a> TilePainter<'a> {
+    fn new(tile: &'a TreemapTile, layout: &TreemapLayout, pal: &'a ChartPalette, local_t: f32, fw: f32, dark: bool, show_labels: bool) -> Self {
+        let scale = 0.90 + 0.10 * ease_out_cubic(local_t);
+        let width = tile.width * scale;
+        let height = tile.height * scale;
+        Self {
+            tile,
+            pal,
+            x: tile.x + tile.width * 0.5 - width * 0.5,
+            y: tile.y + tile.height * 0.5 - height * 0.5,
+            width,
+            height,
+            radius: treemap_tile_radius(tile, layout.group_padding, pal),
+            scale,
+            header_pad: layout.group_padding.max(6.0),
+            local_t,
+            fw,
+            dark,
+            show_labels,
+        }
+    }
+
+    /// 分组：淡底、标题条、悬停描边。
+    fn paint_group(&self, cx: &mut Canvas) {
+        let Self { tile, pal, x: tx, y: ty, width: tw, height: th, radius: r, scale, header_pad: hdr_pad_x, local_t, fw, dark, show_labels } = *self;
+        let body_alpha = (if dark { 0.20 } else { 0.12 } + 0.08 * fw) * local_t;
+        let hdr_alpha = (if dark { 0.34 } else { 0.22 } + 0.12 * fw) * local_t;
+        cx.fill_round_rect(tx, ty, tw, th, r, tile.color.with_alpha(body_alpha));
+
+        cx.save();
+        cx.clip_round_rect(tx, ty, tw, th, r);
+        cx.fill_rect(tx, ty, tw, tile.header_height * scale, tile.color.with_alpha(hdr_alpha));
+        if show_labels && local_t > 0.35 && tw >= 48.0 {
+            let fade = ((local_t - 0.35) / 0.65).clamp(0.0, 1.0);
+            let text_col = if dark {
+                Color::rgba(248, 250, 252, 0.95 * fade)
+            } else {
+                Color::rgba(15, 23, 42, 0.90 * fade)
+            };
+            let hdr_style = CanvasTextStyle::new(pal.tick_font_size)
+                .color(text_col)
+                .font_weight(600.0)
+                .align(Align::Start, Align::Center);
+            let full = format!("{} · {}{}", tile.name, format_compact_number(tile.value), tile.unit);
+            let full_w = cx
+                .text_metrics(&full, &hdr_style)
+                .map_or_else(|| estimate_text_width(&full, pal.tick_font_size), |m| m.width);
+            let label = if full_w + hdr_pad_x * 2.0 <= tw { full.as_str() } else { tile.name.as_str() };
+            cx.text(tx + hdr_pad_x, ty + tile.header_height * scale * 0.5, label, &hdr_style);
+        }
+        cx.restore();
+
+        if fw > 0.02 {
+            cx.stroke_round_rect(tx + 0.5, ty + 0.5, (tw - 1.0).max(1.0), (th - 1.0).max(1.0), r, 1.5, tile.color.with_alpha(0.75 * fw));
+        }
+    }
+
+    /// 叶子块：实底、悬停描边与文字。`dimmed` 表示正悬停着别的块。
+    fn paint_leaf(&self, cx: &mut Canvas, dimmed: bool) {
+        let Self { tile, x: tx, y: ty, width: tw, height: th, radius: r, local_t, fw, dark, show_labels, .. } = *self;
+        let base_alpha = if dimmed { 0.72 } else { 0.94 + 0.06 * fw };
+        let fill_col = if fw > 0.01 {
+            brighten(tile.color, 0.045 * fw)
+        } else {
+            tile.color
+        };
+        cx.fill_round_rect(tx, ty, tw, th, r, fill_col.with_alpha(base_alpha * local_t));
+
+        if fw > 0.02 {
+            let ring = if dark { Color::rgba(255, 255, 255, 0.55 * fw) } else { Color::rgba(15, 23, 42, 0.26 * fw) };
+            cx.stroke_round_rect(tx + 0.75, ty + 0.75, (tw - 1.5).max(1.0), (th - 1.5).max(1.0), r, 1.5, ring);
         }
 
-        if show_breadcrumb {
-            let crumb_bar = rect().name("charts:treemap-breadcrumb").child_keyed(
-                move || layout_memo.with(|l| l.breadcrumbs.clone()),
-                move |crumbs| {
-                    let mut bar = row().style(&parts::BREADCRUMB.style());
-                    let last = crumbs.len().saturating_sub(1);
-                    for (ci, (label, path)) in crumbs.into_iter().enumerate() {
-                        if ci > 0 {
-                            bar = bar.child(text("/").font_size(11.0).color(aureole::theme::tone(|p| p.muted)));
-                        }
-                        let is_cur = ci == last;
-                        let target_path = path.clone();
-                        let mut item = row()
-                            .name(format!("charts:treemap-crumb:{ci}"))
-                            .style(&parts::BREADCRUMB_ITEM.style())
-                            .cursor(if is_cur { Cursor::Default } else { Cursor::Pointer })
-                            .child(
-                                text(label)
-                                    .font_weight(if is_cur { 600.0 } else { 400.0 })
-                                    .color(if is_cur {
-                                        aureole::theme::tone(|p| p.text)
-                                    } else {
-                                        aureole::theme::tone(|p| p.muted)
-                                    }),
-                            );
-                        if !is_cur {
-                            item = item.on_click(move || state.drill_to(target_path.clone()));
-                        }
-                        bar = bar.child(item);
-                    }
-                    bar
-                },
-            );
-            root = root.child(crumb_bar);
+        if show_labels && local_t > 0.50 && tw >= 34.0 && th >= 20.0 {
+            let fade = ((local_t - 0.50) / 0.50).clamp(0.0, 1.0);
+            self.paint_leaf_label(cx, ColorScale::contrast_text(fill_col), fade);
         }
-
-        root = root.child(stage);
-        after.into_iter().fold(root, |el, f| f(el))
     }
-}
 
-impl ElementMethods for TreemapChart {
-    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
-        self.after.push(Box::new(f));
-        self
+    /// 叶子块里的名字与数值：逐级缩短到放得下，块够高才带第二行。
+    fn paint_leaf_label(&self, cx: &mut Canvas, fg: Color, fade: f32) {
+        let Self { tile, pal, x: tx, y: ty, width: tw, height: th, radius: r, .. } = *self;
+        let cx_t = tile.x + tile.width * 0.5;
+        let cy_t = tile.y + tile.height * 0.5;
+        let display_name = if tile.has_children {
+            format!("{} ▸", tile.name)
+        } else {
+            tile.name.clone()
+        };
+        let base_size = pal.axis_title_size.clamp(11.0, 12.5);
+        let measure = |s: &str, sz: f32| {
+            let st = CanvasTextStyle::new(sz).font_weight(600.0);
+            cx.text_metrics(s, &st).map_or_else(|| estimate_text_width(s, sz), |m| m.width)
+        };
+        let avail_w = (tw - 10.0).max(8.0);
+        let (chosen_name, chosen_size) = if measure(&display_name, base_size) <= avail_w {
+            (display_name, base_size)
+        } else if measure(&tile.name, base_size) <= avail_w {
+            (tile.name.clone(), base_size)
+        } else if measure(&tile.name, 10.0) <= avail_w {
+            (tile.name.clone(), 10.0)
+        } else {
+            (truncate_to_width(&tile.name, avail_w, 10.0, |s| measure(s, 10.0)), 10.0)
+        };
+
+        let name_style = CanvasTextStyle::new(chosen_size)
+            .color(fg.with_alpha(fade))
+            .font_weight(600.0)
+            .align(Align::Center, Align::Center);
+
+        cx.save();
+        cx.clip_round_rect(tx + 3.0, ty + 2.0, (tw - 6.0).max(1.0), (th - 4.0).max(1.0), (r - 1.0).max(0.0));
+        if !chosen_name.is_empty() {
+            let val_txt = format!("{}{}", format_compact_number(tile.value), tile.unit);
+            let pct_txt = format!("{:.1}%", tile.parent_ratio * 100.0);
+            let sub_size = (pal.tick_font_size - 0.5).clamp(9.5, 11.0);
+            let sub_style = CanvasTextStyle::new(sub_size)
+                .color(fg.with_alpha(0.84 * fade))
+                .font_weight(500.0)
+                .align(Align::Center, Align::Center);
+            let sub_full = format!("{val_txt} · {pct_txt}");
+            let sub_full_w = cx
+                .text_metrics(&sub_full, &sub_style)
+                .map_or_else(|| estimate_text_width(&sub_full, sub_size), |m| m.width);
+            let sub_short_w = cx
+                .text_metrics(&val_txt, &sub_style)
+                .map_or_else(|| estimate_text_width(&val_txt, sub_size), |m| m.width);
+
+            if th >= 42.0 && sub_full_w <= avail_w {
+                cx.text(cx_t, cy_t - 7.5, chosen_name.as_str(), &name_style);
+                cx.text(cx_t, cy_t + 8.5, sub_full, &sub_style);
+            } else if th >= 40.0 && sub_short_w <= avail_w {
+                cx.text(cx_t, cy_t - 7.0, chosen_name.as_str(), &name_style);
+                cx.text(cx_t, cy_t + 8.0, val_txt, &sub_style);
+            } else {
+                cx.text(cx_t, cy_t, chosen_name.as_str(), &name_style);
+            }
+        }
+        cx.restore();
     }
-}
-
-impl View for TreemapChart {
-    fn into_element(self) -> Element {
-        self.build()
-    }
-}
-
-struct TreemapAnimState {
-    bloom_t: f32,
-    bloom_start: f64,
-    bloom_active: bool,
-    focus_w: Vec<f32>,
-    last_time: f64,
-    last_drill: Vec<usize>,
-    mounted: bool,
 }
 
 fn estimate_text_width(s: &str, font_size: f32) -> f32 {

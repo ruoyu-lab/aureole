@@ -5,7 +5,6 @@
 //! 例外两样要在界面线程上同步回答：表面没了（等渲染线程放下表面才能返回，不然系统收回以后渲染线程还在用），
 //! 输入法问文字（问的是视图上的快照 [`TEXT`]，就地读写，改了的动作再放进收件箱）。
 
-use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr::NonNull;
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -16,17 +15,17 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jintArray, jstring};
 
-use aureole_core::ImePurpose;
+use crate::edit_queue::{Batch, EditQueue};
 
-use crate::text_snapshot::{TextEditAction, TextInputSnapshot, utf16_slice};
-use crate::ios_touch::TouchPhase;
+use crate::text_snapshot::{DeleteUnit, TextEditAction, TextInputSnapshot};
+use crate::ios_touch::{TouchBatch, TouchPhase};
 
 /// 表面没了等渲染线程放下表面的上限
 const SURFACE_RELEASE_WAIT: Duration = Duration::from_secs(2);
 
 /// `ANativeWindow`：系统给的表面，引用计数由我们自己拿一份
 #[derive(Clone, Copy, Debug)]
-pub(super) struct NativeWindowPtr(pub NonNull<c_void>);
+pub(super) struct NativeWindowPtr { pub raw: NonNull<c_void>, pub generation: i64 }
 
 // SAFETY: `ANativeWindow` 是带引用计数的系统对象，可以在线程间传递；我们拿着一份引用，主线程放下表面以后才放掉
 unsafe impl Send for NativeWindowPtr {}
@@ -55,15 +54,15 @@ pub(super) enum Msg {
     /// 表面建好或改了大小（物理像素）
     Surface(NativeWindowPtr, [u32; 2]),
     /// 表面要没了：主线程让渲染线程放下表面，回话以后界面线程才放掉它
-    SurfaceDestroyed(Option<NativeWindowPtr>, SyncSender<()>),
+    SurfaceDestroyed(i64, SyncSender<()>),
     /// 让开的边（物理像素，上右下左）和软键盘挡住底部的高度
     Insets { safe: [f32; 4], keyboard: f32 },
     /// 一批手指（编号、物理像素位置）
-    Touch(TouchPhase, Vec<(usize, [f32; 2])>),
+    Touch(TouchPhase, TouchBatch),
     /// 外接键盘、模拟器键盘的按键
     Key { down: bool, code: i32, unicode: u32, meta: i32, repeat: bool },
     /// 输入法改了文字
-    Text(TextEditAction),
+    Text(Batch),
     /// 系统的返回（手势或按键）
     Back,
     /// 窗口得到、失去焦点
@@ -80,11 +79,11 @@ pub(super) enum Msg {
 }
 
 struct Inbox {
-    queue: VecDeque<Msg>,
+    queue: Vec<Msg>,
     woken: bool,
 }
 
-static INBOX: Mutex<Inbox> = Mutex::new(Inbox { queue: VecDeque::new(), woken: false });
+static INBOX: Mutex<Inbox> = Mutex::new(Inbox { queue: Vec::new(), woken: false });
 static ARRIVED: Condvar = Condvar::new();
 
 fn inbox() -> MutexGuard<'static, Inbox> {
@@ -93,14 +92,32 @@ fn inbox() -> MutexGuard<'static, Inbox> {
 
 /// 放进收件箱、叫醒主线程
 pub(super) fn post(msg: Msg) {
-    inbox().queue.push_back(msg);
-    ARRIVED.notify_one();
+    let mut guard = inbox();
+    // 只折叠相邻的同类状态更新，绝不跨输入、表面交接或生命周期事件重排。
+    match (guard.queue.last_mut(), &msg) {
+        (Some(last @ Msg::Insets { .. }), Msg::Insets { .. }) |
+        (Some(last @ Msg::Config { .. }), Msg::Config { .. }) => {
+            *last = msg;
+            return;
+        }
+        (Some(Msg::Lifecycle(Lifecycle::LowMemory)), Msg::Lifecycle(Lifecycle::LowMemory)) => return,
+        _ => {}
+    }
+    guard.queue.push(msg);
+    if guard.queue.len() == 1 {
+        drop(guard);
+        ARRIVED.notify_one();
+    }
 }
 
 /// 叫醒主线程（别的线程投递了工作，见核心的 `MainThreadWaker`）
 pub(super) fn wake() {
-    inbox().woken = true;
-    ARRIVED.notify_one();
+    let mut guard = inbox();
+    if !guard.woken && guard.queue.is_empty() {
+        guard.woken = true;
+        drop(guard);
+        ARRIVED.notify_one();
+    }
 }
 
 /// 帧时钟的线程等到刷新时叫醒主线程用的
@@ -115,19 +132,20 @@ pub(super) fn frame_waker() -> std::task::Waker {
 }
 
 /// 主线程等：有事件、被叫醒或者到了 `deadline` 就返回收到的事件（可能是空的）
-pub(super) fn wait(deadline: Option<Instant>) -> Vec<Msg> {
+pub(super) fn wait(deadline: Option<Instant>, messages: &mut Vec<Msg>) {
     let mut guard = inbox();
     loop {
         if !guard.queue.is_empty() || guard.woken {
             guard.woken = false;
-            return guard.queue.drain(..).collect();
+            std::mem::swap(&mut guard.queue, messages);
+            return;
         }
         match deadline {
             None => guard = ARRIVED.wait(guard).unwrap_or_else(|e| e.into_inner()),
             Some(deadline) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    return Vec::new();
+                    return;
                 }
                 guard = ARRIVED.wait_timeout(guard, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
             }
@@ -136,14 +154,9 @@ pub(super) fn wait(deadline: Option<Instant>) -> Vec<Msg> {
 }
 
 /// 视图上的文字快照：输入法在界面线程上同步问和改，主线程在核心推回新状态时更新（`None`：没有在输入文字）
-pub(super) struct TextState {
-    pub snapshot: TextInputSnapshot,
-    pub purpose: ImePurpose,
-}
+static TEXT: Mutex<Option<EditQueue>> = Mutex::new(None);
 
-pub(super) static TEXT: Mutex<Option<TextState>> = Mutex::new(None);
-
-pub(super) fn text() -> MutexGuard<'static, Option<TextState>> {
+pub(super) fn text() -> MutexGuard<'static, Option<EditQueue>> {
     TEXT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -270,6 +283,15 @@ pub extern "system" fn Java_org_aureole_AureoleActivity_nativeCreate(
         previous(info);
     }));
     let spawned = std::thread::Builder::new().name("main".into()).stack_size(8 << 20).spawn(|| {
+        // 和系统布置视图并行。资源目录必须完整可读，才允许应用开始初始化。
+        aureole_core::host::prepare_system_fonts();
+        if platform::android::with_activity("准备资源", |env, activity| {
+            env.call_method(activity, "aureolePrepareResources", "()V", &[]).map(|_| ())
+        }).is_none() {
+            crate::debug_log::logcat(tracing::Level::ERROR, "资源初始化失败，结束活动");
+            super::call_activity("aureoleFinish", "()V", &[]);
+            return;
+        }
         // 应用的 `main`（打包工具把应用的可执行文件按共享库链接，它在同一个库里）
         unsafe extern "C" {
             fn main(argc: c_int, argv: *const *const c_char) -> c_int;
@@ -299,24 +321,26 @@ pub extern "system" fn Java_org_aureole_AureoleActivity_nativeConfig(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeSurfaceChanged(env: JNIEnv, _class: JClass, surface: JObject, width: jint, height: jint) {
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeSurfaceChanged(
+    env: JNIEnv, _class: JClass, generation: i64, surface: JObject, width: jint, height: jint,
+) -> jboolean {
     // SAFETY: `env` 和 `surface` 是这次调用里有效的本地引用；返回的窗口带一份引用，由我们放掉
     let window = unsafe { ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) };
     let Some(window) = NonNull::new(window) else {
         tracing::warn!("表面换不成本机窗口");
-        return;
+        return 0;
     };
-    post(Msg::Surface(NativeWindowPtr(window), [width.max(1) as u32, height.max(1) as u32]));
+    post(Msg::Surface(NativeWindowPtr { raw: window, generation }, [width.max(1) as u32, height.max(1) as u32]));
+    1
 }
 
 /// 表面要没了：等主线程让渲染线程放下它（最多 2 秒）。放掉每个表面拿着的引用由主线程做（[`release_window`]）。
 /// 带上是哪个表面：系统有时先建好新活动、再拆旧活动，旧活动的表面没了不能停掉新表面
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeSurfaceDestroyed(env: JNIEnv, _class: JClass, surface: JObject) {
-    // SAFETY: 同 `nativeSurfaceChanged`；这份引用由主线程比对完放掉
-    let window = NonNull::new(unsafe { ANativeWindow_fromSurface(env.get_raw(), surface.as_raw()) }).map(NativeWindowPtr);
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeSurfaceDestroyed(_env: JNIEnv, _class: JClass, generation: i64) {
+    // 表面已经失效时也能识别归属，无需再次调用 ANativeWindow_fromSurface。
     let (ack, done) = sync_channel(1);
-    post(Msg::SurfaceDestroyed(window, ack));
+    post(Msg::SurfaceDestroyed(generation, ack));
     if done.recv_timeout(SURFACE_RELEASE_WAIT).is_err() {
         tracing::warn!("表面没了，等渲染线程放下它超时");
     }
@@ -325,7 +349,7 @@ pub extern "system" fn Java_org_aureole_AureoleActivity_nativeSurfaceDestroyed(e
 /// 放掉一份本机窗口的引用
 pub(super) fn release_window(window: NativeWindowPtr) {
     // SAFETY: 这份引用是 `ANativeWindow_fromSurface` 给的，只放一次
-    unsafe { ANativeWindow_release(window.0.as_ptr()) };
+    unsafe { ANativeWindow_release(window.raw.as_ptr()) };
 }
 
 #[unsafe(no_mangle)]
@@ -347,22 +371,21 @@ pub extern "system" fn Java_org_aureole_AureoleActivity_nativeTouch(
     env: JNIEnv,
     _class: JClass,
     phase: jint,
-    ids: jni::objects::JIntArray,
-    xs: jni::objects::JFloatArray,
-    ys: jni::objects::JFloatArray,
+    count: jint,
+    points: jni::objects::JFloatArray,
 ) {
     let phase = match phase {
         0 => TouchPhase::Began,
         1 => TouchPhase::Moved,
         2 => TouchPhase::Ended,
-        _ => TouchPhase::Cancelled,
+        3 => TouchPhase::Cancelled,
+        _ => return,
     };
-    let len = env.get_array_length(&ids).unwrap_or(0).max(0) as usize;
-    let (mut id, mut x, mut y) = (vec![0; len], vec![0.0; len], vec![0.0; len]);
-    if env.get_int_array_region(&ids, 0, &mut id).is_err() || env.get_float_array_region(&xs, 0, &mut x).is_err() || env.get_float_array_region(&ys, 0, &mut y).is_err() {
-        return;
-    }
-    let batch = (0..len).map(|i| (id[i].max(0) as usize, [x[i], y[i]])).collect();
+    if !(0..=32).contains(&count) { return; }
+    let mut raw = [0.; 32 * 3];
+    let samples = &mut raw[..count as usize * 3];
+    if !samples.is_empty() && env.get_float_array_region(&points, 0, samples).is_err() { return; }
+    let batch = samples.as_chunks::<3>().0.iter().map(|&[id, x, y]| (id as usize, [x, y])).collect();
     post(Msg::Touch(phase, batch));
 }
 
@@ -410,8 +433,12 @@ pub extern "system" fn Java_org_aureole_AureoleActivity_nativeLifecycle(_env: JN
         1 => Lifecycle::Resume,
         2 => Lifecycle::Pause,
         3 => Lifecycle::Stop,
-        4 => Lifecycle::Destroy,
-        _ => Lifecycle::LowMemory,
+        4 => {
+            platform::android::clear_activity();
+            Lifecycle::Destroy
+        }
+        5 => Lifecycle::LowMemory,
+        _ => return,
     };
     post(Msg::Lifecycle(event));
 }
@@ -419,53 +446,57 @@ pub extern "system" fn Java_org_aureole_AureoleActivity_nativeLifecycle(_env: JN
 // ---- 输入法连接（界面线程上同步） ----
 
 /// 改快照、把要交给核心的动作放进收件箱；没在输入文字时什么都不做
-fn edit(f: impl FnOnce(&mut TextInputSnapshot) -> Vec<TextEditAction>) -> jboolean {
-    let actions = {
-        let mut guard = text();
-        let Some(state) = guard.as_mut() else { return 0 };
-        f(&mut state.snapshot)
-    };
-    for action in actions {
-        post(Msg::Text(action));
-    }
+fn edit(session: i64, f: impl FnOnce(&mut TextInputSnapshot) -> Vec<TextEditAction>) -> jboolean {
+    let batch = text().as_mut().and_then(|queue| queue.edit(session, f));
+    let Some(batch) = batch else { return 0 };
+    if !batch.actions.is_empty() { post(Msg::Text(batch)); }
     1
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeCompose(mut env: JNIEnv, _class: JClass, text: JString) -> jboolean {
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeSession(_env: JNIEnv, _class: JClass) -> i64 {
+    text().as_ref().map_or(0, EditQueue::id)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeCompose(mut env: JNIEnv, _class: JClass, session: i64, text: JString) -> jboolean {
     let text = read_string(&mut env, &text);
-    edit(|s| vec![TextEditAction::Ime(s.apply_set_marked_text(&text, None))])
+    edit(session, |s| vec![TextEditAction::Ime(s.apply_set_marked_text(&text, None))])
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeCommit(mut env: JNIEnv, _class: JClass, text: JString) -> jboolean {
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeCommit(mut env: JNIEnv, _class: JClass, session: i64, text: JString) -> jboolean {
     let text = read_string(&mut env, &text);
-    edit(|s| vec![s.apply_insert_text(&text)])
+    edit(session, |s| vec![s.apply_insert_text(&text)])
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeFinish(_env: JNIEnv, _class: JClass) -> jboolean {
-    edit(|s| s.apply_unmark_text().map(TextEditAction::Ime).into_iter().collect())
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeFinish(_env: JNIEnv, _class: JClass, session: i64) -> jboolean {
+    edit(session, |s| s.apply_unmark_text().map(TextEditAction::Ime).into_iter().collect())
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeDelete(_env: JNIEnv, _class: JClass, before: jint, after: jint) -> jboolean {
-    edit(|s| s.apply_delete_surrounding(before.max(0) as usize, after.max(0) as usize).map(TextEditAction::Ime).into_iter().collect())
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeDelete(
+    _env: JNIEnv, _class: JClass, session: i64, before: jint, after: jint, code_points: jboolean,
+) -> jboolean {
+    if before < 0 || after < 0 { return 0; }
+    let unit = if code_points != 0 { DeleteUnit::Scalar } else { DeleteUnit::Utf16 };
+    edit(session, |s| s.apply_delete_surrounding(before as usize, after as usize, unit).map(TextEditAction::Ime).into_iter().collect())
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeSelect(_env: JNIEnv, _class: JClass, start: jint, end: jint) -> jboolean {
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeSelect(_env: JNIEnv, _class: JClass, session: i64, start: jint, end: jint) -> jboolean {
     let (a, b) = (start.max(0) as usize, end.max(0) as usize);
-    edit(|s| {
+    edit(session, |s| {
         let len = s.utf16_len();
         vec![TextEditAction::Ime(s.apply_set_selection(a.min(b).min(len)..a.max(b).min(len)))]
     })
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeRegion(_env: JNIEnv, _class: JClass, start: jint, end: jint) -> jboolean {
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeRegion(_env: JNIEnv, _class: JClass, session: i64, start: jint, end: jint) -> jboolean {
     let (a, b) = (start.max(0) as usize, end.max(0) as usize);
-    edit(|s| {
+    edit(session, |s| {
         let len = s.utf16_len();
         s.apply_set_composing_region(a.min(b).min(len)..a.max(b).min(len)).into_iter().map(TextEditAction::Ime).collect()
     })
@@ -473,48 +504,48 @@ pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeRegion(_env: JN
 
 /// 输入法按了回车键位（"完成""前往""搜索"）
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeEnter(_env: JNIEnv, _class: JClass) -> jboolean {
-    edit(|_| vec![TextEditAction::Enter])
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeEnter(_env: JNIEnv, _class: JClass, session: i64) -> jboolean {
+    edit(session, |_| vec![TextEditAction::Enter])
 }
 
 /// 输入法发来的删除键（有的输入法不用 `deleteSurroundingText`，直接发按键）
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeBackspace(_env: JNIEnv, _class: JClass) -> jboolean {
-    edit(|s| vec![s.apply_delete_backward()])
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeBackspace(_env: JNIEnv, _class: JClass, session: i64) -> jboolean {
+    edit(session, |s| vec![s.apply_delete_backward()])
 }
 
 /// 插入点（选区开头）前最多 `n` 个 UTF-16 码元的文字
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeTextBefore(mut env: JNIEnv, _class: JClass, n: jint) -> jstring {
-    let text = text().as_ref().map(|t| {
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeTextBefore(mut env: JNIEnv, _class: JClass, session: i64, n: jint) -> jstring {
+    let text = text().as_ref().filter(|q| q.id() == session).map(|t| {
         let at = t.snapshot.selection.start;
-        utf16_slice(&t.snapshot.text, at.saturating_sub(n.max(0) as usize)..at).to_owned()
+        t.snapshot.slice(at.saturating_sub(n.max(0) as usize)..at).to_owned()
     });
     text.map_or(std::ptr::null_mut(), |t| new_string(&mut env, &t))
 }
 
 /// 插入点（选区末尾）后最多 `n` 个 UTF-16 码元的文字
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeTextAfter(mut env: JNIEnv, _class: JClass, n: jint) -> jstring {
-    let text = text().as_ref().map(|t| {
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeTextAfter(mut env: JNIEnv, _class: JClass, session: i64, n: jint) -> jstring {
+    let text = text().as_ref().filter(|q| q.id() == session).map(|t| {
         let at = t.snapshot.selection.end;
         let end = at.saturating_add(n.max(0) as usize).min(t.snapshot.utf16_len());
-        utf16_slice(&t.snapshot.text, at..end).to_owned()
+        t.snapshot.slice(at..end).to_owned()
     });
     text.map_or(std::ptr::null_mut(), |t| new_string(&mut env, &t))
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeSelectedText(mut env: JNIEnv, _class: JClass) -> jstring {
-    let text = text().as_ref().map(|t| utf16_slice(&t.snapshot.text, t.snapshot.selection.clone()).to_owned()).filter(|t| !t.is_empty());
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeSelectedText(mut env: JNIEnv, _class: JClass, session: i64) -> jstring {
+    let text = text().as_ref().filter(|q| q.id() == session).map(|t| t.snapshot.slice(t.snapshot.selection.clone()).to_owned()).filter(|t| !t.is_empty());
     text.map_or(std::ptr::null_mut(), |t| new_string(&mut env, &t))
 }
 
 /// 快照的全文和位置：`[选区起, 选区止, 组字起, 组字止]`（没在组字时组字是 -1），没在输入文字时是 `null`。
 /// 输入法连接建立时填 `EditorInfo` 的初始选区和抽取文字用
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeState(env: JNIEnv, _class: JClass) -> jintArray {
-    let state = text().as_ref().map(|t| {
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeState(env: JNIEnv, _class: JClass, session: i64) -> jintArray {
+    let state = text().as_ref().filter(|q| q.id() == session).map(|t| {
         let s = &t.snapshot;
         let (cs, ce) = s.composing.clone().map_or((-1, -1), |c| (c.start as jint, c.end as jint));
         [s.selection.start as jint, s.selection.end as jint, cs, ce]
@@ -528,7 +559,7 @@ pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeState(env: JNIE
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeText(mut env: JNIEnv, _class: JClass) -> jstring {
-    let text = text().as_ref().map(|t| t.snapshot.text.clone());
+pub extern "system" fn Java_org_aureole_AureoleActivity_nativeImeText(mut env: JNIEnv, _class: JClass, session: i64) -> jstring {
+    let text = text().as_ref().filter(|q| q.id() == session).map(|t| t.snapshot.text.clone());
     text.map_or(std::ptr::null_mut(), |t| new_string(&mut env, &t))
 }

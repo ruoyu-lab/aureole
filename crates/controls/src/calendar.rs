@@ -10,7 +10,7 @@ use super::button::button;
 use super::{Changes, Press, on_activate, part};
 use aureole_core::{
     Builtin, ChangeSource, ClickEvent, Date, Element, FieldValue, FocusHandle, IntoChangeHandler, KeyEvent, Live, Role, State, States, Stroke, Style, VectorPath, View, Weekday, column, path, row,
-    text, today,
+    GridAreas, Rect, Track, Tracks, auto, fr, grid, text, theme, today,
 };
 
 /// 日历上的文字。[`CalendarTexts::chinese`] 是默认的，[`CalendarTexts::english`] 是英文的，也可以先取一套再改其中几项：
@@ -193,16 +193,6 @@ impl CalendarOptions {
         None
     }
 }
-
-/// 上一个、下一个的箭头（24 的画布）
-fn chevron(path_data: &str) -> VectorPath {
-    VectorPath::svg(path_data).view_box(0.0, 0.0, 24.0, 24.0)
-}
-
-const PREVIOUS: &str = "M15 6 L9 12 L15 18";
-const NEXT: &str = "M9 6 L15 12 L9 18";
-const PREVIOUS_FAR: &str = "M12 6 L6 12 L12 18 M18 6 L12 12 L18 18";
-const NEXT_FAR: &str = "M6 6 L12 12 L6 18 M12 6 L18 12 L12 18";
 
 /// 日历的逻辑，不带界面：这一页显示哪个月、光标在哪天、哪些日子能选、选了之后通知谁。默认的日历也只用这里的方法搭，
 /// 所以自己重做界面（[`Calendar::view`]）时能做到默认的日历做到的一切，范围、禁用的日期、`on_change`、`on_commit`、
@@ -430,30 +420,49 @@ pub(crate) fn calendar_panel(options: Rc<CalendarOptions>, selected: impl Fn() -
 fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: bool) -> Element {
     let handles: Rc<[FocusHandle]> = (0..CalendarState::CELLS).map(|_| FocusHandle::new()).collect();
 
+    let grid_bounds = signal(Rect::default());
+    let size = theme::metrics().font_size;
+    let column_width = move || grid_bounds.get().width / 7.;
+    let compact = memo(move || column_width() > 0. && column_width() < size * 2.);
     let header = {
-        let nav = |shape: &str, name: &str, months: i32| {
+        let nav = |shape: VectorPath, name: &str, months: i32| {
             let press = Press::new();
             let blocked = move || !state.can_shift_months(months);
             let states = press.states().disabled(blocked);
             let el = on_activate(press.attach(row()).accessibility_role(Role::Button).accessibility_name(name.to_owned()).name(name.to_owned()).disabled(blocked), move |_| {
                 state.shift_months(months);
             });
-            part(el, &parts::calendar::NAV.style(), &options.nav, &states).child(path(chevron(shape)).size(14, 14).stroke(Stroke::new(1.8).round()))
+            part(el, &parts::calendar::NAV.style(), &options.nav, &states).child(path(shape).size(14, 14).stroke(Stroke::new(1.8).round()))
         };
         let texts = &options.texts;
-        let title = text(move || state.title()).grow(1).text_align(aureole_core::TextAlign::Center).accessibility_live(Live::Polite).name("calendar-title");
-        part(row(), &parts::calendar::HEADER.style(), &options.header, &States::new())
-            .child(nav(PREVIOUS_FAR, &texts.previous_year, -12))
-            .child(nav(PREVIOUS, &texts.previous_month, -1))
-            .child(title)
-            .child(nav(NEXT, &texts.next_month, 1))
-            .child(nav(NEXT_FAR, &texts.next_year, 12))
+        let title = text(move || state.title()).min_width(0).max_lines(move || if compact.get() { 2 } else { 1 })
+            .text_align(aureole_core::TextAlign::Center).accessibility_live(Live::Polite).name("calendar-title");
+        // 窄栏中同一行的左右箭头操作相同单位，重排不卸载按钮，也不改变焦点。
+        let nav_width = Track::from(auto());
+        let middle = Track::min_max(0, fr(1));
+        let header = grid()
+            .columns(move || if compact.get() {
+                Tracks::from([nav_width, middle, nav_width])
+            } else {
+                Tracks::from([nav_width, nav_width, middle, nav_width, nav_width])
+            })
+            .grid_areas(move || if compact.get() {
+                GridAreas::new(["prev_year title next_year", "prev_month title next_month"]).unwrap()
+            } else {
+                GridAreas::new(["prev_year prev_month title next_month next_year"]).unwrap()
+            });
+        part(header, &parts::calendar::HEADER.style(), &options.header, &States::new())
+            .child(nav(crate::icons::PREVIOUS_FAR.clone(), &texts.previous_year, -12).grid_area("prev_year"))
+            .child(nav(crate::icons::PREVIOUS.clone(), &texts.previous_month, -1).grid_area("prev_month"))
+            .child(title.grid_area("title"))
+            .child(nav(crate::icons::NEXT.clone(), &texts.next_month, 1).grid_area("next_month"))
+            .child(nav(crate::icons::NEXT_FAR.clone(), &texts.next_year, 12).grid_area("next_year"))
     };
 
     let weekdays = state.weekdays().into_iter().fold(row().margin_bottom(6).accessibility_role(Role::Row), |line, weekday| {
         let name = options.texts.weekday_names[usize::from(weekday.from_monday())].clone();
         let short = options.texts.weekdays[usize::from(weekday.from_monday())].clone();
-        line.child(part(row(), &parts::calendar::WEEKDAY.style(), &options.weekday, &States::new()).accessibility_role(Role::ColumnHeader).accessibility_name(name).child(text(short)))
+        line.child(part(row(), &parts::calendar::WEEKDAY.style(), &options.weekday, &States::new()).accessibility_role(Role::ColumnHeader).accessibility_name(name).child(text(short).min_width(0).max_lines(1)))
     });
 
     let cell = |i: usize| {
@@ -501,7 +510,11 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
         }
     };
     let on_key = focus_cursor.clone();
-    let grid = grid.builtin_handlers(|el| {
+    // 每列按两个数字和相邻日期间的留白分配字号，不影响自定义日期部位的显式字号。
+    let grid = grid.report_bounds(grid_bounds).font_size(move || {
+        let cell = column_width();
+        if cell > 0. { size.min(cell / 1.6) } else { size }
+    }).builtin_handlers(|el| {
         el.on_key_down(move |e: &KeyEvent| {
             if state.handle_key(e) {
                 // 光标先改，那个格子才能获得焦点
@@ -530,7 +543,8 @@ fn default_calendar(state: CalendarState, options: &CalendarOptions, focus_now: 
         has_footer = true;
     }
 
-    let panel = part(column(), &parts::calendar::ROOT.style(), &options.panel, &States::new()).child(header).child(grid);
+    let panel = if focus_now { column().style(&parts::picker::POPUP.style()) } else { column() };
+    let panel = part(panel, &parts::calendar::ROOT.style(), &options.panel, &States::new()).child(header).child(grid);
     if has_footer { panel.child(footer) } else { panel }
 }
 

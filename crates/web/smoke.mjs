@@ -8,8 +8,20 @@ const base = join(process.env.CARGO_TARGET_DIR || "target", "aureole-web");
 const read = file => readFile(join(base,file));
 const source = (await read("browser.js")).toString("base64");
 const api = await import("data:text/javascript;base64," + source);
-api.initSync({module:await read("browser_bg.wasm")});
-const view = api.start(await read("FiraSans-Regular.ttf"), 500, 360, 1);
+const {memory} = api.initSync({module:await read("browser_bg.wasm")});
+const fontBytes = await read("FiraSans-Regular.ttf");
+let warmed;
+for (let i = 1; i <= 200; i++) {
+    const instance = api.start(fontBytes, 500, 360, 1);
+    assert.equal(instance.frame().length, 500 * 360 * 4);
+    assert.equal(instance.frame().length, 0);
+    instance.free();
+    if (i === 20) warmed = memory.buffer.byteLength;
+}
+// WASM 内存按 64 KiB 一页增长。最后 180 次挂载不能逐次累积字体或窗口状态。
+assert.ok(memory.buffer.byteLength <= warmed + 65536, "重复挂载仍在累积内存");
+console.log("重复挂载 200 次", warmed, memory.buffer.byteLength);
+const view = api.start(fontBytes, 500, 360, 1);
 const initial = view.frame();
 assert.equal(initial.length,500*360*4);
 assert.equal(view.frame().length,0);
@@ -21,6 +33,13 @@ const progress = bytes => {
     return filled;
 };
 assert.equal(progress(initial),0);
+// 反复释放可重建内容后，静止画面需要补画一次且像素一致，随后继续停帧。
+for (let i = 0; i < 32; i++) {
+    view.release_caches();
+    assert.deepEqual(view.frame(), initial);
+    assert.equal(view.frame().length, 0);
+}
+console.log("32 次释放缓存、补画和再次停帧验证通过");
 function click(x) {
     view.pointer("down", x, 236, 0);
     view.pointer("up", x, 236, 0);

@@ -1,6 +1,7 @@
 //! 编译期 `.aurs` 代码生成：将校验过的 [`SheetIr`] 直接展开为静态零解析开销的 Rust [`StyleSheet`] 构造代码。
 
-use markup_syntax::values::{self, CurveSpec, split_value_items};
+use markup_syntax::ir::SelectorGroupIr;
+use markup_syntax::values::{self, CurveKind, CurveSpec, split_value_items};
 use markup_syntax::{ChildPositionIr, CombinatorIr, CompoundSelectorIr, DeclIr, MediaCondIr, RuleIr, SelectorIr, SheetIr, schema};
 
 /// 生成构造静态 `::aureole::StyleSheet` 的 Rust 表达式源码。
@@ -8,26 +9,32 @@ pub fn gen_static_sheet(ir: &SheetIr) -> Result<String, String> {
     if ir.rules.is_empty() {
         return Ok("::aureole::StyleSheet::new()".to_owned());
     }
-    let mut rules_code = Vec::with_capacity(ir.rules.len());
+    let count = ir.rules.iter().map(|r| r.selectors.len()).sum::<usize>();
+    let mut code = format!("{{let mut __rules = ::std::vec::Vec::with_capacity({count});");
     for rule in &ir.rules {
-        gen_rule(rule, &mut rules_code)?;
+        gen_rule(rule, &mut code)?;
     }
-    Ok(format!(
-        "::aureole::StyleSheet::from_rules(::std::vec![{}])",
-        rules_code.join(", ")
-    ))
+    code.push_str("::aureole::StyleSheet::from_rules(__rules)}");
+    Ok(code)
 }
 
 pub(super) fn gen_style(decls: &[DeclIr]) -> Result<String, String> {
-    let mut style_code = "::aureole::Style::new()".to_owned();
+    // 不在每次追加时复制此前所有表达式，也避免让长样式表生成深层嵌套的调用。
+    let mut code = String::from("{let __s = ::aureole::Style::new();");
     for decl in decls {
-        style_code = gen_decl(style_code, decl)?;
+        code.push_str("let __s = ");
+        code.push_str(&gen_decl("__s".into(), decl)?);
+        code.push(';');
     }
-    Ok(style_code)
+    code.push_str("__s}");
+    Ok(code)
 }
 
-fn gen_rule(rule: &RuleIr, out: &mut Vec<String>) -> Result<(), String> {
-    let style_code = gen_style(&rule.decls)?;
+fn gen_rule(rule: &RuleIr, out: &mut String) -> Result<(), String> {
+    // 同一组逗号分隔的选择器共享声明。状态和容器条件仍独立匹配。
+    out.push_str("let __style = ");
+    out.push_str(&gen_style(&rule.decls)?);
+    out.push(';');
     let mut media_suffix = if rule.media.is_empty() {
         String::new()
     } else {
@@ -37,17 +44,19 @@ fn gen_rule(rule: &RuleIr, out: &mut Vec<String>) -> Result<(), String> {
         let conds = gen_media_conds(&query.conditions, "Some(rect)");
         media_suffix.push_str(&format!(".in_container({:?}, move |rect| {conds})", query.name));
     }
-    if rule.selectors.len() == 1 {
-        let sel = gen_selector(&rule.selectors[0]);
-        out.push(format!("::aureole::StyleRule::new({sel}, {style_code}){media_suffix}"));
-    } else {
-        let mut items = Vec::with_capacity(rule.selectors.len());
-        for sel in &rule.selectors {
-            items.push(gen_selector(sel));
+    for (i, sel) in rule.selectors.iter().enumerate() {
+        let selector = gen_selector(sel);
+        let value = if i + 1 == rule.selectors.len() { "__style" } else { "__style.clone()" };
+        let mut code = format!("::aureole::StyleRule::new({selector}, {value})");
+        for (index, segment) in std::iter::once(&sel.head).chain(sel.rest.iter().map(|(_, s)| s)).enumerate() {
+            for group in &segment.groups {
+                code.push_str(&format!(".filter_at({index}, {})", gen_group(group)));
+            }
         }
-        for sel_code in items {
-            out.push(format!("::aureole::StyleRule::new({sel_code}, {style_code}){media_suffix}"));
-        }
+        code.push_str(&media_suffix);
+        out.push_str("__rules.push(");
+        out.push_str(&code);
+        out.push_str(");");
     }
     Ok(())
 }
@@ -96,6 +105,21 @@ fn gen_selector(sel: &SelectorIr) -> String {
     code
 }
 
+fn gen_group(group: &SelectorGroupIr) -> String {
+    let branches = group.branches().iter().map(|branch| {
+        let base = format!("::aureole::SelectorGroup::Compound({})", gen_compound(branch));
+        if branch.groups.is_empty() { return base; }
+        let nested = branch.groups.iter().map(gen_group).collect::<Vec<_>>().join(", ");
+        format!("::aureole::SelectorGroup::All(::std::vec![{base}, {nested}])")
+    }).collect::<Vec<_>>().join(", ");
+    let variant = match group {
+        SelectorGroupIr::Is(_) => "Is",
+        SelectorGroupIr::Where(_) => "Where",
+        SelectorGroupIr::Not(_) => "Not",
+    };
+    format!("::aureole::SelectorGroup::{variant}(::std::vec![{branches}])")
+}
+
 fn gen_compound(c: &CompoundSelectorIr) -> String {
     let mut code = match &c.tag {
         Some(tag) => format!("::aureole::CompoundSelector::tag({tag:?})"),
@@ -117,8 +141,6 @@ fn gen_compound(c: &CompoundSelectorIr) -> String {
         };
         code.push_str(&format!(".with_position(::aureole::ChildPosition::{variant})"));
     }
-    for cls in &c.excluded_classes { code.push_str(&format!(".without_class({cls:?})")); }
-    for st in &c.excluded_states { code.push_str(&format!(".without_state(::aureole::State::{})", st.variant_name())); }
     for st in &c.states {
         code.push_str(&format!(".with_state(::aureole::State::{})", st.variant_name()));
     }
@@ -168,9 +190,29 @@ fn gen_scalar(style: String, prop: &str, val: &str) -> Result<String, String> {
 
     // 标量 `f32` 支持 `px` 后缀与常见字重名
     let normalized = values::scalar(prop, val);
+    if let Some(literal) = literal_prop(spec.kind, normalized) {
+        return Ok(format!("{style}.set(::aureole::property::{upper}, {literal})"));
+    }
     Ok(format!(
         "::aureole::markup::__private::style_parsed({style}, ::aureole::property::{upper}.id(), {normalized:?}, ::std::concat!(::std::file!(), \":\", ::std::line!()))"
     ))
+}
+
+/// 对已校验的常用字面值直接生成类型化属性。复合值和动态变量只走共享解析器。
+pub(super) fn literal_prop(kind: schema::PropKind, raw: &str) -> Option<String> {
+    use schema::PropKind;
+    let number = |s: &str| s.parse::<f32>().ok().filter(|n| n.is_finite());
+    match kind {
+        PropKind::Float => Some(format!("{:?}f32", number(raw)?)),
+        PropKind::Length => Some(format!("::aureole::Length::Px({:?}f32)", number(raw.strip_suffix("px").unwrap_or(raw))?)),
+        PropKind::Bool if matches!(raw, "true" | "false") => Some(raw.into()),
+        PropKind::Fill | PropKind::Color => {
+            let hex = raw.strip_prefix('#')?;
+            if hex.len() != 6 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) { return None; }
+            Some(format!("::aureole::Color::hex(0x{hex})"))
+        }
+        _ => None,
+    }
 }
 
 fn gen_token_prop(style: String, upper: &str, kind: schema::PropKind, tok: &str) -> Result<String, String> {
@@ -219,17 +261,20 @@ fn duration_code(d: std::time::Duration) -> String {
 }
 
 fn curve_code(spec: CurveSpec) -> String {
-    let curve = match spec {
-        CurveSpec::CubicBezier(d, [x, y, u, v]) => format!(
+    let mut curve = match spec.kind {
+        CurveKind::CubicBezier(d, [x, y, u, v]) => format!(
             "::aureole::Tween::new({}).easing(::aureole::Easing::CubicBezier({x:?}, {y:?}, {u:?}, {v:?}))", duration_code(d)),
-        CurveSpec::Linear(d) => format!("::aureole::Tween::new({}).linear()", duration_code(d)),
-        CurveSpec::EaseIn(d) => format!("::aureole::Tween::new({}).ease_in()", duration_code(d)),
-        CurveSpec::EaseOut(d) => format!("::aureole::Tween::new({}).ease_out()", duration_code(d)),
-        CurveSpec::EaseInOut(d) => format!("::aureole::Tween::new({}).ease_in_out()", duration_code(d)),
-        CurveSpec::Smooth => "::aureole::Spring::smooth()".into(),
-        CurveSpec::Snappy => "::aureole::Spring::snappy()".into(),
-        CurveSpec::Bouncy => "::aureole::Spring::bouncy()".into(),
-        CurveSpec::Spring(d, damping) => format!("::aureole::Spring::new({}, {damping:?})", duration_code(d)),
+        CurveKind::Linear(d) => format!("::aureole::Tween::new({}).linear()", duration_code(d)),
+        CurveKind::EaseIn(d) => format!("::aureole::Tween::new({}).ease_in()", duration_code(d)),
+        CurveKind::EaseOut(d) => format!("::aureole::Tween::new({}).ease_out()", duration_code(d)),
+        CurveKind::EaseInOut(d) => format!("::aureole::Tween::new({}).ease_in_out()", duration_code(d)),
+        CurveKind::Smooth => "::aureole::Spring::smooth()".into(),
+        CurveKind::Snappy => "::aureole::Spring::snappy()".into(),
+        CurveKind::Bouncy => "::aureole::Spring::bouncy()".into(),
+        CurveKind::Spring(d, damping) => format!("::aureole::Spring::new({}, {damping:?})", duration_code(d)),
     };
+    if !spec.delay.is_zero() {
+        curve = format!("{curve}.delay({})", duration_code(spec.delay));
+    }
     format!("::aureole::Curve::from({curve})")
 }

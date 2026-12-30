@@ -207,7 +207,9 @@ impl TextBlock {
     fn truncate(&self, text: &mut TextSystem, width: Option<f32>) -> Option<Box<Truncated>> {
         let lines = self.max_lines;
         let full = self.layout.as_ref()?;
-        if lines == 0 || full.len() <= lines {
+        // 文件名、网址等没有断点的长词即使越过右边界，断行结果仍可能只有一行。
+        let overwide = lines == 1 && width.is_some_and(|w| full.width() > w + BREAK_SLACK);
+        if lines == 0 || (full.len() <= lines && !overwide) {
             return None;
         }
         let last = full.get(lines - 1)?;
@@ -221,8 +223,8 @@ impl TextBlock {
         let (mut end, mut advance) = (range.start, 0.0);
         let mut cluster = Cluster::from_byte_index(full, range.start);
         while let Some(c) = cluster {
-            let r = c.text_range();
-            if r.start >= range.end || c.is_hard_line_break() {
+            // 这一行原本在词尾断开，后面那个词也接着放，放到哪个字母算哪个
+            if c.is_hard_line_break() {
                 break;
             }
             // 行内元素是它的占位字符那一簇，宽度就是元素的宽度
@@ -230,12 +232,13 @@ impl TextBlock {
             if advance > limit {
                 break;
             }
-            end = r.end;
+            end = c.text_range().end;
             cluster = c.next_logical();
         }
         let mut kept = self.content[..end].trim_end().to_owned();
         loop {
-            let shown = format!("{kept}{ELLIPSIS}");
+            // 极窄的单行区域连省略号都放不下时，不把标记画到相邻控件里。
+            let shown = if lines == 1 && limit < 0. { String::new() } else { format!("{kept}{ELLIPSIS}") };
             // 富文本：截下来的部分保留各段的样式，省略号用整段的样式
             let mut layout = match self.rich.as_deref() {
                 Some(rich) => {

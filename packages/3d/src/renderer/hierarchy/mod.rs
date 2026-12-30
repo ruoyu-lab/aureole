@@ -82,10 +82,11 @@ impl Scheduler {
         true
     }
 
-    pub fn read_stats(&self, stats: &mut GeometryStats) {
-        if stats.scheduled_instances > 0 {
-            self.telemetry.apply(stats);
+    pub fn read_stats(&self, stats: &mut GeometryStats) -> Result<(), String> {
+        if stats.scheduled_instances > 0 && stats.reused_instances == 0 {
+            self.telemetry.finish(stats)?;
         }
+        Ok(())
     }
 }
 

@@ -24,6 +24,8 @@ shader = "export const quadSource = " + json.dumps(wgsl) + ";\n"
 module = (folder / "browser.js").read_text()
 license_text = html.escape((folder / "FiraSans-LICENSE.txt").read_text())
 # 单文件只存一份 WASM 和字体。Worker 从同一模块启动，在使用资源的线程解码。
+# 组件站的壳和画布复用同一份字节，离线打开时不请求同目录的字体文件。
+register_font = 'document.fonts.add(new FontFace("Fira", embeddedFont));' if "--playground" in sys.argv[2:] else ""
 init = f"""
 function spawnWorker() {{
     const source = document.getElementById("aureole-module").textContent;
@@ -43,30 +45,34 @@ async function loadAssets() {{
         for (let i = 0; i < bytes.length; i++) out[i] = bytes.charCodeAt(i);
         return out;
     }};
-    initSync({{module:unpack("{data('browser_bg.wasm')}")}});
-    return embeddedFont = unpack("{data('FiraSans-Regular.ttf')}");
+    // 大模块必须异步编译，主线程同步实例化有大小上限。
+    await __wbg_init({{module_or_path:unpack("{data('browser_bg.wasm')}")}});
+    embeddedFont = unpack("{data('FiraSans-Regular.ttf')}");
+    {register_font}
+    return embeddedFont;
 }}
 """
 
 
-def studio():
+def playground():
     page = (folder / "index.html").read_text()
     page = page.replace('./mark.svg', 'data:image/svg+xml;base64,' + data('mark.svg'))
-    page = page.replace('<link rel="stylesheet" href="./studio.css">', '<style>' + (folder / 'studio.css').read_text() + '</style>')
+    styles = (folder / 'playground.css').read_text().replace('@font-face{font-family:Fira;src:url(./FiraSans-Regular.ttf)}', '')
+    page = page.replace('<link rel="stylesheet" href="./playground.css">', '<style>' + styles + '</style>')
     sources = [module, shader, init]
-    for name in ("gpu.js", "bands.js", "frames.js", "scenes.js", "dom.js", "host.js", "preview.js", "catalog.js", "studio.js"):
+    for name in ("gpu.js", "bands.js", "frames.js", "scenes.js", "dom.js", "host.js", "preview.js", "catalog.js", "playground.js"):
         js = inline((folder / name).read_text())
         if name == "preview.js":
             js = js.replace('new URL("./PreviewSC.ttf", import.meta.url)', '"data:font/ttf;base64,' + data("PreviewSC.ttf") + '"')
         sources.append(js)
-    page = page.replace('<script type="module" src="./studio.js"></script>', '<script type="module">' + "\n".join(sources) + '</script>')
+    page = page.replace('<script type="module" src="./playground.js"></script>', '<script type="module">' + "\n".join(sources) + '</script>')
     sc_license = html.escape((folder / "PreviewSC-LICENSE.txt").read_text())
     page = page.replace("</body>", f'<template id="font-licenses">{license_text}\n{sc_license}</template></body>')
-    (folder.parent / "Aureole-Studio.html").write_text(page)
+    (folder.parent / "Aureole-Playground.html").write_text(page)
 
 
-if "--studio" in sys.argv[2:]:
-    studio()
+if "--playground" in sys.argv[2:]:
+    playground()
     sys.exit(0)
 
 

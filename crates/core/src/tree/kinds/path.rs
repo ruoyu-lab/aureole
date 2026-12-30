@@ -20,7 +20,7 @@ impl ElementKind for PathBlock {
 
     fn paint(&mut self, cx: &mut PaintContext) {
         let (area, ink) = (cx.area, cx.ink);
-        let trim = cx.tree.nodes[cx.id].paint.trim;
+        let trim = cx.tree.nodes[cx.id].paint.trim();
         cx.tree.text.raster().push(self, area.content, &area.local, ink, trim, &mut cx.list.quads);
     }
 

@@ -15,8 +15,10 @@ pub type Done<T> = Box<dyn FnOnce(T) + Send>;
 /// 把回调交给 `start`（它马上开始，比如弹出对话框），返回等结果的 future
 pub(crate) fn wait<T: Send + 'static>(start: impl FnOnce(Done<T>)) -> Waiting<T> {
     let state = Arc::new(Mutex::new(State { result: None, waker: None }));
-    let shared = state.clone();
+    let shared = Arc::downgrade(&state);
     start(Box::new(move |value: T| {
+        // 窗口或等待者已关闭时，不再保留等待队列，也不投递迟到的系统结果。
+        let Some(shared) = shared.upgrade() else { return };
         let waker = {
             let mut state = lock(&shared);
             state.result = Some(value);
@@ -53,7 +55,9 @@ impl<T> Future for Waiting<T> {
         match state.result.take() {
             Some(value) => Poll::Ready(value),
             None => {
-                state.waker = Some(cx.waker().clone());
+                let old = state.waker.replace(cx.waker().clone());
+                drop(state);
+                drop(old);
                 Poll::Pending
             }
         }

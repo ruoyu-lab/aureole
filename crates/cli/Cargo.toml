@@ -21,4 +21,5 @@ path = "src/main.rs"
 notify.workspace = true
 serde_json.workspace = true
 fluent-syntax.workspace = true
-syn = { version = "2", features = ["full", "visit"] }
+# 文案键检查只读取语法树，不打印、克隆或生成 Rust 代码。
+syn = { version = "2", default-features = false, features = ["full", "parsing", "visit"] }

@@ -107,12 +107,13 @@ impl Frame<'_> {
             if area.is_empty() {
                 break;
             }
-            let radius = (c.radii.into_iter().fold(0., f32::max) * scale)
-                .min(w.min(h))
-                .ceil()
-                + pad;
-            let inner_x = [(l + radius).ceil() as u32, (r - radius) as u32];
-            let inner_y = [(t + radius).ceil() as u32, (b - radius) as u32];
+            let norm = scene::normalize_radii(c.radii, c.half_size);
+            let left_r = (norm[0].max(norm[3]) * scale).ceil() + pad;
+            let right_r = (norm[1].max(norm[2]) * scale).ceil() + pad;
+            let top_r = (norm[0].max(norm[1]) * scale).ceil() + pad;
+            let bottom_r = (norm[2].max(norm[3]) * scale).ceil() + pad;
+            let inner_x = [(l + left_r).ceil() as u32, (r - right_r).max(0.).floor() as u32];
+            let inner_y = [(t + top_r).ceil() as u32, (b - bottom_r).max(0.).floor() as u32];
             if !(area.left >= inner_x[0] && area.right <= inner_x[1]
                 || area.top >= inner_y[0] && area.bottom <= inner_y[1])
             {

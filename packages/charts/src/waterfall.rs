@@ -3,19 +3,19 @@
 //! - 自动求解累积阶梯基线与相邻柱顶/底之间的水平虚线连接桥；
 //! - 柱顶/柱底自动标注清晰增减数值（`+42` / `-18` / `156`）+ 120Hz 左→右波浪入场 + 滑行浮卡 + 矢量 SVG 导出。
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use aureole::prelude::*;
 use aureole::theme::palette as theme_palette;
 use aureole::{
-    Canvas, CanvasTextStyle, Cursor, ElementMethods, Key, KeyEvent, NamedKey, PointerEvent, Rect, Role, Stroke, View,
+    Canvas, CanvasTextStyle, ElementMethods, Key, KeyEvent, NamedKey, PointerEvent, Rect, Stroke, View,
     canvas, effect, memo, signal, untracked,
 };
 
-use crate::anim::{AnimLoop, MountIntro, brighten, clock_secs, ease_out_cubic, exp_approach, stagger_by_ratio};
+use crate::anim::{FocusFade, FocusWeights, MountIntro, brighten, ease_out_cubic, stagger_by_ratio};
 use crate::curve::rounded_bar_path;
 use crate::export::SvgBuilder;
+use crate::frame::{self, ChartFrame};
 use crate::layout::PlotRect;
 use crate::parts::{self, ChartPalette};
 use crate::scale::{AxisTick, BandScale, LinearScale, format_compact_number, format_precise_number};
@@ -555,378 +555,222 @@ impl WaterfallChart {
 
     /// 构建瀑布图元素树。
     pub fn build(self) -> Element {
-        let WaterfallChart {
-            source,
-            title,
-            subtitle,
-            unit,
-            show_connectors,
-            show_values,
-            state,
-            palette: custom_palette,
-            animated,
-            interactive,
-            tooltip_view,
-            overlay_draw,
-            on_click,
-            root_style,
-            tooltip_style,
-            empty_text,
-            aria_label,
-            after,
-        } = self;
+        let scene = WaterfallScene::new(&self);
+        let canvas = scene.canvas(self.overlay_draw);
+        let card = scene.clone();
+        let size = frame::stage_size(scene.stage_bounds);
+        let tooltip = build_tooltip_layer(move || card.hover_card(), size, self.tooltip_style, self.tooltip_view, self.animated);
+        let items = scene.items;
+        let has_data = memo(move || !items.with(Vec::is_empty));
+        let empty = frame::empty_layer("charts:waterfall-empty", has_data, self.empty_text);
+        let label = self.aria_label.or_else(|| self.title.clone()).unwrap_or_else(|| "瀑布图".to_owned());
+        let stage = scene.stage(label, self.on_click).child(canvas).child(tooltip).child(empty);
+        ChartFrame {
+            name: "charts:waterfall-root",
+            style: self.root_style,
+            title: self.title,
+            subtitle: self.subtitle,
+            after: self.after,
+        }
+        .stack([stage])
+    }
+}
 
-        let state = state.unwrap_or_default();
+impl ElementMethods for WaterfallChart {
+    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
+        self.after.push(Box::new(f));
+        self
+    }
+}
+
+impl View for WaterfallChart {
+    fn into_element(self) -> Element {
+        self.build()
+    }
+}
+
+/// 一张瀑布图里各部分共用的句柄与选项。
+#[derive(Clone)]
+struct WaterfallScene {
+    state: WaterfallState,
+    unit: Rc<String>,
+    show_connectors: bool,
+    show_values: bool,
+    interactive: bool,
+    stage_bounds: Signal<Rect>,
+    pointer_pos: Signal<[f32; 2]>,
+    palette: Memo<ChartPalette>,
+    items: Memo<Vec<WaterfallItem>>,
+    layout: Memo<WaterfallLayout>,
+    intro: MountIntro,
+    fade: FocusFade,
+}
+
+impl WaterfallScene {
+    fn new(chart: &WaterfallChart) -> Self {
+        let state = chart.state.unwrap_or_default();
         let stage_bounds = signal(Rect { x: 0.0, y: 0.0, width: 480.0, height: 260.0 });
         let pointer_pos = signal([0.0_f32, 0.0]);
-        let unit_rc = Rc::new(unit);
-
-        let pal_memo = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
-        let items_memo = memo(move || source());
-        let unit_layout = Rc::clone(&unit_rc);
-        let layout_memo = memo(move || {
-            let items = items_memo.get();
+        let unit = Rc::new(chart.unit.clone());
+        let custom_palette = chart.palette.clone();
+        let palette = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
+        let source = Rc::clone(&chart.source);
+        let items = memo(move || source());
+        let unit_layout = Rc::clone(&unit);
+        let layout = memo(move || {
+            let items = items.get();
             let b = stage_bounds.get();
             let sz = [b.width.max(120.0), b.height.max(120.0)];
-            let pal = pal_memo.get();
+            let pal = palette.get();
             solve_waterfall(sz, &items, &unit_layout, &pal)
         });
+        let intro = MountIntro::new(chart.animated, 640);
+        let fade = FocusFade::new(chart.animated);
+        let scene = Self {
+            state,
+            unit,
+            show_connectors: chart.show_connectors,
+            show_values: chart.show_values,
+            interactive: chart.interactive,
+            stage_bounds,
+            pointer_pos,
+            palette,
+            items,
+            layout,
+            intro,
+            fade,
+        };
+        scene.watch_focus();
+        scene.register_exporter();
+        scene
+    }
 
-        let intro = MountIntro::new(animated, 640);
-        let anim_loop = AnimLoop::new(animated);
-        let anim_state = Rc::new(RefCell::new(WaterfallAnimState {
-            focus_w: Vec::new(),
-            any_fw: 0.0,
-            last_time: clock_secs(),
-        }));
+    /// 悬停、选中或项数变化时，接着走强调的淡入淡出。
+    fn watch_focus(&self) {
+        let Self { state, items, .. } = *self;
+        let fade = self.fade.clone();
+        effect(move || {
+            let n = items.with(Vec::len);
+            let _ = state.hovered();
+            let _ = state.selected();
+            fade.retarget(n, move || state.hovered().or_else(|| state.selected()));
+        });
+    }
 
-        {
-            let anim_loop = anim_loop.clone();
-            let anim_state = Rc::clone(&anim_state);
-            effect(move || {
-                let n = items_memo.with(Vec::len);
-                let _ = state.hovered();
-                let _ = state.selected();
-                {
-                    let mut st = anim_state.borrow_mut();
-                    st.focus_w.resize(n, 0.0);
-                    if !anim_loop.is_running() {
-                        st.last_time = clock_secs();
-                    }
-                }
-                let st_step = Rc::clone(&anim_state);
-                let enabled = anim_loop.is_enabled();
-                anim_loop.ensure_running(move || {
-                    let now = clock_secs();
-                    let target = untracked(|| state.hovered().or_else(|| state.selected()));
-                    let mut st = st_step.borrow_mut();
-                    let dt = (now - st.last_time).clamp(0.0, 0.05) as f32;
-                    st.last_time = now;
-                    let mut moving = false;
-                    for (i, w) in st.focus_w.iter_mut().enumerate() {
-                        let tgt = if target == Some(i) { 1.0_f32 } else { 0.0_f32 };
-                        if !enabled {
-                            *w = tgt;
-                        } else {
-                            let (next, m) = exp_approach(*w, tgt, dt, 0.04, 0.002);
-                            *w = next;
-                            moving |= m;
-                        }
-                    }
-                    let any_tgt = if target.is_some() { 1.0_f32 } else { 0.0_f32 };
-                    if !enabled {
-                        st.any_fw = any_tgt;
-                    } else {
-                        let (na, ma) = exp_approach(st.any_fw, any_tgt, dt, 0.04, 0.002);
-                        st.any_fw = na;
-                        moving |= ma;
-                    }
-                    moving
-                });
-            });
-        }
-
-        state.set_exporter(Rc::new(move || {
+    fn register_exporter(&self) {
+        let Self { layout, palette, show_connectors, .. } = *self;
+        self.state.set_exporter(Rc::new(move || {
             untracked(|| {
-                let layout = layout_memo.get();
-                let pal = pal_memo.get();
+                let layout = layout.get();
+                let pal = palette.get();
                 export_waterfall_svg(&layout, show_connectors, &pal)
             })
         }));
+    }
 
-        let intro_draw = intro.clone();
-        let anim_loop_draw = anim_loop.clone();
-        let anim_state_draw = Rc::clone(&anim_state);
-        let unit_draw = Rc::clone(&unit_rc);
-        let overlay_draw_c = overlay_draw.clone();
-        let wf_canvas = canvas(move |cx: &mut Canvas| {
-            let _tick = anim_loop_draw.subscribe();
-            let sz = cx.size();
-            if sz[0] <= 2.0 || sz[1] <= 2.0 {
-                return;
-            }
-            let items = items_memo.get();
-            let pal = pal_memo.get();
-            let dark = theme_palette().background.is_dark();
-            let layout = solve_waterfall(sz, &items, &unit_draw, &pal);
-            let plot = layout.plot;
-            let px_unit = cx.pixel();
-
-            // 1. 水平网格与 Y 轴刻度
-            let grid_stroke = Stroke::new(px_unit.max(1.0));
-            let y_lbl_style = CanvasTextStyle::new(pal.tick_font_size)
-                .color(pal.label)
-                .tabular_numbers(true)
-                .align(Align::End, Align::Center);
-            for tick in &layout.y_ticks {
-                let y = layout.y_scale.map(tick.value);
-                if y < plot.y - 1.0 || y > plot.bottom() + 1.0 {
-                    continue;
-                }
-                cx.line([plot.x, y], [plot.right(), y], grid_stroke, pal.grid);
-                cx.text(plot.x - 8.0, y, tick.label.as_str(), &y_lbl_style);
-            }
-            cx.line([plot.x, layout.zero_y], [plot.right(), layout.zero_y], Stroke::new(px_unit.max(1.0)), pal.axis);
-
-            if layout.bars.is_empty() {
-                return;
-            }
-
-            let raw_t = intro_draw.raw();
-            let selected = state.selected();
-            let anim = anim_state_draw.borrow();
-            let any_fw = anim.any_fw;
-            let n = layout.bars.len();
-
-            // 2. 悬停/选中列主题自适应淡色高亮带（缩放既有透明通道，避免深浅色反白/反黑过曝）
-            for (i, bar) in layout.bars.iter().enumerate() {
-                let fw = anim.focus_w.get(i).copied().unwrap_or(0.0);
-                if fw <= 0.01 {
-                    continue;
-                }
-                let pad = (bar.width * 0.16).clamp(3.0, 8.0);
-                // 深色模式在线性光混合下白色低透明已显亮度，适当压低系数保证通透柔和
-                let band_factor = if dark { 0.85 } else { 1.65 };
-                let band_col = parts::scale_alpha(pal.bar_track, band_factor * fw);
-                cx.fill_round_rect(
-                    bar.x - pad,
-                    plot.y,
-                    bar.width + pad * 2.0,
-                    plot.height,
-                    pal.bar_radius.min(4.0),
-                    band_col,
-                );
-            }
-
-            // 3. 相邻柱水平虚线连接桥
-            if show_connectors && raw_t > 0.25 {
-                let br_fade = ((raw_t - 0.25) / 0.55).clamp(0.0, 1.0);
-                let br_stroke = Stroke::new(px_unit.max(1.0)).dash(3.0, 3.0);
-                let br_col = parts::scale_alpha(pal.axis, 1.15 * br_fade);
-                for (bi, br) in layout.bridges.iter().enumerate() {
-                    let ratio = if n > 1 { (bi as f32) / ((n - 1) as f32) } else { 0.0 };
-                    let lt = stagger_by_ratio(raw_t, ratio, 0.35);
-                    if lt <= 0.05 {
-                        continue;
-                    }
-                    let x_end = br.x0 + (br.x1 - br.x0) * ease_out_cubic(lt);
-                    cx.line([br.x0, br.y], [x_end, br.y], br_stroke, br_col);
-                }
-            }
-
-            // 4. 瀑布柱体（自基线向终点波浪生长）+ 增减值文字 + 底部类目
-            let slot_w = (plot.width / (n.max(1) as f32)).max(24.0);
-            let base_x_style = CanvasTextStyle::new(pal.tick_font_size).color(pal.label).align(Align::Center, Align::Start);
-            let longest_base = layout
-                .bars
-                .iter()
-                .map(|b| {
-                    cx.text_metrics(&b.name, &base_x_style)
-                        .map_or_else(|| estimate_text_width(&b.name, pal.tick_font_size), |m| m.width)
-                })
-                .fold(16.0_f32, f32::max);
-            let (x_lbl_style, show_every) = if longest_base + 4.0 <= slot_w {
-                (base_x_style, 1usize)
-            } else {
-                let compact_sz = (pal.tick_font_size - 1.0).max(9.5);
-                let compact_style = CanvasTextStyle::new(compact_sz).color(pal.label).align(Align::Center, Align::Start);
-                let longest_compact = layout
-                    .bars
-                    .iter()
-                    .map(|b| {
-                        cx.text_metrics(&b.name, &compact_style)
-                            .map_or_else(|| estimate_text_width(&b.name, compact_sz), |m| m.width)
-                    })
-                    .fold(16.0_f32, f32::max);
-                if longest_compact + 3.0 <= slot_w {
-                    (compact_style, 1usize)
-                } else {
-                    (base_x_style, ((longest_base + 6.0) / slot_w).ceil().max(1.0) as usize)
-                }
-            };
-
-            for (i, bar) in layout.bars.iter().enumerate() {
-                let ratio = if n > 1 { (i as f32) / ((n - 1) as f32) } else { 0.0 };
-                let local_t = ease_out_cubic(stagger_by_ratio(raw_t, ratio, 0.38));
-                let fw = anim.focus_w.get(i).copied().unwrap_or(0.0);
-                let dim = 1.0 - 0.52 * any_fw * (1.0 - fw);
-                let alpha = (0.94 + 0.06 * fw) * dim;
-                let fill_col = if fw > 0.01 { brighten(bar.color, 0.035 * fw) } else { bar.color };
-
-                if local_t > 0.004 {
-                    let cur_end = bar.base_y + (bar.end_y - bar.base_y) * local_t;
-                    let top = bar.base_y.min(cur_end);
-                    let bot = bar.base_y.max(cur_end);
-                    let bh = (bot - top).max(1.5);
-                    let r = pal.bar_radius.min(bar.width * 0.35).min(bh * 0.42);
-                    let radii = match bar.kind {
-                        WaterfallKind::Delta => [r, r, r, r],
-                        WaterfallKind::Start | WaterfallKind::Subtotal | WaterfallKind::Total => {
-                            if bar.end_value >= 0.0 {
-                                [r, r, 0.0, 0.0]
-                            } else {
-                                [0.0, 0.0, r, r]
-                            }
-                        }
-                    };
-                    let grow_x = 1.5 * fw;
-                    let bx = bar.x - grow_x;
-                    let bw = bar.width + grow_x * 2.0;
-                    if r > 0.5 {
-                        let path = rounded_bar_path(bx, top, bw, bh, radii);
-                        cx.fill_path(&path, fill_col.with_alpha(alpha));
-                        if selected == Some(i) {
-                            let ring = if dark { Color::rgba(255, 255, 255, 0.34) } else { Color::rgba(15, 23, 42, 0.28) };
-                            cx.stroke_path(&path, Stroke::new(1.5), ring);
-                        }
-                    } else {
-                        cx.fill_rect(bx, top, bw, bh, fill_col.with_alpha(alpha));
-                        if selected == Some(i) {
-                            let ring = if dark { Color::rgba(255, 255, 255, 0.34) } else { Color::rgba(15, 23, 42, 0.28) };
-                            cx.stroke_rect(bx + 0.75, top + 0.75, (bw - 1.5).max(1.0), (bh - 1.5).max(1.0), 1.5, ring);
-                        }
-                    }
-
-                    if show_values && local_t > 0.55 {
-                        let lbl_dim = 1.0 - 0.45 * any_fw * (1.0 - fw);
-                        let fade = ((local_t - 0.55) / 0.45).clamp(0.0, 1.0) * lbl_dim;
-                        let val_txt = format_waterfall_label(bar);
-                        let is_down = bar.kind == WaterfallKind::Delta && bar.display_value < 0.0;
-                        let val_col = if matches!(bar.kind, WaterfallKind::Delta) { bar.color } else { pal.text };
-                        let val_style = CanvasTextStyle::new(pal.tick_font_size)
-                            .color(val_col.with_alpha(fade))
-                            .font_weight(600.0)
-                            .tabular_numbers(true)
-                            .align(Align::Center, if is_down { Align::Start } else { Align::End });
-                        let vy = if is_down { (bot + 4.0).min(plot.bottom() - 2.0) } else { (top - 4.0).max(4.0) };
-                        cx.text(bar.x + bar.width * 0.5, vy, val_txt, &val_style);
-                    }
-                }
-
-                if i % show_every == 0 || i + 1 == n {
-                    cx.text(bar.x + bar.width * 0.5, plot.bottom() + 7.0, bar.name.as_str(), &x_lbl_style);
-                }
-            }
-
-            if let Some(draw) = &overlay_draw_c {
-                draw(cx, &layout);
-            }
-        })
-        .name("charts:waterfall-canvas")
-        .position(px(0.0), px(0.0))
-        .full_size(true);
-
-        let tooltip_layer = build_tooltip_layer(
-            move || {
-                if !interactive {
-                    return None;
-                }
-                let idx = state.hovered()?;
-                let layout = layout_memo.get();
-                let bar = layout.bars.get(idx)?;
-                let p = pointer_pos.get();
-                let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { bar.center() };
-                let kind_lbl = match bar.kind {
-                    WaterfallKind::Start => "期初基准",
-                    WaterfallKind::Delta => if bar.display_value >= 0.0 { "正向增量" } else { "负向减项" },
-                    WaterfallKind::Subtotal => "阶段小计",
-                    WaterfallKind::Total => "期末总计",
-                };
-                let step_txt = match bar.kind {
-                    WaterfallKind::Delta if bar.display_value > 0.0 => {
-                        format!("+{}{}", format_precise_number(bar.display_value), bar.unit)
-                    }
-                    _ => format!("{}{}", format_precise_number(bar.display_value), bar.unit),
-                };
-                let mut items = vec![ChartHoverItem {
-                    series_index: idx,
-                    name: kind_lbl.to_owned(),
-                    color: bar.color,
-                    value: bar.display_value,
-                    formatted_value: step_txt,
-                    point: bar.center(),
-                    point_label: None,
-                }];
-                if bar.kind == WaterfallKind::Delta {
-                    items.push(ChartHoverItem {
-                        series_index: idx,
-                        name: "变动前累计".to_owned(),
-                        color: bar.color,
-                        value: bar.base_value,
-                        formatted_value: format!("{}{}", format_precise_number(bar.base_value), bar.unit),
-                        point: bar.center(),
-                        point_label: None,
-                    });
-                    items.push(ChartHoverItem {
-                        series_index: idx,
-                        name: "变动后累计".to_owned(),
-                        color: bar.color,
-                        value: bar.end_value,
-                        formatted_value: format!("{}{}", format_precise_number(bar.end_value), bar.unit),
-                        point: bar.center(),
-                        point_label: None,
-                    });
-                }
-                Some(ChartHover {
-                    title: bar.name.clone(),
-                    x_value: idx as f64,
-                    anchor,
-                    items,
-                })
-            },
-            move || {
-                let b = stage_bounds.get();
-                [b.width, b.height]
-            },
-            tooltip_style,
-            tooltip_view,
-            animated,
-        );
-
-        let has_data = memo(move || !items_memo.with(Vec::is_empty));
-        let empty_layer = rect()
+    fn canvas(&self, overlay_draw: Option<WaterfallOverlayDrawFn>) -> Element {
+        let scene = self.clone();
+        canvas(move |cx: &mut Canvas| scene.paint(cx, overlay_draw.as_ref()))
+            .name("charts:waterfall-canvas")
             .position(px(0.0), px(0.0))
             .full_size(true)
-            .stack_order(15)
-            .child_when(move || !has_data.get(), move || {
-                row().name("charts:waterfall-empty").style(&parts::EMPTY.style()).full_size(true).child(text(empty_text.clone()))
+    }
+
+    fn paint(&self, cx: &mut Canvas, overlay_draw: Option<&WaterfallOverlayDrawFn>) {
+        self.fade.subscribe();
+        let sz = cx.size();
+        if sz[0] <= 2.0 || sz[1] <= 2.0 {
+            return;
+        }
+        let items = self.items.get();
+        let pal = self.palette.get();
+        let dark = theme_palette().background.is_dark();
+        let layout = solve_waterfall(sz, &items, &self.unit, &pal);
+        paint_waterfall_axis(cx, &layout, &pal);
+        if layout.bars.is_empty() {
+            return;
+        }
+
+        let raw_t = self.intro.raw();
+        let selected = self.state.selected();
+        let focus = self.fade.weights();
+        let frame = WaterfallFrame { layout: &layout, pal: &pal, focus: &focus, raw_t, dark, selected };
+        frame.paint_bands(cx);
+        if self.show_connectors && raw_t > 0.25 {
+            frame.paint_connectors(cx);
+        }
+        frame.paint_bars(cx, self.show_values);
+
+        if let Some(draw) = overlay_draw {
+            draw(cx, &layout);
+        }
+    }
+
+    /// 当前悬停柱的浮卡内容。
+    fn hover_card(&self) -> Option<ChartHover> {
+        if !self.interactive {
+            return None;
+        }
+        let idx = self.state.hovered()?;
+        let layout = self.layout.get();
+        let bar = layout.bars.get(idx)?;
+        let p = self.pointer_pos.get();
+        let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { bar.center() };
+        let kind_lbl = match bar.kind {
+            WaterfallKind::Start => "期初基准",
+            WaterfallKind::Delta => if bar.display_value >= 0.0 { "正向增量" } else { "负向减项" },
+            WaterfallKind::Subtotal => "阶段小计",
+            WaterfallKind::Total => "期末总计",
+        };
+        let step_txt = match bar.kind {
+            WaterfallKind::Delta if bar.display_value > 0.0 => {
+                format!("+{}{}", format_precise_number(bar.display_value), bar.unit)
+            }
+            _ => format!("{}{}", format_precise_number(bar.display_value), bar.unit),
+        };
+        let mut items = vec![ChartHoverItem {
+            series_index: idx,
+            name: kind_lbl.to_owned(),
+            color: bar.color,
+            value: bar.display_value,
+            formatted_value: step_txt,
+            point: bar.center(),
+            point_label: None,
+        }];
+        if bar.kind == WaterfallKind::Delta {
+            items.push(ChartHoverItem {
+                series_index: idx,
+                name: "变动前累计".to_owned(),
+                color: bar.color,
+                value: bar.base_value,
+                formatted_value: format!("{}{}", format_precise_number(bar.base_value), bar.unit),
+                point: bar.center(),
+                point_label: None,
             });
+            items.push(ChartHoverItem {
+                series_index: idx,
+                name: "变动后累计".to_owned(),
+                color: bar.color,
+                value: bar.end_value,
+                formatted_value: format!("{}{}", format_precise_number(bar.end_value), bar.unit),
+                point: bar.center(),
+                point_label: None,
+            });
+        }
+        Some(ChartHover {
+            title: bar.name.clone(),
+            x_value: idx as f64,
+            anchor,
+            items,
+        })
+    }
 
-        let intro_mount = intro.clone();
-        let on_click_c = on_click.clone();
-        let a11y_title = aria_label.or_else(|| title.clone()).unwrap_or_else(|| "瀑布图".to_owned());
-
-        let stage = rect()
-            .name("charts:waterfall-stage")
-            .grow(1)
-            .min_width(200)
-            .min_height(160)
-            .report_bounds(stage_bounds)
-            .focusable(interactive)
-            .cursor(if interactive { Cursor::Pointer } else { Cursor::Default })
-            .accessibility_role(Role::Region)
-            .accessibility_name(a11y_title)
-            .on_mount(move || intro_mount.start())
+    /// 互动舞台：指针、点击与键盘。
+    fn stage(&self, label: String, on_click: Option<WaterfallClickFn>) -> Element {
+        let Self { state, interactive, pointer_pos, stage_bounds, layout: layout_memo, .. } = *self;
+        let intro = self.intro.clone();
+        frame::stage("charts:waterfall-stage", [200.0, 160.0], stage_bounds, interactive, label)
+            .on_mount(move || intro.start())
             .on_pointer_move(move |ev: &PointerEvent| {
                 if !interactive {
                     return;
@@ -946,7 +790,7 @@ impl WaterfallChart {
                 let layout = layout_memo.get_untracked();
                 if let Some(idx) = layout.hit_test(ev.position) {
                     state.toggle_selected(idx);
-                    if let Some(cb) = &on_click_c
+                    if let Some(cb) = &on_click
                         && let Some(bar) = layout.bars.get(idx)
                     {
                         cb(idx, bar);
@@ -992,43 +836,188 @@ impl WaterfallChart {
                     _ => {}
                 }
             })
-            .child(wf_canvas)
-            .child(tooltip_layer)
-            .child(empty_layer);
+    }
+}
 
-        let mut root = column().name("charts:waterfall-root").style(&parts::ROOT.style()).style(&root_style);
-        if title.is_some() || subtitle.is_some() {
-            let mut hdr = column().style(&parts::HEADER.style());
-            if let Some(t) = title {
-                hdr = hdr.child(text(t).style(&parts::TITLE.style()));
-            }
-            if let Some(sub) = subtitle {
-                hdr = hdr.child(text(sub).style(&parts::SUBTITLE.style()));
-            }
-            root = root.child(hdr);
+/// 一帧里各步绘制共用的量。
+struct WaterfallFrame<'a> {
+    layout: &'a WaterfallLayout,
+    pal: &'a ChartPalette,
+    focus: &'a FocusWeights,
+    /// 入场进度（未缓动）。
+    raw_t: f32,
+    dark: bool,
+    selected: Option<usize>,
+}
+
+/// 水平网格、Y 轴刻度与零线。
+fn paint_waterfall_axis(cx: &mut Canvas, layout: &WaterfallLayout, pal: &ChartPalette) {
+    let plot = layout.plot;
+    let px_unit = cx.pixel();
+    let grid_stroke = Stroke::new(px_unit.max(1.0));
+    let y_lbl_style = CanvasTextStyle::new(pal.tick_font_size)
+        .color(pal.label)
+        .tabular_numbers(true)
+        .align(Align::End, Align::Center);
+    for tick in &layout.y_ticks {
+        let y = layout.y_scale.map(tick.value);
+        if y < plot.y - 1.0 || y > plot.bottom() + 1.0 {
+            continue;
         }
-        root = root.child(stage);
-        after.into_iter().fold(root, |el, f| f(el))
+        cx.line([plot.x, y], [plot.right(), y], grid_stroke, pal.grid);
+        cx.text(plot.x - 8.0, y, tick.label.as_str(), &y_lbl_style);
     }
+    cx.line([plot.x, layout.zero_y], [plot.right(), layout.zero_y], Stroke::new(px_unit.max(1.0)), pal.axis);
 }
 
-impl ElementMethods for WaterfallChart {
-    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
-        self.after.push(Box::new(f));
-        self
+impl WaterfallFrame<'_> {
+    /// 悬停 / 选中列的主题自适应淡色高亮带（缩放既有透明通道，避免深浅色反白 / 反黑过曝）。
+    fn paint_bands(&self, cx: &mut Canvas) {
+        let Self { layout, pal, dark, .. } = *self;
+        let plot = layout.plot;
+        for (i, bar) in layout.bars.iter().enumerate() {
+            let fw = self.focus.of(i);
+            if fw <= 0.01 {
+                continue;
+            }
+            let pad = (bar.width * 0.16).clamp(3.0, 8.0);
+            // 深色模式在线性光混合下白色低透明已显亮度，适当压低系数保证通透柔和
+            let band_factor = if dark { 0.85 } else { 1.65 };
+            let band_col = parts::scale_alpha(pal.bar_track, band_factor * fw);
+            cx.fill_round_rect(
+                bar.x - pad,
+                plot.y,
+                bar.width + pad * 2.0,
+                plot.height,
+                pal.bar_radius.min(4.0),
+                band_col,
+            );
+        }
     }
-}
 
-impl View for WaterfallChart {
-    fn into_element(self) -> Element {
-        self.build()
+    /// 相邻柱之间的水平虚线连接桥。
+    fn paint_connectors(&self, cx: &mut Canvas) {
+        let Self { layout, pal, raw_t, .. } = *self;
+        let px_unit = cx.pixel();
+        let n = layout.bars.len();
+        let br_fade = ((raw_t - 0.25) / 0.55).clamp(0.0, 1.0);
+        let br_stroke = Stroke::new(px_unit.max(1.0)).dash(3.0, 3.0);
+        let br_col = parts::scale_alpha(pal.axis, 1.15 * br_fade);
+        for (bi, br) in layout.bridges.iter().enumerate() {
+            let ratio = if n > 1 { (bi as f32) / ((n - 1) as f32) } else { 0.0 };
+            let lt = stagger_by_ratio(raw_t, ratio, 0.35);
+            if lt <= 0.05 {
+                continue;
+            }
+            let x_end = br.x0 + (br.x1 - br.x0) * ease_out_cubic(lt);
+            cx.line([br.x0, br.y], [x_end, br.y], br_stroke, br_col);
+        }
     }
-}
 
-struct WaterfallAnimState {
-    focus_w: Vec<f32>,
-    any_fw: f32,
-    last_time: f64,
+    /// 底部类目文字的样式与抽稀间隔：放不下先缩一号字，再放不下就隔几个显示一个。
+    fn category_style(&self, cx: &mut Canvas) -> (CanvasTextStyle, usize) {
+        let Self { layout, pal, .. } = *self;
+        let slot_w = (layout.plot.width / (layout.bars.len().max(1) as f32)).max(24.0);
+        let base_x_style = CanvasTextStyle::new(pal.tick_font_size).color(pal.label).align(Align::Center, Align::Start);
+        let longest_base = layout
+            .bars
+            .iter()
+            .map(|b| {
+                cx.text_metrics(&b.name, &base_x_style)
+                    .map_or_else(|| estimate_text_width(&b.name, pal.tick_font_size), |m| m.width)
+            })
+            .fold(16.0_f32, f32::max);
+        if longest_base + 4.0 <= slot_w {
+            (base_x_style, 1usize)
+        } else {
+            let compact_sz = (pal.tick_font_size - 1.0).max(9.5);
+            let compact_style = CanvasTextStyle::new(compact_sz).color(pal.label).align(Align::Center, Align::Start);
+            let longest_compact = layout
+                .bars
+                .iter()
+                .map(|b| {
+                    cx.text_metrics(&b.name, &compact_style)
+                        .map_or_else(|| estimate_text_width(&b.name, compact_sz), |m| m.width)
+                })
+                .fold(16.0_f32, f32::max);
+            if longest_compact + 3.0 <= slot_w {
+                (compact_style, 1usize)
+            } else {
+                (base_x_style, ((longest_base + 6.0) / slot_w).ceil().max(1.0) as usize)
+            }
+        }
+    }
+
+    /// 柱体（自基线向终点波浪生长）、增减值文字与底部类目。
+    fn paint_bars(&self, cx: &mut Canvas, show_values: bool) {
+        let Self { layout, pal, raw_t, dark, selected, .. } = *self;
+        let plot = layout.plot;
+        let any_fw = self.focus.any;
+        let n = layout.bars.len();
+        let (x_lbl_style, show_every) = self.category_style(cx);
+        for (i, bar) in layout.bars.iter().enumerate() {
+            let ratio = if n > 1 { (i as f32) / ((n - 1) as f32) } else { 0.0 };
+            let local_t = ease_out_cubic(stagger_by_ratio(raw_t, ratio, 0.38));
+            let fw = self.focus.of(i);
+            let dim = 1.0 - 0.52 * any_fw * (1.0 - fw);
+            let alpha = (0.94 + 0.06 * fw) * dim;
+            let fill_col = if fw > 0.01 { brighten(bar.color, 0.035 * fw) } else { bar.color };
+
+            if local_t > 0.004 {
+                let cur_end = bar.base_y + (bar.end_y - bar.base_y) * local_t;
+                let top = bar.base_y.min(cur_end);
+                let bot = bar.base_y.max(cur_end);
+                let bh = (bot - top).max(1.5);
+                let r = pal.bar_radius.min(bar.width * 0.35).min(bh * 0.42);
+                let radii = match bar.kind {
+                    WaterfallKind::Delta => [r, r, r, r],
+                    WaterfallKind::Start | WaterfallKind::Subtotal | WaterfallKind::Total => {
+                        if bar.end_value >= 0.0 {
+                            [r, r, 0.0, 0.0]
+                        } else {
+                            [0.0, 0.0, r, r]
+                        }
+                    }
+                };
+                let grow_x = 1.5 * fw;
+                let bx = bar.x - grow_x;
+                let bw = bar.width + grow_x * 2.0;
+                if r > 0.5 {
+                    let path = rounded_bar_path(bx, top, bw, bh, radii);
+                    cx.fill_path(&path, fill_col.with_alpha(alpha));
+                    if selected == Some(i) {
+                        let ring = if dark { Color::rgba(255, 255, 255, 0.34) } else { Color::rgba(15, 23, 42, 0.28) };
+                        cx.stroke_path(&path, Stroke::new(1.5), ring);
+                    }
+                } else {
+                    cx.fill_rect(bx, top, bw, bh, fill_col.with_alpha(alpha));
+                    if selected == Some(i) {
+                        let ring = if dark { Color::rgba(255, 255, 255, 0.34) } else { Color::rgba(15, 23, 42, 0.28) };
+                        cx.stroke_rect(bx + 0.75, top + 0.75, (bw - 1.5).max(1.0), (bh - 1.5).max(1.0), 1.5, ring);
+                    }
+                }
+
+                if show_values && local_t > 0.55 {
+                    let lbl_dim = 1.0 - 0.45 * any_fw * (1.0 - fw);
+                    let fade = ((local_t - 0.55) / 0.45).clamp(0.0, 1.0) * lbl_dim;
+                    let val_txt = format_waterfall_label(bar);
+                    let is_down = bar.kind == WaterfallKind::Delta && bar.display_value < 0.0;
+                    let val_col = if matches!(bar.kind, WaterfallKind::Delta) { bar.color } else { pal.text };
+                    let val_style = CanvasTextStyle::new(pal.tick_font_size)
+                        .color(val_col.with_alpha(fade))
+                        .font_weight(600.0)
+                        .tabular_numbers(true)
+                        .align(Align::Center, if is_down { Align::Start } else { Align::End });
+                    let vy = if is_down { (bot + 4.0).min(plot.bottom() - 2.0) } else { (top - 4.0).max(4.0) };
+                    cx.text(bar.x + bar.width * 0.5, vy, val_txt, &val_style);
+                }
+            }
+
+            if i % show_every == 0 || i + 1 == n {
+                cx.text(bar.x + bar.width * 0.5, plot.bottom() + 7.0, bar.name.as_str(), &x_lbl_style);
+            }
+        }
+    }
 }
 
 fn estimate_text_width(s: &str, font_size: f32) -> f32 {

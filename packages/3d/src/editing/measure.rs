@@ -793,10 +793,8 @@ pub(crate) fn measure_anchor_badge(label: impl Fn() -> String + 'static) -> Elem
     row()
         .padding_x(8)
         .padding_y(3)
-        .radius(6)
-        .background(Color::rgba(15, 23, 42, 0.86))
-        .border(1.0, Color::rgba(148, 163, 184, 0.35))
+        .style(&crate::parts::MEASUREMENT.style())
         .hit_test(HitTest::None)
-        .child(text(label).font_size(11).color(Color::rgb(241, 245, 249)))
+        .child(text(label).font_size(11))
         .into_element()
 }

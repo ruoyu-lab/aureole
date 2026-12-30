@@ -1,0 +1,29 @@
+use aureole::prelude::*;
+use aureole_kit::prelude::*;
+
+fn main() {
+    let app = App::new(|| {
+        let project = signal("Aureole".to_string());
+        let autosave = signal(true);
+        #[cfg(all(debug_assertions, feature = "dev"))]
+        {
+            aureole::devtools::persist("project", project);
+            aureole::devtools::persist("autosave", autosave);
+        }
+        page("项目设置")
+            .child(
+                group("通用")
+                    .row(setting("项目").control(text_field(project).name("project")))
+                    .row(setting("自动保存").control(switch(autosave).name("autosave"))),
+            )
+            .child(button("恢复默认值").name("restore").on_click(move || {
+                project.set("Aureole".to_string());
+                autosave.set(true);
+            }))
+    })
+    .title("项目设置")
+    .size(480, 320);
+    #[cfg(all(debug_assertions, feature = "dev"))]
+    let app = app.restarts_on_rebuild(true).plugin(aureole::devtools::DevtoolsPlugin);
+    app.run();
+}

@@ -79,7 +79,7 @@ impl Drawing {
                 half_size: half,
                 layer: layer_flag,
                 parent: if c.parent == 0 { area.clip } else { clip_base + c.parent },
-                radii: [c.radius; 4],
+                radii: c.radii,
             });
         }
         let clip = |c: u32| if c == 0 { area.clip } else { clip_base + c };

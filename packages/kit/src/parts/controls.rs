@@ -105,7 +105,7 @@ pub mod icon_button {
                 .hovered(|s| s.background(tone(|p| p.accent_soft_pressed)).color(tone(|p| p.accent_text)))
                 .pressed(|s| s.background(tone(|p| p.accent_soft_pressed)).color(tone(|p| p.accent_text)))
         })
-    });
+    }).unstyled(|s, _| s.checked(|s| s.background(tone(|p| p.fill_pressed))));
 }
 
 /// 工具栏（[`crate::toolbar`]）
@@ -228,7 +228,7 @@ pub mod shortcut {
             .hovered(|s| s.border_color(tone(|p| p.border_hover)))
             .selected(|s| s.border_color(tone(|p| p.accent)).background(tone(|p| p.accent_soft)))
             .disabled(|s| s.opacity(faded))
-    });
+    }).unstyled(crate::parts::selection);
     /// 单个按键帽胶囊（`⌘`、`⇧`、`Ctrl`、`K`；圆角按当前主题控件弧度等比缩放，小/中/大/胶囊档位清晰统一）
     pub static CAP: Part = Part::new("kit.shortcut.cap", |m| {
         let h = cap_height(m);
@@ -378,7 +378,7 @@ pub mod combobox {
             .shadow(m.overlay_shadow)
             .color(tone(|p| p.text))
             .font_size(m.font_size)
-    });
+    }).unstyled(crate::parts::overlay_surface);
     /// 弹窗顶部的搜索栏
     pub static SEARCH: Part = Part::new("kit.combobox.search", |m| {
         let h = m.control_height;

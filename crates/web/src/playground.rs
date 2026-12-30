@@ -139,7 +139,11 @@ fn demo_table(count: usize) -> Element {
         .on_edit_error(move |error| {
             status.set(match error {
                 TableError::InvalidValue { message, .. } => message,
-                _ => "Read-only column or selection range".into(),
+                TableError::Clipboard => "Clipboard unavailable".into(),
+                TableError::OutOfBounds => "Paste range exceeds table bounds".into(),
+                TableError::InvalidText => "Invalid clipboard table format".into(),
+                TableError::ReadOnly => "Read-only column".into(),
+                _ => "Selection cannot be edited".into(),
             });
         })
         .on_edit(move |changed| {

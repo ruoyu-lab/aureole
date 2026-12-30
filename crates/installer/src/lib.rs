@@ -26,6 +26,8 @@ mod engine;
 mod manifest;
 mod package;
 mod system;
+#[cfg(feature = "updater")]
+pub mod update;
 
 #[cfg(feature = "ui")]
 mod session;

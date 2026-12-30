@@ -153,8 +153,9 @@ struct Agent {
     last_detail: Option<Option<Box<ElementDetail>>>,
     last_animations: Option<Vec<AnimationInfo>>,
     last_curve: Option<Option<Box<TrackInfo>>>,
-    last_signals: Option<Vec<SignalInfo>>,
+    last_signals: Option<(Vec<SignalInfo>, u32)>,
     last_signal_detail: Option<Option<Box<SignalDetail>>>,
+    detail_revision: Option<u64>,
     /// 读元素树、信号的快照前至少等到这时候
     next_snapshot: Instant,
     /// 上次读信号时运行时的修订号
@@ -244,6 +245,7 @@ pub fn start(app: String) -> io::Result<()> {
             last_curve: None,
             last_signals: None,
             last_signal_detail: None,
+            detail_revision: None,
             next_snapshot: Instant::now(),
             signals_revision: None,
             write_seq: 0,
@@ -827,6 +829,8 @@ fn signal_detail_same(a: &Option<Box<SignalDetail>>, b: &Option<Box<SignalDetail
             a.info == b.info
                 && a.readers == b.readers
                 && a.sources == b.sources
+                && a.truncated == b.truncated
+                && a.edges == b.edges
                 && a.recent_writes.len() == b.recent_writes.len()
                 && a.recent_writes.iter().zip(&b.recent_writes).all(|(x, y)| x.location == y.location)
         }
@@ -1607,20 +1611,21 @@ impl Agent {
         }
         let start = Instant::now();
         let inspector = self.inspector();
-        let all = reactive::inspect::nodes();
-        let total = u32::try_from(all.len()).unwrap_or(u32::MAX);
-        // 框架内部的（控件里建的、属性绑定）默认不列出来
         let internals = self.internals;
-        let nodes: Vec<SignalInfo> = all
-            .iter()
-            .filter(|n| internals || (n.label.is_none() && !n.location.is_some_and(|l| is_framework_source(l.file()))))
-            .take(MAX_SIGNALS)
+        let (all, total) = reactive::inspect::filtered_nodes(MAX_SIGNALS, |location, label| {
+            internals || (label.is_none() && !is_framework_source(location.file()))
+        });
+        let total = u32::try_from(total).unwrap_or(u32::MAX);
+        let nodes: Vec<SignalInfo> = all.iter()
             .map(|n| self.signal_info(inspector.as_ref(), n))
             .collect();
-        self.signals_revision = Some(revision);
-        if self.last_signals.as_ref() != Some(&nodes) {
-            self.send(&Message::Signals { nodes: nodes.clone(), total });
-            self.last_signals = Some(nodes);
+        if self.last_signals.as_ref().is_some_and(|(old, count)| *count == total && *old == nodes)
+            || self.send(&Message::Signals { nodes: nodes.clone(), total })
+        {
+            self.signals_revision = Some(revision);
+            self.last_signals = Some((nodes, total));
+        } else {
+            self.schedule();
         }
         self.next_snapshot = Instant::now() + MIN_SNAPSHOT_INTERVAL.max(start.elapsed() * SNAPSHOT_BACKOFF);
     }
@@ -1633,28 +1638,51 @@ impl Agent {
             }
             return;
         };
+        let revision = reactive::inspect::revision();
+        if self.last_signal_detail.is_some() && self.detail_revision == Some(revision) { return; }
         let inspector = self.inspector();
         let detail = reactive::inspect::node(id).map(|n| {
             let link = |id: u64| {
-                reactive::inspect::node(id).map(|r| SignalLink {
-                    id,
-                    kind: signal_kind(r.kind),
-                    location: r.location.map(raw_location),
-                    binding: r.label.map(|l| self.binding(inspector.as_ref(), l)),
+                reactive::inspect::description(id).map(|(kind, location, label)| SignalLink {
+                    id, kind: signal_kind(kind), location: Some(raw_location(location)),
+                    binding: label.map(|l| self.binding(inspector.as_ref(), l)),
                 })
             };
+            let mut edges = Vec::new();
+            let mut truncated = false;
+            let mut side = |downstream| {
+                let (paths, more) = reactive::inspect::dependency_edges(id, downstream, 4, 48);
+                truncated |= more;
+                let mut direct = Vec::new();
+                for (parent, next, depth) in paths {
+                    let Some(node) = link(next) else { continue };
+                    if depth == 1 {
+                        direct.push(node);
+                    } else if let Some(previous) = link(parent) {
+                        let (source, reader) = if downstream { (previous, node) } else { (node, previous) };
+                        edges.push(SignalEdge { depth, downstream, source, reader });
+                    }
+                }
+                direct
+            };
+            let sources = side(false);
+            let readers = side(true);
             let now = reactive::inspect::now();
             Box::new(SignalDetail {
                 info: self.signal_info(inspector.as_ref(), &n),
-                readers: n.readers.iter().filter_map(|&r| link(r)).collect(),
-                sources: n.sources.iter().filter_map(|&s| link(s)).collect(),
+                readers, sources, edges, truncated,
                 recent_writes: n.writes.iter().rev().map(|w| WriteInfo { location: raw_location(w.location), ago: (now - w.time).max(0.0) }).collect(),
             })
         });
         if !self.last_signal_detail.as_ref().is_some_and(|last| signal_detail_same(last, &detail)) {
-            self.send(&Message::SignalDetail { detail: detail.clone() });
+            let message = Message::SignalDetail { detail: detail.clone() };
+            if !self.send(&message) {
+                self.schedule();
+                return;
+            }
             self.last_signal_detail = Some(detail);
         }
+        self.detail_revision = Some(revision);
     }
 
     fn pointer(&mut self, window: u64, input: PointerInput) -> bool {

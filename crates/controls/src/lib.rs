@@ -72,6 +72,7 @@ mod checkbox;
 mod color_picker;
 mod date_picker;
 mod file_picker;
+mod icons;
 mod label;
 pub mod parts;
 mod number;
@@ -83,6 +84,8 @@ mod select;
 mod slider;
 mod switch;
 mod table;
+#[cfg(feature = "large-table")]
+pub mod large_table;
 mod time_picker;
 
 use std::cell::{Cell, RefCell};
@@ -93,7 +96,7 @@ use reactive::{Memo, Signal, memo, signal};
 
 use aureole_core::{Builtin, ChangeEvent, ChangeSource, ClickEvent, Element, FieldHandle, FieldValue, IntoChangeHandler, KeyEvent, Prop, State, States, Style};
 
-pub use button::button;
+pub use button::{action_button, button};
 pub use calendar::{Calendar, CalendarState, CalendarTexts, calendar};
 pub use checkbox::{Checkbox, CheckboxState, checkbox};
 pub use color_picker::{ColorFormat, ColorPanel, ColorPicker, ColorState, ColorTexts, color_panel_view, color_picker};
@@ -365,9 +368,9 @@ pub(crate) fn reader(prop: Prop<String>) -> Rc<dyn Fn() -> String> {
     }
 }
 
-/// 文字元素，内容是已经转好的属性
+/// 控件的单行标题。可在指示器旁缩小，完整名称仍交给辅助技术。
 pub(crate) fn caption(content: Prop<String>) -> Element {
-    aureole_core::text(content)
+    aureole_core::text(content).min_width(0).max_lines(1)
 }
 
 /// 打字跳转：停顿这么久之后重新开始拼

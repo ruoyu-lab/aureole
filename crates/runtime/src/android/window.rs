@@ -25,7 +25,8 @@ use crate::render_thread::RenderMsg;
 use crate::session::WindowOutput;
 use crate::window::{self, WindowHandle};
 
-use super::jni::{NativeWindowPtr, TextState, text};
+use super::jni::{NativeWindowPtr, text};
+use crate::edit_queue::EditQueue;
 
 /// 系统给的表面对 [`NativeWindow`] 的实现。表面会在进后台时没了、回来时换一个新的（`window` 跟着换）
 pub(super) struct AndroidNativeWindow {
@@ -71,7 +72,7 @@ impl AndroidNativeWindow {
 
     fn raw(&self) -> Result<RawWindowHandle, HandleError> {
         let window = self.window.get().ok_or(HandleError::Unavailable)?;
-        Ok(RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window.0)))
+        Ok(RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window.raw)))
     }
 }
 
@@ -132,7 +133,7 @@ impl HasWindowHandle for SurfaceTarget {
     fn window_handle(&self) -> Result<RawWindowHandleRef<'_>, HandleError> {
         let window = self.0.ok_or(HandleError::Unavailable)?;
         // SAFETY: 同 `AndroidNativeWindow::create_surface`
-        Ok(unsafe { RawWindowHandleRef::borrow_raw(RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window.0))) })
+        Ok(unsafe { RawWindowHandleRef::borrow_raw(RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window.raw))) })
     }
 }
 
@@ -157,7 +158,7 @@ pub(super) struct AndroidHostWindow {
     pub output: RefCell<OutputState>,
     pub background: Option<Color>,
     pub last_external: Cell<u64>,
-    pub suspended: Rc<Cell<bool>>,
+    pub surface: Rc<crate::mobile::MobileSurface>,
     pub ime: Cell<Option<ImeRequest>>,
     pub accessibility: super::accessibility::AndroidAccessibility,
 }
@@ -183,16 +184,16 @@ impl HostWindow for AndroidHostWindow {
     }
 
     fn submit(&self, now: f64, frame: Option<RenderFrame>) {
-        if self.suspended.get() {
+        if self.surface.suspended() {
             return;
         }
         let external = render::external_revision();
         let input = self.input_latency.as_ref().and_then(crate::InputLatency::submit);
         match frame {
-            Some(RenderFrame { scene, layers, atlas, caret, .. }) => {
+            Some(RenderFrame { scene, supply, layers, atlas, caret, .. }) => {
                 self.last_external.set(external);
                 self.output().update(scene.as_ref().map(|s| s.list.extended), &self.sender);
-                let _ = self.sender.send(RenderMsg::Frame { scene, layers, atlas, caret, input });
+                let _ = self.sender.send(RenderMsg::Frame { scene, supply, layers, atlas, caret, input });
             }
             None => {
                 self.output().update(None, &self.sender);
@@ -213,13 +214,7 @@ impl HostWindow for AndroidHostWindow {
         }
         match ime {
             Some(request) => {
-                {
-                    let mut guard = text();
-                    match guard.as_mut() {
-                        Some(state) => state.purpose = request.purpose,
-                        None => *guard = Some(TextState { snapshot: TextInputSnapshot::default(), purpose: request.purpose }),
-                    }
-                }
+                text().get_or_insert_with(|| EditQueue::new(TextInputSnapshot::default()));
                 let (input_type, options) = crate::android_keys::editor_info(request.purpose);
                 call("aureoleShowKeyboard", "(II)V", &[JValue::Int(input_type), JValue::Int(options)]);
             }
@@ -236,7 +231,7 @@ impl HostWindow for AndroidHostWindow {
             let mut guard = text();
             match guard.as_mut().and_then(|state| state.snapshot.cleared_composing().map(|next| (state, next))) {
                 Some((state, next)) => {
-                    state.snapshot = next;
+                    *state = EditQueue::new(next);
                     true
                 }
                 None => false,
@@ -252,22 +247,29 @@ impl HostWindow for AndroidHostWindow {
     }
 
     /// 核心推来输入框此刻的文字和选区：和快照不一样时（应用改了文字、核心的结果和乐观改的不同）更新快照、通知输入法
-    fn set_text_input_state(&self, state: Option<&TextInputState>) {
-        let sync = {
+    fn set_text_input_state(&self, state: Option<&TextInputState>, client_changed: bool) {
+        if client_changed {
+            // 核心先交文字再设 IME。打开键盘前就必须能读到已有文字，换焦点时旧连接立即失效。
+            let snapshot = state.map(TextInputSnapshot::from_core).unwrap_or_default();
+            *text() = Some(EditQueue::new(snapshot));
+            if self.ime.get().is_some() {
+                call("aureoleRestartInput", "()V", &[]);
+            }
+            return;
+        }
+        let (changed, selection) = {
             let mut guard = text();
-            let Some(current) = guard.as_mut() else { return };
-            let (next, sync) = current.snapshot.diff_core(state);
+            let Some(current) = guard.as_mut().filter(|q| q.idle()) else { return };
+            let Some((next, sync)) = current.snapshot.diff_core(state) else { return };
             current.snapshot = next;
             let s = &current.snapshot;
-            let composing = s.composing.clone().map_or((-1, -1), |c| (c.start as i32, c.end as i32));
-            sync.any_changed().then_some((sync.text_changed, [s.selection.start as i32, s.selection.end as i32, composing.0, composing.1]))
+            let (start, end) = s.composing.as_ref().map_or((-1, -1), |c| (c.start as i32, c.end as i32));
+            (sync.text_changed, [s.selection.start as i32, s.selection.end as i32, start, end])
         };
-        match sync {
-            Some((true, _)) => call("aureoleRestartInput", "()V", &[]),
-            Some((false, [a, b, c, d])) => {
-                call("aureoleUpdateSelection", "(IIII)V", &[JValue::Int(a), JValue::Int(b), JValue::Int(c), JValue::Int(d)])
-            }
-            None => {}
+        if changed {
+            call("aureoleRestartInput", "()V", &[]);
+        } else {
+            call("aureoleUpdateSelection", "(IIII)V", &selection.map(JValue::Int));
         }
     }
 
@@ -297,9 +299,10 @@ pub(super) struct AndroidOpenWindow {
     pub scope: Scope,
     pub render_thread: RefCell<Option<JoinHandle<()>>>,
     pub touches: RefCell<TouchTracker>,
-    pub suspended: Rc<Cell<bool>>,
+    pub surface: Rc<crate::mobile::MobileSurface>,
     pub present_mode: render::PresentMode,
     pub max_frame_latency: u32,
+    pub max_frame_rate: Cell<Option<f32>>,
 }
 
 impl AndroidOpenWindow {

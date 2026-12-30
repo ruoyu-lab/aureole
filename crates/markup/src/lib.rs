@@ -12,6 +12,7 @@ pub mod hot;
 mod origin;
 pub mod runtime;
 pub mod sheet;
+mod source_map;
 mod template;
 
 pub use bindings::{
@@ -22,6 +23,7 @@ pub use bindings::{
 };
 pub use hot::{HotSession, Reload, ReloadStats, SourceResolver};
 pub use runtime::{eval_expr, render_node, render_view};
+pub use source_map::{SourceMap, SourceNode};
 pub use sheet::{
     compile_sheet, compile_sheet_ir, compile_style_ir, compile_sheet_with_imports, metric_picker,
     palette_picker,
@@ -96,19 +98,11 @@ pub mod __private {
     /// 富文本片段不单独挂载元素，静态与热重载都直接应用片段支持的文字声明。
     pub fn span_declaration(span: aureole_core::Span, name: &str, value: &str) -> aureole_core::Span {
         use aureole_core::property::PropType;
-        use aureole_core::theme;
-        if let Some(token) = value.strip_prefix('$') {
-            if name == "color" && let Some(pick) = crate::palette_picker(token) {
-                return span.color(theme::tone(pick));
-            }
-            if let Some(pick) = crate::metric_picker(token) {
-                let read = move || pick(&theme::theme().current_metrics());
-                return match name {
-                    "font_size" => span.font_size(read),
-                    "font_weight" => span.font_weight(read),
-                    _ => span,
-                };
-            }
+        if matches!(name, "color" | "font_size" | "font_weight")
+            && let Some(id) = PropId::from_name(name)
+            && let Ok(Some(template)) = crate::template::Template::prepare(id, value.trim())
+        {
+            return template.apply_span(span);
         }
         let scalar = markup_syntax::values::scalar(name, value);
         match (name, scalar.parse::<f32>()) {

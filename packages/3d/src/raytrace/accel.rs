@@ -139,47 +139,44 @@ impl AccelState {
         motion_gen: u64,
         prev_transforms: &HashMap<(NodeId, u32), Mat4>,
     ) -> (bool, bool) {
-        // 1. 区分静态网格与动画节点各自的不透明标记（Mask/Blend/透射以及启用剖切时的可剖切几何均不设 OPAQUE，以便进入候选循环过滤）
-        let has_clip = !frame.clip_planes.is_empty();
-        let mut static_mesh_opaque: HashMap<MeshId, bool> = HashMap::new();
-        let mut anim_node_opaque: HashMap<NodeId, bool> = HashMap::new();
-        for node in &frame.nodes {
-            let Some(mesh_id) = node.mesh.or_else(|| node.lods.first().map(|l| l.mesh)) else { continue };
-            let is_opaque = !(has_clip && node.clippable)
-                && gpu_materials.get(&node.mat).is_none_or(|gm| {
-                    matches!(gm.cached.alpha_mode, AlphaMode::Opaque) && gm.cached.transmission <= 0.001
-                });
-            if pool.anim_slices.contains_key(&node.id) {
-                anim_node_opaque.insert(node.id, is_opaque);
-            } else if pool.slices.contains_key(&mesh_id) {
-                static_mesh_opaque
-                    .entry(mesh_id)
-                    .and_modify(|v| *v &= is_opaque)
-                    .or_insert(is_opaque);
-            }
-        }
-        for batch in &frame.instance_batches {
-            let mesh_id = batch.mesh;
-            if !pool.slices.contains_key(&mesh_id) {
-                continue;
-            }
-            let is_opaque = !(has_clip && batch.clippable)
-                && gpu_materials.get(&batch.mat).is_none_or(|gm| {
-                    matches!(gm.cached.alpha_mode, AlphaMode::Opaque) && gm.cached.transmission <= 0.001
-                });
-            static_mesh_opaque
-                .entry(mesh_id)
-                .and_modify(|v| *v &= is_opaque)
-                .or_insert(is_opaque);
-        }
-
+        let opaque = Opacity::collect(pool, frame, gpu_materials);
         // 清理已不再使用的静态/动画 BLAS
-        self.blases.retain(|id, _| static_mesh_opaque.contains_key(id));
-        self.anim_blases.retain(|id, _| anim_node_opaque.contains_key(id));
+        self.blases.retain(|id, _| opaque.meshes.contains_key(id));
+        self.anim_blases.retain(|id, _| opaque.anim_nodes.contains_key(id));
+        let dirty_static = self.refresh_static_blases(device, pool, &opaque);
+        let dirty_anim = self.refresh_anim_blases(device, pool, &opaque, deform_ran);
 
-        // 2. 找出需要新建/重建的静态 BLAS
-        let mut dirty_static_blases: Vec<MeshId> = Vec::new();
-        for (&mesh_id, &is_opaque) in &static_mesh_opaque {
+        let need_tlas_build = !dirty_static.is_empty()
+            || !dirty_anim.is_empty()
+            || self.last_scene_rev != frame.revision
+            || self.last_pool_gen != pool.generation
+            || self.last_shutter_active != shutter_active
+            || (shutter_active && self.last_motion_gen != motion_gen);
+        if !need_tlas_build {
+            return (false, false);
+        }
+
+        let max_instances = device.limits().max_tlas_instance_count.min(0x00ff_ffff);
+        let instances = self.collect_instances(pool, frame, gpu_materials, mat_indices, shutter_active, prev_transforms, max_instances);
+        let mut rebind = self.fill_tlas(device, &instances.tlas, max_instances);
+        rebind |= self.upload_motion(device, queue, instances.motion);
+        rebind |= self.upload_records(device, queue, instances.record_bytes);
+        self.encode_builds(encoder, pool, &dirty_static, &dirty_anim);
+
+        self.last_scene_rev = frame.revision;
+        self.last_pool_gen = pool.generation;
+        self.last_shutter_active = shutter_active;
+        self.last_motion_gen = motion_gen;
+        if rebind {
+            self.bind_generation = self.bind_generation.wrapping_add(1).max(1);
+        }
+        (rebind, true)
+    }
+
+    /// 新建或重建变了的静态 BLAS，返回要在这一帧构建的
+    fn refresh_static_blases(&mut self, device: &wgpu::Device, pool: &GeometryPool, opaque: &Opacity) -> Vec<MeshId> {
+        let mut dirty = Vec::new();
+        for (&mesh_id, &is_opaque) in &opaque.meshes {
             let Some(&slice) = pool.slices.get(&mesh_id) else { continue };
             let stale = self.blases.get(&mesh_id).is_none_or(|b| {
                 b.is_opaque != is_opaque
@@ -187,45 +184,38 @@ impl AccelState {
                     || b.version != slice.version
                     || b.write_seq != slice.write_seq
             });
-            if stale {
-                let flags = if is_opaque {
-                    wgpu::AccelerationStructureGeometryFlags::OPAQUE
-                } else {
-                    wgpu::AccelerationStructureGeometryFlags::empty()
-                };
-                let size_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
-                    vertex_format: wgpu::VertexFormat::Float32x3,
-                    vertex_count: slice.vertex_count,
-                    index_format: Some(wgpu::IndexFormat::Uint32),
-                    index_count: Some(slice.index_count),
-                    flags,
-                };
-                let blas = device.create_blas(
-                    &wgpu::CreateBlasDescriptor {
-                        label: Some("scene3d.pt_blas"),
-                        flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                        update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                    },
-                    wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size_desc.clone()] },
-                );
-                self.blases.insert(
-                    mesh_id,
-                    MeshBlas {
-                        blas,
-                        size_desc,
-                        is_opaque,
-                        pool_generation: pool.generation,
-                        version: slice.version,
-                        write_seq: slice.write_seq,
-                    },
-                );
-                dirty_static_blases.push(mesh_id);
+            if !stale {
+                continue;
             }
+            let size_desc = triangle_size(slice.vertex_count, slice.index_count, is_opaque);
+            let blas = device.create_blas(
+                &wgpu::CreateBlasDescriptor {
+                    label: Some("scene3d.pt_blas"),
+                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                },
+                wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size_desc.clone()] },
+            );
+            self.blases.insert(
+                mesh_id,
+                MeshBlas {
+                    blas,
+                    size_desc,
+                    is_opaque,
+                    pool_generation: pool.generation,
+                    version: slice.version,
+                    write_seq: slice.write_seq,
+                },
+            );
+            dirty.push(mesh_id);
         }
+        dirty
+    }
 
-        // 3. 找出需要新建或按帧更新的动画节点 BLAS（ALLOW_UPDATE + PreferUpdate）
-        let mut dirty_anim_blases: Vec<NodeId> = Vec::new();
-        for (&node_id, &is_opaque) in &anim_node_opaque {
+    /// 新建变了的动画节点 BLAS（ALLOW_UPDATE + PreferUpdate）；这一帧算过变形的都要更新
+    fn refresh_anim_blases(&mut self, device: &wgpu::Device, pool: &GeometryPool, opaque: &Opacity, deform_ran: bool) -> Vec<NodeId> {
+        let mut dirty = Vec::new();
+        for (&node_id, &is_opaque) in &opaque.anim_nodes {
             let Some(&anim) = pool.anim_slices.get(&node_id) else { continue };
             let recreate = self.anim_blases.get(&node_id).is_none_or(|b| {
                 b.mesh_id != anim.mesh_id
@@ -235,18 +225,7 @@ impl AccelState {
                     || b.write_seq != anim.write_seq
             });
             if recreate {
-                let flags = if is_opaque {
-                    wgpu::AccelerationStructureGeometryFlags::OPAQUE
-                } else {
-                    wgpu::AccelerationStructureGeometryFlags::empty()
-                };
-                let size_desc = wgpu::BlasTriangleGeometrySizeDescriptor {
-                    vertex_format: wgpu::VertexFormat::Float32x3,
-                    vertex_count: anim.vertex_count,
-                    index_format: Some(wgpu::IndexFormat::Uint32),
-                    index_count: Some(anim.index_count),
-                    flags,
-                };
+                let size_desc = triangle_size(anim.vertex_count, anim.index_count, is_opaque);
                 let blas = device.create_blas(
                     &wgpu::CreateBlasDescriptor {
                         label: Some("scene3d.pt_anim_blas"),
@@ -268,44 +247,49 @@ impl AccelState {
                         write_seq: anim.write_seq,
                     },
                 );
-                dirty_anim_blases.push(node_id);
-            } else if deform_ran {
-                dirty_anim_blases.push(node_id);
+            }
+            if recreate || deform_ran {
+                dirty.push(node_id);
             }
         }
+        dirty
+    }
 
-        let need_tlas_build = !dirty_static_blases.is_empty()
-            || !dirty_anim_blases.is_empty()
-            || self.last_scene_rev != frame.revision
-            || self.last_pool_gen != pool.generation
-            || self.last_shutter_active != shutter_active
-            || (shutter_active && self.last_motion_gen != motion_gen);
-        if !need_tlas_build {
-            return (false, false);
-        }
-
-        // 4. 收集全部可见实例记录：静止实例进硬件 TLAS，运动实例进轻量运动 BVH（由着色器在连续快门时刻插值求交）
-        let mut tlas_instances: Vec<wgpu::TlasInstance> = Vec::new();
-        let mut record_bytes: Vec<u8> = Vec::new();
+    /// 收集全部可见实例：静止的进硬件 TLAS，运动的进轻量运动 BVH（由着色器在连续快门时刻插值求交）
+    fn collect_instances(
+        &mut self,
+        pool: &GeometryPool,
+        frame: &FrameData,
+        gpu_materials: &HashMap<MaterialId, GpuMaterial>,
+        mat_indices: &HashMap<MaterialId, u32>,
+        shutter_active: bool,
+        prev_transforms: &HashMap<(NodeId, u32), Mat4>,
+        max_instances: u32,
+    ) -> Collected {
         self.emissive_instances.clear();
         self.has_volume_materials = false;
         self.has_sss_materials = false;
-        let max_instances = device.limits().max_tlas_instance_count.min(0x00ff_ffff);
-
-        // 运动实例打包缓冲（仅在快门开启且至少有 1 个运动实例时非空）
-        let mut motion_nodes: Vec<GpuBvhNode> = Vec::new();
-        let mut motion_prims: Vec<u32> = Vec::new();
-        let mut motion_mesh_roots: HashMap<MeshId, (u32, Aabb)> = HashMap::new();
-        let mut moving_tlas_aabbs: Vec<(Aabb, Vec3)> = Vec::new();
-        let mut moving_inst_indices: Vec<u32> = Vec::new();
         if shutter_active {
             self.motion_blas_cache.retain(|id, _| frame.mesh_data.contains_key(id));
         }
-
-        let mut total_inst_idx = 0u32;
+        let mut c = InstanceCollector {
+            frame,
+            prev_transforms: shutter_active.then_some(prev_transforms),
+            motion_blas_cache: &mut self.motion_blas_cache,
+            emissive: &mut self.emissive_instances,
+            next_index: 0,
+            out: Collected::default(),
+        };
+        let mut note_mat = |mat: MaterialId| {
+            if let Some(gm) = gpu_materials.get(&mat) {
+                self.has_volume_materials |= gm.cached.volume.is_some_and(|v| v.density > 1e-6);
+                self.has_sss_materials |= gm.cached.subsurface.is_some_and(|s| s.radius > 1e-5);
+            }
+            mat_indices.get(&mat).copied().unwrap_or(0)
+        };
         for node in &frame.nodes {
             let Some(mesh_id) = node.mesh.or_else(|| node.lods.first().map(|l| l.mesh)) else { continue };
-            let (blas_ref, vertex_offset, index_offset, tri_count, is_anim) =
+            let (blas, vertex_offset, index_offset, tri_count, is_anim) =
                 if let (Some(&anim), Some(ab)) = (pool.anim_slices.get(&node.id), self.anim_blases.get(&node.id)) {
                     (&ab.blas, anim.dst_vertex_offset, anim.index_offset, anim.index_count / 3, true)
                 } else if let (Some(&slice), Some(mb)) = (pool.slices.get(&mesh_id), self.blases.get(&mesh_id)) {
@@ -316,124 +300,31 @@ impl AccelState {
             if tri_count == 0 {
                 continue;
             }
-            let mat_idx = mat_indices.get(&node.mat).copied().unwrap_or(0);
-            if let Some(gm) = gpu_materials.get(&node.mat) {
-                if gm.cached.volume.is_some_and(|v| v.density > 1e-6) {
-                    self.has_volume_materials = true;
-                }
-                if gm.cached.subsurface.is_some_and(|s| s.radius > 1e-5) {
-                    self.has_sss_materials = true;
-                }
-            }
-            // mask 第 1 位（0x02）控制阴影光线是否命中，第 0 位（0x01）控制主/反弹光线
-            let mask: u8 = if node.cast_shadows { 0xFF } else { 0x01 };
-
+            let source = InstanceSource {
+                blas,
+                mesh_id,
+                vertex_offset,
+                index_offset,
+                tri_count,
+                is_anim,
+                mat_id: node.mat,
+                mat_idx: note_mat(node.mat),
+                mask: ray_mask(node.cast_shadows),
+                clippable: node.clippable,
+                motion_key: node.id,
+            };
             let instance_count = if node.instances.is_empty() { 1 } else { node.instances.len() };
             for sub in 0..instance_count {
-                if total_inst_idx >= max_instances {
+                if c.next_index >= max_instances {
                     break;
                 }
-                let (world, inst_color, tile) = if node.instances.is_empty() {
+                let (world, color, tile) = if node.instances.is_empty() {
                     (node.world, [1.0; 4], 0)
                 } else {
                     let inst = &node.instances[sub];
                     (node.world * inst.transform.to_mat4(), inst.color, inst.tile)
                 };
-                if world.inverse().is_none() {
-                    continue;
-                }
-                let prev_world = if shutter_active {
-                    prev_transforms.get(&(node.id, sub as u32)).copied().unwrap_or(world)
-                } else {
-                    world
-                };
-                let has_motion = shutter_active && mat4_differs(prev_world, world);
-
-                let inst_idx = total_inst_idx;
-                total_inst_idx += 1;
-
-                let mut blas_root = 0u32;
-                if has_motion {
-                    // 运动实例：不放入静态硬件 TLAS，改入运动专用 BVH 并在着色器按采样时刻连续插值
-                    let local_aabb = if is_anim {
-                        let base_bounds = frame
-                            .mesh_data
-                            .get(&mesh_id)
-                            .map_or(Aabb::new(Vec3::splat(-1.0), Vec3::splat(1.0)), |(_, _, d)| d.bounds);
-                        let local = pad_aabb(base_bounds, 0.5);
-                        blas_root = motion_nodes.len() as u32;
-                        motion_nodes.push(GpuBvhNode {
-                            aabb_min: local.min.to_array(),
-                            left: 0,
-                            aabb_max: local.max.to_array(),
-                            right: 0,
-                            first_prim: 0,
-                            prim_count: tri_count,
-                            flags: BVH_LEAF_LINEAR,
-                            _pad: 0,
-                        });
-                        local
-                    } else if let Some(&(root, local)) = motion_mesh_roots.get(&mesh_id) {
-                        blas_root = root;
-                        local
-                    } else if let Some(&(ver, seq, ref data)) = frame.mesh_data.get(&mesh_id) {
-                        let stale = self
-                            .motion_blas_cache
-                            .get(&mesh_id)
-                            .is_none_or(|b| b.version != ver || b.write_seq != seq);
-                        if stale {
-                            self.motion_blas_cache.insert(mesh_id, build_mesh_blas(ver, seq, data));
-                        }
-                        let cached = &self.motion_blas_cache[&mesh_id];
-                        let node_base = motion_nodes.len() as u32;
-                        let prim_base = motion_prims.len() as u32;
-                        for n in &cached.nodes {
-                            let mut shifted = *n;
-                            if shifted.prim_count == 0 {
-                                shifted.left += node_base;
-                                shifted.right += node_base;
-                            } else if shifted.flags == BVH_LEAF_INDEXED {
-                                shifted.first_prim += prim_base;
-                            }
-                            motion_nodes.push(shifted);
-                        }
-                        motion_prims.extend_from_slice(&cached.prims);
-                        motion_mesh_roots.insert(mesh_id, (node_base, cached.local_aabb));
-                        blas_root = node_base;
-                        cached.local_aabb
-                    } else {
-                        Aabb::new(Vec3::splat(-1.0), Vec3::splat(1.0))
-                    };
-                    let swept = swept_world_aabb(local_aabb, prev_world, world, true);
-                    moving_tlas_aabbs.push((swept, swept.center()));
-                    moving_inst_indices.push(inst_idx);
-                } else {
-                    tlas_instances.push(wgpu::TlasInstance::new(blas_ref, mat4_to_row_major_3x4(world), inst_idx, mask));
-                }
-
-                push_instance_record(
-                    &mut record_bytes,
-                    vertex_offset,
-                    index_offset,
-                    mat_idx,
-                    u32::from(mask),
-                    blas_root,
-                    tri_count,
-                    node.clippable,
-                    tile,
-                    world,
-                    prev_world,
-                    has_motion,
-                    inst_color,
-                );
-                self.emissive_instances.push(EmissiveInstanceRef {
-                    inst_idx,
-                    mesh_id,
-                    mat_id: node.mat,
-                    mat_idx,
-                    tri_count,
-                    world,
-                });
+                c.add(&source, sub as u32, world, color, tile);
             }
         }
         // 展开独立实例批次进顶层加速结构（TLAS / 运动 BVH）
@@ -446,244 +337,379 @@ impl AccelState {
             if tri_count == 0 {
                 continue;
             }
-            let mat_idx = mat_indices.get(&batch.mat).copied().unwrap_or(0);
-            if let Some(gm) = gpu_materials.get(&batch.mat) {
-                if gm.cached.volume.is_some_and(|v| v.density > 1e-6) {
-                    self.has_volume_materials = true;
-                }
-                if gm.cached.subsurface.is_some_and(|s| s.radius > 1e-5) {
-                    self.has_sss_materials = true;
-                }
-            }
-            let mask: u8 = if batch.cast_shadows { 0xFF } else { 0x01 };
-            let synth_node = NodeId(batch.id.0 | INSTANCE_BATCH_ID_BIT);
+            let source = InstanceSource {
+                blas: &mb.blas,
+                mesh_id,
+                vertex_offset: slice.vertex_offset,
+                index_offset: slice.index_offset,
+                tri_count,
+                is_anim: false,
+                mat_id: batch.mat,
+                mat_idx: note_mat(batch.mat),
+                mask: ray_mask(batch.cast_shadows),
+                clippable: batch.clippable,
+                motion_key: NodeId(batch.id.0 | INSTANCE_BATCH_ID_BIT),
+            };
             for (sub, tf) in batch.transforms.iter().enumerate() {
-                if total_inst_idx >= max_instances {
+                if c.next_index >= max_instances {
                     break;
                 }
-                let world = tf.to_mat4();
-                if world.inverse().is_none() {
-                    continue;
-                }
-                let prev_world = if shutter_active {
-                    prev_transforms.get(&(synth_node, sub as u32)).copied().unwrap_or(world)
-                } else {
-                    world
-                };
-                let has_motion = shutter_active && mat4_differs(prev_world, world);
-
-                let inst_idx = total_inst_idx;
-                total_inst_idx += 1;
-
-                let mut blas_root = 0u32;
-                if has_motion {
-                    let local_aabb = if let Some(&(root, local)) = motion_mesh_roots.get(&mesh_id) {
-                        blas_root = root;
-                        local
-                    } else if let Some(&(ver, seq, ref data)) = frame.mesh_data.get(&mesh_id) {
-                        let stale = self
-                            .motion_blas_cache
-                            .get(&mesh_id)
-                            .is_none_or(|b| b.version != ver || b.write_seq != seq);
-                        if stale {
-                            self.motion_blas_cache.insert(mesh_id, build_mesh_blas(ver, seq, data));
-                        }
-                        let cached = &self.motion_blas_cache[&mesh_id];
-                        let node_base = motion_nodes.len() as u32;
-                        let prim_base = motion_prims.len() as u32;
-                        for n in &cached.nodes {
-                            let mut shifted = *n;
-                            if shifted.prim_count == 0 {
-                                shifted.left += node_base;
-                                shifted.right += node_base;
-                            } else if shifted.flags == BVH_LEAF_INDEXED {
-                                shifted.first_prim += prim_base;
-                            }
-                            motion_nodes.push(shifted);
-                        }
-                        motion_prims.extend_from_slice(&cached.prims);
-                        motion_mesh_roots.insert(mesh_id, (node_base, cached.local_aabb));
-                        blas_root = node_base;
-                        cached.local_aabb
-                    } else {
-                        Aabb::new(Vec3::splat(-1.0), Vec3::splat(1.0))
-                    };
-                    let swept = swept_world_aabb(local_aabb, prev_world, world, true);
-                    moving_tlas_aabbs.push((swept, swept.center()));
-                    moving_inst_indices.push(inst_idx);
-                } else {
-                    tlas_instances.push(wgpu::TlasInstance::new(&mb.blas, mat4_to_row_major_3x4(world), inst_idx, mask));
-                }
-
-                push_instance_record(
-                    &mut record_bytes,
-                    slice.vertex_offset,
-                    slice.index_offset,
-                    mat_idx,
-                    u32::from(mask),
-                    blas_root,
-                    tri_count,
-                    batch.clippable,
-                    0,
-                    world,
-                    prev_world,
-                    has_motion,
-                    [1.0; 4],
-                );
-                self.emissive_instances.push(EmissiveInstanceRef {
-                    inst_idx,
-                    mesh_id,
-                    mat_id: batch.mat,
-                    mat_idx,
-                    tri_count,
-                    world,
-                });
+                c.add(&source, sub as u32, tf.to_mat4(), [1.0; 4], 0);
             }
         }
-        self.has_moving_instances = !moving_tlas_aabbs.is_empty();
+        let out = c.out;
+        self.has_moving_instances = !out.motion.aabbs.is_empty();
+        out
+    }
 
-        let mut rebind = false;
-        let needed_tlas = (tlas_instances.len() as u32).max(1);
-        if needed_tlas > self.tlas_capacity {
-            let next_cap = needed_tlas.next_power_of_two().min(max_instances.max(1));
+    /// 把静止实例填进 TLAS，不够大就换一个。返回换过没有
+    fn fill_tlas(&mut self, device: &wgpu::Device, instances: &[wgpu::TlasInstance], max_instances: u32) -> bool {
+        let needed = (instances.len() as u32).max(1);
+        let grow = needed > self.tlas_capacity;
+        if grow {
+            let next_cap = needed.next_power_of_two().min(max_instances.max(1));
             self.tlas = create_tlas(device, next_cap);
             self.tlas_capacity = next_cap;
-            rebind = true;
         }
-
         if let Some(slots) = self.tlas.get_mut_slice(0..self.tlas_capacity as usize) {
             for (i, slot) in slots.iter_mut().enumerate() {
-                *slot = tlas_instances.get(i).cloned();
+                *slot = instances.get(i).cloned();
             }
         }
+        grow
+    }
 
-        // 若存在运动实例，构建并上传运动专用 TLAS + BLAS
-        if moving_tlas_aabbs.is_empty() {
+    /// 若存在运动实例，构建并上传运动专用 TLAS + BLAS。返回缓冲换过没有
+    fn upload_motion(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, motion: MotionInstances) -> bool {
+        let MotionInstances { mut nodes, mut prims, aabbs, inst_indices, .. } = motion;
+        if aabbs.is_empty() {
             self.motion_tlas_root = u32::MAX;
-        } else {
-            let tlas_node_base = motion_nodes.len() as u32;
-            let tlas_prim_base = motion_prims.len() as u32;
-            let (mut tlas_nodes, tlas_prims_local) = build_sah_bvh(&moving_tlas_aabbs, 1);
-            for n in &mut tlas_nodes {
-                if n.prim_count == 0 {
-                    n.left += tlas_node_base;
-                    n.right += tlas_node_base;
-                } else {
-                    n.first_prim += tlas_prim_base;
-                }
-            }
-            motion_nodes.extend(tlas_nodes);
-            for local_i in tlas_prims_local {
-                motion_prims.push(moving_inst_indices[local_i as usize]);
-            }
-            self.motion_tlas_root = tlas_node_base;
-
-            let mut node_bytes = Vec::with_capacity(motion_nodes.len() * BVH_NODE_STRIDE as usize);
-            for n in &motion_nodes {
-                n.write_bytes(&mut node_bytes);
-            }
-            let mut prim_bytes = Vec::with_capacity(motion_prims.len() * 4);
-            for p in &motion_prims {
-                prim_bytes.extend_from_slice(&p.to_ne_bytes());
-            }
-            if node_bytes.len() < BVH_NODE_STRIDE as usize {
-                node_bytes.resize(BVH_NODE_STRIDE as usize, 0);
-            }
-            if prim_bytes.len() < 16 {
-                prim_bytes.resize(16, 0);
-            }
-            if node_bytes.len() as u64 > self.motion_nodes_capacity {
-                let next_cap = (node_bytes.len() as u64).next_power_of_two().max(BVH_NODE_STRIDE * 32);
-                self.motion_bvh_nodes_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("scene3d.pt_hw_motion_bvh_nodes"),
-                    size: next_cap,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.motion_nodes_capacity = next_cap;
-                rebind = true;
-            }
-            queue.write_buffer(&self.motion_bvh_nodes_buf, 0, &node_bytes);
-            if prim_bytes.len() as u64 > self.motion_prims_capacity {
-                let next_cap = (prim_bytes.len() as u64).next_power_of_two().max(128);
-                self.motion_bvh_prims_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("scene3d.pt_hw_motion_bvh_prims"),
-                    size: next_cap,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.motion_prims_capacity = next_cap;
-                rebind = true;
-            }
-            queue.write_buffer(&self.motion_bvh_prims_buf, 0, &prim_bytes);
+            return false;
         }
+        let tlas_node_base = nodes.len() as u32;
+        let tlas_prim_base = prims.len() as u32;
+        let (mut tlas_nodes, tlas_prims_local) = build_sah_bvh(&aabbs, 1);
+        for n in &mut tlas_nodes {
+            if n.prim_count == 0 {
+                n.left += tlas_node_base;
+                n.right += tlas_node_base;
+            } else {
+                n.first_prim += tlas_prim_base;
+            }
+        }
+        nodes.extend(tlas_nodes);
+        for local_i in tlas_prims_local {
+            prims.push(inst_indices[local_i as usize]);
+        }
+        self.motion_tlas_root = tlas_node_base;
 
+        let mut node_bytes = Vec::with_capacity(nodes.len() * BVH_NODE_STRIDE as usize);
+        for n in &nodes {
+            n.write_bytes(&mut node_bytes);
+        }
+        let mut prim_bytes = Vec::with_capacity(prims.len() * 4);
+        for p in &prims {
+            prim_bytes.extend_from_slice(&p.to_ne_bytes());
+        }
+        if node_bytes.len() < BVH_NODE_STRIDE as usize {
+            node_bytes.resize(BVH_NODE_STRIDE as usize, 0);
+        }
+        if prim_bytes.len() < 16 {
+            prim_bytes.resize(16, 0);
+        }
+        let nodes_grown = write_growing(
+            device,
+            queue,
+            "scene3d.pt_hw_motion_bvh_nodes",
+            &mut self.motion_bvh_nodes_buf,
+            &mut self.motion_nodes_capacity,
+            &node_bytes,
+            BVH_NODE_STRIDE * 32,
+        );
+        let prims_grown = write_growing(
+            device,
+            queue,
+            "scene3d.pt_hw_motion_bvh_prims",
+            &mut self.motion_bvh_prims_buf,
+            &mut self.motion_prims_capacity,
+            &prim_bytes,
+            128,
+        );
+        nodes_grown || prims_grown
+    }
+
+    /// 上传实例记录。返回缓冲换过没有
+    fn upload_records(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut record_bytes: Vec<u8>) -> bool {
         if record_bytes.is_empty() {
             record_bytes.resize(INSTANCE_RECORD_STRIDE as usize, 0);
         }
-        let needed_bytes = record_bytes.len() as u64;
-        if needed_bytes > self.instance_capacity {
-            let next_cap = needed_bytes.next_power_of_two().max(INSTANCE_RECORD_STRIDE * 16);
-            self.instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("scene3d.pt_instances"),
-                size: next_cap,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.instance_capacity = next_cap;
-            rebind = true;
-        }
-        queue.write_buffer(&self.instance_buf, 0, &record_bytes);
-
-        // 5. 在当帧 CommandEncoder 里一次性构建/更新变动的静态 BLAS、动画 BLAS 与 TLAS
-        let mut blas_entries: Vec<wgpu::BlasBuildEntry<'_>> =
-            Vec::with_capacity(dirty_static_blases.len() + dirty_anim_blases.len());
-        for id in &dirty_static_blases {
-            if let (Some(slice), Some(mb)) = (pool.slices.get(id), self.blases.get(id)) {
-                blas_entries.push(wgpu::BlasBuildEntry {
-                    blas: &mb.blas,
-                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
-                        size: &mb.size_desc,
-                        vertex_buffer: &pool.vertex_buf,
-                        first_vertex: slice.vertex_offset,
-                        vertex_stride: POOL_VERTEX_STRIDE,
-                        index_buffer: Some(&pool.index_buf),
-                        first_index: Some(slice.index_offset),
-                        transform_buffer: None,
-                        transform_buffer_offset: None,
-                    }]),
-                });
-            }
-        }
-        for node_id in &dirty_anim_blases {
-            if let (Some(anim), Some(ab)) = (pool.anim_slices.get(node_id), self.anim_blases.get(node_id)) {
-                blas_entries.push(wgpu::BlasBuildEntry {
-                    blas: &ab.blas,
-                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
-                        size: &ab.size_desc,
-                        vertex_buffer: &pool.vertex_buf,
-                        first_vertex: anim.dst_vertex_offset,
-                        vertex_stride: POOL_VERTEX_STRIDE,
-                        index_buffer: Some(&pool.index_buf),
-                        first_index: Some(anim.index_offset),
-                        transform_buffer: None,
-                        transform_buffer_offset: None,
-                    }]),
-                });
-            }
-        }
-
-        encoder.build_acceleration_structures(blas_entries.iter(), [&self.tlas]);
-
-        self.last_scene_rev = frame.revision;
-        self.last_pool_gen = pool.generation;
-        self.last_shutter_active = shutter_active;
-        self.last_motion_gen = motion_gen;
-        if rebind {
-            self.bind_generation = self.bind_generation.wrapping_add(1).max(1);
-        }
-        (rebind, true)
+        write_growing(
+            device,
+            queue,
+            "scene3d.pt_instances",
+            &mut self.instance_buf,
+            &mut self.instance_capacity,
+            &record_bytes,
+            INSTANCE_RECORD_STRIDE * 16,
+        )
     }
+
+    /// 在当帧 CommandEncoder 里一次性构建/更新变动的静态 BLAS、动画 BLAS 与 TLAS
+    fn encode_builds(&self, encoder: &mut wgpu::CommandEncoder, pool: &GeometryPool, dirty_static: &[MeshId], dirty_anim: &[NodeId]) {
+        let mut entries: Vec<wgpu::BlasBuildEntry<'_>> = Vec::with_capacity(dirty_static.len() + dirty_anim.len());
+        for id in dirty_static {
+            if let (Some(slice), Some(mb)) = (pool.slices.get(id), self.blases.get(id)) {
+                entries.push(build_entry(pool, &mb.blas, &mb.size_desc, slice.vertex_offset, slice.index_offset));
+            }
+        }
+        for node_id in dirty_anim {
+            if let (Some(anim), Some(ab)) = (pool.anim_slices.get(node_id), self.anim_blases.get(node_id)) {
+                entries.push(build_entry(pool, &ab.blas, &ab.size_desc, anim.dst_vertex_offset, anim.index_offset));
+            }
+        }
+        encoder.build_acceleration_structures(entries.iter(), [&self.tlas]);
+    }
+}
+
+/// 静态网格和动画节点各自能不能标成不透明（Mask/Blend/透射以及启用剖切时的可剖切几何均不设 OPAQUE，以便进入候选循环过滤）
+#[derive(Default)]
+struct Opacity {
+    meshes: HashMap<MeshId, bool>,
+    anim_nodes: HashMap<NodeId, bool>,
+}
+
+impl Opacity {
+    fn collect(pool: &GeometryPool, frame: &FrameData, gpu_materials: &HashMap<MaterialId, GpuMaterial>) -> Self {
+        let has_clip = !frame.clip_planes.is_empty();
+        let is_opaque = |clippable: bool, mat: MaterialId| {
+            !(has_clip && clippable)
+                && gpu_materials
+                    .get(&mat)
+                    .is_none_or(|gm| matches!(gm.cached.alpha_mode, AlphaMode::Opaque) && gm.cached.transmission <= 0.001)
+        };
+        let mut out = Self::default();
+        for node in &frame.nodes {
+            let Some(mesh_id) = node.mesh.or_else(|| node.lods.first().map(|l| l.mesh)) else { continue };
+            let opaque = is_opaque(node.clippable, node.mat);
+            if pool.anim_slices.contains_key(&node.id) {
+                out.anim_nodes.insert(node.id, opaque);
+            } else if pool.slices.contains_key(&mesh_id) {
+                out.meshes.entry(mesh_id).and_modify(|v| *v &= opaque).or_insert(opaque);
+            }
+        }
+        for batch in &frame.instance_batches {
+            if pool.slices.contains_key(&batch.mesh) {
+                let opaque = is_opaque(batch.clippable, batch.mat);
+                out.meshes.entry(batch.mesh).and_modify(|v| *v &= opaque).or_insert(opaque);
+            }
+        }
+        out
+    }
+}
+
+/// 收集出来、等着上传的实例
+#[derive(Default)]
+struct Collected {
+    tlas: Vec<wgpu::TlasInstance>,
+    record_bytes: Vec<u8>,
+    motion: MotionInstances,
+}
+
+/// 运动实例的打包缓冲（仅在快门开启且至少有 1 个运动实例时非空）
+#[derive(Default)]
+struct MotionInstances {
+    nodes: Vec<GpuBvhNode>,
+    prims: Vec<u32>,
+    mesh_roots: HashMap<MeshId, (u32, Aabb)>,
+    aabbs: Vec<(Aabb, Vec3)>,
+    inst_indices: Vec<u32>,
+}
+
+/// 一个节点或一个批次的各实例共有的部分
+struct InstanceSource<'a> {
+    blas: &'a wgpu::Blas,
+    mesh_id: MeshId,
+    vertex_offset: u32,
+    index_offset: u32,
+    tri_count: u32,
+    is_anim: bool,
+    mat_id: MaterialId,
+    mat_idx: u32,
+    mask: u8,
+    clippable: bool,
+    /// 上一帧的变换按它和实例序号找
+    motion_key: NodeId,
+}
+
+struct InstanceCollector<'a> {
+    frame: &'a FrameData,
+    /// 开了快门才有
+    prev_transforms: Option<&'a HashMap<(NodeId, u32), Mat4>>,
+    motion_blas_cache: &'a mut HashMap<MeshId, CachedMeshBlas>,
+    emissive: &'a mut Vec<EmissiveInstanceRef>,
+    next_index: u32,
+    out: Collected,
+}
+
+impl InstanceCollector<'_> {
+    /// 记下一个实例；变换不可逆的跳过
+    fn add(&mut self, source: &InstanceSource<'_>, sub: u32, world: Mat4, color: [f32; 4], tile: u16) {
+        if world.inverse().is_none() {
+            return;
+        }
+        let prev_world = self.prev_transforms.and_then(|prev| prev.get(&(source.motion_key, sub))).copied().unwrap_or(world);
+        let has_motion = self.prev_transforms.is_some() && mat4_differs(prev_world, world);
+        let inst_idx = self.next_index;
+        self.next_index += 1;
+
+        let mut blas_root = 0u32;
+        if has_motion {
+            // 运动实例：不放入静态硬件 TLAS，改入运动专用 BVH 并在着色器按采样时刻连续插值
+            let (root, local_aabb) = self.motion_root(source);
+            blas_root = root;
+            let swept = swept_world_aabb(local_aabb, prev_world, world, true);
+            self.out.motion.aabbs.push((swept, swept.center()));
+            self.out.motion.inst_indices.push(inst_idx);
+        } else {
+            self.out.tlas.push(wgpu::TlasInstance::new(source.blas, mat4_to_row_major_3x4(world), inst_idx, source.mask));
+        }
+        push_instance_record(
+            &mut self.out.record_bytes,
+            source.vertex_offset,
+            source.index_offset,
+            source.mat_idx,
+            u32::from(source.mask),
+            blas_root,
+            source.tri_count,
+            source.clippable,
+            tile,
+            world,
+            prev_world,
+            has_motion,
+            color,
+        );
+        self.emissive.push(EmissiveInstanceRef {
+            inst_idx,
+            mesh_id: source.mesh_id,
+            mat_id: source.mat_id,
+            mat_idx: source.mat_idx,
+            tri_count: source.tri_count,
+            world,
+        });
+    }
+
+    /// 运动实例在运动 BVH 里的根节点和局部包围盒；同一个网格只放一份
+    fn motion_root(&mut self, source: &InstanceSource<'_>) -> (u32, Aabb) {
+        let unit = Aabb::new(Vec3::splat(-1.0), Vec3::splat(1.0));
+        let motion = &mut self.out.motion;
+        if source.is_anim {
+            let base_bounds = self.frame.mesh_data.get(&source.mesh_id).map_or(unit, |(_, _, d)| d.bounds);
+            let local = pad_aabb(base_bounds, 0.5);
+            let root = motion.nodes.len() as u32;
+            motion.nodes.push(GpuBvhNode {
+                aabb_min: local.min.to_array(),
+                left: 0,
+                aabb_max: local.max.to_array(),
+                right: 0,
+                first_prim: 0,
+                prim_count: source.tri_count,
+                flags: BVH_LEAF_LINEAR,
+                _pad: 0,
+            });
+            return (root, local);
+        }
+        if let Some(&found) = motion.mesh_roots.get(&source.mesh_id) {
+            return found;
+        }
+        let Some(&(ver, seq, ref data)) = self.frame.mesh_data.get(&source.mesh_id) else { return (0, unit) };
+        let stale = self.motion_blas_cache.get(&source.mesh_id).is_none_or(|b| b.version != ver || b.write_seq != seq);
+        if stale {
+            self.motion_blas_cache.insert(source.mesh_id, build_mesh_blas(ver, seq, data));
+        }
+        let cached = &self.motion_blas_cache[&source.mesh_id];
+        let node_base = motion.nodes.len() as u32;
+        let prim_base = motion.prims.len() as u32;
+        for n in &cached.nodes {
+            let mut shifted = *n;
+            if shifted.prim_count == 0 {
+                shifted.left += node_base;
+                shifted.right += node_base;
+            } else if shifted.flags == BVH_LEAF_INDEXED {
+                shifted.first_prim += prim_base;
+            }
+            motion.nodes.push(shifted);
+        }
+        motion.prims.extend_from_slice(&cached.prims);
+        let found = (node_base, cached.local_aabb);
+        motion.mesh_roots.insert(source.mesh_id, found);
+        found
+    }
+}
+
+/// 第 1 位（0x02）控制阴影光线是否命中，第 0 位（0x01）控制主/反弹光线
+fn ray_mask(cast_shadows: bool) -> u8 {
+    if cast_shadows { 0xFF } else { 0x01 }
+}
+
+fn triangle_size(vertex_count: u32, index_count: u32, is_opaque: bool) -> wgpu::BlasTriangleGeometrySizeDescriptor {
+    wgpu::BlasTriangleGeometrySizeDescriptor {
+        vertex_format: wgpu::VertexFormat::Float32x3,
+        vertex_count,
+        index_format: Some(wgpu::IndexFormat::Uint32),
+        index_count: Some(index_count),
+        flags: if is_opaque {
+            wgpu::AccelerationStructureGeometryFlags::OPAQUE
+        } else {
+            wgpu::AccelerationStructureGeometryFlags::empty()
+        },
+    }
+}
+
+fn build_entry<'a>(
+    pool: &'a GeometryPool,
+    blas: &'a wgpu::Blas,
+    size: &'a wgpu::BlasTriangleGeometrySizeDescriptor,
+    first_vertex: u32,
+    first_index: u32,
+) -> wgpu::BlasBuildEntry<'a> {
+    wgpu::BlasBuildEntry {
+        blas,
+        geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+            size,
+            vertex_buffer: &pool.vertex_buf,
+            first_vertex,
+            vertex_stride: POOL_VERTEX_STRIDE,
+            index_buffer: Some(&pool.index_buf),
+            first_index: Some(first_index),
+            transform_buffer: None,
+            transform_buffer_offset: None,
+        }]),
+    }
+}
+
+/// 写进存储缓冲，不够大就换一个（按 2 的幂，至少 `min_capacity`）。返回换过没有
+fn write_growing(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &'static str,
+    buffer: &mut wgpu::Buffer,
+    capacity: &mut u64,
+    bytes: &[u8],
+    min_capacity: u64,
+) -> bool {
+    let needed = bytes.len() as u64;
+    let grow = needed > *capacity;
+    if grow {
+        *capacity = needed.next_power_of_two().max(min_capacity);
+        *buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: *capacity,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+    }
+    queue.write_buffer(buffer, 0, bytes);
+    grow
 }
 
 fn create_tlas(device: &wgpu::Device, max_instances: u32) -> wgpu::Tlas {

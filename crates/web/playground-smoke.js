@@ -1,9 +1,12 @@
-// 构建 studio.sh 后，在组件站执行。使用独立会话以免影响个人草稿。
+// 构建 playground.sh 后，在组件站执行。使用独立会话以免影响个人草稿。
 async page => {
     const q = selector => page.locator(selector);
     const wait = text => page.waitForFunction(t => document.querySelector("[data-aureole-tree]")?.textContent.includes(t),text,{timeout:5000});
     await page.setViewportSize({width:1376,height:868});
-    await page.goto(new URL("./",page.url()).href);
+    // 保留单文件入口和站点的部署子目录，只清除当前示例。
+    const entry = new URL(page.url());
+    entry.hash = "";
+    await page.goto(entry.href);
     await wait("Pressed 0 times");
     const button = async () => {
         const r = await q("canvas").boundingBox();
@@ -62,11 +65,26 @@ async page => {
     await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
     await step(-69,0,3);
     await step(69,0,4);
+    // 扩宽后的末段应填满余宽。点击最右侧，再用方向键从最后一段回到第一段。
+    await q('[data-kind="segmented"]').click();
+    await wait("View: Month");
+    const code = await q("#code").inputValue();
+    await q("#code").fill(code.replace("])", "], width: 300)").replace("View:", "Wide:"));
+    await q("#code").press("Control+Enter");
+    await wait("Wide: Month");
+    const bar = await q("canvas").boundingBox();
+    const hitSegment = async dx => page.mouse.click(bar.x+bar.width/2+dx,bar.y+bar.height/2-15);
+    await hitSegment(-143);
+    await wait("Wide: Day");
+    await hitSegment(143);
+    await wait("Wide: Month");
+    await page.keyboard.press("ArrowRight");
+    await wait("Wide: Day");
     await page.setViewportSize({width:375,height:740});
     await q("#menu").click();
     await q("#search").fill("switch");
     await q('[data-kind="switch"]').click();
     await wait("Sync is on");
     if (await page.evaluate(()=>document.documentElement.scrollWidth > innerWidth)) throw Error("页面横向溢出");
-    return { samples:ids.length, recovered:true, sourceLocation:true, numberField:true, mobile:true };
+    return { samples:ids.length, recovered:true, sourceLocation:true, numberField:true, segmented:true, mobile:true };
 }

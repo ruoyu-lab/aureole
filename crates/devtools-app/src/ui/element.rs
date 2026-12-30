@@ -1291,10 +1291,11 @@ fn computed_page(model: Model) -> Element {
 }
 
 /// 同一个属性的几种写法合成一行：名字、写在一起的值、各边（展开时一行行列出来）
-const SHORTHANDS: [(&str, [&str; 4]); 7] = [
+const SHORTHANDS: [(&str, [&str; 4]); 8] = [
     ("padding", ["padding_top", "padding_right", "padding_bottom", "padding_left"]),
     ("margin", ["margin_top", "margin_right", "margin_bottom", "margin_left"]),
     ("inset", ["inset_top", "inset_right", "inset_bottom", "inset_left"]),
+    ("radius", ["radius_top_left", "radius_top_right", "radius_bottom_right", "radius_bottom_left"]),
     ("gap", ["gap_y", "gap_x", "", ""]),
     ("transform_origin", ["transform_origin_x", "transform_origin_y", "", ""]),
     ("translation", ["translation_x", "translation_y", "", ""]),
@@ -1332,11 +1333,11 @@ fn computed_list(model: Model) -> Element {
             let mut out: Vec<Computed> = Vec::new();
             for p in d.iter().flat_map(|d| d.props.iter()).filter(|p| p.has_method && (filter.is_empty() || p.name.contains(&filter))) {
                 match shorthand_of(&p.name) {
-                    Some(group) => match out.iter_mut().find(|r| matches!(r, Computed::Group(g, _) if *g == group)) {
+                    Some(group) if p.name != group => match out.iter_mut().find(|r| matches!(r, Computed::Group(g, _) if *g == group)) {
                         Some(Computed::Group(_, members)) => members.push(p.name.clone()),
                         _ => out.push(Computed::Group(group, vec![p.name.clone()])),
                     },
-                    None => out.push(Computed::Prop(p.name.clone())),
+                    _ => out.push(Computed::Prop(p.name.clone())),
                 }
             }
             out

@@ -32,10 +32,16 @@ impl std::error::Error for GlobalShortcutError {}
 
 /// 全局快捷键的句柄（[`global_shortcut`]）
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct GlobalShortcut(u64);
+pub struct GlobalShortcut(u64, std::marker::PhantomData<*const ()>);
 
 /// 登记着的全局快捷键：句柄 → 系统那一侧的编号、回调
-type Registered = std::collections::HashMap<u64, (u32, std::rc::Rc<dyn Fn()>)>;
+struct Registration {
+    id: u32,
+    callback: std::rc::Rc<dyn Fn()>,
+    _cleanup: Option<reactive::CleanupRegistration>,
+}
+
+type Registered = std::collections::HashMap<u64, Registration>;
 
 thread_local! {
     static GLOBAL: std::cell::RefCell<Registered> = std::cell::RefCell::new(Registered::new());
@@ -45,6 +51,7 @@ thread_local! {
 /// 登记一个全局快捷键：应用在后台、窗口不在前面时按下也会调用 `f`（在主线程上）。写法和 [`crate::shortcut`] 一样
 /// （`"CmdOrCtrl+Shift+Space"`、`"Alt+F12"`），按键按它在键盘上的位置认（美式键盘）。在主线程上调用。
 ///
+/// 在作用域内登记的全局快捷键随作用域释放，已经投递的回调也会失效。
 /// 被别的程序占了时是 [`GlobalShortcutError::Taken`]。macOS、Windows、Linux 有；Linux 的 Wayland 上走门户，
 /// 第一次登记时系统弹出窗口让用户确认（GNOME 48 起、KDE 有）。手机上没有
 ///
@@ -66,7 +73,7 @@ pub fn global_shortcut(chord: &str, f: impl Fn() + 'static) -> Result<GlobalShor
     let main = crate::main_thread_sender();
     let on_press: OnGlobalShortcut = Arc::new(move || {
         let _ = main.send(move || {
-            let callback = GLOBAL.with(|global| global.borrow().get(&handle).map(|(_, f)| f.clone()));
+            let callback = GLOBAL.with(|global| global.borrow().get(&handle).map(|entry| entry.callback.clone()));
             if let Some(callback) = callback {
                 callback();
             }
@@ -74,15 +81,25 @@ pub fn global_shortcut(chord: &str, f: impl Fn() + 'static) -> Result<GlobalShor
     });
     let registered = with_backend(|backend| backend.register_global_shortcut(parsed.modifiers(), &key, on_press))
         .unwrap_or_else(|| Err(GlobalShortcutError::Unsupported("没有装上系统那一侧的实现".into())))?;
-    GLOBAL.with(|global| global.borrow_mut().insert(handle, (registered, std::rc::Rc::new(f))));
-    Ok(GlobalShortcut(handle))
+    let shortcut = GlobalShortcut(handle, std::marker::PhantomData);
+    let scope = reactive::Scope::current();
+    let registration = Registration {
+        id: registered,
+        callback: std::rc::Rc::new(move || match scope {
+            Some(scope) => scope.run(&f),
+            None => f(),
+        }),
+        _cleanup: reactive::CleanupRegistration::new(move || shortcut.cancel()),
+    };
+    GLOBAL.with(|global| global.borrow_mut().insert(handle, registration));
+    Ok(shortcut)
 }
 
 impl GlobalShortcut {
     /// 取消；已经取消的不做任何事。在主线程上调用
     pub fn cancel(self) {
-        if let Some((id, _)) = GLOBAL.with(|global| global.borrow_mut().remove(&self.0)) {
-            let _ = with_backend(|backend| backend.unregister_global_shortcut(id));
+        if let Ok(Some(entry)) = GLOBAL.try_with(|global| global.borrow_mut().remove(&self.0)) {
+            let _ = with_backend(|backend| backend.unregister_global_shortcut(entry.id));
         }
     }
 }

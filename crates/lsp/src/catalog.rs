@@ -107,6 +107,7 @@ pub const SHORTHAND_DOCS: &[ExtraPropDoc] = &[
     ExtraPropDoc { name: "full_width", value_hint: "true | false", summary: "设为 `true` 时将宽度展开为 `100%`" },
     ExtraPropDoc { name: "full_height", value_hint: "true | false", summary: "设为 `true` 时将高度展开为 `100%`" },
     ExtraPropDoc { name: "full_size", value_hint: "true | false", summary: "设为 `true` 时将宽与高同时展开为 `100%`" },
+    ExtraPropDoc { name: "radii", value_hint: "<tl> [<tr_bl> [<br> [<bl>]]]", summary: "分别设置四个角的圆角半径（顺序：左上、右上、右下、左下），支持 1～4 个数值" },
     ExtraPropDoc { name: "border", value_hint: "<width> <color>", summary: "同时设置向内绘制的 `border_width` 与 `border_color`（如 `1px $line`）" },
     ExtraPropDoc { name: "margin", value_hint: "<t> [<r> [<b> [<l>]]]", summary: "设置四边外边距，支持 1～4 个长度值" },
     ExtraPropDoc { name: "margin_x", value_hint: "<len>", summary: "同时设置 `margin_left` 与 `margin_right`" },
@@ -193,6 +194,17 @@ pub const POSITION_DOCS: &[StateDoc] = &[
     StateDoc { name: "nth_child", summary: "从 1 开始按顺序匹配，例如 :nth_child(odd)、:nth_child(3n + 1)" },
     StateDoc { name: "nth_last_child", summary: "从末尾开始计数，例如 :nth_last_child(-n + 2) 匹配最后两项" },
 ];
+
+/// 同一节点上的逻辑选择器组。
+pub const GROUP_DOCS: &[StateDoc] = &[
+    StateDoc { name: "is", summary: "匹配任一分支，取全部分支中的最高特异性，如 :is(.hot, button:hover)" },
+    StateDoc { name: "where", summary: "匹配任一分支，不增加特异性，如 :where(.light, .quiet)" },
+    StateDoc { name: "not", summary: "排除匹配任一分支的元素，如 :not(.quiet, :disabled)" },
+];
+
+pub(crate) fn pseudo_docs() -> impl Iterator<Item = &'static StateDoc> {
+    STATE_DOCS.iter().chain(POSITION_DOCS).chain(GROUP_DOCS)
+}
 
 /// `@media` 和 `@container` 响应式条件文档表。
 pub const MEDIA_DOCS: &[MediaDoc] = &[
@@ -372,7 +384,12 @@ pub fn prop_expects_color(prop: &str) -> bool {
 
 /// 判断核心属性的值是否偏向长度/尺寸（用于值补全推荐尺寸令牌与 `calc(...)`）。
 pub fn prop_expects_length(prop: &str) -> bool {
-    matches!(prop, "size" | "margin" | "margin_x" | "margin_y" | "inset" | "inset_x" | "inset_y" | "position" | "radius" | "font_size")
+    matches!(
+        prop,
+        "size" | "margin" | "margin_x" | "margin_y" | "inset" | "inset_x" | "inset_y" | "position"
+            | "radius" | "radii" | "radius_top_left" | "radius_top_right" | "radius_bottom_right"
+            | "radius_bottom_left" | "font_size"
+    )
         || schema::prop_spec(prop).is_some_and(|s| matches!(s.kind, PropKind::Length))
 }
 

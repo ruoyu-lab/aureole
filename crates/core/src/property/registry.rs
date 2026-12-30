@@ -28,7 +28,7 @@ use crate::vector::VectorPath;
 pub struct PropId(pub(crate) u16);
 
 impl PropId {
-    /// 注册表里的下标
+    /// 当前构建的注册表下标，只用于内存索引。持久化时用 [`Self::name`]。
     pub const fn index(self) -> usize {
         self.0 as usize
     }
@@ -1389,17 +1389,71 @@ impl Format for crate::accessibility::RangeValue {
     }
 }
 
-/// 曲线：`spring(400ms, 1)`（响应时间、阻尼比）、`tween(300ms, ease_out)`（时长、缓动，循环的接 `forever`、`alternate`）；
+/// 曲线：`spring(400ms, 1)`（响应时间、阻尼比）、`tween(300ms, ease_out)`（时长、缓动，循环的接 `forever`、`alternate`），
+/// 两者都可附带 `delay 80ms`（括号内逗号后或括号后均可）；
 /// 缓动是 `linear`、`ease`、`ease_in`、`ease_out`、`ease_in_out` 或者 `cubic_bezier(0.2, 0, 0, 1)`
 impl Parse for animation::Curve {
     fn parse(text: &str) -> Result<Self, ParseError> {
         use animation::{Easing, Repeat, Spring, Tween};
-        let shape = "曲线（spring(400ms, 1)、tween(300ms, ease_out)）";
-        let (name, inner) = crate::property::text::call(text).ok_or_else(|| invalid(text, shape))?;
+        let shape = "曲线（spring(400ms, 1)、tween(300ms, ease_out)、可选 delay 80ms）";
+        let parse_dur = |t: &str| {
+            let t = t.trim();
+            let (raw, scale) = if let Some(v) = t.strip_suffix("ms") {
+                (v, 1000.0)
+            } else if let Some(v) = t.strip_suffix('s') {
+                (v, 1.0)
+            } else {
+                return Err(invalid(text, shape));
+            };
+            raw.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| std::time::Duration::from_secs_f64(v / scale))
+                .ok_or_else(|| invalid(text, shape))
+        };
+        let parse_delay_token = |t: &str| -> Result<Option<std::time::Duration>, ParseError> {
+            let t = t.trim();
+            if let Some(rest) = t.strip_prefix("delay").filter(|r| r.starts_with(char::is_whitespace)) {
+                return Ok(Some(parse_dur(rest)?));
+            }
+            if let Some(inner) = t.strip_prefix("delay(").and_then(|r| r.strip_suffix(')')) {
+                return Ok(Some(parse_dur(inner)?));
+            }
+            Ok(None)
+        };
+        // 允许尾部写 `spring(400ms, 1) delay 80ms` 或 `tween(300ms, ease_out) delay 80ms`
+        let trimmed = text.trim();
+        let (call_text, mut trailing_delay) = if let Some(close) = trimmed.rfind(')') {
+            let after = trimmed[close + 1..].trim();
+            if after.is_empty() {
+                (trimmed, None)
+            } else if let Some(d) = parse_delay_token(after)? {
+                (&trimmed[..=close], Some(d))
+            } else {
+                return Err(invalid(text, shape));
+            }
+        } else {
+            (trimmed, None)
+        };
+        let (name, inner) = crate::property::text::call(call_text).ok_or_else(|| invalid(text, shape))?;
         let parts = crate::property::text::split_top(inner);
-        let ms = |t: &str| t.trim().strip_suffix("ms").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).map(|v| std::time::Duration::from_secs_f64(v / 1000.0)).ok_or_else(|| invalid(text, shape));
         match (name, &parts[..]) {
-            ("spring", [response, damping]) => Ok(Spring::new(ms(response)?, parse_num(damping, shape)?).into()),
+            ("spring", [response, damping, rest @ ..]) => {
+                let mut delay = trailing_delay.take();
+                for &part in rest {
+                    if let Some(d) = parse_delay_token(part)? && delay.is_none() {
+                        delay = Some(d);
+                    } else {
+                        return Err(invalid(text, shape));
+                    }
+                }
+                let mut spring = Spring::new(parse_dur(response)?, parse_num(damping, shape)?);
+                if let Some(d) = delay {
+                    spring = spring.delay(d);
+                }
+                Ok(spring.into())
+            }
             ("tween", [duration, easing, rest @ ..]) => {
                 let easing = match *easing {
                     "linear" => Easing::Linear,
@@ -1415,15 +1469,25 @@ impl Parse for animation::Curve {
                         Easing::CubicBezier(a, b, c, d)
                     }
                 };
-                let repeat = match rest {
-                    [] => Repeat::Once,
-                    ["forever"] => Repeat::Forever,
-                    ["alternate"] => Repeat::Alternate,
-                    _ => return Err(invalid(text, shape)),
-                };
-                let mut tween = Tween::new(ms(duration)?);
+                let mut repeat = None;
+                let mut delay = trailing_delay.take();
+                for &part in rest {
+                    if part == "forever" && repeat.is_none() {
+                        repeat = Some(Repeat::Forever);
+                    } else if part == "alternate" && repeat.is_none() {
+                        repeat = Some(Repeat::Alternate);
+                    } else if let Some(d) = parse_delay_token(part)? && delay.is_none() {
+                        delay = Some(d);
+                    } else {
+                        return Err(invalid(text, shape));
+                    }
+                }
+                let mut tween = Tween::new(parse_dur(duration)?);
                 tween.easing = easing;
-                tween.repeat = repeat;
+                tween.repeat = repeat.unwrap_or(Repeat::Once);
+                if let Some(d) = delay {
+                    tween = tween.delay(d);
+                }
                 Ok(tween.into())
             }
             _ => Err(invalid(text, shape)),
@@ -1437,7 +1501,13 @@ impl Format for animation::Curve {
         let ms = |d: std::time::Duration| num((d.as_secs_f64() * 1000.0) as f32);
         #[allow(unreachable_patterns, reason = "曲线、缓动以后可能加种类")]
         let _ = match self {
-            Curve::Spring(s) => write!(out, "spring({}ms, {})", ms(s.response), num(s.damping_ratio)),
+            Curve::Spring(s) => {
+                if s.delay.is_zero() {
+                    write!(out, "spring({}ms, {})", ms(s.response), num(s.damping_ratio))
+                } else {
+                    write!(out, "spring({}ms, {}, delay {}ms)", ms(s.response), num(s.damping_ratio), ms(s.delay))
+                }
+            }
             Curve::Tween(t) => {
                 let easing = match t.easing {
                     Easing::Linear => "linear".to_owned(),
@@ -1453,7 +1523,11 @@ impl Format for animation::Curve {
                     Repeat::Forever => ", forever",
                     _ => ", alternate",
                 };
-                write!(out, "tween({}ms, {easing}{repeat})", ms(t.duration))
+                if t.delay.is_zero() {
+                    write!(out, "tween({}ms, {easing}{repeat})", ms(t.duration))
+                } else {
+                    write!(out, "tween({}ms, {easing}{repeat}, delay {}ms)", ms(t.duration), ms(t.delay))
+                }
             }
             other => write!(out, "{other:?}"),
         };
@@ -1566,6 +1640,7 @@ impl PropId {
             Self::PADDING_X => &[Self::PADDING_LEFT, Self::PADDING_RIGHT],
             Self::PADDING_Y => &[Self::PADDING_TOP, Self::PADDING_BOTTOM],
             Self::GAP => &[Self::GAP_X, Self::GAP_Y],
+            Self::RADIUS => &[Self::RADIUS_TOP_LEFT, Self::RADIUS_TOP_RIGHT, Self::RADIUS_BOTTOM_RIGHT, Self::RADIUS_BOTTOM_LEFT],
             _ => std::slice::from_ref(self),
         }
     }
@@ -1591,6 +1666,10 @@ impl PropId {
 
     pub(crate) fn is_spacing(self) -> bool {
         matches!(self, Self::PADDING_LEFT | Self::PADDING_RIGHT | Self::PADDING_TOP | Self::PADDING_BOTTOM | Self::GAP_X | Self::GAP_Y)
+    }
+
+    pub(crate) fn is_radius(self) -> bool {
+        matches!(self, Self::RADIUS_TOP_LEFT | Self::RADIUS_TOP_RIGHT | Self::RADIUS_BOTTOM_RIGHT | Self::RADIUS_BOTTOM_LEFT)
     }
 }
 
@@ -1723,7 +1802,7 @@ pub(crate) fn identity<T>(value: T) -> T {
 ///     dirty: 改了要重做什么（Dirty 的常量，| 连起来）,
 ///     applies: 适用于哪些元素（KindMask 的常量，| 连起来）,
 ///     inherited: 子孙继承,
-///     anim: [插值方式, 停稳的误差, compositor 或 depth] 或者 [],
+///     anim: [独立判别值 => 插值方式, 停稳的误差, compositor 或 depth] 或者 [],
 ///     method: exact（收这个类型）| into（收能转成它的）| manual（没有生成的链式方法）,
 ///     style: 样式对象能设它,
 ///     late: 挂载子元素之后才绑定,
@@ -1742,7 +1821,7 @@ macro_rules! props {
             dirty: $($dirty:ident)|+,
             applies: $($kind:ident)|+,
             inherited: $inherited:literal,
-            anim: [$($anim_kind:ident, $tolerance:literal $(, $anim_flag:ident)*)?],
+            anim: [$($tag:literal => $anim_kind:ident, $tolerance:literal $(, $anim_flag:ident)*)?],
             method: $method:ident,
             style: $style:tt,
             late: $late:literal,
@@ -1795,21 +1874,34 @@ macro_rules! props {
 
             /// 能做动画的属性，配合 [`Element::transition`]、[`Element::exit`] 和时间线（`MotionHandle::animate`）使用。
             /// 由属性表生成：表里写了 `anim` 的属性一个变体，和链式方法同名（蛇形对驼峰：`rotation_x` 是 `RotationX`）。
-            /// 值就是属性的编号（[`Property::id`]）
+            /// 枚举判别值独立于注册表顺序。用 [`Property::id`] 查当前属性，用 [`Property::name`] 保存名称。
             #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
             #[repr(u16)]
             #[non_exhaustive]
             pub enum Property {
                 $($(
                     #[doc = [<property_doc_ $name>]!()]
-                    [<$name:camel>] = { let _ = stringify!($anim_kind); Index::$name as u16 },
+                    [<$name:camel>] = $tag,
                 )?)*
             }
 
             impl Property {
-                /// 属性的编号
+                /// 当前注册表里的编号。不能用枚举的整数值当作表下标。
                 pub const fn id(self) -> PropId {
-                    PropId(self as u16)
+                    match self as u16 {
+                        $($($tag => PropId(Index::$name as u16),)?)*
+                        _ => unreachable!(),
+                    }
+                }
+
+                /// 取属性表中的规范名称，例如 `"width"`。
+                pub fn name(self) -> &'static str {
+                    self.id().name()
+                }
+
+                /// 按规范名称查找可动画的属性。名称未知或属性不可动画时返回 `None`。
+                pub fn from_name(name: &str) -> Option<Self> {
+                    PropId::from_name(name).and_then(Self::from_id)
                 }
 
                 /// 编号对应的能动画的属性；不能动画的属性是 `None`

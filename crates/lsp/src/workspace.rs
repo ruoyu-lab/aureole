@@ -91,6 +91,10 @@ pub struct ResolvedImports {
 #[derive(Default)]
 pub struct Workspace {
     docs: HashMap<String, OpenDoc>,
+    indices: HashMap<String, TextIndex>,
+    // 诊断期间实际访问的路径，包括未找到的文件和磁盘上未打开的中间层。
+    tracking: Option<std::sync::Mutex<HashSet<PathBuf>>>,
+    dependencies: HashMap<String, HashSet<PathBuf>>,
     /// 工作区根目录列表（来自 `initialize`）
     roots: Vec<PathBuf>,
 }
@@ -106,15 +110,24 @@ impl Workspace {
         self.roots = roots;
     }
 
+    /// 工作区根目录列表。
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
     /// 打开文档。
     pub fn open(&mut self, uri: String, language_id: Option<&str>, version: i32, text: String) {
         let kind = DocKind::detect(&uri, language_id);
+        self.dependencies.remove(&uri);
+        self.indices.insert(uri.clone(), TextIndex::new(&text));
         self.docs.insert(uri.clone(), OpenDoc { uri, kind, version, text });
     }
 
     /// 关闭文档。
     pub fn close(&mut self, uri: &str) {
         self.docs.remove(uri);
+        self.indices.remove(uri);
+        self.dependencies.remove(uri);
     }
 
     /// 更新文档全文（或增量变更）。
@@ -128,16 +141,24 @@ impl Workspace {
         let Some(doc) = self.docs.get_mut(uri) else {
             return false;
         };
-        doc.version = version;
+        if version < doc.version { return false; }
+        let idx = self.indices.get_mut(uri).expect("打开的文档有行索引");
         match range {
-            None => doc.text = new_text.to_owned(),
+            None => {
+                *idx = TextIndex::new(new_text);
+                doc.text = new_text.to_owned();
+            }
             Some(r) => {
-                let idx = TextIndex::new(&doc.text);
+                if r.end < r.start { return false; }
                 let start = idx.offset_at(&doc.text, r.start);
-                let end = idx.offset_at(&doc.text, r.end).max(start);
+                let end = idx.offset_at(&doc.text, r.end);
+                if end < start { return false; }
+                idx.replace(start, end, new_text);
                 doc.text.replace_range(start..end, new_text);
             }
         }
+        doc.version = version;
+        self.dependencies.remove(uri);
         true
     }
 
@@ -151,6 +172,24 @@ impl Workspace {
         self.docs.keys().cloned().collect()
     }
 
+    pub(crate) fn diagnose_tracked(&mut self, uri: &str) -> Option<(i32, Vec<crate::diagnostics::LspDiagnostic>)> {
+        let doc = self.docs.get(uri)?;
+        self.tracking = Some(Default::default());
+        let diagnostics = crate::diagnostics::diagnose(self, uri, doc.kind, &doc.text);
+        let used = self.tracking.take().unwrap().into_inner().unwrap();
+        self.dependencies.insert(uri.to_owned(), used);
+        Some((doc.version, diagnostics))
+    }
+
+    pub(crate) fn affected(&self, changed: &str) -> Vec<String> {
+        let path = uri_to_path(changed);
+        self.docs.values()
+            .filter(|doc| doc.uri != changed && doc.kind != DocKind::Other)
+            .filter(|doc| self.dependencies.get(&doc.uri).is_none_or(|used|
+                path.as_ref().is_none_or(|p| used.contains(p))))
+            .map(|doc| doc.uri.clone()).collect()
+    }
+
     /// 读取指定 URI 对应的文本（优先取内存已打开缓冲，其次回退磁盘文件）。
     pub fn read_text(&self, uri: &str) -> Option<String> {
         if let Some(doc) = self.docs.get(uri) {
@@ -162,6 +201,9 @@ impl Workspace {
 
     /// 读取指定路径对应的文本（优先匹配内存中打开的同一文件，再读磁盘）。
     pub fn read_path(&self, path: &Path) -> Option<(String, String)> {
+        if let Some(tracking) = &self.tracking {
+            tracking.lock().unwrap().insert(path.to_path_buf());
+        }
         let uri = path_to_uri(path);
         if let Some(doc) = self.docs.get(&uri) {
             return Some((uri, doc.text.clone()));
@@ -501,16 +543,18 @@ pub fn collect_sheet_symbols_shifted(
         let mut seen_in_rule = HashSet::new();
         for sel in &rule.selectors {
             for comp in std::iter::once(&sel.head).chain(sel.rest.iter().map(|(_, c)| c)) {
-                for cls in &comp.classes {
-                    if seen_in_rule.insert(cls.clone()) {
-                        class_defs.entry(cls.clone()).or_default().push(SymbolDef {
-                            name: cls.clone(),
-                            detail: format_selector(sel),
-                            kind: "class",
-                            location: Location { uri: uri.to_owned(), range },
-                        });
+                comp.visit(&mut |branch| {
+                    for cls in &branch.classes {
+                        if seen_in_rule.insert(cls.clone()) {
+                            class_defs.entry(cls.clone()).or_default().push(SymbolDef {
+                                name: cls.clone(),
+                                detail: format_selector(sel),
+                                kind: "class",
+                                location: Location { uri: uri.to_owned(), range },
+                            });
+                        }
                     }
-                }
+                });
             }
         }
     }
@@ -552,7 +596,17 @@ fn write_compound(c: &markup_syntax::CompoundSelectorIr, out: &mut String) {
         out.push(':');
         out.push_str(st.name());
     }
-    if c.tag.is_none() && c.part.is_none() && c.classes.is_empty() && c.states.is_empty() && c.positions.is_empty() {
+    for group in &c.groups {
+        out.push(':');
+        out.push_str(group.name());
+        out.push('(');
+        for (i, branch) in group.branches().iter().enumerate() {
+            if i > 0 { out.push_str(", "); }
+            write_compound(branch, out);
+        }
+        out.push(')');
+    }
+    if c.tag.is_none() && c.part.is_none() && c.classes.is_empty() && c.states.is_empty() && c.positions.is_empty() && c.groups.is_empty() {
         out.push('*');
     }
 }

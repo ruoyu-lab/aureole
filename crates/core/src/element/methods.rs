@@ -185,6 +185,17 @@ pub trait ElementMethods: Sized {
         self.element(move |el| el.position(x, y))
     }
 
+    /// 同 [`Element::radii`]
+    fn radii(
+        self,
+        top_left: impl IntoProp<f32> + 'static,
+        top_right: impl IntoProp<f32> + 'static,
+        bottom_right: impl IntoProp<f32> + 'static,
+        bottom_left: impl IntoProp<f32> + 'static,
+    ) -> Self {
+        self.element(move |el| el.radii(top_left, top_right, bottom_right, bottom_left))
+    }
+
     /// 同 [`Element::border`]
     fn border<T: Into<Fill> + 'static>(self, width: impl IntoProp<f32> + 'static, color: impl IntoProp<T> + 'static) -> Self {
         self.element(move |el| el.border(width, color))

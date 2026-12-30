@@ -1,10 +1,14 @@
 //! 弹性布局。先解析约束、分配主轴空间，最后才按确定的尺寸递归放置。
 //! 内容的测量、文本基线、合成与取整仍由布局树负责。
 pub(in crate::tree::layout) mod absolute;
+mod arrange;
+mod container;
 mod lines;
+mod measure;
 pub(super) mod reuse;
 pub(in crate::tree::layout) mod stack;
 pub(in crate::tree::layout) mod wrap;
+use container::Container;
 
 use super::{DEFAULT, TreeView, pixels, spacing};
 use crate::layout_types::{
@@ -444,133 +448,27 @@ pub(super) fn solve(
     id: NodeId,
     input: LayoutInput,
 ) -> Option<LayoutOutput> {
-    let parent = view.node(id);
-    let s = &parent.style;
-    let wrap = s.flex_wrap == FlexWrap::Wrap;
-    if !(supported(s) || viewport(view, id))
-        || (!wrap && (s.flex_wrap != FlexWrap::NoWrap || s.align_content != DEFAULT.align_content))
-        || parent.children.is_empty()
-    {
-        return None;
+    let container = Container::resolve(view, id, input)?;
+    if let Some(size) = container.known_size(input) {
+        return Some(LayoutOutput::from_outer_size(size));
     }
-    let axis = Axis {
-        row: match s.flex_direction {
-            FlexDirection::Row => true,
-            FlexDirection::Column => false,
-        },
-    };
-    let env = environment(view, id);
-    let pad = resolved_padding(s, input.parent_size.width, env);
-    let (inset, side) = axis.split(pad.sum_axes());
-    let (main_start, cross_start) = if axis.row {
-        (pad.left, pad.top)
-    } else {
-        (pad.top, pad.left)
-    };
-    let axis_size = |known: Option<f32>, dim: Dimension, parent, lo, hi, pad: f32| -> Option<Option<f32>> {
-        if known.is_some() || input.sizing_mode == SizingMode::ContentSize { return Some(known); }
-        let minimum = limit(lo, parent, 0., env)?.max(pad);
-        let maximum = limit(hi, parent, f32::INFINITY, env)?.max(minimum);
-        let value = match dim.expand() {
-            Dim::Length(v) => Some(v),
-            Dim::Percent(p) => parent.map(|b| b * p),
-            Dim::Calc(handle) => Some(crate::calc::resolve_handle(handle, crate::calc::CalcEnv { basis: parent.unwrap_or_default(), ..env })),
-            _ => None,
-        };
-        Some(value.map(|v| v.clamp(minimum, maximum)))
-    };
-    let mut known = Size {
-        width: axis_size(input.known_dimensions.width, s.size.width, input.parent_size.width, s.min_size.width, s.max_size.width, pad.horizontal_axis_sum())?,
-        height: axis_size(input.known_dimensions.height, s.size.height, input.parent_size.height, s.min_size.height, s.max_size.height, pad.vertical_axis_sum())?,
-    };
-    if let Some(ratio) = s.aspect_ratio.filter(|v| v.is_finite() && *v > 0.) {
-        match (known.width, known.height) {
-            (Some(w), None) => known.height = Some(w / ratio),
-            (None, Some(h)) => known.width = Some(h * ratio),
-            _ => {}
-        }
-    }
-    // 宽高为 auto 时也必须把内容测量结果限制在上下界内，尤其是浮层的限高视口。
-    let min = Size {
-        width: limit(s.min_size.width, input.parent_size.width, 0., env)?.max(pad.horizontal_axis_sum()),
-        height: limit(s.min_size.height, input.parent_size.height, 0., env)?.max(pad.vertical_axis_sum()),
-    };
-    let max = Size {
-        width: limit(s.max_size.width, input.parent_size.width, f32::INFINITY, env)?.max(min.width),
-        height: limit(s.max_size.height, input.parent_size.height, f32::INFINITY, env)?.max(min.height),
-    };
-    known.width = known.width.map(|n| n.clamp(min.width, max.width));
-    known.height = known.height.map(|n| n.clamp(min.height, max.height));
-    let gaps = Size {
-        width: s.gap.width.resolve_or_zero(known.width.map(|v| (v - pad.horizontal_axis_sum()).max(0.)), |h,b| view.resolve_calc(h,b)).max(0.),
-        height: s.gap.height.resolve_or_zero(known.height.map(|v| (v - pad.vertical_axis_sum()).max(0.)), |h,b| view.resolve_calc(h,b)).max(0.),
-    };
-    let gap = axis.split(gaps).0;
+    let Container { axis, wrap, baseline, measuring, pad, known, inset, side, main, cross, gap, cross_gap, justify, .. } = container;
     let (outer_main, outer_cross) = axis.split(known);
-    let main = outer_main.map(|v| v - inset);
-    let cross = outer_cross.map(|v| v - side);
-    if main.is_some_and(|v| v < 0.) || cross.is_some_and(|v| v < 0.) {
-        return None;
-    }
-    let count = parent.children.len();
-    let justify = s.justify_content;
-    let baseline = s.align_items == AlignItems::BASELINE;
-    if baseline && (!axis.row || wrap || cross.is_none() || main.is_none()) {
-        return None;
-    }
-    let align = if baseline {
-        AlignItems::START
-    } else {
-        s.align_items
-    };
-    let measuring = input.run_mode == RunMode::ComputeSize;
-    if measuring && let Some(width) = known.width {
-        if let Some(height) = known.height {
-            return Some(LayoutOutput::from_outer_size(Size { width, height }));
-        }
-        if input.axis == RequestedAxis::Horizontal {
-            return Some(LayoutOutput::from_outer_size(Size { width, height: 0. }));
-        }
-    }
-    let cross_available = match (cross, axis.split(input.available_space).1) {
-        (Some(n), _) => AvailableSpace::Definite(n),
-        (None, AvailableSpace::Definite(n)) => AvailableSpace::Definite((n - side).max(0.)),
-        (_, v) => v,
-    };
-    let mode = s.align_content;
-    let cross_gap = if wrap {
-        axis.split(gaps).1
-    } else {
-        0.
-    };
-
-    let positioned = matches!(s.position, Position::Relative | Position::Absolute);
     if wrap
         && axis.row
         && !baseline
         && matches!(view.node(id).linear_children, super::Children::Wrap(_))
-        && let Some(output) = wrap::solve(
-            view,
-            id,
-            known,
-            pad,
-            gap,
-            cross_gap,
-            cross_available,
-            measuring,
-        )
+        && let Some(output) =
+            wrap::solve(view, id, known, pad, gap, cross_gap, container.cross_available, measuring)
     {
         return Some(output);
     }
-    let mut can_reuse =
-        !measuring && !wrap && axis.row && !baseline && main.is_some() && cross.is_some();
-
     if !measuring && matches!(view.node(id).linear_children, super::Children::Row { .. }) {
         view.node_mut(id).linear_children = super::Children::General;
     }
     if !axis.row
         && !wrap
-        && count >= 2
+        && container.count >= 2
         && let Some(result) = stack::solve(view, id, known, pad, gap, measuring)
     {
         return Some(result);
@@ -585,52 +483,12 @@ pub(super) fn solve(
     }
     let mut anchors = InlineVec::<absolute::Anchor, 2>::new();
     let mut items = InlineVec::<Item, 4>::new();
-    for i in 0..count {
-        let child = view.node(id).children[i];
-        if view.node(child).style.position == Position::Absolute {
-            if !positioned {
-                return None;
-            }
-            if !measuring {
-                let area = Size {
-                    width: known.width?,
-                    height: known.height?,
-                };
-                anchors.push(absolute::resolve(view, child, i as u32, area)?);
-            }
-            continue;
-        }
-        if can_reuse && view.node(child).style.overflow != DEFAULT.overflow {
-            can_reuse = false;
-        }
-        if baseline && view.node(child).style.align_self.is_some() {
-            return None;
-        }
-        let next = item(
-            view,
-            child,
-            axis,
-            main,
-            cross,
-            align,
-            i as u32,
-            wrap,
-            cross_available,
-        )?;
-        if baseline && (next.cross_margin != 0. || next.auto_cross) {
-            return None;
-        }
-        // 小型容器不分配，碰到不支持的首批子项时也不为整张列表预留空间。
-        if items.len() == items.capacity() {
-            items.reserve_exact(count - i);
-        }
-        items.push(next);
-    }
+    let can_reuse = measure::collect(view, id, &container, &mut items, &mut anchors)?;
     let gaps = gap * items.len().saturating_sub(1) as f32;
     let outer = outer_main.unwrap_or_else(|| {
         items.iter().map(|i| i.main + i.main_margin).sum::<f32>() + gaps + inset
     });
-    let outer = outer.clamp(axis.split(min).0, axis.split(max).0);
+    let outer = outer.clamp(axis.split(container.min).0, axis.split(container.max).0);
     let space = outer - inset;
     if !space.is_finite() || space < 0. {
         return None;
@@ -639,30 +497,11 @@ pub(super) fn solve(
     if measuring && input.axis == axis.request() {
         return Some(LayoutOutput::from_outer_size(axis.size(outer, 0.)));
     }
-    // 只在实际需要收缩时才查询自动最小尺寸。用内容区固有宽高，
-    // 并保留原始基准值作为收缩权重。比例传递等复杂情况保持通用路径。
     if !wrap
         && main.is_some()
         && items.iter().map(|i| i.main + i.main_margin).sum::<f32>() + gaps > space
     {
-        for i in items.iter_mut().filter(|i| i.auto_min && i.shrink > 0.) {
-            if view.node(i.id).style.aspect_ratio.is_some() { continue; }
-            let result = view.compute_child(
-                i.id,
-                LayoutInput {
-                    run_mode: RunMode::ComputeSize,
-                    sizing_mode: SizingMode::ContentSize,
-                    axis: axis.request(),
-                    known_dimensions: axis.size(None, i.cross),
-                    parent_size: axis.size(None, cross),
-                    available_space: axis.size(AvailableSpace::MinContent, cross_available),
-                    ..LayoutInput::HIDDEN
-                },
-            );
-            i.min = i.min.max(axis.split(result.size).0.min(i.basis).min(i.max));
-            i.main = i.basis.clamp(i.min, i.max);
-            i.auto_min = false;
-        }
+        measure::raise_minima(view, &container, &mut items);
     }
     let reusable = if can_reuse && anchors.is_empty() {
         reuse::candidate(&items, gaps, space, justify)
@@ -671,39 +510,7 @@ pub(super) fn solve(
     };
     let mut lines = lines::break_lines(&mut items, wrap, space, gap, justify, axis.row)?;
     let inner = axis.size(Some(space), cross);
-    for i in &mut items {
-        if i.main < axis.split(i.padding.sum_axes()).0 {
-            return None;
-        }
-        let node = view.node(i.id);
-        if let Some(ratio) = node.style.aspect_ratio.filter(|v| v.is_finite() && *v > 0.)
-            && axis.split(node.style.size).1.is_auto()
-        {
-            i.cross = Some((if axis.row { i.main / ratio } else { i.main * ratio }).clamp(i.cross_min, i.cross_max));
-        }
-        if i.cross.is_none() {
-            let cross_style = axis.split(view.node(i.id).style.size).1;
-            let offer = match cross_style.expand() {
-                Dim::MinContent => AvailableSpace::MinContent,
-                Dim::MaxContent => AvailableSpace::MaxContent,
-                _ => cross_available,
-            };
-            let result = view.compute_child(
-                i.id,
-                LayoutInput {
-                    run_mode: RunMode::ComputeSize,
-                    sizing_mode: SizingMode::ContentSize,
-                    axis: Axis { row: !axis.row }.request(),
-                    known_dimensions: axis.size(Some(i.main), None),
-                    known_dimensions_are_definite: axis.size(true, !axis.row),
-                    parent_size: inner,
-                    available_space: axis.size(AvailableSpace::Definite(outer), offer),
-                    ..LayoutInput::HIDDEN
-                },
-            );
-            i.cross = Some(axis.split(result.size).1.clamp(i.cross_min, i.cross_max));
-        }
-    }
+    measure::cross_sizes(view, &container, &mut items, outer, inner)?;
     for line in &mut lines {
         for i in &items[line.items.clone()] {
             line.extent = line.extent.max(i.cross? + i.cross_margin);
@@ -712,9 +519,9 @@ pub(super) fn solve(
             line.extent = cross.unwrap_or(line.extent);
         }
     }
-    let (content, first_line, between_lines) = lines::align(&mut lines, cross, cross_gap, mode)?;
+    let (content, first_line, between_lines) = lines::align(&mut lines, cross, cross_gap, container.align_content)?;
     let natural_cross = outer_cross.unwrap_or(content + side);
-    let used_cross = natural_cross.clamp(axis.split(min).1, axis.split(max).1);
+    let used_cross = natural_cross.clamp(axis.split(container.min).1, axis.split(container.max).1);
     if outer_cross.is_none() && used_cross != natural_cross && !measuring {
         let mut fixed = input;
         fixed.known_dimensions = axis.size(Some(outer), Some(used_cross));
@@ -725,152 +532,30 @@ pub(super) fn solve(
         return Some(LayoutOutput::from_outer_size(size));
     }
     // 所有行和锚点已确定，之后不再回退。
-    // 只对同一行的基线组预取基线。正式放置沿用相同约束，直接命中叶子缓存。
     if baseline && items.len() > 1 {
-        let mut max = 0.0_f32;
-        for i in &mut items {
-            let height = i.cross.expect("交叉轴已测量");
-            let result = view.compute_child(
-                i.id,
-                LayoutInput {
-                    run_mode: RunMode::PerformLayout,
-                    sizing_mode: SizingMode::ContentSize,
-                    known_dimensions: Size {
-                        width: Some(i.main),
-                        height: Some(height),
-                    },
-                    known_dimensions_are_definite: Size {
-                        width: true,
-                        height: i.cross_definite,
-                    },
-                    parent_size: if view.node(i.id).children.is_empty() {
-                        Size::NONE
-                    } else {
-                        inner
-                    },
-                    available_space: size.map(AvailableSpace::Definite),
-                    ..LayoutInput::HIDDEN
-                },
-            );
-            i.baseline = result.baselines.first.unwrap_or(height);
-            max = max.max(i.baseline);
-        }
-        for i in &mut items {
-            i.baseline = max - i.baseline;
-        }
+        measure::baselines(view, &mut items, size, inner);
     }
     let mut output = LayoutOutput::from_outer_size(size);
     let mut overflow = Rect::ZERO;
-    let mut origin = cross_start;
-    let mut first_baseline = None;
-    for (line_number, line) in lines.iter().enumerate() {
-        let line_gap = if line_number == 0 {
-            first_line
-        } else {
-            between_lines
-        };
-        let mut cursor = main_start;
-        for (n, i) in items[line.items.clone()].iter().enumerate() {
-            let offset = if n == 0 { line.first } else { line.between };
-            let extent = if i.stretch_line {
-                (line.extent - i.cross_margin).clamp(i.cross_min, i.cross_max)
-            } else {
-                i.cross.expect("交叉轴已测量")
-            };
-            let remaining = line.extent - extent - i.cross_margin;
-            let mut margin = i.margin;
-            // 交叉轴自动外边距在行高确定后分配，优先于单项对齐。
-            let offset_cross = if i.auto_cross {
-                let share = remaining / i.auto_edges(!axis.row) as f32;
-                let a = i.auto_margin;
-                if axis.row {
-                    if a.top {
-                        margin.top = share;
-                    }
-                    if a.bottom {
-                        margin.bottom = share;
-                    }
-                } else {
-                    if a.left {
-                        margin.left = share;
-                    }
-                    if a.right {
-                        margin.right = share;
-                    }
-                }
-                0.
-            } else {
-                remaining * i.align + i.baseline
-            };
-            let pos = axis.size(cursor + offset, origin + offset_cross + line_gap);
-            cursor += offset + i.main_margin + i.main;
-            let location = Point {
-                x: pos.width + margin.left,
-                y: pos.height + margin.top,
-            };
-            #[cfg(feature = "inspect")]
-            view.tree
-                .trace
-                .record(id, i.id, i.basis.clamp(i.min, i.max), i.main);
-            let target = axis.size(i.main, extent);
-            let definite = axis.size(
-                main.is_some() || !i.natural,
-                i.cross_definite
-                    || (!axis.row && matches!(cross_available, AvailableSpace::Definite(_))),
-            );
-            let baseline = place(
-                view,
-                &mut output,
-                &mut overflow,
-                i.id,
-                i.order,
-                location,
-                i.padding,
-                margin,
-                target,
-                inner,
-                definite,
-                n == 0 && line_number == 0,
-            );
-            if n == 0 && line_number == 0 {
-                first_baseline = Some(baseline);
-            }
-        }
-        origin += line_gap + line.extent;
-    }
+    let placement = arrange::Placement { items: &items, lines: &lines, first_line, between_lines, inner };
+    let first_baseline = placement.place(view, id, &container, &mut output, &mut overflow);
     if wrap && axis.row && !baseline && anchors.is_empty() {
         wrap::remember(view, id, &items, first_baseline);
     }
     if let Some((total, elastic)) = reusable
         && let Some(baseline) = output.baselines.first
     {
-        let independent = items.iter().all(|i| {
-            let style = &view.node(i.id).style;
-            let fixed =
-                |v: LengthPercentageAuto| matches!(v.expand(), Limit::Auto | Limit::Length(_));
-            let independent_basis = if Some(i.order as usize) == elastic.map(usize::from) {
-                style.flex_basis.into_option() == Some(0.)
-                    || (style.flex_basis.is_auto() && style.size.width.into_option() == Some(0.))
-            } else {
-                style.flex_basis.is_auto()
-                    && matches!(style.size.width.expand(), Dim::Length(_) | Dim::MaxContent)
+        let independent = arrange::independent(view, &items, elastic);
+            view.node_mut(id).linear_children = super::Children::Row {
+                size,
+                total,
+                elastic,
+                independent,
+                baseline,
             };
-            independent_basis
-                && fixed(style.min_size.width)
-                && fixed(style.max_size.width)
-                && style.aspect_ratio.is_none()
-                && !matches!(style.size.height.expand(), Dim::Calc(_))
-        });
-        view.node_mut(id).linear_children = super::Children::Row {
-            size,
-            total,
-            elastic,
-            independent,
-            baseline,
-        };
+        }
+        Some(finish(view, id, output, overflow, anchors))
     }
-    Some(finish(view, id, output, overflow, anchors))
-}
 
 // Flex 与 Grid 共用直接锚点的放置、溢出传播和取整遍历。
 pub(in crate::tree::layout) fn finish(

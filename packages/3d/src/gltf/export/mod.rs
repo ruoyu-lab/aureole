@@ -12,13 +12,13 @@ mod json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use crate::animation::{AnimationClip, AnimationOutput, AnimationPlayer, Interpolation};
+use crate::animation::{AnimationClip, AnimationOutput, AnimationPlayer, AnimationTrack, Interpolation};
 use crate::camera::{Camera3D, Projection3D};
 use crate::geometry::MeshData;
 use crate::light::{DirectionalLight, PointLight, SpotLight};
 use crate::math::{DVec3, Mat4, Quat, Vec3};
 use crate::pbr::Material3D;
-use crate::scene::{MaterialId, MeshId, NodeId, Scene3D, SkinId, TextureId, TextureSource, WorldCache};
+use crate::scene::{MaterialId, MeshId, Node3D, NodeId, Scene3D, SceneInner, SkinId, TextureId, TextureSource, WorldCache};
 
 use super::binary::{decompose_mat4, quat_from_basis};
 use super::{GLB_CHUNK_BIN, GLB_CHUNK_JSON, GLB_MAGIC};
@@ -541,9 +541,8 @@ impl ExportDoc {
 
 fn export_scene_inner(scene: &Scene3D, subtree: Option<NodeId>, options: &GltfExportOptions) -> Result<GltfExport, String> {
     let s = scene.lock();
-    let origin = s.origin;
 
-    // 1. 收集要导出的节点集合（按 BTreeMap 有序排列保证确定性）
+    // 收集要导出的节点集合（按 BTreeMap 有序排列保证确定性）
     let mut children_map: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
     for (&nid, node) in &s.nodes {
         if let Some(p) = node.parent
@@ -552,7 +551,39 @@ fn export_scene_inner(scene: &Scene3D, subtree: Option<NodeId>, options: &GltfEx
             children_map.entry(p).or_default().push(nid);
         }
     }
+    let selected = select_nodes(&s, subtree, &children_map)?;
+    #[cfg(feature = "editing")]
+    let (s, outputs) = scene.export_surfaces(s, &selected)?;
 
+    let mut exporter = SceneExporter {
+        scene: &s,
+        node_to_idx: selected.iter().enumerate().map(|(idx, &nid)| (nid, idx)).collect(),
+        selected: &selected,
+        children_map: &children_map,
+        #[cfg(feature = "editing")]
+        outputs: &outputs,
+        doc: ExportDoc::new(),
+        tex_map: HashMap::new(),
+        mat_map: HashMap::new(),
+        mesh_acc_map: HashMap::new(),
+        mesh_prim_map: HashMap::new(),
+    };
+    exporter.add_nodes()?;
+    exporter.add_skins();
+    for clip in &options.animations {
+        exporter.add_animation(clip);
+    }
+    if let Some(cam) = &options.camera {
+        exporter.add_camera(cam);
+    }
+    if options.include_lights {
+        exporter.add_lights();
+    }
+    Ok(GltfExport { doc: exporter.doc })
+}
+
+/// 要导出的节点：整个场景，或一棵子树加上它的蒙皮用到的骨骼
+fn select_nodes(s: &SceneInner, subtree: Option<NodeId>, children_map: &BTreeMap<NodeId, Vec<NodeId>>) -> Result<BTreeSet<NodeId>, String> {
     let mut selected: BTreeSet<NodeId> = BTreeSet::new();
     if let Some(root_id) = subtree {
         if !s.nodes.contains_key(&root_id) {
@@ -595,399 +626,339 @@ fn export_scene_inner(scene: &Scene3D, subtree: Option<NodeId>, options: &GltfEx
             selected.insert(nid);
         }
     }
+    Ok(selected)
+}
 
+/// 把场景逐类写进文档；同一份贴图、材质、网格只写一次
+struct SceneExporter<'a> {
+    scene: &'a SceneInner,
+    selected: &'a BTreeSet<NodeId>,
+    children_map: &'a BTreeMap<NodeId, Vec<NodeId>>,
     #[cfg(feature = "editing")]
-    let (s, outputs) = scene.export_surfaces(s, &selected)?;
-    let mut doc = ExportDoc::new();
-    let mut tex_map: HashMap<TextureId, usize> = HashMap::new();
-    let mut mat_map: HashMap<MaterialId, usize> = HashMap::new();
-    let mut mesh_acc_map: HashMap<MeshId, MeshAccessors> = HashMap::new();
-    let mut mesh_prim_map: HashMap<(MeshId, Option<MaterialId>), usize> = HashMap::new();
+    outputs: &'a BTreeMap<MeshId, std::sync::Arc<MeshData>>,
+    /// 选中节点在文档里的编号
+    node_to_idx: HashMap<NodeId, usize>,
+    doc: ExportDoc,
+    tex_map: HashMap<TextureId, usize>,
+    mat_map: HashMap<MaterialId, usize>,
+    mesh_acc_map: HashMap<MeshId, MeshAccessors>,
+    mesh_prim_map: HashMap<(MeshId, Option<MaterialId>), usize>,
+}
 
-    // 贴图编码辅助：同一 TextureId 只编码一次 PNG
-    let encode_tex = |tid: TextureId, doc: &mut ExportDoc, tex_map: &mut HashMap<TextureId, usize>| -> Result<Option<usize>, String> {
-        if let Some(&idx) = tex_map.get(&tid) {
+impl SceneExporter<'_> {
+    /// 贴图编成 PNG，同一张只编一次；界面贴图不导出
+    fn texture(&mut self, id: Option<TextureId>) -> Result<Option<usize>, String> {
+        let Some(tid) = id else { return Ok(None) };
+        if let Some(&idx) = self.tex_map.get(&tid) {
             return Ok(Some(idx));
         }
-        let Some(rec) = s.textures.get(&tid) else { return Ok(None) };
+        let Some(rec) = self.scene.textures.get(&tid) else { return Ok(None) };
         let TextureSource::Static(tex) = &rec.source else { return Ok(None) };
         let png = crate::png::encode_rgba8(tex.width, tex.height, &tex.rgba)?;
-        let idx = doc.images_png.len();
-        doc.images_png.push(png);
-        tex_map.insert(tid, idx);
+        let idx = self.doc.images_png.len();
+        self.doc.images_png.push(png);
+        self.tex_map.insert(tid, idx);
         Ok(Some(idx))
-    };
+    }
 
-    // 材质收集辅助
-    let collect_mat = |mid: MaterialId,
-                       doc: &mut ExportDoc,
-                       tex_map: &mut HashMap<TextureId, usize>,
-                       mat_map: &mut HashMap<MaterialId, usize>|
-     -> Result<Option<usize>, String> {
-        if let Some(&idx) = mat_map.get(&mid) {
+    fn mat_index(&mut self, mid: MaterialId) -> Result<Option<usize>, String> {
+        if let Some(&idx) = self.mat_map.get(&mid) {
             return Ok(Some(idx));
         }
-        let Some(rec) = s.materials.get(&mid) else { return Ok(None) };
+        let Some(rec) = self.scene.materials.get(&mid) else { return Ok(None) };
         let mat = rec.mat.clone();
-        let base_color_tex = match mat.base_color_texture {
-            Some(tid) => encode_tex(tid, doc, tex_map)?,
-            None => None,
-        };
-        let mr_tex = match mat.metallic_roughness_texture {
-            Some(tid) => encode_tex(tid, doc, tex_map)?,
-            None => None,
-        };
-        let normal_tex = match mat.normal_texture {
-            Some(tid) => encode_tex(tid, doc, tex_map)?,
-            None => None,
-        };
-        let occlusion_tex = match mat.occlusion_texture {
-            Some(tid) => encode_tex(tid, doc, tex_map)?,
-            None => None,
-        };
-        let emissive_tex = match mat.emissive_texture {
-            Some(tid) => encode_tex(tid, doc, tex_map)?,
-            None => None,
-        };
+        let base_color_tex = self.texture(mat.base_color_texture)?;
+        let mr_tex = self.texture(mat.metallic_roughness_texture)?;
+        let normal_tex = self.texture(mat.normal_texture)?;
+        let occlusion_tex = self.texture(mat.occlusion_texture)?;
+        let emissive_tex = self.texture(mat.emissive_texture)?;
+        self.note_extensions(&mat, base_color_tex.is_some() || emissive_tex.is_some());
 
-        // 记录用到的 glTF 材质扩展
+        let idx = self.doc.materials.len();
+        self.doc.materials.push(ExportMaterial { mat, base_color_tex, mr_tex, normal_tex, occlusion_tex, emissive_tex });
+        self.mat_map.insert(mid, idx);
+        Ok(Some(idx))
+    }
+
+    /// 记录用到的 glTF 材质扩展
+    fn note_extensions(&mut self, mat: &Material3D, has_transformed_tex: bool) {
         let max_em = mat.emissive[0].max(mat.emissive[1]).max(mat.emissive[2]);
         if max_em > 1.0 {
-            doc.extensions_used.insert("KHR_materials_emissive_strength".to_owned());
+            self.doc.extensions_used.insert("KHR_materials_emissive_strength".to_owned());
         }
         if mat.clearcoat > 0.0 {
-            doc.extensions_used.insert("KHR_materials_clearcoat".to_owned());
+            self.doc.extensions_used.insert("KHR_materials_clearcoat".to_owned());
         }
         if mat.transmission > 0.0 {
-            doc.extensions_used.insert("KHR_materials_transmission".to_owned());
+            self.doc.extensions_used.insert("KHR_materials_transmission".to_owned());
         }
         if (mat.ior - 1.5).abs() > 1e-5 {
-            doc.extensions_used.insert("KHR_materials_ior".to_owned());
+            self.doc.extensions_used.insert("KHR_materials_ior".to_owned());
         }
-        if has_volume_ext(&mat) {
-            doc.extensions_used.insert("KHR_materials_volume".to_owned());
+        if has_volume_ext(mat) {
+            self.doc.extensions_used.insert("KHR_materials_volume".to_owned());
         }
         if mat.unlit {
-            doc.extensions_used.insert("KHR_materials_unlit".to_owned());
+            self.doc.extensions_used.insert("KHR_materials_unlit".to_owned());
         }
-        if has_uv_transform(&mat) && (base_color_tex.is_some() || emissive_tex.is_some()) {
-            doc.extensions_used.insert("KHR_texture_transform".to_owned());
-        }
-
-        let idx = doc.materials.len();
-        doc.materials.push(ExportMaterial { mat, base_color_tex, mr_tex, normal_tex, occlusion_tex, emissive_tex });
-        mat_map.insert(mid, idx);
-        Ok(Some(idx))
-    };
-
-    // 2. 为每个选中节点分配 glTF 节点编号
-    let ordered_nodes: Vec<NodeId> = selected.iter().copied().collect();
-    let mut node_to_idx: HashMap<NodeId, usize> = HashMap::with_capacity(ordered_nodes.len());
-    for (idx, &nid) in ordered_nodes.iter().enumerate() {
-        node_to_idx.insert(nid, idx);
-    }
-
-    let mut worlds = WorldCache::new(&s.nodes);
-    let mut instance_children: Vec<(usize, Vec<ExportNode>)> = Vec::new();
-
-    for &nid in &ordered_nodes {
-        let node = &s.nodes[&nid];
-        let is_export_root = node.parent.is_none_or(|p| !selected.contains(&p));
-
-        // 换算变换：导出根节点按场景原点和双精度锚点还原到精确世界坐标，子节点保留局部变换
-        let (translation, rotation, scale) = if is_export_root {
-            if node.parent.is_none() {
-                let t = match node.anchor {
-                    Some(anchor) => anchor,
-                    None => origin + DVec3::from(node.transform.translation),
-                };
-                (t, node.transform.rotation, node.transform.scale)
-            } else {
-                let world_mat = worlds.get(nid).map_or(Mat4::IDENTITY, |(m, _)| m);
-                let tf = decompose_mat4(world_mat);
-                (origin + DVec3::from(tf.translation), tf.rotation, tf.scale)
-            }
-        } else {
-            (DVec3::from(node.transform.translation), node.transform.rotation, node.transform.scale)
-        };
-
-        // 网格与材质（自定义顶点数据不导出）
-        let mesh_idx = if let Some(mesh_id) = node.mesh
-            && let Some(mesh_rec) = s.meshes.get(&mesh_id)
-            && !mesh_rec.data.vertices.is_empty()
-        {
-            let mat_id = node.mat.unwrap_or(s.default_mat);
-            let mat_idx = collect_mat(mat_id, &mut doc, &mut tex_map, &mut mat_map)?;
-            let key = (mesh_id, mat_idx.map(|_| mat_id));
-            let m_idx = if let Some(&existing) = mesh_prim_map.get(&key) {
-                existing
-            } else {
-                let accs = if let Some(existing_accs) = mesh_acc_map.get(&mesh_id) {
-                    existing_accs.clone()
-                } else {
-                    let data = &mesh_rec.data;
-                    #[cfg(feature = "editing")]
-                    let data = outputs.get(&mesh_id).unwrap_or(data);
-                    let built = doc.push_mesh_accessors(data);
-                    mesh_acc_map.insert(mesh_id, built.clone());
-                    built
-                };
-                let idx = doc.meshes.len();
-                doc.meshes.push(ExportMesh {
-                    name: node.name.clone(),
-                    pos_acc: accs.pos_acc,
-                    norm_acc: accs.norm_acc,
-                    tangent_acc: accs.tangent_acc,
-                    uv_acc: accs.uv_acc,
-                    color_acc: accs.color_acc,
-                    joints_acc: accs.joints_acc,
-                    weights_acc: accs.weights_acc,
-                    indices_acc: accs.indices_acc,
-                    mat_idx,
-                    targets: accs.targets,
-                });
-                mesh_prim_map.insert(key, idx);
-                idx
-            };
-            Some(m_idx)
-        } else {
-            None
-        };
-
-        let mut kids: Vec<usize> = children_map
-            .get(&nid)
-            .map(|list| list.iter().filter_map(|cid| node_to_idx.get(cid).copied()).collect())
-            .unwrap_or_default();
-        kids.sort_unstable();
-
-        let cur_idx = doc.nodes.len();
-        if !node.instances.is_empty() && mesh_idx.is_some() {
-            let mut inst_nodes = Vec::with_capacity(node.instances.len());
-            for (ii, inst) in node.instances.iter().enumerate() {
-                inst_nodes.push(ExportNode {
-                    name: format!("{}#{ii}", node.name),
-                    translation: DVec3::from(inst.transform.translation),
-                    rotation: inst.transform.rotation,
-                    scale: inst.transform.scale,
-                    children: Vec::new(),
-                    mesh: mesh_idx,
-                    skin: None,
-                    weights: node.morph_weights.clone(),
-                    camera: None,
-                    light: None,
-                });
-            }
-            instance_children.push((cur_idx, inst_nodes));
-            doc.nodes.push(ExportNode {
-                name: node.name.clone(),
-                translation,
-                rotation,
-                scale,
-                children: kids,
-                mesh: None,
-                skin: None,
-                weights: Vec::new(),
-                camera: None,
-                light: None,
-            });
-        } else {
-            doc.nodes.push(ExportNode {
-                name: node.name.clone(),
-                translation,
-                rotation,
-                scale,
-                children: kids,
-                mesh: mesh_idx,
-                skin: None,
-                weights: node.morph_weights.clone(),
-                camera: None,
-                light: None,
-            });
-        }
-
-        if is_export_root {
-            doc.root_nodes.push(cur_idx);
+        if has_uv_transform(mat) && has_transformed_tex {
+            self.doc.extensions_used.insert("KHR_texture_transform".to_owned());
         }
     }
 
-    // 挂载实例化展开的子节点
-    for (parent_idx, inst_nodes) in instance_children {
-        for inst_node in inst_nodes {
-            let child_idx = doc.nodes.len();
-            doc.nodes.push(inst_node);
-            doc.nodes[parent_idx].children.push(child_idx);
-        }
-    }
-
-    // 3. 导出骨骼蒙皮
-    let mut skin_map: HashMap<SkinId, usize> = HashMap::new();
-    for (idx, &nid) in ordered_nodes.iter().enumerate() {
-        let Some(skin_id) = s.nodes[&nid].skin else { continue };
-        let skin_idx = if let Some(&existing) = skin_map.get(&skin_id) {
+    /// 节点的网格；没有网格或网格是空的时是 `None`（自定义顶点数据不导出）
+    fn node_mesh(&mut self, node: &Node3D) -> Result<Option<usize>, String> {
+        let s = self.scene;
+        let Some(mesh_id) = node.mesh else { return Ok(None) };
+        let Some(mesh_rec) = s.meshes.get(&mesh_id).filter(|rec| !rec.data.vertices.is_empty()) else { return Ok(None) };
+        let mat_id = node.mat.unwrap_or(s.default_mat);
+        let mat_idx = self.mat_index(mat_id)?;
+        let key = (mesh_id, mat_idx.map(|_| mat_id));
+        let m_idx = if let Some(&existing) = self.mesh_prim_map.get(&key) {
             existing
         } else {
-            let Some(skin) = s.skins.get(&skin_id) else { continue };
-            let mut joints = Vec::with_capacity(skin.joints.len());
-            let mut ibms = Vec::with_capacity(skin.joints.len());
-            for (ji, &joint_nid) in skin.joints.iter().enumerate() {
-                let Some(&j_idx) = node_to_idx.get(&joint_nid) else { continue };
-                joints.push(j_idx);
-                ibms.push(skin.inverse_bind_matrices.get(ji).copied().unwrap_or(Mat4::IDENTITY));
-            }
-            if joints.is_empty() {
-                continue;
-            }
-            let ibm_acc = doc.push_mat4s(&ibms);
-            let si = doc.skins.len();
-            doc.skins.push(ExportSkin { joints, ibm_acc });
-            skin_map.insert(skin_id, si);
-            si
+            let accs = if let Some(existing_accs) = self.mesh_acc_map.get(&mesh_id) {
+                existing_accs.clone()
+            } else {
+                let data = &mesh_rec.data;
+                #[cfg(feature = "editing")]
+                let data = self.outputs.get(&mesh_id).unwrap_or(data);
+                let built = self.doc.push_mesh_accessors(data);
+                self.mesh_acc_map.insert(mesh_id, built.clone());
+                built
+            };
+            let idx = self.doc.meshes.len();
+            self.doc.meshes.push(ExportMesh {
+                name: node.name.clone(),
+                pos_acc: accs.pos_acc,
+                norm_acc: accs.norm_acc,
+                tangent_acc: accs.tangent_acc,
+                uv_acc: accs.uv_acc,
+                color_acc: accs.color_acc,
+                joints_acc: accs.joints_acc,
+                weights_acc: accs.weights_acc,
+                indices_acc: accs.indices_acc,
+                mat_idx,
+                targets: accs.targets,
+            });
+            self.mesh_prim_map.insert(key, idx);
+            idx
         };
-        doc.nodes[idx].skin = Some(skin_idx);
+        Ok(Some(m_idx))
     }
 
-    // 4. 导出动画剪辑
-    for clip in &options.animations {
+    /// 选中的各节点，实例化的节点每个实例展开成一个子节点
+    fn add_nodes(&mut self) -> Result<(), String> {
+        let (s, selected) = (self.scene, self.selected);
+        let mut worlds = WorldCache::new(&s.nodes);
+        let mut instance_children: Vec<(usize, Vec<ExportNode>)> = Vec::new();
+        for &nid in selected {
+            let node = &s.nodes[&nid];
+            let is_export_root = node.parent.is_none_or(|p| !selected.contains(&p));
+            let (translation, rotation, scale) = export_transform(s, nid, node, is_export_root, &mut worlds);
+            let mesh_idx = self.node_mesh(node)?;
+            let mut kids: Vec<usize> = self
+                .children_map
+                .get(&nid)
+                .map(|list| list.iter().filter_map(|cid| self.node_to_idx.get(cid).copied()).collect())
+                .unwrap_or_default();
+            kids.sort_unstable();
+
+            let cur_idx = self.doc.nodes.len();
+            let mut out = ExportNode { children: kids, ..plain_node(node.name.clone(), translation, rotation, scale) };
+            if !node.instances.is_empty() && mesh_idx.is_some() {
+                let instances = node.instances.iter().enumerate().map(|(ii, inst)| ExportNode {
+                    mesh: mesh_idx,
+                    weights: node.morph_weights.clone(),
+                    ..plain_node(
+                        format!("{}#{ii}", node.name),
+                        DVec3::from(inst.transform.translation),
+                        inst.transform.rotation,
+                        inst.transform.scale,
+                    )
+                });
+                instance_children.push((cur_idx, instances.collect()));
+            } else {
+                out.mesh = mesh_idx;
+                out.weights = node.morph_weights.clone();
+            }
+            self.doc.nodes.push(out);
+            if is_export_root {
+                self.doc.root_nodes.push(cur_idx);
+            }
+        }
+
+        // 挂载实例化展开的子节点
+        for (parent_idx, inst_nodes) in instance_children {
+            for inst_node in inst_nodes {
+                let child_idx = self.doc.nodes.len();
+                self.doc.nodes.push(inst_node);
+                self.doc.nodes[parent_idx].children.push(child_idx);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_skins(&mut self) {
+        let selected = self.selected;
+        let mut skin_map: HashMap<SkinId, usize> = HashMap::new();
+        for (idx, &nid) in selected.iter().enumerate() {
+            let Some(skin_id) = self.scene.nodes[&nid].skin else { continue };
+            let skin_idx = if let Some(&existing) = skin_map.get(&skin_id) {
+                existing
+            } else {
+                let Some(skin) = self.scene.skins.get(&skin_id) else { continue };
+                let mut joints = Vec::with_capacity(skin.joints.len());
+                let mut ibms = Vec::with_capacity(skin.joints.len());
+                for (ji, &joint_nid) in skin.joints.iter().enumerate() {
+                    let Some(&j_idx) = self.node_to_idx.get(&joint_nid) else { continue };
+                    joints.push(j_idx);
+                    ibms.push(skin.inverse_bind_matrices.get(ji).copied().unwrap_or(Mat4::IDENTITY));
+                }
+                if joints.is_empty() {
+                    continue;
+                }
+                let ibm_acc = self.doc.push_mat4s(&ibms);
+                let si = self.doc.skins.len();
+                self.doc.skins.push(ExportSkin { joints, ibm_acc });
+                skin_map.insert(skin_id, si);
+                si
+            };
+            self.doc.nodes[idx].skin = Some(skin_idx);
+        }
+    }
+
+    fn add_animation(&mut self, clip: &AnimationClip) {
         let mut samplers = Vec::new();
         let mut channels = Vec::new();
         for track in &clip.tracks {
-            let Some(&target_node) = node_to_idx.get(&track.target) else { continue };
-            if track.times.is_empty() {
-                continue;
-            }
-            let input_acc = doc.push_f32_scalar(&track.times, true);
-            let interpolation = match track.interpolation {
-                Interpolation::Step => "STEP",
-                Interpolation::Linear => "LINEAR",
-                Interpolation::CubicSpline => "CUBICSPLINE",
-            };
-            let (path, output_acc) = match &track.output {
-                AnimationOutput::Translations(vals) => {
-                    if vals.is_empty() {
-                        continue;
-                    }
-                    let arr: Vec<[f32; 3]> = vals.iter().map(|v| v.to_array()).collect();
-                    ("translation", doc.push_vec3(&arr, None, false))
-                }
-                AnimationOutput::Rotations(vals) => {
-                    if vals.is_empty() {
-                        continue;
-                    }
-                    let arr: Vec<[f32; 4]> = vals.iter().map(|q| {
-                        let q = q.normalize();
-                        [q.x, q.y, q.z, q.w]
-                    }).collect();
-                    ("rotation", doc.push_vec4(&arr, None))
-                }
-                AnimationOutput::Scales(vals) => {
-                    if vals.is_empty() {
-                        continue;
-                    }
-                    let arr: Vec<[f32; 3]> = vals.iter().map(|v| v.to_array()).collect();
-                    ("scale", doc.push_vec3(&arr, None, false))
-                }
-                AnimationOutput::MorphWeights { values, .. } => {
-                    if values.is_empty() {
-                        continue;
-                    }
-                    ("weights", doc.push_f32_scalar(values, false))
-                }
-            };
-            let sampler = samplers.len();
-            samplers.push(ExportSampler { input_acc, output_acc, interpolation });
-            channels.push(ExportChannel { sampler, target_node, path });
+            let Some((target_node, path, export)) = self.track(track) else { continue };
+            channels.push(ExportChannel { sampler: samplers.len(), target_node, path });
+            samplers.push(export);
         }
         if !channels.is_empty() {
-            doc.animations.push(ExportAnimation { name: clip.name.clone(), samplers, channels });
+            self.doc.animations.push(ExportAnimation { name: clip.name.clone(), samplers, channels });
         }
     }
 
-    // 5. 可选导出相机
-    if let Some(cam) = options.camera {
-        let cam_idx = doc.cameras.len();
-        doc.cameras.push(cam.projection);
-        let dir = (cam.target - cam.position).normalize_or_zero();
-        let rot = look_rotation_neg_z(dir, cam.up);
-        let node_idx = doc.nodes.len();
-        doc.nodes.push(ExportNode {
-            name: "camera".to_owned(),
-            translation: origin + DVec3::from(cam.position),
-            rotation: rot,
-            scale: Vec3::ONE,
-            children: Vec::new(),
-            mesh: None,
-            skin: None,
-            weights: Vec::new(),
-            camera: Some(cam_idx),
-            light: None,
-        });
-        doc.root_nodes.push(node_idx);
+    /// 一条轨道的目标节点、属性名和采样器；目标没导出或没有关键帧时跳过
+    fn track(&mut self, track: &AnimationTrack) -> Option<(usize, &'static str, ExportSampler)> {
+        let target_node = *self.node_to_idx.get(&track.target)?;
+        if track.times.is_empty() {
+            return None;
+        }
+        let input_acc = self.doc.push_f32_scalar(&track.times, true);
+        let interpolation = match track.interpolation {
+            Interpolation::Step => "STEP",
+            Interpolation::Linear => "LINEAR",
+            Interpolation::CubicSpline => "CUBICSPLINE",
+        };
+        let (path, output_acc) = match &track.output {
+            AnimationOutput::Translations(vals) => {
+                if vals.is_empty() {
+                    return None;
+                }
+                let arr: Vec<[f32; 3]> = vals.iter().map(|v| v.to_array()).collect();
+                ("translation", self.doc.push_vec3(&arr, None, false))
+            }
+            AnimationOutput::Rotations(vals) => {
+                if vals.is_empty() {
+                    return None;
+                }
+                let arr: Vec<[f32; 4]> = vals.iter().map(|q| {
+                    let q = q.normalize();
+                    [q.x, q.y, q.z, q.w]
+                }).collect();
+                ("rotation", self.doc.push_vec4(&arr, None))
+            }
+            AnimationOutput::Scales(vals) => {
+                if vals.is_empty() {
+                    return None;
+                }
+                let arr: Vec<[f32; 3]> = vals.iter().map(|v| v.to_array()).collect();
+                ("scale", self.doc.push_vec3(&arr, None, false))
+            }
+            AnimationOutput::MorphWeights { values, .. } => {
+                if values.is_empty() {
+                    return None;
+                }
+                ("weights", self.doc.push_f32_scalar(values, false))
+            }
+        };
+        Some((target_node, path, ExportSampler { input_acc, output_acc, interpolation }))
     }
 
-    // 6. 可选导出灯光（KHR_lights_punctual）
-    if options.include_lights {
-        if let Some(dir_light) = s.directional_light {
-            let light_idx = doc.lights.len();
-            doc.lights.push(ExportLight::Directional(dir_light));
-            let rot = look_rotation_neg_z(dir_light.direction.normalize_or_zero(), Vec3::Y);
-            let node_idx = doc.nodes.len();
-            doc.nodes.push(ExportNode {
-                name: "directional_light".to_owned(),
-                translation: DVec3::ZERO,
-                rotation: rot,
-                scale: Vec3::ONE,
-                children: Vec::new(),
-                mesh: None,
-                skin: None,
-                weights: Vec::new(),
-                camera: None,
-                light: Some(light_idx),
-            });
-            doc.root_nodes.push(node_idx);
+    fn add_camera(&mut self, cam: &Camera3D) {
+        let cam_idx = self.doc.cameras.len();
+        self.doc.cameras.push(cam.projection);
+        let rot = look_rotation_neg_z((cam.target - cam.position).normalize_or_zero(), cam.up);
+        self.add_root(ExportNode {
+            camera: Some(cam_idx),
+            ..plain_node("camera".to_owned(), self.scene.origin + DVec3::from(cam.position), rot, Vec3::ONE)
+        });
+    }
+
+    /// 灯光（KHR_lights_punctual）
+    fn add_lights(&mut self) {
+        let s = self.scene;
+        if let Some(light) = s.directional_light {
+            let rot = look_rotation_neg_z(light.direction.normalize_or_zero(), Vec3::Y);
+            self.add_light(ExportLight::Directional(light), "directional_light".to_owned(), DVec3::ZERO, rot);
         }
         for (pi, &pt) in s.point_lights.iter().enumerate() {
-            let light_idx = doc.lights.len();
-            doc.lights.push(ExportLight::Point(pt));
-            let node_idx = doc.nodes.len();
-            doc.nodes.push(ExportNode {
-                name: format!("point_light_{pi}"),
-                translation: origin + DVec3::from(pt.position),
-                rotation: Quat::IDENTITY,
-                scale: Vec3::ONE,
-                children: Vec::new(),
-                mesh: None,
-                skin: None,
-                weights: Vec::new(),
-                camera: None,
-                light: Some(light_idx),
-            });
-            doc.root_nodes.push(node_idx);
+            let position = s.origin + DVec3::from(pt.position);
+            self.add_light(ExportLight::Point(pt), format!("point_light_{pi}"), position, Quat::IDENTITY);
         }
         for (si, &sp) in s.spot_lights.iter().enumerate() {
-            let light_idx = doc.lights.len();
-            doc.lights.push(ExportLight::Spot(sp));
+            let position = s.origin + DVec3::from(sp.position);
             let rot = look_rotation_neg_z(sp.direction.normalize_or_zero(), Vec3::Y);
-            let node_idx = doc.nodes.len();
-            doc.nodes.push(ExportNode {
-                name: format!("spot_light_{si}"),
-                translation: origin + DVec3::from(sp.position),
-                rotation: rot,
-                scale: Vec3::ONE,
-                children: Vec::new(),
-                mesh: None,
-                skin: None,
-                weights: Vec::new(),
-                camera: None,
-                light: Some(light_idx),
-            });
-            doc.root_nodes.push(node_idx);
+            self.add_light(ExportLight::Spot(sp), format!("spot_light_{si}"), position, rot);
         }
-        if !doc.lights.is_empty() {
-            doc.extensions_used.insert("KHR_lights_punctual".to_owned());
+        if !self.doc.lights.is_empty() {
+            self.doc.extensions_used.insert("KHR_lights_punctual".to_owned());
         }
     }
 
-    Ok(GltfExport { doc })
+    fn add_light(&mut self, light: ExportLight, name: String, translation: DVec3, rotation: Quat) {
+        let light_idx = self.doc.lights.len();
+        self.doc.lights.push(light);
+        self.add_root(ExportNode { light: Some(light_idx), ..plain_node(name, translation, rotation, Vec3::ONE) });
+    }
+
+    fn add_root(&mut self, node: ExportNode) {
+        let idx = self.doc.nodes.len();
+        self.doc.nodes.push(node);
+        self.doc.root_nodes.push(idx);
+    }
+}
+
+/// 只有名字和变换的节点
+fn plain_node(name: String, translation: DVec3, rotation: Quat, scale: Vec3) -> ExportNode {
+    ExportNode {
+        name,
+        translation,
+        rotation,
+        scale,
+        children: Vec::new(),
+        mesh: None,
+        skin: None,
+        weights: Vec::new(),
+        camera: None,
+        light: None,
+    }
+}
+
+/// 导出根节点按场景原点和双精度锚点还原到精确世界坐标，子节点保留局部变换
+fn export_transform(s: &SceneInner, nid: NodeId, node: &Node3D, is_export_root: bool, worlds: &mut WorldCache<'_>) -> (DVec3, Quat, Vec3) {
+    if !is_export_root {
+        return (DVec3::from(node.transform.translation), node.transform.rotation, node.transform.scale);
+    }
+    if node.parent.is_none() {
+        let translation = node.anchor.unwrap_or_else(|| s.origin + DVec3::from(node.transform.translation));
+        return (translation, node.transform.rotation, node.transform.scale);
+    }
+    let tf = decompose_mat4(worlds.get(nid).map_or(Mat4::IDENTITY, |(m, _)| m));
+    (s.origin + DVec3::from(tf.translation), tf.rotation, tf.scale)
 }
 
 fn look_rotation_neg_z(forward: Vec3, up_hint: Vec3) -> Quat {

@@ -84,8 +84,7 @@ impl GlyphAtlas {
         let mask = Page::new(AtlasKind::Mask, 512);
         let color = Page::new(AtlasKind::Color, 256);
         let path = Page::new(AtlasKind::Path, 512);
-        let updates = vec![mask.reset_update(), color.reset_update(), path.reset_update()];
-        Self { mask, color, path, updates }
+        Self { mask, color, path, updates: Vec::new() }
     }
 
     fn page(&mut self, kind: AtlasKind) -> &mut Page {
@@ -93,6 +92,17 @@ impl GlyphAtlas {
             AtlasKind::Mask => &mut self.mask,
             AtlasKind::Color => &mut self.color,
             AtlasKind::Path => &mut self.path,
+        }
+    }
+
+    // 新窗口经常只需一页单色字形。第一块成功入页后才建实际纹理，
+    // 空页保持渲染器的 1×1 占位。先发 Reset，保证增量上传与完整快照得到相同的 UV。
+    fn activate(&mut self, kind: AtlasKind) {
+        let page = self.page(kind);
+        if !page.active {
+            page.active = true;
+            let update = page.reset_update();
+            self.updates.push(update);
         }
     }
 
@@ -104,6 +114,7 @@ impl GlyphAtlas {
         page.blit(x, y, width, height, pixels);
         let size = page.size as f32;
         let uv = [x as f32 / size, y as f32 / size, (x + width) as f32 / size, (y + height) as f32 / size];
+        self.activate(kind);
         self.updates.push(AtlasUpdate::Upload { kind, x, y, width, height, pixels: pixels.to_vec() });
         Some(uv)
     }
@@ -115,6 +126,7 @@ impl GlyphAtlas {
         let [x, y] = page.allocate(width + PADDING, height + PADDING)?;
         let blank = vec![0; (width * height * kind.bytes_per_pixel()) as usize];
         page.blit(x, y, width, height, &blank);
+        self.activate(kind);
         Some([x, y])
     }
 
@@ -126,6 +138,7 @@ impl GlyphAtlas {
             return;
         }
         page.blit(x, y, width, height, pixels);
+        self.activate(kind);
         self.updates.push(AtlasUpdate::Upload { kind, x, y, width, height, pixels: pixels.to_vec() });
     }
 
@@ -134,8 +147,7 @@ impl GlyphAtlas {
         let page = self.page(kind);
         let size = (page.size * 2).min(max_atlas_size());
         *page = Page::new(kind, size);
-        let update = page.reset_update();
-        self.updates.push(update);
+        self.activate(kind);
     }
 
     /// 某一页的边长和用量：装箱已经用到的高度占边长的比例（0 到 1）
@@ -155,28 +167,31 @@ impl GlyphAtlas {
 
     /// 完整内容，用于给新的 GPU 侧（例如离屏渲染）建立图集
     pub fn snapshot(&self) -> Vec<AtlasUpdate> {
-        [&self.mask, &self.color, &self.path]
-            .into_iter()
-            .flat_map(|page| {
-                [
-                    page.reset_update(),
-                    AtlasUpdate::Upload {
-                        kind: page.kind,
-                        x: 0,
-                        y: 0,
-                        width: page.size,
-                        height: page.size,
-                        pixels: page.snapshot(),
-                    },
-                ]
-            })
-            .collect()
+        let mut updates = Vec::with_capacity(6);
+        for page in [&self.mask, &self.color, &self.path] {
+            if !page.active {
+                // 快照也能覆盖旧渲染器的内容，不传一整页全零像素。
+                updates.push(AtlasUpdate::Reset { kind: page.kind, size: 1 });
+                continue;
+            }
+            updates.push(page.reset_update());
+            updates.push(AtlasUpdate::Upload {
+                kind: page.kind,
+                x: 0,
+                y: 0,
+                width: page.size,
+                height: page.size,
+                pixels: page.snapshot(),
+            });
+        }
+        updates
     }
 }
 
 /// 一页图集，按"货架"装箱：同一行放高度相近的字形
 struct Page {
     kind: AtlasKind,
+    active: bool,
     size: u32,
     pixels: Vec<u8>,
     shelves: Vec<Shelf>,
@@ -191,7 +206,7 @@ struct Shelf {
 
 impl Page {
     fn new(kind: AtlasKind, size: u32) -> Self {
-        Self { kind, size, pixels: Vec::new(), shelves: Vec::new(), next_y: 0 }
+        Self { kind, active: false, size, pixels: Vec::new(), shelves: Vec::new(), next_y: 0 }
     }
 
     // CPU 副本按写入的行数增长。快照仍包含整张纹理，保留原有行距、UV 和协议。

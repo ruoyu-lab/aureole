@@ -1,4 +1,6 @@
 [
+  {"label":"Aureole · 检查项目工具版本","command":"cargo-aureole","args":["--version"],"cwd":"$ZED_WORKTREE_ROOT"},
+  {"label":"Aureole · 检查语言服务器版本","command":"aureole-lsp","args":["--version"],"cwd":"$ZED_WORKTREE_ROOT"},
   {"label":"Aureole · 运行与热重载","command":"cargo","args":["aureole","dev"],"cwd":"$ZED_WORKTREE_ROOT","use_new_terminal":false},
   {"label":"Aureole · 检查项目","command":"cargo","args":["aureole","check"],"cwd":"$ZED_WORKTREE_ROOT"},
   {"label":"Aureole · 深浅色预览","command":"cargo","args":["aureole","preview","--watch","--theme","both"],"cwd":"$ZED_WORKTREE_ROOT","use_new_terminal":false}

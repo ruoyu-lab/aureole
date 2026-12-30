@@ -813,18 +813,18 @@ impl Renderer3D {
     }
 
     /// 离屏提交后同步读回本帧 GPU 剔除统计并立即更新到遥测句柄
-    pub(crate) fn finish_gpu_cull_stats(&mut self, device: &wgpu::Device) {
+    pub(crate) fn finish_gpu_cull_stats(&mut self, device: &wgpu::Device) -> Result<(), String> {
         if let (Some(gpu), Some(stats)) = (&self.gpu, &self.stats)
             && gpu.geometry.stats.scheduled_instances != 0
         {
             let mut snap = stats.snapshot();
             let old = snap.geometry.scheduled_triangles;
-            gpu.hierarchy.read_stats(&mut snap.geometry);
+            gpu.hierarchy.read_stats(&mut snap.geometry)?;
             self.last_extra_triangles = self.last_extra_triangles.saturating_sub(old).saturating_add(snap.geometry.scheduled_triangles);
             snap.triangles = snap.triangles.saturating_sub(old).saturating_add(snap.geometry.scheduled_triangles);
             stats.update(snap);
         }
-        let Some(culler) = self.gpu_culler.as_mut() else { return };
+        let Some(culler) = self.gpu_culler.as_mut() else { return Ok(()) };
         let slot = self.pending_cull_rb_slot.take();
         let cs = culler.poll_stats(device, slot, true);
         if let Some(stats) = &self.stats {
@@ -842,6 +842,7 @@ impl Renderer3D {
                 stats.update(snap);
             }
         }
+        Ok(())
     }
 
     pub(crate) fn with_shared_antialiasing(mut self, aa: Arc<Mutex<Antialiasing>>) -> Self {

@@ -172,7 +172,7 @@ impl<T: Clone + PartialEq + 'static, K: Clone + Eq + Hash + 'static> Options<T, 
                     for (j, &index) in columns.iter().enumerate() {
                         if j > 0 { out.push('\t'); }
                         let Content::Text(value) = &source.columns[index].content else { return Err(TableError::ReadOnly) };
-                        clipboard::field(&mut out, &value(row));
+                        clipboard::field('\t', &mut out, &value(row));
                     }
                 }
                 Ok(out)
@@ -419,7 +419,7 @@ impl<K: Clone + Eq + Hash + 'static> TableState<K> {
         let order = grid.order.get();
         let rows = self.row_count();
         let fields = if editing { vec![vec![text.to_owned()]] }
-            else { clipboard::parse(text, rows.saturating_sub(area.top), order.len().saturating_sub(area.left))? };
+            else { clipboard::parse('\t', text, rows.saturating_sub(area.top), order.len().saturating_sub(area.left))? };
         let (height, width) = if !editing && fields.len() == 1 && fields[0].len() == 1 {
             (area.bottom - area.top + 1, area.right - area.left + 1)
         } else {

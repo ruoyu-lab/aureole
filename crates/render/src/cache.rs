@@ -20,14 +20,14 @@ use crate::IDLE_RELEASE;
 use crate::pool::{Pool, Target};
 use crate::{Clip, DisplayList, LayerTransform, Quad, QuadEffect};
 
-/// 默认的缓存预算：64 MB
-pub const DEFAULT_CACHE_BUDGET: u64 = 64 << 20;
+/// 移动设备按半额留存可重建纹理。应用仍可显式设置预算。
+pub const DEFAULT_CACHE_BUDGET: u64 = if cfg!(any(target_os = "ios", target_os = "android")) { 32 << 20 } else { 64 << 20 };
 /// 近似使用时允许的变形：放大不超过、缩小不小于
 const MAX_STRETCH: f64 = 1.25;
 const MIN_STRETCH: f64 = 0.5;
 
 /// 屏幕上的矩形，物理像素
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PxRect {
     pub x: i32,
     pub y: i32,
@@ -47,15 +47,32 @@ impl PxRect {
     }
 
     pub fn intersect(self, other: Self) -> Option<Self> {
-        let x0 = self.x.max(other.x);
-        let y0 = self.y.max(other.y);
-        let x1 = (self.x + self.w as i32).min(other.x + other.w as i32);
-        let y1 = (self.y + self.h as i32).min(other.y + other.h as i32);
-        (x1 > x0 && y1 > y0).then(|| Self { x: x0, y: y0, w: (x1 - x0) as u32, h: (y1 - y0) as u32 })
+        let x0 = i64::from(self.x).max(i64::from(other.x));
+        let y0 = i64::from(self.y).max(i64::from(other.y));
+        let x1 = (i64::from(self.x) + i64::from(self.w)).min(i64::from(other.x) + i64::from(other.w));
+        let y1 = (i64::from(self.y) + i64::from(self.h)).min(i64::from(other.y) + i64::from(other.h));
+        (x1 > x0 && y1 > y0).then(|| Self { x: x0 as i32, y: y0 as i32, w: (x1 - x0) as u32, h: (y1 - y0) as u32 })
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        let x0 = i64::from(self.x).min(i64::from(other.x));
+        let y0 = i64::from(self.y).min(i64::from(other.y));
+        let x1 = (i64::from(self.x) + i64::from(self.w)).max(i64::from(other.x) + i64::from(other.w));
+        let y1 = (i64::from(self.y) + i64::from(self.h)).max(i64::from(other.y) + i64::from(other.h));
+        Self { x: x0 as i32, y: y0 as i32, w: (x1 - x0).max(0) as u32, h: (y1 - y0).max(0) as u32 }
+    }
+
+    pub fn area(self) -> u64 {
+        u64::from(self.w) * u64::from(self.h)
     }
 
     pub fn expand(self, by: i32) -> Self {
-        Self { x: self.x - by, y: self.y - by, w: self.w + 2 * by as u32, h: self.h + 2 * by as u32 }
+        let by = i64::from(by.max(0));
+        let x0 = (i64::from(self.x) - by).clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2));
+        let y0 = (i64::from(self.y) - by).clamp(i64::from(i32::MIN / 2), i64::from(i32::MAX / 2));
+        let w = (i64::from(self.w) + 2 * by).min(i64::from(u32::MAX)) as u32;
+        let h = (i64::from(self.h) + 2 * by).min(i64::from(u32::MAX)) as u32;
+        Self { x: x0 as i32, y: y0 as i32, w, h }
     }
 
     /// 左上角对齐到偶数像素（往外多出一个像素）。着色器按 2×2 的像素块算距离场的屏幕空间导数做抗锯齿，
@@ -63,6 +80,19 @@ impl PxRect {
     pub fn even(self) -> Self {
         let (dx, dy) = (self.x.rem_euclid(2), self.y.rem_euclid(2));
         Self { x: self.x - dx, y: self.y - dy, w: self.w + dx as u32, h: self.h + dy as u32 }
+    }
+
+    /// 四条边都向外对齐到 2×2 像素块边界，并限制在 `bounds` 内。局部重画的裁剪矩形按块对齐，
+    /// 避免把 2×2 像素块从中间切开引起边缘像素导数或插值出现 1 ULP 偏差
+    pub fn align2(self, bounds: Self) -> Self {
+        let x0 = self.x - self.x.rem_euclid(2);
+        let y0 = self.y - self.y.rem_euclid(2);
+        let x1 = self.x + self.w as i32;
+        let y1 = self.y + self.h as i32;
+        let x1 = x1 + x1.rem_euclid(2);
+        let y1 = y1 + y1.rem_euclid(2);
+        let aligned = Self { x: x0, y: y0, w: (x1 - x0).max(0) as u32, h: (y1 - y0).max(0) as u32 };
+        aligned.intersect(bounds).unwrap_or(self)
     }
 
     /// 宽、高都不超过 `max`（左上角不动，超出的部分截掉）

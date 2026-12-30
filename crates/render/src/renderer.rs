@@ -13,21 +13,23 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytemuck::Zeroable;
 
-use crate::texture_writer::TextureWriter;
 use crate::cache::{Cache, DEFAULT_CACHE_BUDGET};
+use crate::dirty::{DirtyTracker, FrameDirty};
 use crate::encoder::{BlurParams, Encoder, Frame, Globals};
 use crate::image::Images;
 use crate::memory::{self, GpuMemory, Kind, Ledger, Tracked};
-use crate::uploads::{BindInputs, Current, FrameData, FrameSizes, Uploads};
+use crate::partial_pass::{BaseKey, BaseTexture, PartialPass};
 use crate::pipeline::{self, Pipelines, Sources};
-use crate::plan::{FrameInfo, ListInfo, RenderPlan, Variants};
+use crate::plan::{FrameInfo, ListInfo, PartialInput, PartialMode, PartialPlan, PartialPolicy, RenderPlan, Variants};
 use crate::pool::{Pool, PoolLayouts, Target};
+use crate::texture_writer::TextureWriter;
+use crate::uploads::{BindInputs, Current, FrameData, FrameSizes, Uploads};
 use crate::{AtlasKind, AtlasUpdate, Clip, Color, DisplayList, Gpu, GpuTimer, GroupChange, LayerTransform, Quad, Viewport};
 
 /// 一帧的绘制统计（[`Renderer::stats`]）：测试和性能分析用
@@ -50,6 +52,10 @@ pub struct RenderStats {
     pub cache_entries: u32,
     /// 缓存的纹理占用的字节数（和 [`Renderer::gpu_memory`] 的 `cache` 一样）
     pub cache_bytes: u64,
+    /// 这一帧走了局部重画（贴底图并只在活动区里重画）
+    pub partial_redraw: bool,
+    /// 局部重画时活动区的物理像素范围 `[x, y, 宽, 高]`；整窗重画时是 `[0; 4]`
+    pub active_rect: [u32; 4],
 }
 
 /// 所有渲染器的分组缓存加在一起的统计（[`cache_stats`]）
@@ -86,7 +92,7 @@ pub fn cache_stats() -> CacheStats {
     }
 }
 
-/// 每个渲染器（窗口）的分组缓存最多占多少字节的纹理，默认 64 MB；0 表示不缓存
+/// 每个渲染器（窗口）的分组缓存最多占多少字节的纹理，移动端默认 32 MiB，桌面默认 64 MiB，0 表示不缓存
 pub fn set_cache_budget(bytes: u64) {
     BUDGET.store(bytes, Ordering::Relaxed);
 }
@@ -120,6 +126,8 @@ pub(crate) struct Resources {
     pub images: Images,
     /// 窗口透明时最后一步的管线：第一次用到时建
     transparent: Option<crate::transparent::TransparentOutput>,
+    /// 局部重画贴回底图与活动区清屏用的管线：第一次用到时建
+    partial_pass: Option<PartialPass>,
 }
 
 impl Resources {
@@ -127,6 +135,17 @@ impl Resources {
     pub fn transparent_output(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> &crate::transparent::TransparentOutput {
         self.transparent.take_if(|output| output.format() != format);
         self.transparent.get_or_insert_with(|| crate::transparent::TransparentOutput::new(device, format))
+    }
+
+    /// 局部重画用的 `(贴回底图管线, 活动区清屏管线)`（按目标格式延迟创建）
+    pub fn partial_pipelines(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        let pass = self.partial_pass.get_or_insert_with(|| PartialPass::new(device, &self.layout, &self.effect_layout));
+        (pass.blit(device, format).clone(), pass.clear(device, format).clone())
+    }
+
+    /// 按当前目标格式与大小新建一张局部重画底图纹理（显存记入 `GpuMemory::offscreen`）
+    pub fn base_texture(&self, device: &wgpu::Device, key: BaseKey, now: Instant) -> BaseTexture {
+        BaseTexture::new(device, &self.ledger, &self.effect_layout, key, self.uploads.is_direct(), now)
     }
 
     fn new(device: &wgpu::Device, gpu: Option<&crate::Gpu>, direct: bool) -> Self {
@@ -254,6 +273,7 @@ impl Resources {
             pool: Pool::new(ledger.clone()),
             images,
             transparent: None,
+            partial_pass: None,
             ledger,
         }
     }
@@ -356,8 +376,6 @@ pub struct Renderer {
     variants: Variants,
     /// 最终渲染目标（窗口表面）的格式
     format: wgpu::TextureFormat,
-    /// 下一帧画完以后在后台先编译常用的管线，见 [`Renderer::set_precompile`]
-    precompile: bool,
     /// 窗口透明，见 [`Renderer::set_transparent_output`]
     transparent: bool,
     /// 外部纹理的登记表上次对到哪（`external.rs`）
@@ -370,6 +388,22 @@ pub struct Renderer {
     changes: Vec<GroupChange>,
     /// 跨帧复用的编码/上传工作缓冲
     scratch: FrameScratch,
+    /// 局部重画开关（窗口默认自动开启，离屏渲染与测试默认关闭）
+    partial_mode: PartialMode,
+    /// 局部重画的滞回与热身状态机
+    partial_policy: PartialPolicy,
+    /// 两帧之间的变化计算与代价估算
+    dirty: DirtyTracker,
+    /// 局部重画留存的整窗底图纹理（空闲满 `IDLE_RELEASE` 或内存紧张时归还）
+    base: Option<BaseTexture>,
+    /// 测试用：覆盖目标的 `COPY_SRC` 判定（模拟不能拷贝的窗口表面）
+    copyable_override: Option<bool>,
+}
+
+/// 环境变量 `AUREOLE_PARTIAL_REDRAW=0` 关掉局部重画（对照、排查用）
+fn partial_redraw_env() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("AUREOLE_PARTIAL_REDRAW").map_or(true, |v| v != "0"))
 }
 
 impl Renderer {
@@ -412,14 +446,92 @@ impl Renderer {
             cached_output: None,
             variants: Variants::default(),
             format,
-            precompile: false,
             transparent: false,
             external: crate::external::Seen::default(),
             unsubmitted: false,
             overlay: None,
             changes: Vec::new(),
             scratch: FrameScratch::default(),
+            partial_mode: PartialMode::Off,
+            partial_policy: PartialPolicy::default(),
+            dirty: DirtyTracker::default(),
+            base: None,
+            copyable_override: None,
         }
+    }
+
+    /// 开关局部重画（画面重、变化小时保留一张底图，只在活动区里重画）：窗口的渲染器默认打开，
+    /// 离屏渲染与测试默认关闭。设环境变量 `AUREOLE_PARTIAL_REDRAW=0` 时不启用，方便对照排查
+    #[doc(hidden)]
+    pub fn set_partial_redraw(&mut self, enabled: bool) {
+        let mode = if enabled && partial_redraw_env() { PartialMode::Auto } else { PartialMode::Off };
+        self.set_partial_mode(mode);
+    }
+
+    /// 强制启用局部重画（跳过代价估算与连续帧热身，忽略环境变量）：对照测试用
+    #[doc(hidden)]
+    pub fn force_partial_redraw(&mut self, forced: bool) {
+        self.set_partial_mode(if forced { PartialMode::Force } else { PartialMode::Off });
+    }
+
+    /// 覆盖目标是否可拷贝的判断（`Some(false)` 可在可回读的离屏目标上测窗口表面不能拷贝的路径）：测试用
+    #[doc(hidden)]
+    pub fn set_copyable_override(&mut self, copyable: Option<bool>) {
+        self.copyable_override = copyable;
+    }
+
+    /// 局部重画因连续大变丢弃列表副本后、连着几帧未收到新列表也没收到修补（例如只剩合成层动画在动），
+    /// 且画面代价值得时返回 `true`，提示调用方经 [`Renderer::supply_display_list`] 补给此刻的显示列表
+    pub fn needs_display_list(&self) -> bool {
+        if self.partial_mode == PartialMode::Off || self.transparent || self.list.count == 0 {
+            return false;
+        }
+        let Some(area) = self.dirty.last_screen_logical_area() else {
+            return false;
+        };
+        self.dirty.needs_display_list(area)
+    }
+
+    /// 同 [`Renderer::needs_display_list`]，并记下已发过请求，补给到达或收到新列表前不再重复返回 `true`（渲染线程用）
+    #[doc(hidden)]
+    pub fn take_display_list_request(&mut self) -> bool {
+        if self.partial_mode == PartialMode::Off || self.transparent || self.list.count == 0 {
+            return false;
+        }
+        let Some(area) = self.dirty.last_screen_logical_area() else {
+            return false;
+        };
+        self.dirty.take_display_list_request(area)
+    }
+
+    /// 响应 [`Renderer::needs_display_list`]，把此刻未变化的 [`DisplayList`] 交给渲染器重建局部重画的历史副本。
+    /// 不重新上传 GPU、不保留 `Arc`；若补给到达前列表已更新、内容对不上或无需补给则忽略并返回 `false`
+    pub fn supply_display_list(&mut self, list: &DisplayList) -> bool {
+        if self.partial_mode == PartialMode::Off || self.transparent || self.list.count == 0 {
+            return false;
+        }
+        if list.quads.len() as u32 != self.list.count
+            || list.groups != self.list.groups
+            || list.quad_effects != self.list.quad_effects
+            || list.shaders != self.list.shaders
+        {
+            return false;
+        }
+        self.dirty.supply_display_list(list, true, self.partial_mode == PartialMode::Auto)
+    }
+
+    fn set_partial_mode(&mut self, mode: PartialMode) {
+        if self.partial_mode == mode {
+            return;
+        }
+        self.partial_mode = mode;
+        self.invalidate_base();
+        self.dirty.reset_for_mode(mode == PartialMode::Off);
+    }
+
+    fn invalidate_base(&mut self) {
+        self.base = None;
+        self.partial_policy.reset();
     }
 
     /// 窗口透明（透出系统的窗口材质）：根先画进一张中间纹理，最后换算成系统合成要的样子写进目标。
@@ -429,11 +541,10 @@ impl Renderer {
         self.transparent = transparent;
     }
 
-    /// 打开时，下一帧画完以后在后台线程上把常用的管线变体（投影和内阴影、分组的内容和合成、模糊）先编译好，
-    /// 第一次出现它们的那一帧不用当场编译（软件渲染、要从着色器源码现编的驱动上一条要几十到几百毫秒）。
-    /// 窗口的渲染器打开它；离屏渲染、测试里用不着
-    pub fn set_precompile(&mut self, precompile: bool) {
-        self.precompile = precompile;
+    /// 窗口确定目标格式后，在后台预编译基础图元和常用变体。传入创建渲染器的设备。
+    /// 同一个 GPU 上已经完成的编译会直接复用。离屏渲染默认按需编译。
+    pub fn prepare_window(&mut self, device: &wgpu::Device) {
+        self.res.pipelines.precompile(device, self.format);
     }
 
     /// 当场把这几条管线编译好（试一个能力打了折扣的设备能不能用时）
@@ -463,14 +574,16 @@ impl Renderer {
         self.refine
     }
 
-    /// 分组缓存全部作废
+    /// 分组缓存和局部重画底图全部作废
     pub fn clear_cache(&mut self) {
         self.cache.clear(&mut self.res.pool);
+        self.invalidate_base();
     }
 
-    /// 立即释放全部可重建的 GPU 缓存：作废分组缓存并回收所有未使用的离屏纹理（系统内存紧张或进入后台时调用）
+    /// 立即释放全部可重建的 GPU 缓存：作废分组缓存、局部重画底图并回收所有未使用的离屏纹理（系统内存紧张或进入后台时调用）
     pub fn release_caches(&mut self) {
         self.cache.clear(&mut self.res.pool);
+        self.invalidate_base();
         self.res.pool.clear_unused();
         self.report(self.cache.state.len() as u64, self.cache.state.bytes());
     }
@@ -525,13 +638,43 @@ impl Renderer {
                         writer.created(&new);
                     }
                     rebind = true;
-                    // 图集重建：缓存的分组里可能有旧位置上的字形、路径
+                    // 图集重建：缓存的分组和局部重画底图里可能有旧位置上的字形、路径
                     self.clear_cache();
+                    if self.dirty.is_tracking() {
+                        match kind {
+                            AtlasKind::Mask => self.dirty.atlas.mask_reset = true,
+                            AtlasKind::Color => self.dirty.atlas.color_reset = true,
+                            AtlasKind::Path => self.dirty.atlas.path_reset = true,
+                        }
+                    }
                 }
                 AtlasUpdate::Image(update) => {
                     self.res.images.apply(device, queue, update, self.res.texture_writer.as_mut());
                     // 图片的内容（动图换帧）、位置可能变了：有图片的分组不能再用缓存
                     self.cache.state.images += 1;
+                    if self.dirty.is_tracking() {
+                        match update {
+                            crate::ImageUpdate::ResetAtlas { .. } => self.dirty.atlas.image_atlas_reset = true,
+                            crate::ImageUpdate::Atlas { x, y, image } => {
+                                let [aw, ah] = self.res.images.atlas_size();
+                                let [iw, ih] = image.storage();
+                                let pad = crate::IMAGE_ATLAS_ALIGN as f32;
+                                let (aw, ah) = (aw.max(1) as f32, ah.max(1) as f32);
+                                let uv = [
+                                    (*x as f32 - pad) / aw,
+                                    (*y as f32 - pad) / ah,
+                                    ((*x + iw) as f32 + pad) / aw,
+                                    ((*y + ih) as f32 + pad) / ah,
+                                ];
+                                self.dirty.atlas.push_image_uv(uv);
+                            }
+                            crate::ImageUpdate::Create { id, .. }
+                            | crate::ImageUpdate::Write { id, .. }
+                            | crate::ImageUpdate::Release { id } => {
+                                self.dirty.atlas.push_texture(*id);
+                            }
+                        }
+                    }
                 }
                 AtlasUpdate::Upload { kind, x, y, width, height, pixels } => {
                     // 路径图集里预留的一块会原地重写（路径变形、画布重画）：有路径的分组不能再用缓存
@@ -539,6 +682,17 @@ impl Renderer {
                         self.cache.state.images += 1;
                     }
                     let texture = self.res.atlas(*kind).clone();
+                    if self.dirty.is_tracking() {
+                        let size = texture.size();
+                        let (aw, ah) = (size.width.max(1) as f32, size.height.max(1) as f32);
+                        let uv = [
+                            (*x as f32 - 1.0) / aw,
+                            (*y as f32 - 1.0) / ah,
+                            ((*x + *width) as f32 + 1.0) / aw,
+                            ((*y + *height) as f32 + 1.0) / ah,
+                        ];
+                        self.dirty.atlas.push_atlas_uv(*kind, uv);
+                    }
                     if let Some(writer) = &mut self.res.texture_writer {
                         writer.push(&texture, 0, [*x, *y], [*width, *height], pixels);
                         continue;
@@ -572,6 +726,10 @@ impl Renderer {
         self.scratch.clips.push(Clip::zeroed());
         self.unsubmitted |= self.res.uploads.list(device, queue, quads, &self.scratch.clips, &[], None);
         self.list = ListInfo::plain(quads.len() as u32);
+        self.dirty.set_quads(quads, self.partial_mode != PartialMode::Off, self.partial_mode == PartialMode::Auto, self.base.is_some());
+        if !self.dirty.is_tracking() {
+            self.invalidate_base();
+        }
     }
 
     /// 新的显示列表：上传图元、裁剪区域和渐变，整理出每帧规划要用的部分（分组的父子关系、内容签名、着色器特性的区间）
@@ -586,6 +744,10 @@ impl Renderer {
         if self.cache.state.len() > 0 {
             let keys: HashSet<u64> = self.list.signatures.iter().flatten().map(|s| s.key).collect();
             self.cache.retain(&keys, &mut self.res.pool);
+        }
+        self.dirty.set_display_list(list, self.partial_mode != PartialMode::Off, self.partial_mode == PartialMode::Auto, self.base.is_some());
+        if !self.dirty.is_tracking() {
+            self.invalidate_base();
         }
     }
 
@@ -609,6 +771,14 @@ impl Renderer {
         }
         let clips = if self.res.uploads.is_direct() { self.scratch.clips.as_slice() } else { &[] };
         self.unsubmitted |= self.res.uploads.list(device, queue, &list.quads, clips, &list.gradients, Some(quads));
+        if !self.list.effect_info.is_empty() {
+            for (effect, info) in self.list.quad_effects.iter().zip(&mut self.list.effect_info) {
+                let q = effect.quad();
+                if quads.iter().any(|r| r.start <= q && q < r.end) {
+                    info.quad = list.quads[q as usize];
+                }
+            }
+        }
         if !self.list.groups.is_empty() {
             self.list.layer_bounds.clone_from(&list.layer_bounds);
             // 改过的图元在要缓存的分组里：内容签名重算（内容变了，缓存的纹理作废）
@@ -620,24 +790,29 @@ impl Renderer {
                 }
             }
         }
+        self.dirty.patch_display_list(list, quads, self.partial_mode != PartialMode::Off, self.partial_mode == PartialMode::Auto);
     }
 
-    /// 空闲满 [`IDLE_RELEASE`] 的分组缓存和离屏纹理归还显存。每帧结束时自动做一次；渲染器不出帧（画面静止）时，
+    /// 空闲满 [`IDLE_RELEASE`] 的分组缓存、局部重画底图和离屏纹理归还显存。每帧结束时自动做一次；渲染器不出帧（画面静止）时，
     /// 调用方在 [`Renderer::next_release`] 给的时候调用它
     pub fn release_idle(&mut self) {
         self.release_idle_at(Instant::now());
     }
 
-    /// 再过多久有空闲满 [`IDLE_RELEASE`]、可以归还的分组缓存或离屏纹理（已经到了是 0）；什么都没留着时是 `None`。
+    /// 再过多久有空闲满 [`IDLE_RELEASE`]、可以归还的分组缓存、局部重画底图或离屏纹理（已经到了是 0）；什么都没留着时是 `None`。
     /// 渲染器不出帧时，调用方等到这个时候调用 [`Renderer::release_idle`]
     pub fn next_release(&self) -> Option<Duration> {
-        let at = [self.cache.state.next_release(), self.res.pool.next_release()].into_iter().flatten().min()?;
+        let base = self.base.as_ref().map(|b| b.last_used + IDLE_RELEASE);
+        let at = [self.cache.state.next_release(), self.res.pool.next_release(), base].into_iter().flatten().min()?;
         Some(at.saturating_duration_since(Instant::now()))
     }
 
     fn release_idle_at(&mut self, now: Instant) {
         self.cache.release_idle(now, &mut self.res.pool);
         self.res.pool.end_frame(now);
+        if self.base.as_ref().is_some_and(|b| now.saturating_duration_since(b.last_used) >= IDLE_RELEASE) {
+            self.invalidate_base();
+        }
         self.report(self.cache.state.len() as u64, self.cache.state.bytes());
     }
 
@@ -731,30 +906,115 @@ impl Renderer {
         // 先为本帧显示列表实际引用的零拷贝 GPU 表面准备目标纹理（登记进外部纹理表），随后的 external::sync 立刻建好绑定组
         let used_externals = crate::external::used_ids(&self.list.quad_effects);
         let prepared_surfaces = crate::gpu_surface::prepare(gpu, &used_externals);
-        // 外部纹理换了、内容变了：绑定组跟上，有图片的分组不能再用缓存
-        if crate::external::sync(&mut self.res.images, gpu, &mut self.external) {
+        // 外部纹理换了、内容变了：绑定组跟上，有图片的分组不能再用缓存；有追踪局部重画时记下变了的编号
+        let mut changed_externals = Vec::new();
+        if crate::external::sync(&mut self.res.images, gpu, &mut self.external, &mut changed_externals) {
             self.cache.state.images += 1;
+        }
+        if self.dirty.is_tracking() {
+            for id in changed_externals {
+                self.dirty.atlas.push_texture(id);
+            }
+            for prepared in &prepared_surfaces {
+                self.dirty.atlas.push_texture(prepared.id());
+            }
         }
         let input_layers = if layers.is_empty() { std::slice::from_ref(&LayerTransform::IDENTITY) } else { layers };
         let budget = self.budget.unwrap_or_else(|| BUDGET.load(Ordering::Relaxed));
         self.cache.state.begin_frame();
 
-        // 1. 规划：哪些分组离屏、用不用缓存，每个目标画哪几段、每段用哪种管线变体
-        let frame = FrameInfo {
+        // 1. 规划：哪些分组离屏、用不用缓存，每个目标画哪几段、每段用哪种管线变体；重画面时叠加局部重画规划
+        let copyable = self.copyable_override.unwrap_or_else(|| target.usage().contains(wgpu::TextureUsages::COPY_SRC));
+        let base_key = BaseKey {
+            width: viewport.width,
+            height: viewport.height,
+            scale_bits: viewport.scale_factor.to_bits(),
+            format: target.format(),
+            clear,
+            headroom_bits: self.headroom.to_bits(),
+            transparent: self.transparent,
+            variants: self.variants,
+        };
+        if self.base.as_ref().is_some_and(|b| b.key != base_key) {
+            self.invalidate_base();
+        }
+        let scale = f64::from(viewport.scale_factor.max(1e-3));
+        let screen_logical_area = (f64::from(viewport.width) / scale) * (f64::from(viewport.height) / scale);
+        let skip_cheap = self.partial_mode == PartialMode::Off
+            || (self.partial_mode == PartialMode::Auto && self.dirty.is_cheap(screen_logical_area));
+        let skip_backoff = !skip_cheap && self.partial_mode == PartialMode::Auto && self.dirty.can_skip_render_planning();
+        if skip_cheap && (self.base.is_some() || self.dirty.is_tracking()) {
+            self.invalidate_base();
+            self.dirty.drop_history();
+        } else if skip_backoff && self.base.is_some() {
+            self.invalidate_base();
+        }
+        let frame_info = FrameInfo {
             layers: input_layers,
             width: viewport.width,
             height: viewport.height,
             scale_factor: viewport.scale_factor,
             budget,
-            copyable: target.usage().contains(wgpu::TextureUsages::COPY_SRC),
+            copyable,
             // 浮点的目标是线性的，系统合成时按线性算，不用换算
             transparent: self.transparent && target.format().is_srgb(),
             max_texture: crate::max_texture_size(),
             variants: self.variants,
             changes: &self.changes,
         };
-        let plan = crate::plan::plan(&self.list, &frame, &self.cache.state);
+        let (plan, commit_state) = if skip_cheap || skip_backoff {
+            (crate::plan::plan(&self.list, &frame_info, &self.cache.state), None)
+        } else {
+            let was_committed = self.dirty.is_committed();
+            let had_list_change = self.dirty.had_full_list_pending();
+            let prepared = crate::plan::prepare_groups(&self.list, &frame_info, &self.cache.state);
+            let curr_groups = prepared.snapshots(&self.list, &frame_info);
+            let eligible = !frame_info.transparent && self.overlay.is_none() && viewport.width > 0 && viewport.height > 0;
+            let has_base = self.base.as_ref().is_some_and(|b| b.key == base_key);
+            let early_exit_area = if self.partial_mode == PartialMode::Auto {
+                let limit = if has_base { crate::plan::ACTIVE_MAX_AREA } else { crate::plan::ENTER_MAX_AREA };
+                Some((f64::from(viewport.width) * f64::from(viewport.height) * limit) as u64)
+            } else {
+                Some(u64::from(viewport.width) * u64::from(viewport.height))
+            };
+            let frame_dirty = if eligible {
+                self.dirty.diff_frame(input_layers, &curr_groups, viewport, time, early_exit_area)
+            } else {
+                FrameDirty::Full
+            };
+            let quad_cost = if frame_dirty == FrameDirty::Full || self.partial_mode == PartialMode::Force {
+                0.0
+            } else {
+                self.dirty.quad_cost(viewport)
+            };
+            let plan = crate::plan::finish_plan(
+                &self.list,
+                &frame_info,
+                prepared,
+                Some(PartialInput { mode: self.partial_mode, eligible, has_base, frame_dirty, quad_cost, policy: &mut self.partial_policy }),
+            );
+            (plan, Some((curr_groups, had_list_change, was_committed)))
+        };
         self.refine = plan.approximate > 0;
+
+        // 按计划维护底图纹理：拍底图时复用或新建，局部重画时记下此刻用过，退回整窗时立即释放显存
+        match plan.partial {
+            PartialPlan::Full => {
+                self.base = None;
+            }
+            PartialPlan::Capture => {
+                if let Some(base) = self.base.as_mut().filter(|b| b.key == base_key) {
+                    base.last_used = now;
+                } else {
+                    self.base = Some(self.res.base_texture(device, base_key, now));
+                }
+            }
+            PartialPlan::Redraw { .. } => {
+                if let Some(base) = self.base.as_mut() {
+                    base.last_used = now;
+                }
+            }
+        }
 
         // 2. 编码：照着计划写命令。外部纹理要复制进来的新内容先复制（见 `external`）
         let mut commands = device.create_command_encoder(&Default::default());
@@ -797,7 +1057,7 @@ impl Renderer {
         };
         let mut encoder = Encoder::new(device, commands, &mut self.res, &self.list, frame);
         let results = encoder.groups(&plan, &mut self.cache, budget, now);
-        encoder.root(&plan, target, [viewport.width, viewport.height], clear, &results);
+        encoder.root(&plan, target, [viewport.width, viewport.height], clear, &results, self.base.as_ref());
         if let Some((quad, features)) = self.overlay.take() {
             encoder.overlay(target, [viewport.width, viewport.height], quad, features);
         }
@@ -826,14 +1086,23 @@ impl Renderer {
         if let Some(timer) = timer {
             timer.after_submit();
         }
-        // 空闲满 IDLE_RELEASE 的缓存和离屏纹理归还显存（按时间，不按帧数：帧率不同、断断续续出帧时都一样）
-        self.cache.release_idle(now, &mut self.res.pool);
-        self.res.pool.end_frame(now);
-        self.finish_stats(stats, &plan);
-        // 第一帧交出去了：常用的管线放到后台先编
-        if std::mem::take(&mut self.precompile) {
-            self.res.pipelines.precompile(device, pipeline::common(self.format));
+        // 这一帧状态提交给变化追踪器，供下一帧比较；退避/试探跳过规划时按实际渲染帧推进退避计数
+        if let Some((groups, had_list_change, was_committed)) = commit_state {
+            self.dirty.commit_frame(input_layers, groups, viewport, time);
+            self.dirty.report_outcome(
+                self.partial_mode == PartialMode::Auto,
+                plan.partial,
+                self.partial_policy.streak(),
+                had_list_change,
+                was_committed,
+            );
+        } else if skip_backoff {
+            self.dirty.end_skipped_frame(viewport);
         }
+        // 空闲满 IDLE_RELEASE 的缓存、局部重画底图和离屏纹理归还显存（按时间，不按帧数：帧率不同、断断续续出帧时都一样）
+        self.release_idle_at(now);
+        self.finish_stats(stats, &plan);
+        self.res.pipelines.submitted();
         index
     }
 
@@ -844,6 +1113,16 @@ impl Renderer {
         stats.cache_evictions = self.cache.state.evictions;
         stats.cache_entries = self.cache.state.len() as u32;
         stats.cache_bytes = self.cache.state.bytes();
+        match plan.partial {
+            PartialPlan::Redraw { active } => {
+                stats.partial_redraw = true;
+                stats.active_rect = active.map_or([0; 4], |r| [r.x as u32, r.y as u32, r.w, r.h]);
+            }
+            PartialPlan::Full | PartialPlan::Capture => {
+                stats.partial_redraw = false;
+                stats.active_rect = [0; 4];
+            }
+        }
         self.stats = stats;
         TOTAL_HITS.fetch_add(stats.cache_hits as u64, Ordering::Relaxed);
         TOTAL_DRAWN.fetch_add(stats.groups_drawn as u64, Ordering::Relaxed);

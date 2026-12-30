@@ -237,12 +237,14 @@ fn start_edge_scroll(dock: &Dock) {
     if running.is_some() {
         return;
     }
-    let d = dock.clone();
-    let timer = every(EDGE_TICK, move || {
-        if !edge_step(&d) {
-            stop_edge_scroll(&d);
+    let weak = std::rc::Rc::downgrade(&dock.inner);
+    let timer = dock.inner.scope.run(|| every(EDGE_TICK, move || {
+        let Some(inner) = weak.upgrade() else { return };
+        let dock = Dock { inner };
+        if !edge_step(&dock) {
+            stop_edge_scroll(&dock);
         }
-    });
+    }));
     dock.inner.edge_scroll.set(Some(timer));
 }
 

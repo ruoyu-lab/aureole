@@ -3,7 +3,7 @@
 //! 每帧的耗时在核心里记；门面 `aureole::performance` 把两边合在一起。
 //! 资源用量只用不需要权限的系统接口（见 `platform::process`），这个平台拿不到的项是 `None`。
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -33,6 +33,36 @@ pub fn usage() -> Usage {
 /// 先构建再换成要运行的程序），从这个程序装入算起，不把构建的时间算进来（见 `platform::process::since_start`）
 pub fn since_start() -> Option<Duration> {
     platform::process::since_start()
+}
+
+/// 本进程所有窗口的渲染异常与恢复统计。只在异常路径更新，不保留窗口标题或错误正文。
+/// 设备丢失按受影响的窗口计数。线程重启表示已启动替代线程，不能证明新帧已经完成。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RenderHealth {
+    /// 捕获到的渲染线程异常。
+    pub panics: u64,
+    /// 成功启动的替代渲染线程。
+    pub restarts: u64,
+    /// 设备丢失后开始的窗口恢复。
+    pub device_losses: u64,
+    /// 已完成设备更换和渲染器重建的窗口数。
+    pub device_recoveries: u64,
+    /// 达到重试上限、重启失败或无法恢复设备。
+    pub failures: u64,
+}
+
+static RENDER_HEALTH: Mutex<RenderHealth> = Mutex::new(RenderHealth {
+    panics: 0, restarts: 0, device_losses: 0, device_recoveries: 0, failures: 0,
+});
+
+/// 进程启动以来的渲染恢复统计。先后两次读取可以计算一个测试区间的增量。
+pub fn render_health() -> RenderHealth {
+    *RENDER_HEALTH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn update_render_health(change: impl FnOnce(&mut RenderHealth)) {
+    change(&mut RENDER_HEALTH.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
 /// 本进程所有窗口的渲染器此刻分配的显存（纹理和缓冲区，不含交换链）
@@ -93,6 +123,8 @@ pub(crate) fn presented() {
     if FIRST_PRESENT.get().is_none() {
         let first = since_start();
         if FIRST_PRESENT.set(first).is_ok() {
+            #[cfg(target_os = "android")]
+            crate::android::report_first_frame();
             tracing::debug!(target: STARTUP, "第一帧上屏：启动后 {}", millis(first));
         }
     }

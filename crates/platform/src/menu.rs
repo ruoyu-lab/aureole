@@ -15,6 +15,8 @@ use crate::backend::TrayIconFormat;
 
 #[cfg(all(feature = "menus", any(target_os = "macos", target_os = "windows")))]
 mod muda_menu;
+#[cfg(all(feature = "menus", target_os = "macos"))]
+mod quit_event;
 #[cfg(all(feature = "menus", target_os = "linux"))]
 pub(crate) mod sni;
 

@@ -25,57 +25,44 @@ pub(crate) fn utf8_to_utf16(s: &str, byte_offset: usize) -> usize {
     s[..b].encode_utf16().count()
 }
 
-/// 把 `s` 中的 UTF-16 码元偏移换算成 UTF-8 字节偏移（落在代理对中间时向左回退到该字符起点，越界夹紧到末尾）
-pub(crate) fn utf16_to_utf8_floor(s: &str, utf16_offset: usize) -> usize {
-    let mut units = 0usize;
-    for (byte_idx, ch) in s.char_indices() {
-        let ch_u16 = ch.len_utf16();
-        if units + ch_u16 > utf16_offset {
-            return byte_idx;
-        }
-        units += ch_u16;
-        if units == utf16_offset {
-            return byte_idx + ch.len_utf8();
-        }
-    }
-    s.len()
+/// 同一片段的两种坐标。成员始终落在完整字符的边界上。
+struct Span {
+    bytes: Range<usize>,
+    units: Range<usize>,
 }
 
-/// 把 `s` 中的 UTF-16 码元偏移换算成 UTF-8 字节偏移（落在代理对中间时向右扩到该字符终点，越界夹紧到末尾）
-pub(crate) fn utf16_to_utf8_ceil(s: &str, utf16_offset: usize) -> usize {
-    if utf16_offset == 0 {
-        return 0;
-    }
-    let mut units = 0usize;
-    for (byte_idx, ch) in s.char_indices() {
-        if units >= utf16_offset {
-            return byte_idx;
+/// 从更近的端点查找。常见的末尾追加与更新短预编辑串无需扫描前面的文档。
+fn boundary(text: &str, total: usize, at: usize, up: bool) -> (usize, usize) {
+    if at >= total { return (text.len(), total); }
+    if at == 0 { return (0, 0); }
+    if at <= total / 2 {
+        let mut pos = 0;
+        for (byte, ch) in text.char_indices() {
+            if pos == at { return (byte, pos); }
+            let next = pos + ch.len_utf16();
+            if next > at {
+                return if up { (byte + ch.len_utf8(), next) } else { (byte, pos) };
+            }
+            pos = next;
         }
-        units += ch.len_utf16();
-        if units >= utf16_offset {
-            return byte_idx + ch.len_utf8();
+    } else {
+        let mut pos = total;
+        for (byte, ch) in text.char_indices().rev() {
+            let prev = pos - ch.len_utf16();
+            if prev <= at {
+                return if up && prev < at { (byte + ch.len_utf8(), pos) } else { (byte, prev) };
+            }
+            pos = prev;
         }
     }
-    s.len()
+    unreachable!("快照长度与文本不一致")
 }
 
-/// 把 `s` 中的 UTF-16 码元范围换算成 UTF-8 字节范围（自动规整起止顺序；非空范围覆盖代理对时不截断）
-pub(crate) fn utf16_range_to_utf8(s: &str, range: Range<usize>) -> Range<usize> {
-    let lo = range.start.min(range.end);
-    let hi = range.start.max(range.end);
-    if lo == hi {
-        let b = utf16_to_utf8_floor(s, lo);
-        return b..b;
-    }
-    let a = utf16_to_utf8_floor(s, lo);
-    let b = utf16_to_utf8_ceil(s, hi).max(a);
-    a..b
-}
-
-/// 按 UTF-16 码元范围从 `s` 中安全切出子串
-pub(crate) fn utf16_slice(s: &str, range: Range<usize>) -> &str {
-    let bytes = utf16_range_to_utf8(s, range);
-    &s[bytes]
+fn resolve(text: &str, total: usize, range: Range<usize>) -> Span {
+    let (lo, hi) = (range.start.min(range.end), range.start.max(range.end));
+    let start = boundary(text, total, lo, false);
+    let end = if lo == hi { start } else { boundary(text, total, hi, true) };
+    Span { bytes: start.0..end.0, units: start.1..end.1 }
 }
 
 // ---- 本地文字快照与双向同步状态机 ----
@@ -109,6 +96,8 @@ impl SnapshotSync {
 pub(crate) struct TextInputSnapshot {
     /// 当前段文字（含正在组字的预编辑文字）
     pub text: String,
+    /// UTF-16 总长度，只通过 replace 修改正文与长度。
+    units: usize,
     /// 选区在 `text` 里的 UTF-16 码元范围
     pub selection: Range<usize>,
     /// 组字中的预编辑文字在 `text` 里的 UTF-16 码元范围
@@ -117,22 +106,41 @@ pub(crate) struct TextInputSnapshot {
     pub base: usize,
 }
 
+#[cfg(target_os = "android")]
+pub(crate) enum DeleteUnit { Utf16, Scalar }
+
 impl TextInputSnapshot {
     /// 由核心推来的 [`TextInputState`] 构造成本地 UTF-16 快照
     pub(crate) fn from_core(state: &TextInputState) -> Self {
         let sel_start = utf8_to_utf16(&state.text, state.selection.start);
-        let sel_end = utf8_to_utf16(&state.text, state.selection.end).max(sel_start);
+        let sel_end = if state.selection.is_empty() { sel_start } else { utf8_to_utf16(&state.text, state.selection.end).max(sel_start) };
         let composing = state.composing.as_ref().and_then(|r| {
             let a = utf8_to_utf16(&state.text, r.start);
             let b = utf8_to_utf16(&state.text, r.end).max(a);
             (a < b).then_some(a..b)
         });
-        Self { text: state.text.clone(), selection: sel_start..sel_end, composing, base: state.base }
+        Self { text: state.text.clone(), units: utf16_len(&state.text), selection: sel_start..sel_end, composing, base: state.base }
     }
 
     /// 文档当前快照的 UTF-16 总长度
     pub(crate) fn utf16_len(&self) -> usize {
-        utf16_len(&self.text)
+        self.units
+    }
+
+    fn span(&self, range: Range<usize>) -> Span {
+        resolve(&self.text, self.units, range)
+    }
+
+    pub(crate) fn slice(&self, range: Range<usize>) -> &str {
+        &self.text[self.span(range).bytes]
+    }
+
+    /// 用新内容替换整个片段，返回新内容在快照中的 UTF-16 范围。
+    fn replace(&mut self, target: Span, inserted: &str) -> Range<usize> {
+        let len = utf16_len(inserted);
+        self.text.replace_range(target.bytes, inserted);
+        self.units = self.units - target.units.len() + len;
+        target.units.start..target.units.start + len
     }
 
     /// 供 `UIKeyInput::hasText` 回答：密码框和前面还有段落的多行文档必须返回 `true`，否则退格键可能不会触发
@@ -151,31 +159,37 @@ impl TextInputSnapshot {
     }
 
     /// 计算核心新快照与当前本地快照的差异（不修改自身，便于调用方在 `WillChange`/`DidChange` 之间写入）
-    pub(crate) fn diff_core(&self, state: Option<&TextInputState>) -> (Self, SnapshotSync) {
+    pub(crate) fn diff_core(&self, state: Option<&TextInputState>) -> Option<(Self, SnapshotSync)> {
+        // 核心确认刚刚的本地编辑时，避免再次克隆整段并把选区反向转换两遍。
+        if let Some(state) = state
+            && self.base == state.base && self.text == state.text
+            && self.span(self.selection.clone()).bytes == state.selection
+            && self.composing.clone().map(|c| self.span(c).bytes) == state.composing
+        {
+            return None;
+        }
         let next = state.map(Self::from_core).unwrap_or_default();
-        let text_changed = next.text != self.text || next.composing != self.composing || next.base != self.base;
-        let selection_changed = next.selection != self.selection;
-        (next, SnapshotSync { text_changed, selection_changed })
+        let changed = SnapshotSync {
+            text_changed: next.text != self.text || next.composing != self.composing || next.base != self.base,
+            selection_changed: next.selection != self.selection,
+        };
+        changed.any_changed().then_some((next, changed))
     }
 
     /// `reset_ime` 时构造清掉当前组字区后的目标快照；未在组字时返回 `None`
     pub(crate) fn cleared_composing(&self) -> Option<Self> {
         let composing = self.composing.clone()?;
         let mut next = self.clone();
-        let bytes = utf16_range_to_utf8(&next.text, composing.clone());
-        let start_u16 = utf8_to_utf16(&next.text, bytes.start);
-        next.text.replace_range(bytes, "");
+        next.selection = next.replace(next.span(composing), "");
         next.composing = None;
-        next.selection = start_u16..start_u16;
         Some(next)
     }
 
     /// UIKit `setMarkedText:selectedRange:`：先更新本地快照，再返回交给核心的 `Ime::Preedit`
     pub(crate) fn apply_set_marked_text(&mut self, marked_text: &str, selected_in_marked: Option<Range<usize>>) -> Ime {
         let target_u16 = self.composing.clone().unwrap_or_else(|| self.selection.clone());
-        let target_bytes = utf16_range_to_utf8(&self.text, target_u16);
-        let start_u16 = utf8_to_utf16(&self.text, target_bytes.start);
-        self.text.replace_range(target_bytes, marked_text);
+        let marked = self.replace(self.span(target_u16), marked_text);
+        let start_u16 = marked.start;
 
         if marked_text.is_empty() {
             self.composing = None;
@@ -183,14 +197,14 @@ impl TextInputSnapshot {
             return Ime::Preedit(String::new(), None);
         }
 
-        let marked_u16_len = utf16_len(marked_text);
-        self.composing = Some(start_u16..(start_u16 + marked_u16_len));
+        let marked_u16_len = marked.len();
+        self.composing = Some(marked);
         let (rel_u16_start, rel_u16_end, rel_bytes) = match selected_in_marked {
             Some(sel) => {
                 let lo = sel.start.min(sel.end).min(marked_u16_len);
                 let hi = sel.start.max(sel.end).min(marked_u16_len);
-                let b = utf16_range_to_utf8(marked_text, lo..hi);
-                (utf8_to_utf16(marked_text, b.start), utf8_to_utf16(marked_text, b.end), (b.start, b.end))
+                let span = resolve(marked_text, marked_u16_len, lo..hi);
+                (span.units.start, span.units.end, (span.bytes.start, span.bytes.end))
             }
             None => (marked_u16_len, marked_u16_len, (marked_text.len(), marked_text.len())),
         };
@@ -201,7 +215,7 @@ impl TextInputSnapshot {
     /// UIKit `unmarkText`：提交当前组字文字；未在组字时返回 `None`
     pub(crate) fn apply_unmark_text(&mut self) -> Option<Ime> {
         let composing = self.composing.take()?;
-        let marked = utf16_slice(&self.text, composing.clone()).to_owned();
+        let marked = self.slice(composing.clone()).to_owned();
         let end = composing.end.min(self.utf16_len());
         self.selection = end..end;
         Some(Ime::Commit(marked))
@@ -213,10 +227,7 @@ impl TextInputSnapshot {
             return TextEditAction::Enter;
         }
         let target_u16 = self.composing.take().unwrap_or_else(|| self.selection.clone());
-        let target_bytes = utf16_range_to_utf8(&self.text, target_u16);
-        let start_u16 = utf8_to_utf16(&self.text, target_bytes.start);
-        self.text.replace_range(target_bytes, text);
-        let end_u16 = start_u16 + utf16_len(text);
+        let end_u16 = self.replace(self.span(target_u16), text).end;
         self.selection = end_u16..end_u16;
         TextEditAction::Ime(Ime::Commit(text.to_owned()))
     }
@@ -224,80 +235,72 @@ impl TextInputSnapshot {
     /// UIKit `deleteBackward`：组字中删预编辑末字；非组字时乐观删本地选区或前一字，并发核心退格键保证与桌面一致
     pub(crate) fn apply_delete_backward(&mut self) -> TextEditAction {
         if let Some(composing) = self.composing.clone() {
-            let bytes = utf16_range_to_utf8(&self.text, composing);
-            let mut marked = self.text[bytes.clone()].to_owned();
-            marked.pop();
-            let start_u16 = utf8_to_utf16(&self.text, bytes.start);
-            self.text.replace_range(bytes, &marked);
-            if marked.is_empty() {
-                self.composing = None;
-                self.selection = start_u16..start_u16;
-                return TextEditAction::Ime(Ime::Preedit(String::new(), None));
-            }
-            let len_u16 = utf16_len(&marked);
-            self.composing = Some(start_u16..(start_u16 + len_u16));
-            self.selection = (start_u16 + len_u16)..(start_u16 + len_u16);
-            let len_bytes = marked.len();
-            return TextEditAction::Ime(Ime::Preedit(marked, Some((len_bytes, len_bytes))));
+            let span = self.span(composing);
+            let marked = &self.text[span.bytes.clone()];
+            let keep = aureole_core::host::last_grapheme_start(marked);
+            let text = marked[..keep].to_owned();
+            let start = span.units.end - utf16_len(&marked[keep..]);
+            self.selection = self.replace(Span {
+                bytes: span.bytes.start + keep..span.bytes.end, units: start..span.units.end,
+            }, "");
+            self.composing = (span.units.start < start).then_some(span.units.start..start);
+            let cursor = (!text.is_empty()).then_some((keep, keep));
+            return TextEditAction::Ime(Ime::Preedit(text, cursor));
         }
 
-        // 乐观更新本地快照，若遇复杂字素簇/跨段合并/密码框，同一轮内核心推回精确快照并自动同步
-        let sel_bytes = utf16_range_to_utf8(&self.text, self.selection.clone());
-        if sel_bytes.start < sel_bytes.end {
-            let start_u16 = utf8_to_utf16(&self.text, sel_bytes.start);
-            self.text.replace_range(sel_bytes, "");
-            self.selection = start_u16..start_u16;
-        } else if sel_bytes.start > 0
-            && let Some((prev_start, _)) = self.text[..sel_bytes.start].char_indices().next_back()
-        {
-            let prev_u16 = utf8_to_utf16(&self.text, prev_start);
-            self.text.replace_range(prev_start..sel_bytes.start, "");
-            self.selection = prev_u16..prev_u16;
+        let mut target = self.span(self.selection.clone());
+        if target.bytes.is_empty() && target.bytes.start > 0 {
+            let before = &self.text[..target.bytes.start];
+            let start = aureole_core::host::last_grapheme_start(before);
+            target.units.start -= utf16_len(&before[start..]);
+            target.bytes.start = start;
         }
+        self.selection = self.replace(target, "");
         TextEditAction::Backspace
     }
 
     /// UIKit `replaceRange:withText:`：先更新本地快照，再按客户端全文字节坐标发出 `Ime::ReplaceRange`
     pub(crate) fn apply_replace_range(&mut self, range_u16: Range<usize>, text: &str) -> Ime {
-        let local_bytes = utf16_range_to_utf8(&self.text, range_u16);
-        let full_range = self.base.saturating_add(local_bytes.start)..self.base.saturating_add(local_bytes.end);
-        let start_u16 = utf8_to_utf16(&self.text, local_bytes.start);
-        self.text.replace_range(local_bytes, text);
+        let target = self.span(range_u16);
+        let full_range = self.base.saturating_add(target.bytes.start)..self.base.saturating_add(target.bytes.end);
+        let end_u16 = self.replace(target, text).end;
         self.composing = None;
-        let end_u16 = start_u16 + utf16_len(text);
         self.selection = end_u16..end_u16;
         Ime::ReplaceRange { range: full_range, text: text.to_owned() }
     }
 
     /// UIKit `setSelectedTextRange:`：先更新本地选区，再按客户端全文字节坐标发出 `Ime::SetSelection`
     pub(crate) fn apply_set_selection(&mut self, range_u16: Range<usize>) -> Ime {
-        let local_bytes = utf16_range_to_utf8(&self.text, range_u16);
-        let a = utf8_to_utf16(&self.text, local_bytes.start);
-        let b = utf8_to_utf16(&self.text, local_bytes.end);
-        self.selection = a..b;
+        let Span { bytes: local_bytes, units } = self.span(range_u16);
+        self.selection = units;
         Ime::SetSelection(self.base.saturating_add(local_bytes.start)..self.base.saturating_add(local_bytes.end))
     }
 
-    /// Android `deleteSurroundingText`：删选区（组字区）前 `before`、后 `after` 个 UTF-16 码元，不删选区本身。
+    /// Android `deleteSurroundingText`：按 UTF-16 码元或 Unicode 标量删除选区（组字区）两边的文字，不删选区本身。
     /// 先更新快照，再按字节数发出 `Ime::DeleteSurrounding`；两边都不用删时返回 `None`
     #[cfg(target_os = "android")]
-    pub(crate) fn apply_delete_surrounding(&mut self, before: usize, after: usize) -> Option<Ime> {
+    pub(crate) fn apply_delete_surrounding(&mut self, before: usize, after: usize, unit: DeleteUnit) -> Option<Ime> {
         let anchor = self.composing.clone().unwrap_or_else(|| self.selection.clone());
-        let bytes = utf16_range_to_utf8(&self.text, anchor);
-        let start = utf16_to_utf8_floor(&self.text, utf8_to_utf16(&self.text, bytes.start).saturating_sub(before));
-        let end = utf16_to_utf8_ceil(&self.text, utf8_to_utf16(&self.text, bytes.end).saturating_add(after).min(self.utf16_len()));
-        let (before_bytes, after_bytes) = (bytes.start - start, end - bytes.end);
-        if before_bytes == 0 && after_bytes == 0 {
-            return None;
-        }
-        self.text.replace_range(bytes.end..end, "");
-        self.text.replace_range(start..bytes.start, "");
-        let start_u16 = utf8_to_utf16(&self.text, start);
-        let width = |r: &Range<usize>| r.end - r.start;
-        self.selection = start_u16..start_u16 + width(&self.selection);
-        if let Some(c) = &self.composing {
-            self.composing = Some(start_u16..start_u16 + width(c));
-        }
+        let anchor = self.span(anchor);
+        // 在同一快照内定位再删除。按标量计数不能用选区内的文字换算组字区外的长度。
+        let (before, after) = match unit {
+            DeleteUnit::Utf16 => (before, after),
+            DeleteUnit::Scalar => (
+                self.text[..anchor.bytes.start].chars().rev().take(before).map(char::len_utf16).sum(),
+                self.text[anchor.bytes.end..].chars().take(after).map(char::len_utf16).sum(),
+            ),
+        };
+        let left = self.span(anchor.units.start.saturating_sub(before)..anchor.units.start);
+        let right = self.span(anchor.units.end..anchor.units.end.saturating_add(after));
+        let (before_bytes, after_bytes) = (left.bytes.len(), right.bytes.len());
+        if before_bytes == 0 && after_bytes == 0 { return None; }
+        // 两边都在原文上定位，先删右边。选区可能在组字区内部，应保留相对位置。
+        let shift = left.units.len();
+        self.replace(right, "");
+        self.replace(left, "");
+        let adjust = |r: &Range<usize>| r.start.saturating_sub(shift)..r.end.saturating_sub(shift);
+        self.composing = self.composing.as_ref().map(adjust);
+        self.selection = adjust(&self.selection);
         Some(Ime::DeleteSurrounding { before: before_bytes, after: after_bytes })
     }
 
@@ -305,7 +308,7 @@ impl TextInputSnapshot {
     /// 核心没有"标出已有文字"的事件：先把这段换成空，再把它当预编辑文字放回去，插入点在末尾
     #[cfg(target_os = "android")]
     pub(crate) fn apply_set_composing_region(&mut self, range_u16: Range<usize>) -> Vec<Ime> {
-        let bytes = utf16_range_to_utf8(&self.text, range_u16);
+        let Span { bytes, units } = self.span(range_u16);
         if bytes.is_empty() {
             return self.apply_unmark_text().into_iter().collect();
         }
@@ -314,8 +317,7 @@ impl TextInputSnapshot {
         if let Some(commit) = self.apply_unmark_text() {
             out.push(commit);
         }
-        let start_u16 = utf8_to_utf16(&self.text, bytes.start);
-        out.push(self.apply_replace_range(start_u16..start_u16 + utf16_len(&word), ""));
+        out.push(self.apply_replace_range(units, ""));
         out.push(self.apply_set_marked_text(&word, None));
         out
     }

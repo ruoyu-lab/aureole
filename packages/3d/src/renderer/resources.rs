@@ -17,9 +17,11 @@ use aureole::gpu::{GpuFrameContext, wgpu};
 use crate::geometry::{CUSTOM_STRIDE, MeshData, Vertex3D};
 use crate::math::Aabb;
 use crate::pbr::TextureData;
-use crate::renderer::frame::FrameChanges;
+use crate::renderer::frame::{FrameChanges, LiveIds, MaterialChange, MeshChange, ShapeChange, TextureChange};
 use crate::renderer::{GpuMaterial, GpuState, build_mat_bind_group, create_buffer_init, create_mat_buffer, pack_mat_uniform};
+use crate::lines::{LineSet, PointSet};
 use crate::scene::{LinesId, MeshId, PointsId, Scene3D, TextureId};
+use crate::streaming::uploads::{FrameUploads, Grant};
 
 #[derive(Clone)]
 pub(crate) struct VertexPatch {
@@ -287,12 +289,90 @@ pub(crate) fn sync_resources(
     cx: &mut GpuFrameContext<'_>,
     scene: &Scene3D,
     changes: FrameChanges,
-    uploads: &crate::streaming::uploads::FrameUploads,
+    uploads: &FrameUploads,
 ) {
     #[cfg(feature = "editing")]
-    let (mut overlay_bytes, mut overlay_writes) = (0u64, 0u32);
+    let (cage_bytes, overlay_writes) = write_cage_changes(gpu, cx.queue, changes.cage_writes);
+    let FrameChanges { resource_revision, meshes, textures, materials, shaders, lines, points, live, wire_sources, .. } = changes;
+    let changed_shader_ids: Vec<crate::scene::ShaderId> = shaders.iter().map(|s| s.id).collect();
+    let live_shaders = live.as_ref().map(|l| &l.shaders);
+    gpu.pbr.sync_shaders(shaders, live_shaders);
+    gpu.shadow.retain_custom_shaders(live_shaders, &changed_shader_ids);
+    if let Some(pick) = gpu.pick_pass.as_mut() {
+        pick.retain_custom_shaders(live_shaders, &changed_shader_ids);
+    }
+
+    let grant = uploads.claim(u64::MAX);
+    let mut shared = crate::lock(&scene.shared.gpu);
+    let set = shared.sets.entry(gpu.gpu_id).or_default();
+    let stale = resource_revision != 0 && resource_revision < set.revision;
+    let sync_handles = resource_revision != 0 || gpu.shared_generation != set.generation;
+    if resource_revision > set.revision || (!stale && !wire_sources.is_empty()) {
+        set.generation += 1;
+        set.revision = set.revision.max(resource_revision);
+    }
+    let max_side = cx.device.limits().max_texture_dimension_2d.max(1);
+    let mut sync = ResourceSync {
+        gpu: &mut *gpu,
+        cx: &mut *cx,
+        set,
+        uploads,
+        grant,
+        stale,
+        max_side,
+        uploaded_bytes: 0,
+        meshes_changed: false,
+        textures_changed: false,
+        #[cfg(feature = "editing")]
+        overlay_bytes: cage_bytes,
+    };
+    if sync_handles {
+        sync.drop_evicted();
+    }
+    sync.sync_meshes(meshes);
+    sync.drain_meshes();
+    if !stale {
+        sync.attach_wires(wire_sources);
+    }
+    sync.sync_textures(textures);
+    sync.drain_textures();
+    if sync_handles {
+        sync.adopt_shared();
+    }
+    sync.sync_lines(lines);
+    sync.sync_points(points);
+    if let Some(live) = &live {
+        sync.retain_live(live);
+    }
+
     #[cfg(feature = "editing")]
-    for change in changes.cage_writes {
+    let overlay_bytes = sync.overlay_bytes;
+    let SyncResult { grant, uploaded_bytes, pending_bytes, textures_changed } = sync.finish();
+    drop(shared);
+
+    // 写回本帧上传字节数与待上传队列剩余字节数
+    {
+        let mut st = crate::lock(&scene.shared.streaming);
+        grant.finish(uploaded_bytes);
+        #[cfg(feature = "editing")]
+        {
+            st.stats.last_frame_overlay_bytes = overlay_bytes;
+            st.stats.last_frame_overlay_writes = overlay_writes;
+        }
+        st.stats.pending_upload_bytes = pending_bytes;
+    }
+
+    sync_materials(gpu, cx, materials);
+    if textures_changed {
+        refresh_mat_bindings(gpu, cx.device);
+    }
+}
+
+/// 编辑笼子的点和边只改几个字节，直接写进已有的缓冲。返回写了多少字节、几次
+#[cfg(feature = "editing")]
+fn write_cage_changes(gpu: &mut GpuState, queue: &wgpu::Queue, writes: Vec<crate::editing::cage::CageWrite>) -> (u64, u32) {
+    let (mut overlay_bytes, mut overlay_writes) = (0u64, 0u32);
+    for change in writes {
         use crate::editing::cage::CageWrite;
         use crate::lines::{POINT_STRIDE, SEGMENT_STRIDE};
         use super::frame::{CAGE_EDGES_ID, CAGE_VERTS_ID};
@@ -308,7 +388,7 @@ pub(crate) fn sync_resources(
                     overlay_bytes += 4;
                     overlay_writes += 1;
                     let value: f32 = if visible { 1.0 } else { 0.0 };
-                    cx.queue.write_buffer(&shape.buf, u64::from(slot) * stride + alpha, &value.to_ne_bytes());
+                    queue.write_buffer(&shape.buf, u64::from(slot) * stride + alpha, &value.to_ne_bytes());
                 }
             }
             CageWrite::Edge { slot, start, end } => {
@@ -318,7 +398,7 @@ pub(crate) fn sync_resources(
                     shape.bounds.include(start);
                     shape.bounds.include(end);
                     let bytes = [start.x, start.y, start.z, end.x, end.y, end.z].map(f32::to_ne_bytes);
-                    cx.queue.write_buffer(&shape.buf, u64::from(slot) * SEGMENT_STRIDE, bytes.as_flattened());
+                    queue.write_buffer(&shape.buf, u64::from(slot) * SEGMENT_STRIDE, bytes.as_flattened());
                 }
             }
             CageWrite::Point { slot, position, spacing } => {
@@ -327,416 +407,16 @@ pub(crate) fn sync_resources(
                     overlay_writes += 1;
                     shape.bounds.include(position);
                     let bytes = [position.x, position.y, position.z, spacing].map(f32::to_ne_bytes);
-                    cx.queue.write_buffer(&shape.buf, u64::from(slot) * POINT_STRIDE, bytes.as_flattened());
+                    queue.write_buffer(&shape.buf, u64::from(slot) * POINT_STRIDE, bytes.as_flattened());
                 }
             }
         }
     }
-    let FrameChanges { resource_revision, meshes, textures, materials, shaders, lines, points, live, wire_sources, .. } = changes;
-    let changed_shader_ids: Vec<crate::scene::ShaderId> = shaders.iter().map(|s| s.id).collect();
-    let live_shaders = live.as_ref().map(|l| &l.shaders);
-    gpu.pbr.sync_shaders(shaders, live_shaders);
-    gpu.shadow.retain_custom_shaders(live_shaders, &changed_shader_ids);
-    if let Some(pick) = gpu.pick_pass.as_mut() {
-        pick.retain_custom_shaders(live_shaders, &changed_shader_ids);
-    }
-    let grant = uploads.claim(u64::MAX);
-    let mut uploaded_bytes = 0u64;
-    let remaining_budget = |used: u64| grant.bytes.saturating_sub(used);
+    (overlay_bytes, overlay_writes)
+}
 
-    let mut shared = crate::lock(&scene.shared.gpu);
-    let set = shared.sets.entry(gpu.gpu_id).or_default();
-    let stale = resource_revision != 0 && resource_revision < set.revision;
-    let sync_handles = resource_revision != 0 || gpu.shared_generation != set.generation;
-    if resource_revision > set.revision || (!stale && !wire_sources.is_empty()) {
-        set.generation += 1;
-        set.revision = set.revision.max(resource_revision);
-    }
-
-    // 同步已被预算驱逐的 GPU 缓存项（本地 gpu.meshes / gpu.textures 与共用表保持一致）
-    let mut textures_changed = false;
-    let mut meshes_changed = false;
-    if sync_handles {
-        let before_mesh = gpu.meshes.len();
-        gpu.meshes.retain(|id, _| {
-            #[cfg(feature = "editing")]
-            if id.0 >= crate::renderer::frame::INTERNAL_RESOURCE_BASE {
-                return true;
-            }
-            set.meshes.contains_key(id)
-        });
-        meshes_changed |= gpu.meshes.len() != before_mesh;
-        let before_tex = gpu.textures.len();
-        gpu.textures.retain(|id, _| set.textures.contains_key(id));
-        textures_changed |= gpu.textures.len() != before_tex;
-    }
-
-    // 只在收到了新快照时建立排队索引。大批量首次载入不再为每个网格扫描整个队列。
-    let queued_meshes: HashMap<_, _> = if meshes.is_empty() {
-        HashMap::new()
-    } else {
-        set.pending_meshes.iter().map(|p| (p.id, (p.version, p.write_seq))).collect()
-    };
-    let group_small = meshes.len() >= 16;
-    for change in meshes {
-        #[cfg(feature = "editing")]
-        if change.id.0 >= crate::renderer::frame::INTERNAL_RESOURCE_BASE {
-            overlay_bytes += crate::streaming::mesh_cpu_bytes(&change.data);
-            gpu.meshes
-                .insert(change.id, upload_mesh(cx.device, cx.queue, &change.data, change.version, change.write_seq));
-            continue;
-        }
-        if stale {
-            continue;
-        }
-        // 流式占位/已降级空网格：不占显存，从 GPU 表中移除
-        if change.data.indices.is_empty() && change.data.vertices.is_empty() {
-            set.meshes.remove(&change.id);
-            set.pending_meshes.retain(|p| p.id != change.id);
-            if gpu.meshes.remove(&change.id).is_some() {
-                meshes_changed = true;
-            }
-            continue;
-        }
-        let fresh = set.meshes.get(&change.id).is_none_or(|m| m.version != change.version);
-        if fresh {
-            if let Some(&version) = queued_meshes.get(&change.id) {
-                if version == (change.version, change.write_seq) {
-                    continue;
-                }
-                set.pending_meshes.retain(|p| p.id != change.id);
-            }
-            let job_bytes = mesh_upload::upload_size(&change.data);
-            if !group_small && set.pending_meshes.is_empty() && remaining_budget(uploaded_bytes) >= job_bytes && uploads.try_start()
-            {
-                set.meshes.insert(
-                    change.id,
-                    upload_mesh(cx.device, cx.queue, &change.data, change.version, change.write_seq),
-                );
-                uploaded_bytes = uploaded_bytes.saturating_add(job_bytes);
-            } else {
-                set.pending_meshes.push_back(PendingMeshUpload::new(change));
-                continue;
-            }
-        } else if let Some(gm) = set.meshes.get_mut(&change.id)
-            && gm.write_seq < change.write_seq
-        {
-            // 别的视口可能已经写过一部分：只写比共用缓冲新的。中间缺了（超过保留条数）就整体重写
-            let oldest = change.writes.first().map_or(u64::MAX, |w| w.seq);
-            gm.vertex_patch = None;
-            if gm.write_seq + 1 >= oldest {
-                let mut ranges = Vec::new();
-                for w in change.writes.iter().filter(|w| w.seq > gm.write_seq) {
-                    match (w.custom, &gm.custom_buf) {
-                        (false, _) => {
-                            let offset = u64::from(w.first_vertex) * Vertex3D::STRIDE;
-                            ranges.push(offset..offset + w.bytes.len() as u64);
-                            cx.queue
-                                .write_buffer(&gm.vertex_buf, gm.page_offset.unwrap_or(0) + offset, &w.bytes);
-                        }
-                        (true, Some(buf)) => cx.queue.write_buffer(buf, u64::from(w.first_vertex) * CUSTOM_STRIDE, &w.bytes),
-                        (true, None) => {}
-                    }
-                    uploaded_bytes = uploaded_bytes.saturating_add(w.bytes.len() as u64);
-                }
-                ranges.sort_unstable_by_key(|r| r.start);
-                ranges.dedup_by(|next, prev| {
-                    if next.start > prev.end { return false; }
-                    prev.end = prev.end.max(next.end);
-                    true
-                });
-                gm.vertex_patch = Some(VertexPatch { previous: gm.write_seq, ranges: ranges.into() });
-            } else {
-                let vb = change.data.vertex_bytes();
-                cx.queue.write_buffer(&gm.vertex_buf, gm.page_offset.unwrap_or(0), &vb);
-                uploaded_bytes = uploaded_bytes.saturating_add(vb.len() as u64);
-                if let (Some(buf), Some(bytes)) = (&gm.custom_buf, change.data.custom_bytes()) {
-                    cx.queue.write_buffer(buf, 0, &bytes);
-                    uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
-                }
-            }
-            gm.write_seq = change.write_seq;
-            gm.bounds = change.data.bounds;
-        }
-        if let Some(gm) = set.meshes.get(&change.id) {
-            gpu.meshes.insert(change.id, gm.clone());
-            meshes_changed = true;
-        }
-    }
-
-    // 推进排队中的网格分片上传（严格遵守每帧 `upload_budget`）
-    let mut scratch = Vec::new();
-    while !set.pending_meshes.is_empty() {
-        let avail = remaining_budget(uploaded_bytes);
-        let packed = mesh_upload::pack_small(cx, &mut set.pending_meshes, &mut scratch, avail, uploads, |id, mesh| {
-            gpu.meshes.insert(id, mesh.clone());
-            set.meshes.insert(id, mesh);
-        });
-        if packed > 0 {
-            uploaded_bytes += packed;
-            meshes_changed = true;
-            continue;
-        }
-        let mut job = set.pending_meshes.pop_front().unwrap();
-        if avail < 4 || (!job.started() && !uploads.try_start()) {
-            set.pending_meshes.push_front(job);
-            break;
-        }
-        let wrote = job.step(cx.device, cx.queue, avail, &mut scratch);
-        uploaded_bytes = uploaded_bytes.saturating_add(wrote);
-        if job.remaining_bytes() == 0 {
-            let id = job.id;
-            let wire = job.wire_source.as_ref().and_then(|data| build_wireframe_index_buffer(cx.device, cx.queue, &data.indices));
-            let mut gm = job.finish();
-            gm.wire_index_buf = wire;
-            gpu.meshes.insert(id, gm.clone());
-            set.meshes.insert(id, gm);
-            meshes_changed = true;
-        } else {
-            set.pending_meshes.push_front(job);
-            break;
-        }
-    }
-
-    for (id, data) in wire_sources.into_iter().filter(|_| !stale) {
-        if let Some(job) = set.pending_meshes.iter_mut().find(|p| p.id == id) {
-            job.wire_source = Some(data);
-            continue;
-        }
-        if let Some(gm) = set.meshes.get_mut(&id) {
-            if gm.wire_index_buf.is_none() {
-                gm.wire_index_buf = build_wireframe_index_buffer(cx.device, cx.queue, &data.indices);
-            }
-            gpu.meshes.insert(id, gm.clone());
-        }
-    }
-
-    // 贴图上传了新的或被移除了：之后重建用着它们的材质的绑定组（删掉的退回默认白图）
-    let max_side = cx.device.limits().max_texture_dimension_2d.max(1);
-    let queued_textures: HashMap<_, _> = if textures.is_empty() {
-        HashMap::new()
-    } else {
-        set.pending_textures.iter().map(|p| (p.id, p.version)).collect()
-    };
-    for change in textures {
-        if stale || queued_textures.get(&change.id) == Some(&change.version) {
-            continue;
-        }
-        if set.textures.get(&change.id).is_none_or(|t| t.version != change.version) {
-            if queued_textures.contains_key(&change.id) {
-                set.pending_textures.retain(|p| p.id != change.id);
-            }
-            let est_bytes = estimate_upload_texture_bytes(&change.data, max_side);
-            if set.pending_textures.is_empty() && remaining_budget(uploaded_bytes) >= est_bytes && uploads.try_start() {
-                set.textures.insert(change.id, upload_texture(cx, &mut gpu.mipmaps, &change.data, change.version, max_side));
-                uploaded_bytes = uploaded_bytes.saturating_add(est_bytes);
-                textures_changed = true;
-            } else {
-                set.pending_textures.push_back(PendingTextureUpload {
-                    id: change.id,
-                    version: change.version,
-                    data: change.data,
-                    staged: None,
-                });
-            }
-        }
-        if let Some(tex) = set.textures.get(&change.id) {
-            gpu.textures.insert(change.id, tex.clone());
-        }
-    }
-
-    // 推进排队中的贴图上传（支持普通 RGBA8 大贴图按行跨帧分片写入，严格不超每帧 `upload_budget`）
-    while let Some(mut job) = set.pending_textures.pop_front() {
-        let avail = remaining_budget(uploaded_bytes);
-        if avail == 0 {
-            set.pending_textures.push_front(job);
-            break;
-        }
-        if job.data.compressed.is_some() {
-            let need = estimate_upload_texture_bytes(&job.data, max_side);
-            if (need <= avail || (grant.first && uploaded_bytes == 0)) && uploads.try_start() {
-                let uploaded = upload_texture(cx, &mut gpu.mipmaps, &job.data, job.version, max_side);
-                uploaded_bytes = uploaded_bytes.saturating_add(need);
-                gpu.textures.insert(job.id, uploaded.clone());
-                set.textures.insert(job.id, uploaded);
-                textures_changed = true;
-            } else {
-                set.pending_textures.push_front(job);
-                break;
-            }
-            continue;
-        }
-        if job.staged.is_none() {
-            if !uploads.try_start() {
-                set.pending_textures.push_front(job);
-                break;
-            }
-            let (w, h, pixels) = fit_texture(&job.data, max_side);
-            let mip_level_count = w.max(h).ilog2() + 1;
-            let format = if job.data.srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
-            let tex = cx.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("scene3d.texture_stream"),
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            });
-            let pixels_arc: Arc<[u8]> = match pixels {
-                Cow::Borrowed(_) => Arc::clone(&job.data.rgba),
-                Cow::Owned(v) => Arc::from(v),
-            };
-            job.staged = Some(StagedRgbaTexture { tex, format, width: w, height: h, mip_level_count, pixels: pixels_arc, rows_written: 0 });
-        }
-        let Some(st) = job.staged.as_mut() else { continue };
-        let row_bytes = u64::from(st.width) * 4;
-        let max_rows = (avail / row_bytes.max(1)) as u32;
-        if max_rows == 0 {
-            // 若本帧已有上传则留给下一帧；若整帧预算连 1 行都不够则至少推进 1 行防止死锁
-            if !grant.first || uploaded_bytes > 0 {
-                set.pending_textures.push_front(job);
-                break;
-            }
-        }
-        let rows_to_write = max_rows.max(1).min(st.height.saturating_sub(st.rows_written));
-        let start_byte = (st.rows_written as usize) * (st.width as usize) * 4;
-        let byte_len = (rows_to_write as usize) * (st.width as usize) * 4;
-        cx.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &st.tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: 0, y: st.rows_written, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            &st.pixels[start_byte..start_byte + byte_len],
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(st.width * 4), rows_per_image: Some(rows_to_write) },
-            wgpu::Extent3d { width: st.width, height: rows_to_write, depth_or_array_layers: 1 },
-        );
-        st.rows_written += rows_to_write;
-        uploaded_bytes = uploaded_bytes.saturating_add(byte_len as u64);
-
-        if st.rows_written >= st.height {
-            let st = job.staged.take().unwrap();
-            if st.mip_level_count > 1 {
-                let mut encoder = cx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene3d.mipmaps") });
-                gpu.mipmaps.generate(cx.device, &mut encoder, &st.tex, st.format, st.mip_level_count);
-                cx.submit(encoder.finish());
-            }
-            let gpu_bytes = (0..st.mip_level_count)
-                .map(|l| u64::from((st.width >> l).max(1)) * u64::from((st.height >> l).max(1)) * 4)
-                .sum();
-            let view = st.tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let gt = GpuTexture { _texture: st.tex, view, version: job.version, gpu_bytes };
-            gpu.textures.insert(job.id, gt.clone());
-            set.textures.insert(job.id, gt);
-            textures_changed = true;
-        } else {
-            set.pending_textures.push_front(job);
-            break;
-        }
-    }
-
-    // 补齐其他视口已经上传完成的共用网格/贴图
-    if sync_handles {
-        for (&id, gm) in &set.meshes {
-            if gpu.meshes.get(&id).is_none_or(|cur| cur.version != gm.version || cur.write_seq != gm.write_seq
-                || cur.wire_index_buf.is_some() != gm.wire_index_buf.is_some()) {
-                gpu.meshes.insert(id, gm.clone());
-                meshes_changed = true;
-            }
-        }
-        for (&id, gt) in &set.textures {
-            if gpu.textures.get(&id).is_none_or(|cur| cur.version != gt.version) {
-                gpu.textures.insert(id, gt.clone());
-                textures_changed = true;
-            }
-        }
-    }
-
-    for change in lines {
-        #[cfg(feature = "editing")]
-        if change.id.0 >= crate::renderer::frame::INTERNAL_RESOURCE_BASE {
-            let bytes = change.data.segment_bytes();
-            overlay_bytes += bytes.len() as u64;
-            let shape = upload_shape(cx.device, cx.queue, "scene3d.lines", &bytes, change.data.segments.len(), change.version, change.data.bounds());
-            gpu.lines.insert(change.id, shape);
-            continue;
-        }
-        if !stale && set.lines.get(&change.id).is_none_or(|l| l.version != change.version) {
-            let bytes = change.data.segment_bytes();
-            let shape = upload_shape(cx.device, cx.queue, "scene3d.lines", &bytes, change.data.segments.len(), change.version, change.data.bounds());
-            set.lines.insert(change.id, shape);
-        }
-        if let Some(shape) = set.lines.get(&change.id) {
-            gpu.lines.insert(change.id, shape.clone());
-        }
-    }
-    for change in points {
-        #[cfg(feature = "editing")]
-        if change.id.0 >= crate::renderer::frame::INTERNAL_RESOURCE_BASE {
-            let bytes = change.data.point_bytes();
-            overlay_bytes += bytes.len() as u64;
-            let shape = upload_shape(cx.device, cx.queue, "scene3d.points", &bytes, change.data.positions.len(), change.version, change.data.bounds());
-            gpu.points.insert(change.id, shape);
-            continue;
-        }
-        if !stale && set.points.get(&change.id).is_none_or(|p| p.version != change.version) {
-            let bytes = change.data.point_bytes();
-            let shape = upload_shape(cx.device, cx.queue, "scene3d.points", &bytes, change.data.positions.len(), change.version, change.data.bounds());
-            set.points.insert(change.id, shape);
-        }
-        if let Some(shape) = set.points.get(&change.id) {
-            gpu.points.insert(change.id, shape.clone());
-        }
-    }
-
-    if let Some(live) = &live {
-        if !stale {
-            set.lines.retain(|id, _| live.lines.contains(id));
-            set.points.retain(|id, _| live.points.contains(id));
-            set.meshes.retain(|id, _| live.meshes.contains(id));
-            set.textures.retain(|id, _| live.textures.contains(id));
-            set.pending_meshes.retain(|p| live.meshes.contains(&p.id));
-            set.pending_textures.retain(|p| live.textures.contains(&p.id));
-        }
-        gpu.lines.retain(|id, _| live.lines.contains(id));
-        gpu.points.retain(|id, _| live.points.contains(id));
-        let before_m = gpu.meshes.len();
-        gpu.meshes.retain(|id, _| live.meshes.contains(id));
-        meshes_changed |= gpu.meshes.len() != before_m;
-        let before = gpu.textures.len();
-        gpu.textures.retain(|id, _| live.textures.contains(id));
-        textures_changed |= gpu.textures.len() != before;
-        gpu.node_morphs.retain(|_, c| live.meshes.contains(&c.mesh_id));
-        gpu.materials.retain(|id, _| live.materials.contains(id));
-    }
-    if meshes_changed {
-        gpu.mesh_sync_gen = gpu.mesh_sync_gen.wrapping_add(1);
-    }
-    if uploaded_bytes != 0 {
-        set.generation += 1;
-    }
-    let pending_bytes: u64 = set.pending_meshes.iter().map(PendingMeshUpload::remaining_bytes).sum::<u64>()
-        + set.pending_textures.iter().map(PendingTextureUpload::remaining_bytes).sum::<u64>();
-    gpu.uploading_meshes = !set.pending_meshes.is_empty();
-    gpu.shared_generation = set.generation;
-    drop(shared);
-
-    // 写回本帧上传字节数与待上传队列剩余字节数
-    {
-        let mut st = crate::lock(&scene.shared.streaming);
-        grant.finish(uploaded_bytes);
-        #[cfg(feature = "editing")]
-        {
-            st.stats.last_frame_overlay_bytes = overlay_bytes;
-            st.stats.last_frame_overlay_writes = overlay_writes;
-        }
-        st.stats.pending_upload_bytes = pending_bytes;
-    }
-
-    // 材质：参数变了改统一缓冲，换了贴图或贴图重传了才重建绑定组
+/// 材质：参数变了改统一缓冲，换了贴图或贴图重传了才重建绑定组
+fn sync_materials(gpu: &mut GpuState, cx: &GpuFrameContext<'_>, materials: Vec<MaterialChange>) {
     for change in materials {
         let mat = change.mat;
         let tex_versions = texture_versions(gpu, &mat);
@@ -753,9 +433,454 @@ pub(crate) fn sync_resources(
             gm.cached = mat;
         }
     }
-    if textures_changed {
-        refresh_mat_bindings(gpu, cx.device);
+}
+
+/// 一次资源同步的进度：共用表（同一块显卡的视口共用）和这个视口自己的句柄一起改
+struct ResourceSync<'a, 'c, 'u> {
+    gpu: &'a mut GpuState,
+    cx: &'a mut GpuFrameContext<'c>,
+    set: &'a mut GpuSet,
+    uploads: &'u FrameUploads,
+    grant: Grant<'u>,
+    /// 别的视口已经同步到更新的版本，这一份不再写进共用表
+    stale: bool,
+    max_side: u32,
+    uploaded_bytes: u64,
+    meshes_changed: bool,
+    textures_changed: bool,
+    #[cfg(feature = "editing")]
+    overlay_bytes: u64,
+}
+
+/// 同步完之后外面还要用的
+struct SyncResult<'u> {
+    grant: Grant<'u>,
+    uploaded_bytes: u64,
+    /// 还在排队的字节数
+    pending_bytes: u64,
+    textures_changed: bool,
+}
+
+impl<'u> ResourceSync<'_, '_, 'u> {
+    /// 这一帧还能传多少字节
+    fn remaining(&self) -> u64 {
+        self.grant.bytes.saturating_sub(self.uploaded_bytes)
     }
+
+    /// 记下版本，好让别的视口和下一帧知道换过
+    fn finish(self) -> SyncResult<'u> {
+        let Self { gpu, set, grant, uploaded_bytes, meshes_changed, textures_changed, .. } = self;
+        if meshes_changed {
+            gpu.mesh_sync_gen = gpu.mesh_sync_gen.wrapping_add(1);
+        }
+        if uploaded_bytes != 0 {
+            set.generation += 1;
+        }
+        let pending_bytes: u64 = set.pending_meshes.iter().map(PendingMeshUpload::remaining_bytes).sum::<u64>()
+            + set.pending_textures.iter().map(PendingTextureUpload::remaining_bytes).sum::<u64>();
+        gpu.uploading_meshes = !set.pending_meshes.is_empty();
+        gpu.shared_generation = set.generation;
+        SyncResult { grant, uploaded_bytes, pending_bytes, textures_changed }
+    }
+
+    /// 去掉已被预算驱逐的缓存项（本地的表与共用表保持一致）
+    fn drop_evicted(&mut self) {
+        let before_mesh = self.gpu.meshes.len();
+        self.gpu.meshes.retain(|id, _| {
+            #[cfg(feature = "editing")]
+            if id.0 >= crate::renderer::frame::INTERNAL_RESOURCE_BASE {
+                return true;
+            }
+            self.set.meshes.contains_key(id)
+        });
+        self.meshes_changed |= self.gpu.meshes.len() != before_mesh;
+        let before_tex = self.gpu.textures.len();
+        self.gpu.textures.retain(|id, _| self.set.textures.contains_key(id));
+        self.textures_changed |= self.gpu.textures.len() != before_tex;
+    }
+
+    fn sync_meshes(&mut self, meshes: Vec<MeshChange>) {
+        // 只在收到了新快照时建立排队索引。大批量首次载入不再为每个网格扫描整个队列。
+        let queued_meshes: HashMap<_, _> = if meshes.is_empty() {
+            HashMap::new()
+        } else {
+            self.set.pending_meshes.iter().map(|p| (p.id, (p.version, p.write_seq))).collect()
+        };
+        let group_small = meshes.len() >= 16;
+        for change in meshes {
+            #[cfg(feature = "editing")]
+            if change.id.0 >= crate::renderer::frame::INTERNAL_RESOURCE_BASE {
+                self.overlay_bytes += crate::streaming::mesh_cpu_bytes(&change.data);
+                self.gpu.meshes
+                    .insert(change.id, upload_mesh(self.cx.device, self.cx.queue, &change.data, change.version, change.write_seq));
+                continue;
+            }
+            if self.stale {
+                continue;
+            }
+            // 流式占位/已降级空网格：不占显存，从 GPU 表中移除
+            if change.data.indices.is_empty() && change.data.vertices.is_empty() {
+                self.set.meshes.remove(&change.id);
+                self.set.pending_meshes.retain(|p| p.id != change.id);
+                if self.gpu.meshes.remove(&change.id).is_some() {
+                    self.meshes_changed = true;
+                }
+                continue;
+            }
+            let fresh = self.set.meshes.get(&change.id).is_none_or(|m| m.version != change.version);
+            if fresh {
+                if let Some(&version) = queued_meshes.get(&change.id) {
+                    if version == (change.version, change.write_seq) {
+                        continue;
+                    }
+                    self.set.pending_meshes.retain(|p| p.id != change.id);
+                }
+                let job_bytes = mesh_upload::upload_size(&change.data);
+                if !group_small && self.set.pending_meshes.is_empty() && self.remaining() >= job_bytes && self.uploads.try_start()
+                {
+                    self.set.meshes.insert(
+                        change.id,
+                        upload_mesh(self.cx.device, self.cx.queue, &change.data, change.version, change.write_seq),
+                    );
+                    self.uploaded_bytes = self.uploaded_bytes.saturating_add(job_bytes);
+                } else {
+                    self.set.pending_meshes.push_back(PendingMeshUpload::new(change));
+                    continue;
+                }
+            } else if let Some(gm) = self.set.meshes.get_mut(&change.id)
+                && gm.write_seq < change.write_seq
+            {
+                self.uploaded_bytes = self.uploaded_bytes.saturating_add(patch_mesh(self.cx.queue, gm, &change));
+            }
+            if let Some(gm) = self.set.meshes.get(&change.id) {
+                self.gpu.meshes.insert(change.id, gm.clone());
+                self.meshes_changed = true;
+            }
+        }
+    }
+
+    /// 推进排队中的网格分片上传（严格遵守每帧 `upload_budget`）
+    fn drain_meshes(&mut self) {
+        let mut scratch = Vec::new();
+        while !self.set.pending_meshes.is_empty() {
+            let avail = self.remaining();
+            let packed = mesh_upload::pack_small(self.cx, &mut self.set.pending_meshes, &mut scratch, avail, self.uploads, |id, mesh| {
+                self.gpu.meshes.insert(id, mesh.clone());
+                self.set.meshes.insert(id, mesh);
+            });
+            if packed > 0 {
+                self.uploaded_bytes += packed;
+                self.meshes_changed = true;
+                continue;
+            }
+            let mut job = self.set.pending_meshes.pop_front().unwrap();
+            if avail < 4 || (!job.started() && !self.uploads.try_start()) {
+                self.set.pending_meshes.push_front(job);
+                break;
+            }
+            let wrote = job.step(self.cx.device, self.cx.queue, avail, &mut scratch);
+            self.uploaded_bytes = self.uploaded_bytes.saturating_add(wrote);
+            if job.remaining_bytes() == 0 {
+                let id = job.id;
+                let wire = job.wire_source.as_ref().and_then(|data| build_wireframe_index_buffer(self.cx.device, self.cx.queue, &data.indices));
+                let mut gm = job.finish();
+                gm.wire_index_buf = wire;
+                self.gpu.meshes.insert(id, gm.clone());
+                self.set.meshes.insert(id, gm);
+                self.meshes_changed = true;
+            } else {
+                self.set.pending_meshes.push_front(job);
+                break;
+            }
+        }
+    }
+
+    /// 给已有的网格补线框的下标
+    fn attach_wires(&mut self, wire_sources: Vec<(MeshId, Arc<MeshData>)>) {
+        for (id, data) in wire_sources.into_iter() {
+            if let Some(job) = self.set.pending_meshes.iter_mut().find(|p| p.id == id) {
+                job.wire_source = Some(data);
+                continue;
+            }
+            if let Some(gm) = self.set.meshes.get_mut(&id) {
+                if gm.wire_index_buf.is_none() {
+                    gm.wire_index_buf = build_wireframe_index_buffer(self.cx.device, self.cx.queue, &data.indices);
+                }
+                self.gpu.meshes.insert(id, gm.clone());
+            }
+        }
+    }
+
+    /// 贴图上传了新的或被移除了：之后重建用着它们的材质的绑定组（删掉的退回默认白图）
+    fn sync_textures(&mut self, textures: Vec<TextureChange>) {
+        let max_side = self.max_side;
+        let queued_textures: HashMap<_, _> = if textures.is_empty() {
+            HashMap::new()
+        } else {
+            self.set.pending_textures.iter().map(|p| (p.id, p.version)).collect()
+        };
+        for change in textures {
+            if self.stale || queued_textures.get(&change.id) == Some(&change.version) {
+                continue;
+            }
+            if self.set.textures.get(&change.id).is_none_or(|t| t.version != change.version) {
+                if queued_textures.contains_key(&change.id) {
+                    self.set.pending_textures.retain(|p| p.id != change.id);
+                }
+                let est_bytes = estimate_upload_texture_bytes(&change.data, max_side);
+                if self.set.pending_textures.is_empty() && self.remaining() >= est_bytes && self.uploads.try_start() {
+                    self.set.textures.insert(change.id, upload_texture(self.cx, &mut self.gpu.mipmaps, &change.data, change.version, max_side));
+                    self.uploaded_bytes = self.uploaded_bytes.saturating_add(est_bytes);
+                    self.textures_changed = true;
+                } else {
+                    self.set.pending_textures.push_back(PendingTextureUpload {
+                        id: change.id,
+                        version: change.version,
+                        data: change.data,
+                        staged: None,
+                    });
+                }
+            }
+            if let Some(tex) = self.set.textures.get(&change.id) {
+                self.gpu.textures.insert(change.id, tex.clone());
+            }
+        }
+    }
+
+    /// 推进排队中的贴图上传（支持普通 RGBA8 大贴图按行跨帧分片写入，严格不超每帧 `upload_budget`）
+    fn drain_textures(&mut self) {
+        let max_side = self.max_side;
+        while let Some(mut job) = self.set.pending_textures.pop_front() {
+            let avail = self.remaining();
+            if avail == 0 {
+                self.set.pending_textures.push_front(job);
+                break;
+            }
+            if job.data.compressed.is_some() {
+                let need = estimate_upload_texture_bytes(&job.data, max_side);
+                if (need <= avail || (self.grant.first && self.uploaded_bytes == 0)) && self.uploads.try_start() {
+                    let uploaded = upload_texture(self.cx, &mut self.gpu.mipmaps, &job.data, job.version, max_side);
+                    self.uploaded_bytes = self.uploaded_bytes.saturating_add(need);
+                    self.gpu.textures.insert(job.id, uploaded.clone());
+                    self.set.textures.insert(job.id, uploaded);
+                    self.textures_changed = true;
+                } else {
+                    self.set.pending_textures.push_front(job);
+                    break;
+                }
+                continue;
+            }
+            if job.staged.is_none() {
+                if !self.uploads.try_start() {
+                    self.set.pending_textures.push_front(job);
+                    break;
+                }
+                job.staged = Some(stage_texture(self.cx.device, &job.data, max_side));
+            }
+            let Some(st) = job.staged.as_mut() else { continue };
+            let row_bytes = u64::from(st.width) * 4;
+            let max_rows = (avail / row_bytes.max(1)) as u32;
+            if max_rows == 0 {
+                // 若本帧已有上传则留给下一帧；若整帧预算连 1 行都不够则至少推进 1 行防止死锁
+                if !self.grant.first || self.uploaded_bytes > 0 {
+                    self.set.pending_textures.push_front(job);
+                    break;
+                }
+            }
+            let rows_to_write = max_rows.max(1).min(st.height.saturating_sub(st.rows_written));
+            let byte_len = write_rows(self.cx.queue, st, rows_to_write);
+            st.rows_written += rows_to_write;
+            self.uploaded_bytes = self.uploaded_bytes.saturating_add(byte_len as u64);
+
+            if st.rows_written >= st.height {
+                let staged = job.staged.take().unwrap();
+                let gt = finish_staged(self.cx, &mut self.gpu.mipmaps, staged, job.version);
+                self.gpu.textures.insert(job.id, gt.clone());
+                self.set.textures.insert(job.id, gt);
+                self.textures_changed = true;
+            } else {
+                self.set.pending_textures.push_front(job);
+                break;
+            }
+        }
+    }
+
+    /// 补齐其他视口已经上传完成的共用网格/贴图
+    fn adopt_shared(&mut self) {
+        for (&id, gm) in &self.set.meshes {
+            if self.gpu.meshes.get(&id).is_none_or(|cur| cur.version != gm.version || cur.write_seq != gm.write_seq
+                || cur.wire_index_buf.is_some() != gm.wire_index_buf.is_some()) {
+                self.gpu.meshes.insert(id, gm.clone());
+                self.meshes_changed = true;
+            }
+        }
+        for (&id, gt) in &self.set.textures {
+            if self.gpu.textures.get(&id).is_none_or(|cur| cur.version != gt.version) {
+                self.gpu.textures.insert(id, gt.clone());
+                self.textures_changed = true;
+            }
+        }
+    }
+
+    fn sync_lines(&mut self, lines: Vec<ShapeChange<LinesId, LineSet>>) {
+        for change in lines {
+            #[cfg(feature = "editing")]
+            if change.id.0 >= crate::renderer::frame::INTERNAL_RESOURCE_BASE {
+                let bytes = change.data.segment_bytes();
+                self.overlay_bytes += bytes.len() as u64;
+                let shape = upload_shape(self.cx.device, self.cx.queue, "scene3d.lines", &bytes, change.data.segments.len(), change.version, change.data.bounds());
+                self.gpu.lines.insert(change.id, shape);
+                continue;
+            }
+            if !self.stale && self.set.lines.get(&change.id).is_none_or(|l| l.version != change.version) {
+                let bytes = change.data.segment_bytes();
+                let shape = upload_shape(self.cx.device, self.cx.queue, "scene3d.lines", &bytes, change.data.segments.len(), change.version, change.data.bounds());
+                self.set.lines.insert(change.id, shape);
+            }
+            if let Some(shape) = self.set.lines.get(&change.id) {
+                self.gpu.lines.insert(change.id, shape.clone());
+            }
+        }
+    }
+
+    fn sync_points(&mut self, points: Vec<ShapeChange<PointsId, PointSet>>) {
+        for change in points {
+            #[cfg(feature = "editing")]
+            if change.id.0 >= crate::renderer::frame::INTERNAL_RESOURCE_BASE {
+                let bytes = change.data.point_bytes();
+                self.overlay_bytes += bytes.len() as u64;
+                let shape = upload_shape(self.cx.device, self.cx.queue, "scene3d.points", &bytes, change.data.positions.len(), change.version, change.data.bounds());
+                self.gpu.points.insert(change.id, shape);
+                continue;
+            }
+            if !self.stale && self.set.points.get(&change.id).is_none_or(|p| p.version != change.version) {
+                let bytes = change.data.point_bytes();
+                let shape = upload_shape(self.cx.device, self.cx.queue, "scene3d.points", &bytes, change.data.positions.len(), change.version, change.data.bounds());
+                self.set.points.insert(change.id, shape);
+            }
+            if let Some(shape) = self.set.points.get(&change.id) {
+                self.gpu.points.insert(change.id, shape.clone());
+            }
+        }
+    }
+
+    /// 场景里已经删掉的资源不再留着
+    fn retain_live(&mut self, live: &LiveIds) {
+        if !self.stale {
+            self.set.lines.retain(|id, _| live.lines.contains(id));
+            self.set.points.retain(|id, _| live.points.contains(id));
+            self.set.meshes.retain(|id, _| live.meshes.contains(id));
+            self.set.textures.retain(|id, _| live.textures.contains(id));
+            self.set.pending_meshes.retain(|p| live.meshes.contains(&p.id));
+            self.set.pending_textures.retain(|p| live.textures.contains(&p.id));
+        }
+        self.gpu.lines.retain(|id, _| live.lines.contains(id));
+        self.gpu.points.retain(|id, _| live.points.contains(id));
+        let before_m = self.gpu.meshes.len();
+        self.gpu.meshes.retain(|id, _| live.meshes.contains(id));
+        self.meshes_changed |= self.gpu.meshes.len() != before_m;
+        let before = self.gpu.textures.len();
+        self.gpu.textures.retain(|id, _| live.textures.contains(id));
+        self.textures_changed |= self.gpu.textures.len() != before;
+        self.gpu.node_morphs.retain(|_, c| live.meshes.contains(&c.mesh_id));
+        self.gpu.materials.retain(|id, _| live.materials.contains(id));
+    }
+}
+
+/// 把网格的局部改动写进共用缓冲，返回写了多少字节
+fn patch_mesh(queue: &wgpu::Queue, gm: &mut GpuMesh, change: &MeshChange) -> u64 {
+    let mut uploaded_bytes = 0u64;
+    // 别的视口可能已经写过一部分：只写比共用缓冲新的。中间缺了（超过保留条数）就整体重写
+    let oldest = change.writes.first().map_or(u64::MAX, |w| w.seq);
+    gm.vertex_patch = None;
+    if gm.write_seq + 1 >= oldest {
+        let mut ranges = Vec::new();
+        for w in change.writes.iter().filter(|w| w.seq > gm.write_seq) {
+            match (w.custom, &gm.custom_buf) {
+                (false, _) => {
+                    let offset = u64::from(w.first_vertex) * Vertex3D::STRIDE;
+                    ranges.push(offset..offset + w.bytes.len() as u64);
+                    queue
+                        .write_buffer(&gm.vertex_buf, gm.page_offset.unwrap_or(0) + offset, &w.bytes);
+                }
+                (true, Some(buf)) => queue.write_buffer(buf, u64::from(w.first_vertex) * CUSTOM_STRIDE, &w.bytes),
+                (true, None) => {}
+            }
+            uploaded_bytes = uploaded_bytes.saturating_add(w.bytes.len() as u64);
+        }
+        ranges.sort_unstable_by_key(|r| r.start);
+        ranges.dedup_by(|next, prev| {
+            if next.start > prev.end { return false; }
+            prev.end = prev.end.max(next.end);
+            true
+        });
+        gm.vertex_patch = Some(VertexPatch { previous: gm.write_seq, ranges: ranges.into() });
+    } else {
+        let vb = change.data.vertex_bytes();
+        queue.write_buffer(&gm.vertex_buf, gm.page_offset.unwrap_or(0), &vb);
+        uploaded_bytes = uploaded_bytes.saturating_add(vb.len() as u64);
+        if let (Some(buf), Some(bytes)) = (&gm.custom_buf, change.data.custom_bytes()) {
+            queue.write_buffer(buf, 0, &bytes);
+            uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
+        }
+    }
+    gm.write_seq = change.write_seq;
+    gm.bounds = change.data.bounds;
+    uploaded_bytes
+}
+
+/// 建好要分几帧写的贴图
+fn stage_texture(device: &wgpu::Device, data: &TextureData, max_side: u32) -> StagedRgbaTexture {
+    let (w, h, pixels) = fit_texture(data, max_side);
+    let mip_level_count = w.max(h).ilog2() + 1;
+    let format = if data.srgb { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scene3d.texture_stream"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let pixels_arc: Arc<[u8]> = match pixels {
+        Cow::Borrowed(_) => Arc::clone(&data.rgba),
+        Cow::Owned(v) => Arc::from(v),
+    };
+    StagedRgbaTexture { tex, format, width: w, height: h, mip_level_count, pixels: pixels_arc, rows_written: 0 }
+}
+
+/// 接着写几行，返回写了多少字节
+fn write_rows(queue: &wgpu::Queue, st: &StagedRgbaTexture, rows_to_write: u32) -> usize {
+    let start_byte = (st.rows_written as usize) * (st.width as usize) * 4;
+    let byte_len = (rows_to_write as usize) * (st.width as usize) * 4;
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &st.tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x: 0, y: st.rows_written, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        },
+        &st.pixels[start_byte..start_byte + byte_len],
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(st.width * 4), rows_per_image: Some(rows_to_write) },
+        wgpu::Extent3d { width: st.width, height: rows_to_write, depth_or_array_layers: 1 },
+    );
+    byte_len
+}
+
+/// 整张写完：生成 mip，换成能用的贴图
+fn finish_staged(cx: &mut GpuFrameContext<'_>, mipmaps: &mut MipGenerator, st: StagedRgbaTexture, version: u64) -> GpuTexture {
+    if st.mip_level_count > 1 {
+        let mut encoder = cx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("scene3d.mipmaps") });
+        mipmaps.generate(cx.device, &mut encoder, &st.tex, st.format, st.mip_level_count);
+        cx.submit(encoder.finish());
+    }
+    let gpu_bytes = (0..st.mip_level_count)
+        .map(|l| u64::from((st.width >> l).max(1)) * u64::from((st.height >> l).max(1)) * 4)
+        .sum();
+    let view = st.tex.create_view(&wgpu::TextureViewDescriptor::default());
+    GpuTexture { _texture: st.tex, view, version, gpu_bytes }
 }
 
 /// 界面贴图每帧问一次有没有新内容；贴图换了的材质重建绑定组。返回本帧是否有界面贴图更新

@@ -13,6 +13,12 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod accessibility;
+mod state;
+pub use state::{Document, Edit, Store, TextEdit, Transaction};
+mod stream;
+pub use stream::{StreamError, StreamSender, Subscription, spawn_stream, subscribe};
+mod actions;
+pub use actions::{Action, KeyBinding, Keymap, KeymapError};
 mod calc;
 mod cancel;
 mod canvas;
@@ -22,6 +28,8 @@ mod clock;
 mod compositor;
 pub mod console;
 pub mod theme;
+mod tokens;
+pub use tokens::DesignToken;
 mod date;
 mod depth;
 mod drag_drop;
@@ -100,7 +108,7 @@ pub use animation::{Curve, Easing, Spring, Tween};
 pub use style::{State, States, Style};
 #[cfg(feature = "inspect")]
 pub use style::StyleOrigin;
-pub use stylesheet::{ChildPosition, Combinator, CompoundSelector, Selector, StyleRule, StyleSheet};
+pub use stylesheet::{ChildPosition, Combinator, CompoundSelector, Selector, SelectorGroup, StyleRule, StyleSheet};
 pub use editor::SubmitKey;
 pub use visual_effects::{BlendMode, Filter, FilterChain, Mask};
 pub use element::{Element, ElementMethods, Shader, View, column, path, rect, row, text, text_area, text_field};
@@ -118,11 +126,11 @@ pub use vector::{LineCap, LineJoin, VectorPath, VectorPathBuilder, Stroke};
 pub use resource::{Resource, debounced, resource};
 pub use responsive::{HeightClass, Insets, SizeClass, WindowShape, window_height_class, window_shape, window_scale_factor, TitleBarInfo, is_window_at_least, keyboard_inset, responsive, safe_area, set_size_class_widths, set_size_class_heights, title_bar_info, window_size, window_size_class};
 pub use system::{
-    Appearance, AppearanceMode, Conventions, DisplayInfo, Haptic, appearance, appearance_mode, clipboard, conventions, displays, haptic, local_date_time, open_url, set_appearance_mode,
+    Appearance, AppearanceMode, Conventions, DisplayInfo, Haptic, appearance, appearance_mode, clipboard, conventions, displays, haptic, local_date_time, open_url, provide_appearance, set_appearance_mode,
     today, is_motion_reduced, system_accent_color, system_appearance,
 };
 pub use task::{
-    BlockingJob, LocalTask, MainThreadSender, PoolSpawner, SendFuture, Sleep, Spawner, Task, main_thread_sender,
+    BlockingJob, LocalTask, MainThreadSender, PoolSpawner, SendFuture, Sleep, Spawner, Task, TaskCancelled, main_thread_sender,
     set_spawner, sleep, spawn, spawn_blocking, spawn_local, spawner,
 };
 #[cfg(feature = "tokio")]
@@ -132,7 +140,7 @@ pub use resource::resource_tokio;
 pub use timer::{Timer, after, every};
 pub use cancel::{Cancel, CancelGuard};
 pub use timeline::{Animation, Finished, Keyframes, Motion, MotionHandle, Timeline, parallel, sequence};
-pub use interaction::{Cursor, FocusHandle, FocusRing, HitTest, IntoStackOrder, Shortcut, shortcut};
+pub use interaction::{Chord, Cursor, FocusHandle, FocusRing, HitTest, IntoStackOrder, Shortcut, shortcut};
 pub use event::{
     ClickSource, Builtin, ChangeEvent, ChangeSource, ClickEvent, DragEvent, ExternalDataKinds, ExternalDragEvent, ExternalDropData, ExternalDropEffect, ExternalDropEvent,
     FieldChangeEvent, FieldValue, FileDropEvent, IntoChangeHandler, IntoHandler,
@@ -149,17 +157,17 @@ pub use input::{
     PhysicalKey, PointerId, PointerInput, PointerKind, TextInputState, WheelDelta, WheelInput,
 };
 pub use property::{IntoProp, Prop};
-pub use reactive::{Effect, Memo, Scope, Signal, StoredValue, batch, detached, effect, flush_effects, live_node_count, memo, on_cleanup, signal, stored_value, untracked};
+pub use reactive::{Effect, Memo, OwnedScope, Scope, Signal, StoredValue, batch, detached, effect, flush_effects, live_node_count, memo, on_cleanup, signal, stored_value, untracked};
 pub use scene::{Angle, Color, WideColor, decode_srgb, deg, encode_srgb, ms, rad, secs, turns};
 pub use scroll::{ElementHandle, ScrollHandle, scroll, scroll_x, scroll_y, scroll_y_fit};
-pub use virtual_list::{IntoListSource, ListReader, ListSource, Measured, IntoRowHeights, RowHeights, measured, virtual_list};
+pub use virtual_list::{IntoListSource, ListReader, ListSource, Measured, IntoRowHeights, RowHeights, measured, virtual_list, virtual_text_list};
 pub use geometry::Rect;
 pub use layout::{Align, Direction, Justify};
 pub use shadow::{Shadow, Shadows};
 pub use raster::{Waveform, WaveformFrame, WaveformStats, Error as WaveformError};
 pub use canvas::{Canvas, CanvasHits, CanvasImageStyle, CanvasTextMetrics, CanvasTextStyle, Drawing, canvas};
 pub use clock::{AnimationClock, animation_clock};
-pub use tree::{ElementProps, FrameStats, without_animation};
+pub use tree::{ElementProps, FrameStats, animations_disabled, without_animation};
 
 /// 框架自己的 crate 之间用的内部接口。**不稳定，不属于公开 API**，随时会改，不要依赖它。
 /// 扩展要用的都在公开的模块里：自定义元素是 [`kinds`]，自定义窗口宿主是 [`host`]，自己做的控件用 [`Element`] 上的公开方法。
@@ -185,9 +193,6 @@ pub mod internal {
 
     /// 测试工具的回放读录制文件。写文件的 [`crate::host::Recorder`] 是公开的；读回来的事件只有回放用
     pub use crate::recording::Recording;
-
-    /// 测试工具按组合键的写法（`"CmdOrCtrl+K"`）合成按键，和快捷键用同一份解析。写应用用 [`crate::shortcut`]
-    pub use crate::interaction::Chord;
 
     /// 开发工具（`aureole-devtools`）读、改元素树的窄接口和它用的类型（`inspect` 特性）
     #[cfg(feature = "inspect")]

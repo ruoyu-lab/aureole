@@ -5,6 +5,9 @@
 //! 行高由内容决定的模式（[`measured`]）在 `virtual_list/measured.rs`。
 
 mod measured;
+mod text;
+pub use text::virtual_text_list;
+pub(crate) use text::{Bookmark, TextRows};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -38,7 +41,8 @@ fn margins(lead: f32) -> (f32, f32) {
 /// 滚动时按 `key` 增量更新：还在范围里的行保留节点和状态，新进来的才构建，离开的连同绑定和信号一起释放。
 ///
 /// - `items`：`Signal<Vec<T>>` / `Memo<Vec<T>>`（按引用读，滚动时不复制整个列表），
-///   或者返回 `Vec<T>` 的闭包（结果缓存起来，依赖变了才重新调用）
+///   或者返回 `Vec<T>` 的闭包（结果缓存起来，依赖变了才重新调用）。
+///   向量信号用 `push`、`extend` 追加时，自动行高列表只扩展新增的行；普通 `update` 按键重建索引。
 /// - `height`：固定行高（`64.0`），或者按项给出行高（`|item: &Msg| if item.big { 160.0 } else { 64.0 }`，
 ///   数据变化时算一遍前缀和），或者由内容决定（[`measured()`]：挂载后量出来，聊天记录、动态这类行高事先算不出的）
 /// - `view`：构建一行，行宽占满列表，高度由 `height` 决定（行元素没指定高度时填满这一行；`measured()` 时是行的自然高度）
@@ -57,6 +61,20 @@ pub fn virtual_list<T, K, V>(
     key: impl Fn(&T) -> K + 'static,
     height: impl IntoRowHeights<T>,
     view: impl Fn(T) -> V + 'static,
+) -> Element
+where
+    T: Clone + 'static,
+    K: Eq + Hash + 'static,
+    V: View,
+{
+    indexed_list(items, key, height, move |_, item| view(item))
+}
+
+fn indexed_list<T, K, V>(
+    items: impl IntoListSource<T>,
+    key: impl Fn(&T) -> K + 'static,
+    height: impl IntoRowHeights<T>,
+    view: impl Fn(usize, T) -> V + 'static,
 ) -> Element
 where
     T: Clone + 'static,
@@ -427,7 +445,7 @@ where
     T: Clone + 'static,
     K: Eq + Hash + 'static,
     KF: Fn(&T) -> K + 'static,
-    VF: Fn(T) -> V + 'static,
+    VF: Fn(usize, T) -> V + 'static,
     V: View,
 {
     fn mount(self: Box<Self>, tree: &TreeRef, parent: NodeId, slot: usize) {
@@ -506,7 +524,7 @@ where
                         let scope = owner.run(Scope::new);
                         let node = scope.run(|| {
                             // 行元素没指定高度和 grow 时填满这一行（背景、悬停、点击都覆盖整行）
-                            let mut element = view(item).into_element();
+                            let mut element = view(index, item).into_element();
                             if !element.props.has(PropId::GROW) && !element.props.has(PropId::HEIGHT) {
                                 element.put(PropId::GROW, Slot::Static(1.0f32.store()));
                             }

@@ -91,7 +91,7 @@ pub mod sortable {
     pub static ROW: Part = Part::new("kit.sortable.row", |m: &Metrics| {
         let (radius, shadow) = (m.radius, m.overlay_shadow);
         Style::new().selected(|s| s.radius(radius).shadow(shadow).background(tone(|p| p.surface)).hovered(|s| s.background(tone(|p| p.surface))))
-    });
+    }).unstyled(crate::parts::selection);
 }
 
 /// 树（[`crate::tree`]）
@@ -120,7 +120,7 @@ pub mod tree {
             .hovered(|s| s.background(tone(|p| p.fill)))
             .focused(|s| s.border(1, tone(|p| p.accent)))
             .selected(|s| s.background(tone(|p| p.accent_soft)).hovered(|s| s.background(tone(|p| p.accent_soft))))
-    });
+    }).unstyled(crate::parts::selection);
     /// 前面的箭头，展开时转下来；没有下级的这里空着
     pub static CHEVRON: Part = Part::new("kit.tree.chevron", |_| Style::new().size(16, 16).shrink(0).align(Align::Center).justify(Justify::Center).color(tone(|p| p.muted)));
     /// 图标

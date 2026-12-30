@@ -628,7 +628,7 @@ impl Node {
         flags.set(PaintFlags::BLUR, p.blur > 0.0);
         flags.set(PaintFlags::EFFECTS, p.effects.is_some());
         flags.set(PaintFlags::BACKDROP, p.backdrop_blur > 0.0);
-        flags.set(PaintFlags::SHADER, p.shader > 0);
+        flags.set(PaintFlags::SHADER, p.shader_id() > 0);
         flags.set(PaintFlags::CLIP, p.clip);
         flags.set(PaintFlags::LAYERED, matches!(p.shadow, ShadowSlot::Layered(_)));
         flags.set(PaintFlags::GRADIENT, matches!(p.background, Fill::Gradient(_)));
@@ -665,7 +665,8 @@ impl Node {
 pub(super) struct Paint {
     /// 纯色或渐变
     pub(super) background: Fill,
-    pub(super) radius: f32,
+    /// 四个角的圆角半径：`[左上, 右上, 右下, 左下]`
+    pub(super) radii: [f32; 4],
     pub(super) border_width: f32,
     /// 边框颜色；渐变边框时是渐变的代表色（渐变在 `shadow` 的 [`ShadowSlot::Layered`] 里）
     pub(super) border_color: scene::Color,
@@ -683,13 +684,31 @@ pub(super) struct Paint {
     pub(super) blur: f32,
     pub(super) backdrop_blur: f32,
     pub(super) backdrop_saturation: f32,
-    /// 自定义着色器：`Tree::shaders` 的下标 + 1，0 表示没有（`u16`：`Paint` 正好两个缓存行）
-    pub(super) shader: u16,
-    pub(super) shader_params: [f32; 4],
-    /// 路径描边画哪一段
-    pub(super) trim: [f32; 2],
+    /// 较少用的绘制属性（自定义着色器、路径描边区间），单独分配以保持 `Paint` 为两个缓存行
+    pub(super) rare: Option<Box<RarePaint>>,
     /// 滤镜、混合模式、遮罩、缓存成纹理（用到时才分配）
     pub(super) effects: Option<Box<PaintEffects>>,
+}
+
+/// 较少用的绘制属性（自定义着色器编号和参数、路径描边起止比例）
+#[derive(Clone, PartialEq)]
+pub(super) struct RarePaint {
+    /// `Tree::shaders` 的下标 + 1，0 表示没有
+    pub(super) shader: u16,
+    pub(super) shader_params: [f32; 4],
+    pub(super) trim: [f32; 2],
+}
+
+impl Default for RarePaint {
+    fn default() -> Self {
+        Self { shader: 0, shader_params: [0.0; 4], trim: [0.0, 1.0] }
+    }
+}
+
+impl RarePaint {
+    fn is_default(&self) -> bool {
+        self.shader == 0 && self.shader_params == [0.0; 4] && self.trim == [0.0, 1.0]
+    }
 }
 
 /// 画在形状图元里的那一层投影（和以前一样 16 字节）
@@ -728,7 +747,7 @@ impl Default for Paint {
     fn default() -> Self {
         Self {
             background: Fill::Color(scene::Color::TRANSPARENT),
-            radius: 0.0,
+            radii: [0.0; 4],
             border_width: 0.0,
             border_color: scene::Color::TRANSPARENT,
             shadow: ShadowSlot::Plain(PlainShadow::NONE),
@@ -742,15 +761,72 @@ impl Default for Paint {
             blur: 0.0,
             backdrop_blur: 0.0,
             backdrop_saturation: 1.0,
-            shader: 0,
-            shader_params: [0.0; 4],
-            trim: [0.0, 1.0],
+            rare: None,
             effects: None,
         }
     }
 }
 
 impl Paint {
+    /// 自定义着色器编号（0 表示没有）
+    #[inline(always)]
+    pub(super) fn shader_id(&self) -> u16 {
+        self.rare.as_deref().map_or(0, |r| r.shader)
+    }
+
+    /// 自定义着色器的 4 个参数
+    #[inline(always)]
+    pub(super) fn shader_params(&self) -> [f32; 4] {
+        self.rare.as_deref().map_or([0.0; 4], |r| r.shader_params)
+    }
+
+    /// 路径描边画哪一段（默认 `[0.0, 1.0]`）
+    #[inline(always)]
+    pub(super) fn trim(&self) -> [f32; 2] {
+        self.rare.as_deref().map_or([0.0, 1.0], |r| r.trim)
+    }
+
+    fn tidy_rare(&mut self) {
+        if self.rare.as_deref().is_some_and(RarePaint::is_default) {
+            self.rare = None;
+        }
+    }
+
+    /// 设置自定义着色器编号
+    pub(super) fn set_shader_id(&mut self, id: u16) {
+        if id == 0 {
+            if let Some(r) = self.rare.as_deref_mut() {
+                r.shader = 0;
+                self.tidy_rare();
+            }
+        } else {
+            self.rare.get_or_insert_with(Default::default).shader = id;
+        }
+    }
+
+    /// 设置自定义着色器参数
+    pub(super) fn set_shader_params(&mut self, params: [f32; 4]) {
+        if params == [0.0; 4] {
+            if let Some(r) = self.rare.as_deref_mut() {
+                r.shader_params = params;
+                self.tidy_rare();
+            }
+        } else {
+            self.rare.get_or_insert_with(Default::default).shader_params = params;
+        }
+    }
+
+    /// 设置路径描边的起点（`index = 0`）或终点（`index = 1`）
+    fn set_trim(&mut self, index: usize, value: f32) -> bool {
+        let current = self.trim()[index];
+        if current == value {
+            return false;
+        }
+        self.rare.get_or_insert_with(Default::default).trim[index] = value;
+        self.tidy_rare();
+        true
+    }
+
     /// 有平移、缩放或旋转
     #[inline(always)]
     pub(super) fn has_transform(&self) -> bool {
@@ -888,7 +964,11 @@ impl Paint {
             (PropId::BORDER_COLOR, PropertyValue::Color(c)) => self.set_border(Fill::Color(c)),
             (PropId::BORDER_COLOR, PropertyValue::Gradient(g)) => self.set_border(Fill::Gradient(g)),
             (PropId::BORDER_WIDTH, PropertyValue::Float(v)) => assign(&mut self.border_width, v),
-            (PropId::RADIUS, PropertyValue::Float(v)) => assign(&mut self.radius, v),
+            (PropId::RADIUS, PropertyValue::Float(v)) => assign(&mut self.radii, [v; 4]),
+            (PropId::RADIUS_TOP_LEFT, PropertyValue::Float(v)) => assign(&mut self.radii[0], v),
+            (PropId::RADIUS_TOP_RIGHT, PropertyValue::Float(v)) => assign(&mut self.radii[1], v),
+            (PropId::RADIUS_BOTTOM_RIGHT, PropertyValue::Float(v)) => assign(&mut self.radii[2], v),
+            (PropId::RADIUS_BOTTOM_LEFT, PropertyValue::Float(v)) => assign(&mut self.radii[3], v),
             (PropId::SHADOW, PropertyValue::Shadow(s)) => self.set_shadow(s),
             (PropId::SHADOW, PropertyValue::Shadows(s)) => self.set_shadows(s),
             (PropId::OPACITY, PropertyValue::Float(v)) => assign(&mut self.opacity, v),
@@ -901,8 +981,8 @@ impl Paint {
             (PropId::BLUR, PropertyValue::Float(v)) => assign(&mut self.blur, v.max(0.0)),
             (PropId::BACKDROP_BLUR, PropertyValue::Float(v)) => assign(&mut self.backdrop_blur, v.max(0.0)),
             (PropId::BACKDROP_SATURATION, PropertyValue::Float(v)) => assign(&mut self.backdrop_saturation, v.max(0.0)),
-            (PropId::STROKE_START, PropertyValue::Float(v)) => assign(&mut self.trim[0], v),
-            (PropId::STROKE_END, PropertyValue::Float(v)) => assign(&mut self.trim[1], v),
+            (PropId::STROKE_START, PropertyValue::Float(v)) => self.set_trim(0, v),
+            (PropId::STROKE_END, PropertyValue::Float(v)) => self.set_trim(1, v),
             (PropId::FILTER, PropertyValue::Filter(f)) => self.set_filter(f),
             (property, value) => unreachable!("{property:?} 不接受 {value:?}"),
         }

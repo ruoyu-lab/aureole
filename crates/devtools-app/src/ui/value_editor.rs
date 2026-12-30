@@ -131,7 +131,7 @@ const UNIT: [&str; 5] = ["opacity", "stroke_start", "stroke_end", "image_positio
 /// 不能是负的（外边距、平移、字距这些能）
 fn non_negative(prop: &str) -> bool {
     FRACTIONAL.contains(&prop)
-        || ["width", "height", "radius", "border_width", "blur", "backdrop_blur", "font_size", "perspective", "child_perspective", "grow", "shrink", "flow_gap"].contains(&prop)
+        || ["width", "height", "radius", "radius_top_left", "radius_top_right", "radius_bottom_right", "radius_bottom_left", "border_width", "blur", "backdrop_blur", "font_size", "perspective", "child_perspective", "grow", "shrink", "flow_gap"].contains(&prop)
         || ["padding", "gap", "min_", "max_"].iter().any(|p| prop.starts_with(p))
 }
 

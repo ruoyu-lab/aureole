@@ -11,12 +11,25 @@ pub struct Spring {
     pub response: Duration,
     /// 阻尼比：1 为临界阻尼（不回弹），越小回弹越多
     pub damping_ratio: f32,
+    /// 目标变化后等待多久再开始向新目标运动（默认 0）。
+    ///
+    /// 静止时延迟期间停在原值，延迟里目标又变了重新计时，还没动就改回原值直接停住；
+    /// 若弹簧正在运动中被改目标，延迟期间继续沿旧轨迹自然滑行，到期后再带着那一刻的位置和速度无缝切向新目标，不会突跳或急停
+    pub delay: Duration,
 }
 
 impl Spring {
     /// 指定响应时间和阻尼比
     pub const fn new(response: Duration, damping_ratio: f32) -> Self {
-        Self { response, damping_ratio }
+        Self { response, damping_ratio, delay: Duration::ZERO }
+    }
+
+    /// 设置延迟：目标变化后等待 `delay` 再切向新目标。
+    ///
+    /// 静止时延迟期间停在原值；运动中被改目标时，延迟期间继续沿旧轨迹滑行，到期后以连续位置和速度切向新目标（不会突跳）
+    pub const fn delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
 
     /// 平滑，不回弹
@@ -104,12 +117,31 @@ pub struct Tween {
     pub easing: Easing,
     /// 结束后是否循环
     pub repeat: Repeat,
+    /// 目标变化后等待多久再开始走（默认 0）；循环补间只在第一轮前等待
+    pub delay: Duration,
+    /// 帧率上限（每秒最多采样几次，按统一动画时钟对齐）；`None` 表示跟显示器刷新率走
+    pub max_frame_rate: Option<f32>,
 }
 
 impl Tween {
     /// 指定时长，默认缓动为 `ease`（起步稍快、收尾放慢）
     pub const fn new(duration: Duration) -> Self {
-        Self { duration, easing: Easing::EASE, repeat: Repeat::Once }
+        Self { duration, easing: Easing::EASE, repeat: Repeat::Once, delay: Duration::ZERO, max_frame_rate: None }
+    }
+
+    /// 设置延迟：目标变化后停在当前值等待 `delay` 再开始运动（时长为 0 时也会等到点再跳）；
+    /// 延迟里目标又变了重新计时，还没动就改回原值直接停住；循环补间只在第一轮前等
+    pub const fn delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
+    }
+
+    /// 限制这条补间的帧率上限（每秒最多出 `fps` 帧，按统一动画时钟的格子对齐）。
+    /// 只有带上限的动画在动时，窗口按它们里最高的上限出帧；有滚动、不限帧率的动画或待做布局时照常每帧。
+    /// 非正数或非有限值视为不限
+    pub const fn max_frame_rate(mut self, fps: f32) -> Self {
+        self.max_frame_rate = if fps.is_finite() && fps > 0.0 { Some(fps) } else { None };
+        self
     }
 
     /// 一直循环：到达目标后回到起点重新开始，永不停止；和 [`Tween::alternate`] 连用时是来回往返
@@ -170,6 +202,24 @@ pub enum Curve {
     Tween(Tween),
     /// 物理弹簧，没有固定时长
     Spring(Spring),
+}
+
+impl Curve {
+    /// 曲线的延迟时长
+    pub const fn delay(&self) -> Duration {
+        match *self {
+            Self::Tween(tween) => tween.delay,
+            Self::Spring(spring) => spring.delay,
+        }
+    }
+
+    /// 曲线的帧率上限（每秒帧数）；`None` 表示不限
+    pub const fn max_frame_rate(&self) -> Option<f32> {
+        match *self {
+            Self::Tween(tween) => tween.max_frame_rate,
+            Self::Spring(_) => None,
+        }
+    }
 }
 
 impl From<Tween> for Curve {

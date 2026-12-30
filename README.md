@@ -4,18 +4,18 @@
 
 重点是**性能和动画**：画面不变时不做工作；变换、透明度、滚动在渲染线程上推进，主线程忙的时候也不掉帧；所有视觉属性都能做可打断的过渡。
 
-**现在是测试版（`0.0.1-beta.8`）**，API 还会改，欢迎试用和反馈。
+**当前测试版为 `0.0.1-beta.9`。** 测试版 API 可能变动。升级前请查看[迁移说明](CHANGELOG.md)。
 
 ## 安装
 
-需要 Rust 1.92 或更新的版本。
+需要 Rust 1.92 或更新版本。在应用的 `Cargo.toml` 中添加以下依赖。
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.8"
+aureole = "=0.0.1-beta.9"
 ```
 
-在框架仓库根目录可以直接创建带热重载的声明式项目。
+在框架仓库根目录执行以下命令，生成的项目直接使用这一份源码。
 
 ```bash
 cargo aureole new hello
@@ -23,6 +23,12 @@ cargo aureole dev hello
 ```
 
 编辑 `hello/src/main.aur` 或 `main.aurs`，保存后查看变化。用 `cargo aureole check hello` 检查静态和开发配置，`cargo aureole preview hello --output hello.png` 生成离屏预览。详见[快速开始](docs/guide/01-快速开始.md)。
+
+组件可以在同一窗口中使用独立主题。参考[设计变量与局部主题](docs/guide/13-样式对象.md#设计变量与局部主题)和[逻辑选择器组](docs/guide/31-声明式视图与样式表.md#逻辑选择器组)。
+
+## 应用验收与会话恢复（开发版）
+
+用 `cargo aureole doctor` 检查环境，用 `cargo aureole test-ui` 比较截图和控件几何。需要分块加载或恢复文档时按需开启 `large-table` 和 `session`。参见实际示例和命令。
 
 ## 例子
 
@@ -69,14 +75,22 @@ fn main() {
 
 | 平台 | 状态 |
 |---|---|
-| macOS | 主要支持，在 Apple Silicon 上开发和验证 |
-| Windows | 主要支持 Windows 10 和 11。已在真机验证多屏窗口、帧时钟、菜单、托盘、文件对话框和拖放。Windows 11 还验证了微软拼音、韩语组字提交、通知中心按钮回调和冷启动。已在 4K 150% 160 Hz 和原生 1080p 100% 165 Hz 双屏上核对文字、跨屏刷新率和色域切换，另验证了 HDR 和节能模式。系统合成的双指滚动、惯性和捏合已通过，实体精密触控板仍待验证。 |
-| Linux | **试验性**。在 Ubuntu 24.04 ARM64 虚拟机的 GNOME 桌面上通过 Wayland 和 XWayland 验证窗口、输入、AT-SPI 表格操作与空闲暂停，在隔离会话验证纯 Wayland 文字剪贴板、节能状态和通知动作。使用 llvmpipe 软件渲染，未测实体机、硬件显卡和独立 Xorg 桌面。 |
-| iOS | **试验性**：iOS 17 及以上，框架自己的 UIKit 宿主，`cargo bundle` 能打模拟器包和真机签名包。在模拟器上验证过渲染、中文输入、软键盘、安全区和官方库，还没在实体 iPhone 上部署过，见[第 33 章](docs/guide/33-iOS.md) |
+| macOS | 主要支持。在 Apple Silicon 上验证了无边框与固定尺寸窗口、最大化与手动还原、图形设备丢失恢复、静止暂停和本地签名应用安装。 |
+| Windows | 主要支持 Windows 10 和 11。Windows 11 x64 真机已在 150% 缩放下用 Intel 核显、RTX 4090 和 WARP 复测了输入、渲染线程故障、设备丢失、双故障、表面超时和计时器。已在真机验证多屏窗口、帧时钟、菜单、托盘、文件对话框和拖放。Windows 11 还验证了微软拼音、韩语组字提交、通知中心按钮回调和冷启动。已在 4K 150% 160 Hz 和原生 1080p 100% 165 Hz 双屏上核对文字、跨屏刷新率和色域切换，另验证了 HDR 和节能模式。系统合成的双指滚动、惯性和捏合已通过，实体精密触控板仍待验证。 |
+| Linux | **试验性**。在 Ubuntu 24.04 ARM64 虚拟机的 GNOME 桌面上通过 Wayland 和 XWayland 验证窗口、输入、AT-SPI 表格操作与空闲暂停，在隔离会话验证纯 Wayland 文字剪贴板、节能状态和通知动作。使用 llvmpipe 软件渲染，另在 Debian 12 ARM64 容器中用 Xvfb 和无头 Weston 验证两套窗口的脚本输入、回调和静止零唤醒。未测实体机、硬件显卡和独立 Xorg 桌面。 |
+| iOS | **试验性**：iOS 17 及以上，框架自己的 UIKit 宿主，`cargo bundle` 能打模拟器包和真机签名包。在模拟器上验证过渲染、中文输入、软键盘、安全区和官方库，并在 iPhone 15 与 17 Pro 模拟器上自动验证了场景重连和状态保留。未在实体 iPhone 上部署，见[第 33 章](docs/guide/33-iOS.md) |
 | Android | **试验性**：Android 8.0 及以上、64 位 ARM，框架自己的 Java 活动加 JNI，`cargo bundle --target android` 打 .apk。在模拟器和一台三星手机（Android 17）上验证过渲染、触摸、拼音输入法、软键盘、安全区、前后台和返回键，见[第 35 章](docs/guide/35-Android.md) |
-| WebAssembly | **试验性**，独立宿主，优先使用 WebGPU，保留 CPU 软件渲染与 Canvas 2D 回退。单窗口示例在 Chrome 验证，见[第 37 章](docs/guide/37-WebAssembly.md) |
+| WebAssembly | **试验性**，独立宿主，优先使用 WebGPU，保留 CPU 软件渲染与 Canvas 2D 回退。单窗口示例在 Chrome、Edge、Firefox 和 Playwright WebKit 验证，见[第 37 章](docs/guide/37-WebAssembly.md) |
 
-## 可编辑数据表格
+## 工作日志示例（开发版）
+
+工作日志用后台消息流持续更新可跨屏复制的虚拟文字列表，按字段订阅应用状态，正文备注支持分组撤销和重做。按钮、命令面板和上下文快捷键共享动作。运行方式和按键见[组件教程](docs/guide/28-用官方库搭应用.md#工作日志示例开发版)。
+
+```bash
+cargo run --manifest-path packages/Cargo.toml -p aureole-kit --example workspace
+```
+
+## 可编辑数据表格（开发版）
 
 库存盘点示例包含一万行数据，支持冻结行列、拖动表头、双击编辑、矩形选区和批量粘贴。可在中文、英文和阿拉伯语之间切换。见[基础控件](docs/guide/14-基础控件.md#可编辑表格)。
 
@@ -86,7 +100,9 @@ cargo run -p aureole --example data_grid --features i18n
 
 ## 官方库：一行样式都不写也能搭应用
 
-框架只带基础控件。再加官方库，常规桌面软件和重型工作台都能直接搭起来：
+基础控件、Kit 和视觉扩展共用三种样式模式。默认使用 Basic。需要自行设计控件外观时，在创建应用时传入 `.theme(Theme::unstyled())`。两种模式都不用依赖外观包。使用自己的主题或按需引入 `aureole-theme` 可以进入 Themed 模式。[模式选择与自定义](docs/guide/13-样式对象.md#选择样式模式)介绍了覆盖优先级和状态保留。
+
+在开发仓库根目录运行 `cargo run --locked --manifest-path packages/Cargo.toml -p aureole-theme --example style_modes`，可以在同一份表单上切换三种模式。
 
 - `aureole-kit`：组件包，侧栏外壳、顶栏与窗口三键、状态栏、面包屑、可拖动分栏、Markdown 视图与独立代码块、步骤条、自定义对话框、富轻提示、气泡面板、多级带图标菜单、快捷键录入、可搜索组合框与多选下拉、标签输入、贴底虚拟消息流与自适应多行输入栏、页面、设置分组、虚拟列表/多选/树、抽屉、表单、命令面板……全部支持三层定制与无头状态。
 - `aureole-dock`：工作台停靠布局包，多面板拖拽拆分与合并、四向标签栏、面板最大/最小尺寸约束、全局锁定、标签滑行重排、外部拖入、浮动和拖出成独立窗口、跨组移动不重建面板、撤销重做、命名多工作区、JSON 持久化与公开无头交互层。
@@ -99,12 +115,12 @@ cargo run -p aureole --example data_grid --features i18n
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.8"
-aureole-kit = "0.0.1-beta.8"
-aureole-dock = "0.0.1-beta.8"
-aureole-3d = "0.0.1-beta.8"   # 需要 3D 视口与实时三维渲染时加上（需开启 aureole 的 gpu 特性）
-aureole-theme = "0.0.1-beta.8"
-aureole-icons = "0.0.1-beta.8"
+aureole = "=0.0.1-beta.9"
+aureole-kit = "=0.0.1-beta.9"
+aureole-dock = "=0.0.1-beta.9"
+aureole-3d = "=0.0.1-beta.9"   # 需要 3D 视口与实时三维渲染时加上（需开启 aureole 的 gpu 特性）
+aureole-theme = "=0.0.1-beta.9"
+aureole-icons = "=0.0.1-beta.9"
 ```
 
 它们只用框架公开的接口写成。示例应用（七页，没写一行样式）和运行方法见[说明](packages/README.md)。
@@ -118,7 +134,7 @@ macOS、iOS、Windows 上能放视频，Linux 上暂时只能放框架自己解�
 
 ```toml
 [dependencies]
-aureole = { version = "0.0.1-beta.8", features = ["media"] }
+aureole = { version = "=0.0.1-beta.9", features = ["media"] }
 ```
 
 ## 扫码和相机（`camera` 特性，试验性）
@@ -128,7 +144,7 @@ aureole = { version = "0.0.1-beta.8", features = ["media"] }
 
 ```toml
 [dependencies]
-aureole = { version = "0.0.1-beta.8", features = ["camera"] }
+aureole = { version = "=0.0.1-beta.9", features = ["camera"] }
 ```
 
 ## CEF 视图（试验性）
@@ -140,8 +156,8 @@ macOS、Windows、Linux（Wayland、X11）上能用、能用 `cargo bundle` 打�
 
 ```toml
 [dependencies]
-aureole = "0.0.1-beta.8"
-aureole-webview = "0.0.1-beta.8"
+aureole = "=0.0.1-beta.9"
+aureole-webview = "=0.0.1-beta.9"
 ```
 
 ## 文档
@@ -155,18 +171,18 @@ aureole-webview = "0.0.1-beta.8"
 装上打包工具，就能把应用打包成 macOS 的 .app 和 .dmg、Windows 的安装程序、Linux 的 .deb 和 AppImage，设置写在应用的 `Cargo.toml` 里，见教程的[打包与发布](docs/guide/23-打包与发布.md)。
 
 ```bash
-cargo install aureole-bundle --version 0.0.1-beta.8
+cargo install aureole-bundle --version 0.0.1-beta.9 --locked
 cargo bundle --release
 ```
 
 ## 开发工具
 
-想先试一下控件，可以打开 [Aureole Studio 与 Playground](docs/guide/37-WebAssembly.md#组件目录与-playground)。20 个示例都能直接交互和修改。使用 VS Code 或 Zed 时，先按[编辑器安装说明](docs/guide/31-声明式视图与样式表.md#编辑器扩展与交互预览)配置语言服务器和扩展。
+想先试一下控件，可以打开 [组件目录与 Playground](docs/guide/37-WebAssembly.md#组件目录与-playground)。23 个示例都能直接交互和修改。使用 VS Code 或 Zed 时，先按[编辑器安装说明](docs/guide/31-声明式视图与样式表.md#编辑器扩展与交互预览)配置语言服务器和扩展。
 
 应用装上 `DevtoolsPlugin`（`devtools` 特性）后，运行独立工具窗口即可现场查看和修改元素、信号、动画、时间线、控制台与性能：
 
 ```bash
-cargo install aureole-devtools-app --version 0.0.1-beta.8
+cargo install aureole-devtools-app --version 0.0.1-beta.9 --locked
 cargo devtools
 ```
 

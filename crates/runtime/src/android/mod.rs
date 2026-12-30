@@ -23,7 +23,7 @@ use ::jni::objects::JValue;
 use platform::{FrameClockOptions, FrameRateRange, WindowMaterial};
 
 use aureole_core::host::{self, MainThreadWaker, WindowHost};
-use aureole_core::{Appearance, InputEvent, InputKind, Insets, Key, KeyInput, Modifiers, NamedKey, Prop};
+use aureole_core::{Appearance, InputEvent, InputKind, Key, KeyInput, Modifiers, NamedKey, Prop};
 
 use crate::app::PreparedApp;
 use crate::text_snapshot::TextEditAction;
@@ -55,6 +55,7 @@ struct AndroidRuntime {
     deadline: Option<Instant>,
     /// 最近一次交来的让开的边和软键盘高度（物理像素）：系统常在窗口打开之前就交了，打开时补上
     insets: ([f32; 4], f32),
+    generation: crate::mobile::SurfaceGeneration,
     _instance: Option<platform::single_instance::Listening>,
 }
 
@@ -77,6 +78,11 @@ fn density() -> f64 {
 /// 调活动上的一个方法
 fn call_activity(name: &str, sig: &str, args: &[JValue]) {
     platform::android::with_activity(name, |env, activity| env.call_method(activity, name, sig, args).map(|_| ()));
+}
+
+/// 呈现第一帧后通知活动，系统把这一时刻另记为 Fully drawn。
+pub(crate) fn report_first_frame() {
+    call_activity("aureoleFirstFrame", "()V", &[]);
 }
 
 /// Android 应用的入口（`App::run`，在框架的主线程上）：装唤醒器、初始化系统服务，然后跑事件循环（不返回）
@@ -110,17 +116,19 @@ pub(crate) fn run(prepared: PreparedApp) -> ! {
         refresh: None,
         deadline: None,
         insets: ([0.0; 4], 0.0),
+        generation: Default::default(),
         _instance,
     };
     RUNTIME.with(|slot| *slot.borrow_mut() = Some(runtime));
 
+    let mut msgs = Vec::new();
     loop {
         let deadline = RUNTIME.with(|slot| slot.borrow().as_ref().and_then(|rt| rt.deadline));
-        let msgs = jni::wait(deadline);
+        jni::wait(deadline, &mut msgs);
         if msgs.is_empty() && deadline.is_some_and(|d| Instant::now() >= d) {
             crate::performance::woke_on_schedule();
         }
-        for msg in msgs {
+        for msg in msgs.drain(..) {
             handle(msg);
         }
         turn();
@@ -131,16 +139,29 @@ fn handle(msg: Msg) {
     match msg {
         Msg::Config { density, dark, refresh } => on_config(f64::from(density), dark, refresh),
         Msg::Surface(window, size) => on_surface(window, size),
-        Msg::SurfaceDestroyed(window, ack) => {
-            on_surface_destroyed(window);
+        Msg::SurfaceDestroyed(generation, ack) => {
+            on_surface_destroyed(generation);
             let _ = ack.send(());
         }
         Msg::Insets { safe, keyboard } => on_insets(safe, keyboard),
         Msg::Touch(phase, batch) => on_touches(phase, &batch),
         Msg::Key { down, code, unicode, meta, repeat } => on_key(down, code, unicode, meta, repeat),
-        Msg::Text(action) => on_text_edit_action(action),
+        Msg::Text(batch) => {
+            for action in batch.actions {
+                if !jni::text().as_ref().is_some_and(|q| q.id() == batch.session) { break; }
+                on_text_edit_action(action);
+            }
+            let complete = jni::text().as_mut().is_some_and(|q| q.complete(batch.session));
+            if complete && let Some(open) = current_open_window() {
+                open.host.confirm_text_input();
+            }
+        }
         Msg::Back => on_back(),
-        Msg::Focus(focused) => on_focus(focused),
+        Msg::Focus(focused) => {
+            if let Some(open) = current_open_window() && open.surface.set_focused(focused) {
+                focus_changed(&open, focused);
+            }
+        }
         Msg::Lifecycle(event) => on_lifecycle(event),
         Msg::AccessibilityActivate => {
             if let Some(open) = current_open_window() {
@@ -169,10 +190,14 @@ fn handle(msg: Msg) {
     }
 }
 
-// Choreographer 跟随系统刷新，配置读数仅给计时器和初始间隔作参考。
-fn android_rate(refresh: Option<f32>) -> FrameRateRange {
+// Choreographer 跟随系统刷新，配置读数仅给计时器和初始间隔作参考；窗口设上限时同步压低 max 与 preferred。
+fn android_rate(refresh: Option<f32>, cap: Option<f32>) -> FrameRateRange {
     let hz = refresh.unwrap_or(60.0);
-    FrameRateRange::new(hz.min(60.0), 1000.0, hz).sanitized()
+    let base = FrameRateRange::new(hz.min(60.0), 1000.0, hz).sanitized();
+    match cap {
+        Some(cap) => FrameRateRange::new(base.min.min(cap), base.max.min(cap), base.preferred.min(cap)).sanitized(),
+        None => base,
+    }
 }
 
 /// 系统配置变了（第一次是活动建好时）：屏幕密度、深浅色、刷新率
@@ -189,7 +214,7 @@ fn on_config(density: f64, dark: bool, refresh: f32) {
     crate::system::refresh_settings();
     if let Some(open) = current_open_window() {
         open.native.set_refresh_rate(refresh);
-        open.pacer.borrow().set_rate_hint(android_rate(refresh));
+        open.pacer.borrow().set_rate_hint(android_rate(refresh, open.max_frame_rate.get()));
         let size = open.native.inner_size();
         on_layout(size, density);
         open.pacer.borrow().wake_up();
@@ -198,17 +223,28 @@ fn on_config(density: f64, dark: bool, refresh: f32) {
 
 /// 拿到表面（建好或改了大小）：第一次时打开窗口；进过后台的话装回新表面；同一个表面改了大小时跟着改
 fn on_surface(surface: NativeWindowPtr, size: [u32; 2]) {
+    if !RUNTIME.with(|slot| slot.borrow_mut().as_mut().is_some_and(|rt| rt.generation.accept(surface.generation))) {
+        release_window(surface);
+        return;
+    }
     let Some(open) = current_open_window() else {
         open_main_window(surface, size);
         return;
     };
     match open.native.window() {
-        Some(current) if current.0 == surface.0 => {
+        Some(current) if current.generation == surface.generation && current.raw == surface.raw => {
             // 同一个表面：每次回调都多拿了一份引用，放掉
             release_window(surface);
-            on_layout(size, density());
+            if open.surface.suspended() {
+                open.native.update_metrics(size, density());
+                open.surface.detach();
+                resume_surface(&open);
+            } else {
+                on_layout(size, density());
+            }
         }
         _ => {
+            suspend_surface(&open);
             if let Some(old) = open.native.replace_window(Some(surface)) {
                 release_window(old);
             }
@@ -222,62 +258,54 @@ fn on_surface(surface: NativeWindowPtr, size: [u32; 2]) {
 
 /// 表面要没了：让渲染线程放下表面、停止出帧，放掉我们拿着的引用。
 /// 没了的不是正在用的表面（旧活动的，新活动的表面已经装上）时不停出帧，只等渲染线程确认已经换走
-fn on_surface_destroyed(destroyed: Option<NativeWindowPtr>) {
-    let open = current_open_window();
-    let current = open.as_ref().and_then(|open| open.native.window());
-    let stale = matches!((destroyed, current), (Some(gone), Some(current)) if gone.0 != current.0);
-    if let Some(gone) = destroyed {
-        release_window(gone);
-    }
-    let Some(open) = open else { return };
-    if stale {
+fn on_surface_destroyed(generation: i64) {
+    RUNTIME.with(|slot| {
+        if let Some(rt) = slot.borrow_mut().as_mut() { rt.generation.destroy(generation); }
+    });
+    let Some(open) = current_open_window() else { return };
+    let Some(current) = open.native.window() else { return };
+    if current.generation != generation {
         let (ack_tx, ack_rx) = sync_channel(1);
         if open.host.window().sender.send(RenderMsg::Barrier(ack_tx)).is_ok() && ack_rx.recv_timeout(SUSPEND_WAIT).is_err() {
             tracing::warn!("旧表面没了，等渲染线程换到新表面超时");
         }
         return;
     }
-    if !open.suspended.replace(true) {
-        open.pacer.borrow().set_suspended(true);
-        open.host.tree().set_occluded(true);
-        cancel_active_touches(&open);
-        let (ack_tx, ack_rx) = sync_channel(1);
-        if open.host.window().sender.send(RenderMsg::Suspend(ack_tx)).is_ok() && ack_rx.recv_timeout(SUSPEND_WAIT).is_err() {
-            tracing::warn!("表面没了，等渲染线程放下表面超时");
-        }
-    }
+    suspend_surface(&open);
     if let Some(old) = open.native.replace_window(None) {
         release_window(old);
     }
 }
 
+fn suspend_surface(open: &AndroidOpenWindow) {
+    if open.surface.detach() {
+        open.pacer.borrow().set_suspended(true);
+        open.host.tree().set_occluded(true);
+        cancel_active_touches(open);
+        let (ack_tx, ack_rx) = sync_channel(1);
+        if open.host.window().sender.send(RenderMsg::Suspend(ack_tx)).is_ok() && ack_rx.recv_timeout(SUSPEND_WAIT).is_err() {
+            tracing::warn!("表面没了，等渲染线程放下表面超时");
+        }
+    }
+}
+
 /// 新表面：在主线程建好、配好，交给渲染线程，恢复出帧并马上补画一帧
 fn resume_surface(open: &AndroidOpenWindow) {
-    let viewport = physical_viewport(open.native.inner_size(), open.native.scale_factor());
-    let extended = open.host.window().output.borrow().is_extended();
-    let rebuilt = RUNTIME.with(|slot| {
-        let guard = slot.borrow();
-        let rt = guard.as_ref()?;
-        let shared = rt.gpu.borrow();
-        let gpu = shared.gpu()?;
-        match open.native.create_surface(shared.instance()) {
-            Ok(surface) => {
-                let caps = surface.get_capabilities(&gpu.adapter);
-                let config = render_thread::surface_config(&caps, viewport, extended, false, open.present_mode, open.max_frame_latency)?;
-                render_thread::configure(&surface, &gpu.device, &config);
-                Some((surface, caps, config))
-            }
-            Err(error) => {
-                tracing::error!("回前台重建 GPU 表面失败：{error}");
-                None
-            }
-        }
+    if open.native.window().is_none() { return; }
+    let restored = open.surface.restore(Instant::now(), || {
+        RUNTIME.with(|slot| {
+            let guard = slot.borrow();
+            let Some(rt) = guard.as_ref() else { return false };
+            crate::mobile::install(&*open.native, &rt.gpu.borrow(), open.host.window().output.borrow().is_extended(),
+                open.present_mode, open.max_frame_latency, &open.host.window().sender)
+        })
     });
-    let Some((surface, caps, config)) = rebuilt else { return };
-    let _ = open.host.window().sender.send(RenderMsg::Resume { surface, caps, config, viewport });
-    open.suspended.set(false);
+    if !restored { return; }
     open.host.tree().set_occluded(false);
     open.pacer.borrow().set_suspended(false);
+    sync_state(open.handle, &*open.native);
+    sync_insets(open);
+    let viewport = physical_viewport(open.native.inner_size(), open.native.scale_factor());
     let logical = [viewport.width as f32 / viewport.scale_factor, viewport.height as f32 / viewport.scale_factor];
     let event = InputEvent::new(host::clock::now_duration(), InputKind::Resize { size: logical, scale_factor: viewport.scale_factor });
     win_reg::with_current(open.handle, || {
@@ -315,7 +343,7 @@ fn open_main_window(surface: NativeWindowPtr, size: [u32; 2]) {
         release_window(surface);
         return;
     };
-    let Window { build, title, background, backdrop, color_output, present_mode, max_frame_latency, input_latency, .. } = options;
+    let Window { build, title, background, backdrop, color_output, present_mode, max_frame_latency, max_frame_rate, input_latency, .. } = options;
     if !backdrop.is_opaque() {
         tracing::debug!(?backdrop, "Android 不支持窗口材质，窗口保持不透明背景");
     }
@@ -342,7 +370,7 @@ fn open_main_window(surface: NativeWindowPtr, size: [u32; 2]) {
     tree.set_accessibility_title(&initial_title);
 
     // 显示同步（Choreographer）：时钟线程等到刷新叫醒主线程
-    let clock_options = FrameClockOptions { rate: android_rate(refresh), waker: Some(jni::frame_waker()) };
+    let clock_options = FrameClockOptions { rate: android_rate(refresh, max_frame_rate), waker: Some(jni::frame_waker()) };
     let StartedRender { sender, output, refill, clock, render_thread } = match session::start_render_session(RenderSessionConfig {
         handle: main_handle,
         native: &*native_dyn,
@@ -368,7 +396,7 @@ fn open_main_window(surface: NativeWindowPtr, size: [u32; 2]) {
         }
     };
 
-    let suspended = Rc::new(Cell::new(false));
+    let surface_state = Rc::new(crate::mobile::MobileSurface::default());
     if let Some(probe) = input_latency.as_ref().and_then(crate::InputLatency::late_probe) {
         let _ = sender.send(RenderMsg::LateProbe(probe));
     }
@@ -380,7 +408,7 @@ fn open_main_window(surface: NativeWindowPtr, size: [u32; 2]) {
         output: RefCell::new(output),
         background,
         last_external: Cell::new(render::external_revision()),
-        suspended: suspended.clone(),
+        surface: surface_state.clone(),
         ime: Cell::new(None),
         accessibility: Default::default(),
     };
@@ -388,6 +416,8 @@ fn open_main_window(surface: NativeWindowPtr, size: [u32; 2]) {
     session::attach_appearance_effect(&scope, &host, AndroidHostWindow::apply_appearance);
     session::attach_recorder(&host, record, viewport);
     let pacer = FramePacer::new(clock, session::window_ticker(main_handle, &host, sender, &refill, &hooks, |_| {}, |_| {}, |_| {}));
+    pacer.set_max_frame_rate(max_frame_rate);
+    let _ = host.window().sender.send(RenderMsg::MaxFrameRate(max_frame_rate));
 
     let open = Rc::new(AndroidOpenWindow {
         handle: main_handle,
@@ -397,9 +427,10 @@ fn open_main_window(surface: NativeWindowPtr, size: [u32; 2]) {
         scope,
         render_thread: RefCell::new(Some(render_thread)),
         touches: RefCell::new(Default::default()),
-        suspended,
+        surface: surface_state,
         present_mode,
         max_frame_latency,
+        max_frame_rate: Cell::new(max_frame_rate),
     });
     RUNTIME.with(|slot| {
         if let Some(rt) = slot.borrow_mut().as_mut() {
@@ -412,8 +443,7 @@ fn open_main_window(surface: NativeWindowPtr, size: [u32; 2]) {
 
     open.host.window().accessibility.attach();
     crate::system::refresh_settings();
-    let (safe, keyboard) = RUNTIME.with(|slot| slot.borrow().as_ref().map_or(([0.0; 4], 0.0), |rt| rt.insets));
-    on_insets(safe, keyboard);
+    sync_insets(&open);
     win_reg::set_focused(main_handle, true);
     win_reg::with_current(main_handle, || hooks.window_open(main_handle));
     open::set_ready();
@@ -423,8 +453,13 @@ fn open_main_window(surface: NativeWindowPtr, size: [u32; 2]) {
 /// 表面大小或屏幕密度变了（旋转、分屏、改显示大小）：渲染线程按新大小配表面，元素树按新大小排版，马上画一帧
 fn on_layout(size: [u32; 2], scale: f64) {
     let Some(open) = current_open_window() else { return };
+    let previous_scale = open.native.scale_factor();
     if !open.native.update_metrics(size, scale) {
         return;
+    }
+    if previous_scale != open.native.scale_factor() {
+        cancel_active_touches(&open);
+        sync_insets(&open);
     }
     let viewport = physical_viewport(size, open.native.scale_factor());
     let logical = [viewport.width as f32 / viewport.scale_factor, viewport.height as f32 / viewport.scale_factor];
@@ -434,7 +469,7 @@ fn on_layout(size: [u32; 2], scale: f64) {
     win_reg::with_current(open.handle, || {
         open.host.input(event);
     });
-    if open.suspended.get() {
+    if open.surface.suspended() {
         return;
     }
     let frame_now = open.pacer.borrow().frame_now_handle();
@@ -451,11 +486,15 @@ fn on_insets(safe: [f32; 4], keyboard: f32) {
         }
     });
     let Some(open) = current_open_window() else { return };
-    let scale = open.native.scale_factor() as f32;
-    let [top, right, bottom, left] = safe.map(|v| (v / scale).max(0.0));
+    sync_insets(&open);
+}
+
+fn sync_insets(open: &AndroidOpenWindow) {
+    let Some(insets) = RUNTIME.with(|slot| slot.borrow().as_ref().map(|rt| rt.insets)) else { return };
+    let (safe, keyboard) = crate::mobile::logical_insets(insets, open.native.scale_factor() as f32);
     win_reg::with_current(open.handle, || {
-        open.host.tree().set_safe_area(Insets { top, right, bottom, left });
-        open.host.tree().set_keyboard_inset((keyboard / scale).max(0.0));
+        open.host.tree().set_safe_area(safe);
+        open.host.tree().set_keyboard_inset(keyboard);
     });
     if open.host.tree().needs_frame() {
         open.pacer.borrow().wake_up();
@@ -465,11 +504,12 @@ fn on_insets(safe: [f32; 4], keyboard: f32) {
 fn on_touches(phase: TouchPhase, batch: &[(usize, [f32; 2])]) {
     let Some(open) = current_open_window() else { return };
     let scale = open.native.scale_factor() as f32;
-    let time = host::clock::now_duration();
-    let events: Vec<InputEvent> = {
-        let mut tracker = open.touches.borrow_mut();
-        batch.iter().filter_map(|&(id, [x, y])| tracker.translate(id, phase, [x / scale, y / scale], time)).collect()
-    };
+    if !open.surface.accepts_input() { return; }
+    if phase == TouchPhase::Cancelled {
+        cancel_active_touches(&open);
+        return;
+    }
+    let events = open.touches.borrow_mut().batch(phase, batch, scale, host::clock::now_duration());
     if events.is_empty() {
         return;
     }
@@ -486,6 +526,7 @@ fn on_touches(phase: TouchPhase, batch: &[(usize, [f32; 2])]) {
 
 fn on_key(down: bool, code: i32, unicode: u32, meta: i32, repeat: bool) {
     let Some(open) = current_open_window() else { return };
+    if !open.surface.accepts_input() { return; }
     let Some(key) = crate::android_keys::key_input(code, unicode, meta, repeat, false) else { return };
     let kind = if down { InputKind::KeyDown(key) } else { InputKind::KeyUp(key) };
     win_reg::with_current(open.handle, || {
@@ -497,6 +538,7 @@ fn on_key(down: bool, code: i32, unicode: u32, meta: i32, repeat: bool) {
 /// 输入法改了文字：交给核心（和 iOS 的文字输入协议走同一套动作）
 fn on_text_edit_action(action: TextEditAction) {
     let Some(open) = current_open_window() else { return };
+    if !open.surface.accepts_input() { return; }
     let time = host::clock::now_duration();
     if let Some(probe) = &open.host.window().input_latency {
         probe.native();
@@ -522,6 +564,7 @@ fn on_back() {
         call_activity("aureoleMoveToBack", "()V", &[]);
         return;
     };
+    if !open.surface.accepts_input() { return; }
     let time = host::clock::now_duration();
     let key = KeyInput::new(Key::Named(NamedKey::Escape), Modifiers::empty());
     let handled = win_reg::with_current(open.handle, || {
@@ -536,10 +579,9 @@ fn on_back() {
     }
 }
 
-fn on_focus(focused: bool) {
-    let Some(open) = current_open_window() else { return };
+fn focus_changed(open: &AndroidOpenWindow, focused: bool) {
     if !focused {
-        cancel_active_touches(&open);
+        cancel_active_touches(open);
     }
     let event = InputEvent::new(host::clock::now_duration(), InputKind::WindowFocus(focused));
     win_reg::with_current(open.handle, || {
@@ -551,8 +593,28 @@ fn on_focus(focused: bool) {
 fn on_lifecycle(event: Lifecycle) {
     let Some(hooks) = current_hooks() else { return };
     match event {
-        Lifecycle::Start => hooks.lifecycle(LifecycleEvent::Foreground),
-        Lifecycle::Stop => hooks.lifecycle(LifecycleEvent::Background),
+        Lifecycle::Start => {
+            if let Some(open) = current_open_window() {
+                if !open.surface.transition(false) { return; }
+                resume_surface(&open);
+            }
+            hooks.lifecycle(LifecycleEvent::Foreground);
+        }
+        Lifecycle::Stop => {
+            if let Some(open) = current_open_window() {
+                if !open.surface.transition(true) { return; }
+                if open.surface.set_active(false) { focus_changed(&open, false); }
+                suspend_surface(&open);
+            }
+            host::clear_image_cache();
+            hooks.lifecycle(LifecycleEvent::Background);
+        }
+        Lifecycle::Pause | Lifecycle::Resume => {
+            let active = matches!(event, Lifecycle::Resume);
+            if let Some(open) = current_open_window() && open.surface.set_active(active) {
+                focus_changed(&open, active);
+            }
+        }
         Lifecycle::LowMemory => {
             host::clear_image_cache();
             if let Some(open) = current_open_window() {
@@ -560,7 +622,13 @@ fn on_lifecycle(event: Lifecycle) {
             }
             hooks.lifecycle(LifecycleEvent::MemoryWarning);
         }
-        Lifecycle::Resume | Lifecycle::Pause | Lifecycle::Destroy => {}
+        Lifecycle::Destroy => {
+            if let Some(open) = current_open_window() {
+                open.host.window().accessibility.detach();
+                open.host.window().ime.set(None);
+                *jni::text() = None;
+            }
+        }
     }
 }
 
@@ -581,12 +649,20 @@ fn turn() {
     crate::performance::woke();
     let ran = host::run_ready_tasks();
     restart_render_threads();
-    let (fired, next_timer) = host::run_due_timers();
+    let open = current_open_window();
+    if let Some(open) = &open && open.surface.deadline().is_some_and(|at| Instant::now() >= at) {
+        resume_surface(open);
+    }
+    let (fired, next_timer) = if open.is_some_and(|w| w.surface.background()) {
+        (false, None)
+    } else {
+        host::run_due_timers()
+    };
     process_requests();
 
     let now = Instant::now();
     let deadline = match current_open_window() {
-        Some(open) if !open.suspended.get() => {
+        Some(open) if !open.surface.suspended() => {
             if ran || fired || open.host.tree().needs_frame() {
                 open.pacer.borrow().wake_up();
             }
@@ -596,9 +672,10 @@ fn turn() {
             }
             open.pacer.borrow().maybe_sleep(false);
             let now = Instant::now();
-            next_wake([open.pacer.borrow().deadline(), next_timer.map(|d| now + d)])
+            next_wake([open.pacer.borrow().deadline(), next_timer.and_then(|d| now.checked_add(d))])
         }
-        _ => next_timer.map(|d| now + d),
+        Some(open) => next_wake([open.surface.deadline(), next_timer.and_then(|d| now.checked_add(d))]),
+        None => next_timer.and_then(|d| now.checked_add(d)),
     };
     RUNTIME.with(|slot| {
         if let Some(rt) = slot.borrow_mut().as_mut() {
@@ -640,7 +717,15 @@ fn process_requests() {
                     tracing::debug!(?handle, "应用关了唯一的窗口：结束活动");
                     quit()
                 }
-                Request::Quit => quit(),
+                Request::Quit | Request::AskQuit => quit(),
+                Request::MaxFrameRate(handle, fps) => {
+                    if let Some(open) = current_open_window().filter(|w| w.handle == handle) {
+                        open.max_frame_rate.set(fps);
+                        open.pacer.borrow().set_rate_hint(android_rate(open.native.refresh_rate(), fps));
+                        open.pacer.borrow().set_max_frame_rate(fps);
+                        let _ = open.host.window().sender.send(RenderMsg::MaxFrameRate(fps));
+                    }
+                }
                 Request::Backdrop(..) | Request::TitleBarChanged(_) => {}
             }
         }

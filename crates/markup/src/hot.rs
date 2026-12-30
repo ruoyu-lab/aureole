@@ -149,16 +149,11 @@ impl Graph {
     fn check_bindings(&self, entry: &str, host: &ViewBindings) -> Result<(), String> {
         let page = &self.pages[entry];
         let (names, events) = crate::runtime::collect_component_usage(&page.ir.root);
-        let mut missing: Vec<_> = names.iter().chain(&events).filter(|name| host.get(name).is_none()).collect();
-        missing.sort();
-        if let Some(name) = missing.first() {
-            let source = &self.files[entry];
-            let at = source.find(name.as_str()).unwrap_or_default();
-            return Err(markup_syntax::Diagnostic::new(
-                format!("未绑定 `{name}`，请检查拼写或在 Rust 中声明后重新编译"),
-                markup_syntax::Span::new(at, at + name.len()),
-            )
-            .format_with(entry, source));
+        // 先报最靠前的那个
+        let missing = names.iter().chain(&events).filter(|(name, _)| host.get(name).is_none()).min_by_key(|(_, span)| span.start);
+        if let Some((name, span)) = missing {
+            return Err(markup_syntax::Diagnostic::new(format!("未绑定 `{name}`，请检查拼写或在 Rust 中声明后重新编译"), *span)
+                .format_with(entry, &self.files[entry]));
         }
         self.check_page(entry, host, host)
     }

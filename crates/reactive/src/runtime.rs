@@ -150,8 +150,12 @@ fn unreadable(reason: Unreadable, defined: DefinedAt) -> ! {
 pub(crate) const MAX_FLUSH_ROUNDS: u32 = 100;
 
 struct Node {
+    // 向量信号仅在可能修改原有前缀时递增。饱和后不再允许按版本复用。
+    prefix_revision: u32,
     kind: Kind,
     state: State,
+    /// 第几个创建的。编号的槽会复用，分不出先后，所以另记；同一轮的副作用按它执行
+    sequence: u64,
     /// 信号、派生值的值；派生值还没算过时是 `None`，信号在它自己的 `update` 闭包里时被暂时拿走
     value: Option<Value>,
     compute: Option<Rc<dyn Compute>>,
@@ -227,27 +231,31 @@ pub(crate) struct Cleanup(RefCell<Option<Box<dyn FnOnce()>>>);
 
 /// 一轮里接住的 panic：其余的副作用、清理函数照常执行，这一轮做完以后把第一个原样往外传
 #[derive(Default)]
-struct Panics {
+#[doc(hidden)]
+pub struct Panics {
     first: Option<Box<dyn Any + Send>>,
     more: usize,
 }
 
 impl Panics {
-    fn catch(&mut self, f: impl FnOnce()) {
+    /// 执行单个回调，返回是否正常结束。
+    pub fn catch(&mut self, f: impl FnOnce()) -> bool {
         if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(f)) {
             if self.first.is_none() {
                 self.first = Some(payload);
             } else {
                 self.more += 1;
             }
+            return false;
         }
+        true
     }
 
     /// 有接住的就接着展开第一个（panic 的消息在发生时已经打印过）
-    fn resume(self) {
+    pub fn resume(self) {
         if let Some(payload) = self.first {
             if self.more > 0 {
-                tracing::error!("同一轮更新里另外还有 {} 个副作用或清理回调 panic，只往外传第一个", self.more);
+                tracing::error!("同一轮更新里另外还有 {} 个回调 panic，只往外传第一个", self.more);
             }
             panic::resume_unwind(payload);
         }
@@ -261,10 +269,12 @@ pub(crate) struct Runtime {
     /// 新建节点的拥有者
     owner: Cell<Option<NodeId>>,
     batch_depth: Cell<u32>,
-    /// 待执行的副作用
-    pending: RefCell<Vec<NodeId>>,
+    /// 下一个节点的创建序号
+    next_sequence: Cell<u64>,
+    /// 待执行的副作用：(创建序号, 节点)
+    pending: RefCell<Vec<(u64, NodeId)>>,
     /// 复用的缓冲，避免每次写入都分配
-    spare: RefCell<Vec<NodeId>>,
+    spare: RefCell<Vec<(u64, NodeId)>>,
     /// 批量更新或副作用执行期间请求释放的节点，等这一轮跑完再释放
     pending_dispose: RefCell<Vec<NodeId>>,
     mark_stack: RefCell<Vec<(NodeId, State, NodeId)>>,
@@ -288,6 +298,36 @@ pub(crate) fn with_runtime<R>(f: impl FnOnce(&Runtime) -> R) -> R {
     RUNTIME.with(f)
 }
 
+/// 线程退出时，持有者可能晚于线程局部运行时被销毁。
+pub(crate) fn dispose_on_drop(id: NodeId) {
+    let _ = RUNTIME.try_with(|rt| rt.dispose_later(id));
+}
+
+/// 与短期资源同寿命的清理登记。资源先结束时从创建线程撤销，不执行回调。
+#[doc(hidden)]
+pub struct CleanupRegistration {
+    id: NodeId,
+    thread: std::thread::ThreadId,
+}
+
+impl CleanupRegistration {
+    /// 只在有作用域时登记。
+    pub fn new(f: impl FnOnce() + 'static) -> Option<Self> {
+        with_runtime(|rt| rt.owner().map(|_| Self { id: rt.on_cleanup(Box::new(f)), thread: std::thread::current().id() }))
+    }
+
+    /// 后台结束的任务需要把登记送回创建线程再释放。
+    pub fn is_local(&self) -> bool { self.thread == std::thread::current().id() }
+}
+
+impl Drop for CleanupRegistration {
+    fn drop(&mut self) {
+        if self.is_local() {
+            let _ = RUNTIME.try_with(|rt| rt.disarm(self.id));
+        }
+    }
+}
+
 impl Runtime {
     fn new() -> Self {
         Self {
@@ -295,6 +335,7 @@ impl Runtime {
             trackers: RefCell::new(Vec::new()),
             owner: Cell::new(None),
             batch_depth: Cell::new(0),
+            next_sequence: Cell::new(0),
             pending: RefCell::new(Vec::new()),
             spare: RefCell::new(Vec::new()),
             pending_dispose: RefCell::new(Vec::new()),
@@ -313,6 +354,14 @@ impl Runtime {
         &self.records
     }
 
+    #[cfg(feature = "inspect")]
+    pub(crate) fn neighbors(&self, id: NodeId, downstream: bool, limit: usize) -> Vec<NodeId> {
+        let nodes = self.nodes.borrow();
+        let Some(node) = nodes.get(id) else { return Vec::new() };
+        let links = if downstream { &node.observers } else { &node.sources };
+        links.iter().copied().filter(|&other| nodes.contains_key(other)).take(limit).collect()
+    }
+
     /// 开发工具读一个节点：读它的、它读的、它的值（一份 `Rc`）
     #[cfg(feature = "inspect")]
     pub(crate) fn links(&self, id: NodeId) -> Option<(Vec<NodeId>, Vec<NodeId>, Option<Value>)> {
@@ -327,7 +376,9 @@ impl Runtime {
     pub(crate) fn replace_value(&self, id: NodeId, value: Value) -> bool {
         let old = {
             let mut nodes = self.nodes.borrow_mut();
-            let Some(slot) = nodes.get_mut(id).and_then(|node| node.value.as_mut()) else { return false };
+            let Some(node) = nodes.get_mut(id) else { return false };
+            let Some(slot) = node.value.as_mut() else { return false };
+            node.prefix_revision = node.prefix_revision.saturating_add(1);
             mem::replace(slot, value)
         };
         drop(old);
@@ -337,10 +388,14 @@ impl Runtime {
     pub(crate) fn create(&self, kind: Kind, value: Option<Value>, compute: Option<Rc<dyn Compute>>) -> NodeId {
         let owner = self.owner.get();
         let state = if compute.is_some() { State::Dirty } else { State::Clean };
+        let sequence = self.next_sequence.get();
+        self.next_sequence.set(sequence + 1);
         let mut nodes = self.nodes.borrow_mut();
         let id = nodes.insert(Node {
+            prefix_revision: 0,
             kind,
             state,
+            sequence,
             value,
             compute,
             sources: Links::default(),
@@ -348,16 +403,40 @@ impl Runtime {
             children: Vec::new(),
             owner,
         });
-        if let Some(owner) = owner.and_then(|owner| nodes.get_mut(owner)) {
-            owner.children.push(id);
+        if let Some(owner) = owner.filter(|&owner| nodes.contains_key(owner)) {
+            // 提前撤销的清理项可能留下已失效的代际编号。只在扩容时按顺序压紧，
+            // 不在每次完成任务时扫描长寿命作用域里的所有子节点。
+            let children = &mut nodes[owner].children;
+            if !children.is_empty() && children.len() == children.capacity() {
+                let mut live = mem::take(children);
+                live.retain(|&child| nodes.contains_key(child));
+                live.reserve(live.len() / 2 + 1);
+                nodes[owner].children = live;
+            }
+            nodes[owner].children.push(id);
         }
         id
     }
 
     /// 在当前作用域上登记清理函数
-    pub(crate) fn on_cleanup(&self, f: Box<dyn FnOnce()>) {
+    pub(crate) fn on_cleanup(&self, f: Box<dyn FnOnce()>) -> NodeId {
         let value: Value = Rc::new(Cleanup(RefCell::new(Some(f))));
-        self.create(Kind::Cleanup, Some(value), None);
+        self.create(Kind::Cleanup, Some(value), None)
+    }
+
+    fn disarm(&self, id: NodeId) {
+        // 正在执行的清理项已被取出，由 dispose_all 负责移除。
+        let Some(callback) = self.take_cleanup(id) else { return };
+        {
+            let mut nodes = self.nodes.borrow_mut();
+            if let Some(node) = nodes.remove(id)
+                && let Some(owner) = node.owner.and_then(|owner| nodes.get_mut(owner))
+                && owner.children.last() == Some(&id)
+            {
+                owner.children.pop();
+            }
+        }
+        drop(callback);
     }
 
     pub(crate) fn node_count(&self) -> usize {
@@ -388,6 +467,7 @@ impl Runtime {
                 drop(nodes);
                 panic!("在信号自己的 update 闭包里又读写它：闭包的参数就是它现在的值");
             };
+            node.prefix_revision = node.prefix_revision.saturating_add(1);
             match Rc::get_mut(slot) {
                 Some(current) => old_value = Some(mem::replace(current.downcast_mut::<T>().expect(MISMATCH), value)),
                 None => old_snapshot = Some(mem::replace(slot, Rc::new(value) as Value)),
@@ -415,8 +495,21 @@ impl Runtime {
     /// 修改期间值从节点里拿出来，放开借用再调 `f`：`f` 里可以读写别的信号，不能读写这一个。
     /// 信号正在被读（在它自己的 `with` 闭包里）时没法原地修改，panic；那时用 [`Runtime::set`]
     pub(crate) fn update<T: 'static>(&self, id: NodeId, f: impl FnOnce(&mut T)) -> bool {
+        self.mutate(id, false, f)
+    }
+
+    pub(crate) fn prefix_revision(&self, id: NodeId) -> Option<u32> {
+        self.nodes.borrow().get(id).map(|node| node.prefix_revision).filter(|&v| v != u32::MAX)
+    }
+
+    pub(crate) fn mutate<T: 'static>(&self, id: NodeId, append: bool, f: impl FnOnce(&mut T)) -> bool {
         let taken = match self.nodes.borrow_mut().get_mut(id) {
-            Some(node) => node.value.take(),
+            Some(node) => {
+                if !append {
+                    node.prefix_revision = node.prefix_revision.saturating_add(1);
+                }
+                node.value.take()
+            }
             None => return false,
         };
         let Some(value) = taken else { panic!("在信号自己的 update 闭包里又读写它：闭包的参数就是它现在的值") };
@@ -570,7 +663,7 @@ impl Runtime {
                 #[cfg(feature = "inspect")]
                 self.note_marked(id, parent);
                 if node.kind == Kind::Effect {
-                    pending.push(id);
+                    pending.push((node.sequence, id));
                 }
                 stack.extend(node.observers.iter().map(|&o| (o, State::Check, id)));
             }
@@ -594,6 +687,41 @@ impl Runtime {
         self.tagging.get() > 0
     }
 
+    // 仅在检测到不收敛时读取依赖，避免为正常更新复制路径或保留额外值。
+    #[cold]
+    fn loop_context(&self, batch: &[(u64, NodeId)]) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for &(seq, id) in batch.iter().take(4) {
+            let _ = write!(out, "副作用 #{seq} (id={})", id.raw());
+            #[cfg(feature = "inspect")]
+            {
+                if let Some((location, label)) = crate::inspect::origin(id.raw()) {
+                    let _ = write!(out, " 定义于 {location}");
+                    if let Some(label) = label {
+                        let _ = write!(out, " 元素 {} 的 {}", label.element, label.what);
+                    }
+                }
+                if let Some(cause) = self.cause_of(id) {
+                    if let Some(write) = cause.write {
+                        let _ = write!(out, " 写入于 {}", write.write.location);
+                    }
+                    for link in cause.links {
+                        let _ = write!(out, " ← {:?} #{} ({})", link.kind, link.node, link.location);
+                    }
+                }
+            }
+            #[cfg(not(feature = "inspect"))]
+            if let Some(n) = self.nodes.borrow().get(id) {
+                for source in n.sources.iter().take(6) {
+                    let _ = write!(out, " ← #{}", source.raw());
+                }
+            }
+            out.push(' ');
+        }
+        out
+    }
+
     /// 现在就执行待执行的副作用，即使在批量更新中间（正在执行副作用时除外）
     pub(crate) fn flush_now(&self) {
         let depth = self.batch_depth.replace(0);
@@ -602,6 +730,9 @@ impl Runtime {
     }
 
     /// 不在批量更新里、也没有正在执行副作用时，执行所有待执行的副作用。
+    ///
+    /// 同一轮按创建的先后执行：外层（条件、列表）总是先于它建出来的内容创建，所以先跑、先卸载，
+    /// 已经卸载的内容里排着队的副作用不再执行，不会读到条件已经不成立的状态。
     ///
     /// 一个副作用 panic 不影响别的：这一轮照样跑完、推迟的释放照样做完，然后把第一个 panic 原样往外传。
     /// 最多跑 [`MAX_FLUSH_ROUNDS`] 轮
@@ -624,16 +755,18 @@ impl Runtime {
                 rounds += 1;
                 if rounds > MAX_FLUSH_ROUNDS {
                     tracing::error!(
-                        "副作用循环：副作用写信号又触发副作用，连着 {MAX_FLUSH_ROUNDS} 轮还没停（多半是两个或更多副作用互相写对方读的信号）。\
-                         这次更新停在这里，还排着的 {} 个副作用等它们读的值再变时才执行",
-                        batch.len()
+                        rounds = MAX_FLUSH_ROUNDS,
+                        pending = batch.len(),
+                        effects = %self.loop_context(&batch),
+                        "副作用循环已中止。检查写入是否会再次触发读取同一信号的副作用。相同值不必重复写入时用 set_if_changed，只计算派生值时改用 memo。"
                     );
-                    self.interrupt(batch.drain(..));
+                    self.interrupt(batch.drain(..).map(|(_, id)| id));
                     *self.spare.borrow_mut() = batch;
                     break;
                 }
+                batch.sort_unstable_by_key(|&(sequence, _)| sequence);
                 // 副作用执行时可能写入信号、再排入新的副作用，留到下一轮
-                for &id in &batch {
+                for &(_, id) in &batch {
                     // 带标记的副作用执行期间也算带标记的写入：它引起的连锁更新同样带上标记
                     let tagged = self.tagged.borrow_mut().remove(&id);
                     if tagged {
@@ -717,7 +850,7 @@ impl Runtime {
             let Some(observer) = nodes.get_mut(o) else { continue };
             // 通常它已经是 Check 并且排过队；从 Clean（或上次没算完）直接变 Dirty 的副作用要补排
             if matches!(observer.state, State::Clean | State::Interrupted) && observer.kind == Kind::Effect {
-                pending.push(o);
+                pending.push((observer.sequence, o));
                 // 只给这次新排进来、稍后才执行的副作用带标记。已经排着的（多半正是带标记执行、顺带重算这个派生值的那个副作用自己）
                 // 不再加：加上的话它执行完还留着标记，下一次和这次无关的更新也会被当成带标记的
                 if self.tagging.get() > 0 {
@@ -802,9 +935,16 @@ impl Runtime {
             }
         }
         for source in new.iter().filter(|s| !in_stale(s)) {
-            if let Some(source) = nodes.get_mut(*source) {
-                source.observers.push(id);
+            let Some(node) = nodes.get_mut(*source) else { continue };
+            if !node.observers.is_full() {
+                node.observers.push(id);
+                continue;
             }
+            // 要扩容了：先清掉已释放的观察者。从不写入的信号等不到通知时的清理，不清会一直涨
+            let mut observers = mem::take(&mut node.observers);
+            observers.prune(|&o| nodes.contains_key(o));
+            observers.push(id);
+            nodes[*source].observers = observers;
         }
 
         old.replace_suffix(matched, new);
@@ -910,7 +1050,7 @@ impl Runtime {
                 self.tagged.borrow_mut().remove(&id);
             }
             // 读过本节点的计算：从它们的依赖里去掉。
-            // 本节点读过的源：它们观察者列表里的记录在下次通知时惰性清理。
+            // 本节点读过的源：它们观察者列表里的记录在下次通知、或者列表要扩容时惰性清理。
             for &observer in node.observers.iter() {
                 if let Some(observer) = nodes.get_mut(observer) {
                     observer.sources.retain(|&s| s != id);

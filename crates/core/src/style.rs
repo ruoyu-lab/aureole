@@ -6,6 +6,7 @@
 //! 才多一个绑定（读状态，选出当前的值）。没有状态的样式对象不记任何状态，每帧也没有额外的开销。
 
 use std::any::Any;
+use std::cell::Cell;
 use std::ops::Add;
 use std::rc::Rc;
 
@@ -19,6 +20,29 @@ use crate::gradient::Fill;
 use crate::layout::Length;
 use crate::property::registry::{Eval, FromPropValue, PropKey, PropId, PropSet, PropType, Props, Slot, Stored, eval, split};
 use crate::property::{IntoProp, Prop, Property};
+
+thread_local! {
+    // 只在解析部位的默认工厂内开启，用户的覆盖、嵌套部位的语义层和焦点始终允许绘制。
+    static STRUCTURE_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 跳过默认装饰必须发生在写入属性之前，否则派生部位会先覆盖继承的显式样式再把它删掉。
+pub(crate) fn building_structure<T>(enabled: bool, build: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) { STRUCTURE_ONLY.set(self.0); }
+    }
+    let _restore = Restore(STRUCTURE_ONLY.replace(enabled));
+    build()
+}
+
+fn decoration(id: PropId) -> bool {
+    matches!(id,
+        PropId::BACKGROUND | PropId::COLOR | PropId::BORDER_COLOR | PropId::BORDER_WIDTH |
+        PropId::RADIUS | PropId::RADIUS_TOP_LEFT | PropId::RADIUS_TOP_RIGHT |
+        PropId::RADIUS_BOTTOM_RIGHT | PropId::RADIUS_BOTTOM_LEFT | PropId::SHADOW |
+        PropId::BACKDROP_BLUR | PropId::BACKDROP_SATURATION)
+}
 
 /// 元素用上的一个样式对象：样式、状态、`style_when` 的条件
 pub(crate) type AppliedStyle = (Style, States, Option<Memo<bool>>);
@@ -73,6 +97,11 @@ pub(crate) const DISABLED: u16 = State::Disabled.bit();
 pub const TRACKABLE: u16 = HOVERED | FOCUSED | PRESSED | DISABLED;
 /// 交互的反馈：悬停、焦点、按下。它们是某种样子上的变化，不是另一种样子（[`Style::extend`] 按它让）
 const FEEDBACK: u16 = HOVERED | FOCUSED | PRESSED;
+
+// 层叠和只读样式报告共用同一个状态覆盖判定。
+pub(crate) fn replaced_by(old: u16, mask: u16) -> bool {
+    old & mask == mask && old & !mask & !FEEDBACK == 0
+}
 
 /// 样式对象按哪些状态切换：每种状态一个响应式的读取（信号、派生值、闭包），或者固定的 `true` / `false`。
 /// 克隆只加引用计数。
@@ -765,6 +794,7 @@ impl Style {
     }
 
     fn put_slot(&mut self, id: PropId, slot: Slot) {
+        if STRUCTURE_ONLY.get() && decoration(id) { return; }
         let base = &mut self.inner().base;
         id.assign(slot, |id, slot| put(base, Decl { id, value: Value::from_slot(slot) }));
     }
@@ -801,7 +831,11 @@ impl Style {
 
     /// 在某个状态下的值：`f` 收到一个空的样式对象，在里面设这个状态下的属性，也可以再嵌套状态
     pub fn when(mut self, state: State, f: impl FnOnce(Style) -> Style) -> Self {
-        let nested = f(Style::new());
+        let nested = if state == State::Focused && STRUCTURE_ONLY.get() {
+            building_structure(false, || f(Style::new()))
+        } else {
+            f(Style::new())
+        };
         if let Some(nested) = nested.0 {
             debug_assert!(nested.extras.is_empty(), "状态里只能放属性和过渡，不能放 `.chain(..)`");
             let inner = self.inner();
@@ -851,7 +885,7 @@ impl Style {
 
     // ---- 合起来 ----
 
-    /// 标注该样式对象来自某个主题部位（如 `"slider.thumb"` 或 `"button"`），应用到元素时自动挂接 `::part` 与默认种类名
+    /// 标注部位名，供样式表定位；无装饰模式下即使没有属性也要保留标记。
     pub(crate) fn with_part_name(mut self, name: &'static str) -> Self {
         self.inner().part_name = Some(name);
         self
@@ -884,6 +918,14 @@ impl Style {
         self.0.as_ref().is_some_and(|s| !s.layers.is_empty())
     }
 
+    /// 纯静态声明无需持有响应式作用域。额外的构建闭包可能登记资源，仍交给作用域管理。
+    pub(crate) fn is_static_declaration(&self) -> bool {
+        self.0.as_ref().is_none_or(|s| {
+            s.layers.is_empty() && s.extras.is_empty() && s.animations.is_empty()
+                && s.base.iter().all(|d| matches!(d.value, Value::Static(_)))
+        })
+    }
+
     /// 设了的属性（平时的值和各状态下的）
     pub(crate) fn touches(&self, id: PropId) -> bool {
         self.0.as_ref().is_some_and(|s| s.base.iter().any(|d| d.id == id) || s.layers.iter().any(|l| l.decls.iter().any(|d| d.id == id)))
@@ -907,6 +949,17 @@ impl Style {
             out.merge_layer(gate, &layer.decls, &layer.animations);
         }
         Style(Some(Rc::new(out)))
+    }
+
+    // 调试快照只需要属性和当前参与层叠的状态，不读取动态属性的值。
+    pub(crate) fn active_declarations(&self, bits: u16, mut visit: impl FnMut(PropId, u16)) {
+        let Some(inner) = &self.0 else { return };
+        for d in &inner.base { visit(d.id, 0); }
+        for layer in &inner.layers {
+            if layer.gate.holds(bits, 0) {
+                for d in &layer.decls { visit(d.id, layer.gate.mask); }
+            }
+        }
     }
 
     /// 本样式对象在所有状态层中使用到的状态位掩码之并
@@ -1011,8 +1064,7 @@ impl Inner {
     fn yield_layers(&mut self, id: PropId, mask: u16, cond: Conds) {
         let mut moved: InlineVec<(Gate, Decl), 2> = InlineVec::new();
         for layer in &mut self.layers {
-            if layer.gate.mask & mask == mask
-                && layer.gate.mask & !mask & !FEEDBACK == 0
+            if replaced_by(layer.gate.mask, mask)
                 && let Some(i) = layer.decls.iter().position(|d| d.id == id)
             {
                 let decl = layer.decls.remove(i);
@@ -1189,6 +1241,20 @@ impl Style {
     /// 路径描边的起止比例，同 [`Element::stroke_range`]。
     pub fn stroke_range(self, start: impl IntoProp<f32>, end: impl IntoProp<f32>) -> Self {
         self.stroke_start(start).stroke_end(end)
+    }
+
+    /// 分别设置四个角的圆角半径（顺序：左上、右上、右下、左下），同 [`Element::radii`]
+    pub fn radii(
+        self,
+        top_left: impl IntoProp<f32>,
+        top_right: impl IntoProp<f32>,
+        bottom_right: impl IntoProp<f32>,
+        bottom_left: impl IntoProp<f32>,
+    ) -> Self {
+        self.radius_top_left(top_left)
+            .radius_top_right(top_right)
+            .radius_bottom_right(bottom_right)
+            .radius_bottom_left(bottom_left)
     }
 
     /// 边框：宽度和颜色（纯色或渐变）
@@ -1393,6 +1459,22 @@ impl Element {
                 self = self.on_keyboard_focus(move |focused| set(FOCUSED, focused));
             }
         }
+        self
+    }
+
+    /// 不用真的把指针移上去、按下去，就让元素显示某个状态时的样子：设计工具用它看悬停、按下、焦点、禁用各是什么样。
+    /// 只换样子（样式对象、样式表里这个状态的值），点得到、收得到按键这些照旧；返回 `None` 时回到真实的状态。
+    /// 勾选、选中、展开由数据决定，在这里给了也没有作用，改数据就行。
+    ///
+    /// ```
+    /// # use aureole::prelude::*;
+    /// let look = signal(Some(State::Hovered));
+    /// let style = Style::new().background(Color::WHITE).hovered(|s| s.background(Color::BLACK));
+    /// let card = rect().size(80, 40).style(&style).show_state(move || look.get());
+    /// # let _ = card;
+    /// ```
+    pub fn show_state(mut self, state: impl Fn() -> Option<State> + 'static) -> Self {
+        self.interaction().shown_state = Some(Box::new(state));
         self
     }
 }

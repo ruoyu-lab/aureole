@@ -2,7 +2,7 @@
 //! 各处用 [`commands`] 登记自己的命令，归登记它的作用域所有：在页面里登记的，离开这一页就没了。
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use aureole::prelude::*;
@@ -19,6 +19,7 @@ const RECENT: usize = 5;
 /// 一条命令，[`command`] 建
 #[derive(Clone)]
 pub struct Command {
+    action: Option<aureole::Action>,
     label: String,
     group: String,
     icon: Option<Rc<dyn Fn() -> Element>>,
@@ -29,10 +30,26 @@ pub struct Command {
 
 /// 名字是 `label`、执行 `run` 的命令。名字写成动作（"新建笔记""切换深色"），同一个窗口里不要重复
 pub fn command(label: impl Into<String>, run: impl Fn() + 'static) -> Command {
-    Command { label: label.into(), group: String::new(), icon: None, shortcut: None, keywords: String::new(), run: Rc::new(run) }
+    Command { action: None, label: label.into(), group: String::new(), icon: None, shortcut: None, keywords: String::new(), run: Rc::new(run) }
 }
 
 impl Command {
+    /// 复用应用动作。面板按稳定标识记住最近使用项，禁用的动作不列出。
+    pub fn from_action(action: &aureole::Action) -> Self {
+        let run = action.clone();
+        let mut item = command(action.label(), move || { run.run(); });
+        item.action = Some(action.clone());
+        item
+    }
+
+    fn identity(&self) -> &str {
+        self.action.as_ref().map_or(&self.label, aureole::Action::id)
+    }
+
+    fn enabled(&self) -> bool {
+        self.action.as_ref().is_none_or(aureole::Action::is_enabled)
+    }
+
     /// 归在哪一组下面
     pub fn group(mut self, group: impl Into<String>) -> Self {
         self.group = group.into();
@@ -224,8 +241,9 @@ impl CommandPaletteState {
             if items.is_empty() {
                 return;
             }
-            let at = items.iter().position(|i| Some(*i) == self.active.get_untracked()).map_or(-1, |i| i as isize);
-            self.active.set(Some(items[(at + by).rem_euclid(items.len() as isize) as usize]));
+            let active = self.active.get_untracked();
+            let at = items.iter().position(|i| Some(*i) == active);
+            self.active.set(Some(items[crate::cycle_index(at, by, items.len())]));
             self.follow.set(true);
         });
     }
@@ -233,10 +251,10 @@ impl CommandPaletteState {
     /// 执行第 `index` 条命令：记录到 [`recent_commands`]、关闭命令面板并在作用域外运行回调；存在时返回 `true`
     pub fn execute(self, index: usize) -> bool {
         let command = self.shared.get().all.get(index).cloned();
-        let Some(command) = command else { return false };
+        let Some(command) = command.filter(Command::enabled) else { return false };
         state().recent.update(|r| {
-            r.retain(|label| *label != command.label);
-            r.insert(0, command.label.clone());
+            r.retain(|label| *label != command.identity());
+            r.insert(0, command.identity().to_owned());
             r.truncate(RECENT);
         });
         close();
@@ -381,7 +399,7 @@ fn close() {
     state().open.set(None);
 }
 
-/// 最近执行过的命令的名字，新的在前：应用要记住时存下来，下次启动时放回去
+/// 最近执行过的命令，新的在前。共享动作使用稳定标识，普通命令使用标题，可保存后在下次启动时还原。
 pub fn recent_commands() -> Signal<Vec<String>> {
     state().recent
 }
@@ -406,7 +424,7 @@ pub(crate) fn layer(here: Option<WindowHandle>) -> (impl Fn() -> bool + 'static,
 fn collect(here: Option<WindowHandle>) -> Vec<Command> {
     let sources: Vec<Source> = state().sources.with_untracked(|s| s.iter().filter(|s| belongs(s.window, here)).cloned().collect());
     let own = sources.iter().any(|s| !s.pages);
-    sources.iter().filter(|s| own || !s.pages).flat_map(|s| untracked(|| (s.commands)())).collect()
+    sources.iter().filter(|s| own || !s.pages).flat_map(|s| untracked(|| (s.commands)())).filter(Command::enabled).collect()
 }
 
 /// 找：没打字时最近用过的在前，然后一组一组地列；打了字按对得上的程度排
@@ -423,26 +441,34 @@ fn find(all: &[Command], recent: &[String], query: &str) -> Vec<CommandMatch> {
         }
     };
     if query.trim().is_empty() {
-        let recent: Vec<usize> = recent.iter().filter_map(|label| all.iter().position(|c| c.label == *label)).collect();
+        let recent: Vec<usize> = recent.iter().filter_map(|label| all.iter().position(|c| c.identity() == label)).collect();
         let mut lines = Vec::new();
         if !recent.is_empty() {
             lines.push(CommandMatch::Group(crate::texts::with_kit_texts(|t| t.palette_recent.clone())));
             lines.extend(recent.iter().map(|index| make_item(*index, Vec::new())));
         }
-        let rest: Vec<usize> = (0..all.len()).filter(|i| !recent.contains(i)).collect();
-        let mut seen = HashSet::new();
-        for group in rest.iter().map(|i| &all[*i].group).filter(|g| seen.insert(*g)) {
-            if !group.is_empty() {
-                lines.push(CommandMatch::Group(group.clone()));
-            }
-            lines.extend(rest.iter().filter(|i| all[**i].group == *group).map(|index| make_item(*index, Vec::new())));
+        let mut positions = HashMap::new();
+        let mut groups = Vec::<(&str, Vec<usize>)>::new();
+        for (i, command) in all.iter().enumerate() {
+            if recent.contains(&i) { continue; }
+            let name = command.group.as_str();
+            let slot = *positions.entry(name).or_insert_with(|| {
+                groups.push((name, Vec::new()));
+                groups.len() - 1
+            });
+            groups[slot].1.push(i);
+        }
+        for (name, members) in groups {
+            if !name.is_empty() { lines.push(CommandMatch::Group(name.to_owned())); }
+            lines.extend(members.into_iter().map(|i| make_item(i, Vec::new())));
         }
         return lines;
     }
+    let mut query = search::Query::new(query);
     let mut hits: Vec<(i32, CommandMatch)> = all
         .iter()
         .enumerate()
-        .filter_map(|(index, c)| search::matches(query, &c.label, &[&c.keywords, &c.group]).map(|hit| (hit.score, make_item(index, hit.marks))))
+        .filter_map(|(index, c)| query.hit(&c.label, &[&c.keywords, &c.group]).map(|hit| (hit.score, make_item(index, hit.marks))))
         .collect();
     // 分数一样的保持登记的顺序
     hits.sort_by_key(|(score, _)| std::cmp::Reverse(*score));

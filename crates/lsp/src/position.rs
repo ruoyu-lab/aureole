@@ -67,6 +67,21 @@ impl TextIndex {
         Self { line_starts }
     }
 
+    /// 修改区间内的行首重新生成，后续行只平移。等长单行替换不扫描其他行。
+    pub(crate) fn replace(&mut self, start: usize, end: usize, added: &str) {
+        let first = self.line_starts.partition_point(|&at| at <= start);
+        let last = self.line_starts.partition_point(|&at| at <= end);
+        let removed = end - start;
+        if removed != added.len() {
+            for at in &mut self.line_starts[last..] {
+                *at = *at - removed + added.len();
+            }
+        }
+        if first != last || added.contains('\n') {
+            self.line_starts.splice(first..last, added.match_indices('\n').map(|(i, _)| start + i + 1));
+        }
+    }
+
     /// 文档总行数（至少为 1）。
     pub fn line_count(&self) -> usize {
         self.line_starts.len()

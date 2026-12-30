@@ -3,8 +3,13 @@
 //!
 //! ```bash
 //! cd packages && cargo run --release -p aureole-notes
+//! # 可选：只读写显式指定的一篇 Markdown，无此参数时使用内存示例
+//! cargo run -p aureole-notes -- --note ./随记.md
 //! ```
 
+mod document;
+
+use document::{CloseAction, Document, Snapshot};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -403,7 +408,6 @@ enum NoteMode {
     Edit,
 }
 
-#[derive(Clone)]
 struct Note {
     id: u32,
     title: String,
@@ -411,6 +415,7 @@ struct Note {
     edited: String,
     starred: Signal<bool>,
     body: Signal<String>,
+    document: Option<Document>,
 }
 
 const NOTE_MEETING: &str = "\
@@ -549,8 +554,13 @@ struct Settings {
     updates: Signal<bool>,
     nickname: Signal<String>,
     synced: Signal<f32>,
-    notes: Signal<Vec<Note>>,
+    note_scope: Scope,
+    notes: Signal<Vec<Rc<Note>>>,
+    recent_notes: Signal<Vec<u32>>,
     selected_note: Signal<u32>,
+    note_mode: Signal<NoteMode>,
+    note_filter: Signal<Filter>,
+    show_preview: Signal<bool>,
     todo: Signal<Vec<(u32, &'static str)>>,
     todo_tip: Signal<bool>,
     update: Signal<bool>,
@@ -565,15 +575,37 @@ struct Settings {
 }
 
 impl Settings {
+    fn select_note(self, id: u32) {
+        if self.recent_notes.with_untracked(|ids| ids.first() != Some(&id)) {
+            self.recent_notes.update(|ids| {
+                ids.retain(|&v| v != id);
+                ids.insert(0, id);
+                ids.truncate(8);
+            });
+        }
+        self.selected_note.set_if_changed(id);
+    }
+
+    fn visible_notes(self) -> Vec<Rc<Note>> {
+        self.notes.with(|all| match self.note_filter.get() {
+            Filter::All => all.clone(),
+            Filter::Starred => all.iter().filter(|note| note.starred.get()).cloned().collect(),
+            Filter::Recent => self.recent_notes.with(|ids| {
+                ids.iter().filter_map(|id| all.iter().find(|note| note.id == *id).cloned()).collect()
+            }),
+        })
+    }
+
     fn new() -> Self {
-        let note = |id, title: &str, preview: &str, edited: &str, starred, body: &str| Note {
+        let note = |id, title: &str, preview: &str, edited: &str, starred, body: &str| Rc::new(Note {
             id,
             title: title.into(),
             preview: preview.into(),
             edited: edited.into(),
             starred: signal(starred),
             body: signal(body.into()),
-        };
+            document: None,
+        });
         Self {
             look: signal(Look::floating()),
             top_bar: signal(TopBarMode::Integrated),
@@ -595,12 +627,17 @@ impl Settings {
             branch: signal("master"),
             shortcut_search: signal("CmdOrCtrl+K".to_owned()),
             shortcut_new: signal("CmdOrCtrl+N".to_owned()),
+            note_scope: Scope::new(),
             notes: signal(vec![
                 note(1, "周会记录", "下周发布 1.4.2，先把同步的冲突处理做完", "今天 10:24", true, NOTE_MEETING),
                 note(2, "读书：设计的细节", "好的默认值比再多的选项都重要", "昨天", false, NOTE_DESIGN),
                 note(3, "旅行清单", "充电器、护照、两本书、雨伞", "11 月 28 日", false, NOTE_TRIP),
             ]),
             selected_note: signal(1),
+            recent_notes: signal(vec![1]),
+            note_mode: signal(NoteMode::Read),
+            note_filter: signal(Filter::All),
+            show_preview: signal(true),
             assistant_model: signal(Some("qingshi-pro")),
             assistant_scopes: signal(vec!["work", "design"]),
             assistant_tags: signal(vec!["周会".to_owned(), "原生".to_owned(), "1.4.2".to_owned()]),
@@ -621,7 +658,7 @@ where
 
 /// 换一套样子：先挑一个现成的，再换其中几样
 fn look_group(look: Signal<Look>, top_bar: Signal<TopBarMode>, status_bar: Signal<StatusBarMode>) -> Group {
-    let preset = |name: &'static str, preset: fn() -> Look| button(name).on_click(move || look.set(preset()));
+    let preset = |name: &'static str, preset: fn() -> Look| button(name).name(format!("settings:{name}")).on_click(move || look.set(preset()));
     group("样子")
         .row(setting("现成的").note("先挑一个，下面的可以接着单独换").control(preset("通透", Look::clear)).control(preset("浮起", Look::floating)).control(preset("淡彩", Look::tinted)))
         .row(setting("标题栏").control(segmented(top_bar, [(TopBarMode::Integrated, "一体"), (TopBarMode::Separate, "单独一条")])))
@@ -642,7 +679,7 @@ fn appearance_page(s: Settings) -> Element {
         .child(look_group(s.look, s.top_bar, s.status_bar))
         .child(
             group("常规")
-                .row(setting("工作区名称").note("显示在窗口标题和最近列表里").control(text_field(s.name)))
+                .row(setting("工作区名称").note("显示在窗口标题和最近列表里").control(text_field(s.name).name("settings:workspace")))
                 .row(setting("语言").control(select(s.language, [("zh", "简体中文"), ("zh-tw", "繁體中文"), ("en", "English"), ("ja", "日本語")])))
                 .row(setting("主题").control(radio_group(s.mode, [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")]).direction(Direction::Row).on_change(|mode: &'static str| {
                     aureole::set_appearance_mode(match mode {
@@ -718,15 +755,10 @@ fn open_export_dialog(title: String) {
         .show();
 }
 
-fn notes(notes: Signal<Vec<Note>>, selected: Signal<u32>) -> Element {
-    let filter = signal(Filter::All);
-    let mode = signal(NoteMode::Read);
-    let show_preview = signal(true);
-    let visible = move || notes.get().into_iter().filter(|n| match filter.get() {
-        Filter::All => true,
-        Filter::Starred => n.starred.get(),
-        Filter::Recent => n.id == 1,
-    }).collect::<Vec<_>>();
+fn notes(settings: Settings) -> Element {
+    let (notes, selected) = (settings.notes, settings.selected_note);
+    let (filter, mode, show_preview) = (settings.note_filter, settings.note_mode, settings.show_preview);
+    let visible = move || settings.visible_notes();
     let filter_btn = icon_button(icons::sliders_horizontal(), "视图选项").popover_with(
         popover(move |p| {
             column()
@@ -740,19 +772,19 @@ fn notes(notes: Signal<Vec<Note>>, selected: Signal<u32>) -> Element {
     let left = page("笔记")
         .note(move || format!("{} 篇", notes.with(Vec::len)))
         .action(filter_btn)
-        .action(button("新建笔记").primary().on_click(move || new_note(notes, selected)))
+        .action(button("新建笔记").primary().name("notes:new").on_click(move || new_note(settings)))
         .child(tabs(filter).tab(Filter::All, "全部").tab(Filter::Starred, "收藏").tab(Filter::Recent, "最近"))
         .child(
             list(visible, |n| n.id, move |n| {
                 let id = n.id;
                 let starred = n.starred;
-                let preview = n.preview;
-                list_row(n.title)
+                let preview = n.preview.clone();
+                list_row(n.title.clone())
                     .leading(icons::file_text())
                     .note(move || if show_preview.get() { preview.clone() } else { String::new() })
-                    .trailing(caption(n.edited))
+                    .trailing(caption(n.edited.clone()))
                     .trailing(icon_toggle(icons::star(), "收藏", starred).on_click(move || toast(if starred.get_untracked() { "已收藏" } else { "已取消收藏" })))
-                    .on_click(move || selected.set(id))
+                    .on_click(move || settings.select_note(id))
             })
             .empty(move || {
                 empty("还没有收藏的笔记").icon(icons::inbox()).note("在笔记右边点星标，它就会出现在这里").action(button("看全部笔记").on_click(move || filter.set(Filter::All)))
@@ -767,23 +799,45 @@ fn notes(notes: Signal<Vec<Note>>, selected: Signal<u32>) -> Element {
                 return page("笔记").child(empty("还没有笔记").icon(icons::file_text())).build();
             };
             let body = note.body;
-            let export_title = note.title.clone();
-            let export_btn = button("导出…").on_click(move || open_export_dialog(export_title.clone()));
-            let switch = segmented(mode, [(NoteMode::Read, "阅读"), (NoteMode::Edit, "编辑")]);
+            let heading = page(note.title.clone());
+            let heading = if let Some(file) = note.document {
+                aureole::shortcut("CmdOrCtrl+S", move || file.save(settings.note_scope)).preemptive(true);
+                heading.note(move || file.status()).action(
+                    button("保存").name("notes:save").on_click(move || file.save(settings.note_scope)),
+                )
+            } else {
+                let label = match current_mode {
+                    NoteMode::Read => format!("更新于 {}", note.edited),
+                    NoteMode::Edit => "编辑 Markdown 源码，下方实时预览".into(),
+                };
+                heading.note(label).action(button("导出…").on_click(move || open_export_dialog(note.title.clone())))
+            };
+            let switch = segmented(mode, [(NoteMode::Read, "阅读"), (NoteMode::Edit, "编辑")]).build().name("notes:mode");
             let preview = move || {
                 markdown(body)
                     .on_link_click(|url| toast(format!("打开链接：{url}")))
                     .on_copy(|_| toast("已复制代码到剪贴板"))
             };
             match current_mode {
-                NoteMode::Read => page(note.title).note(format!("更新于 {}", note.edited)).action(export_btn).action(switch).child(preview()).build(),
+                NoteMode::Read => heading.action(switch).child(preview()).build(),
                 NoteMode::Edit => {
-                    let editor = page(note.title)
-                        .note("编辑 Markdown 源码，下方实时预览")
-                        .action(export_btn)
+                    // 由分栏视口约束正文，长文在编辑器内滚动，不能把输入区撑出分栏。
+                    let pane = signal(aureole::Rect::default());
+                    let editor = heading
                         .action(switch)
-                        .child(field("源码", body).control(text_area))
-                        .build();
+                        .body_style(&Style::new().height(move || pane.get().height))
+                        .child(
+                            text_area(body)
+                                .name("notes:source")
+                                .accessibility_name("Markdown 源码")
+                                .full_width(true)
+                                .height(0)
+                                .grow(1)
+                                .min_height(move || aureole::theme::metrics().control_height * 2.),
+                        )
+                        .build()
+                        .name("notes:editor")
+                        .report_bounds(pane);
                     let live = page("实时预览").child(preview()).build();
                     split(editor, live).direction(Direction::Column).initial(240.0).min(150.0).min_second(180.0).build()
                 }
@@ -794,7 +848,8 @@ fn notes(notes: Signal<Vec<Note>>, selected: Signal<u32>) -> Element {
     split(left, right).initial(300.0).min(220.0).min_second(320.0).build()
 }
 
-fn new_note(notes: Signal<Vec<Note>>, selected: Signal<u32>) {
+fn new_note(settings: Settings) {
+    let notes = settings.notes;
     prompt("新建笔记").placeholder("标题").confirm("创建").on_confirm(move |title| {
         let trimmed = title.trim();
         if trimmed.is_empty() {
@@ -802,10 +857,13 @@ fn new_note(notes: Signal<Vec<Note>>, selected: Signal<u32>) {
         }
         let id = notes.with_untracked(|n| n.iter().map(|n| n.id).max().unwrap_or(0) + 1);
         let template = format!("# {trimmed}\n\n从这里开始记录，支持 **加粗**、`行内代码`、列表与代码块。\n\n- [ ] 第一条待办\n");
+        // 确认回调在对话框作用域外运行。正文和收藏应跟随笔记本，切页后保留，关闭后释放。
+        let (starred, body) = settings.note_scope.run(|| (signal(false), signal(template)));
         notes.update(|n| {
-            n.insert(0, Note { id, title: trimmed.into(), preview: "刚创建的 Markdown 笔记".into(), edited: "刚刚".into(), starred: signal(false), body: signal(template) });
+            n.insert(0, Rc::new(Note { id, title: trimmed.into(), preview: "刚创建的 Markdown 笔记".into(), edited: "刚刚".into(), starred, body, document: None }));
         });
-        selected.set(id);
+        settings.note_filter.set(Filter::All);
+        settings.select_note(id);
         toast("已创建");
     }).show();
 }
@@ -912,36 +970,32 @@ fn account(s: Settings) -> Element {
 /// 助手页：集中体验可搜索组合框、多选下拉、标签输入、贴底虚拟消息流、自适应多行输入栏、富轻提示与菜单构建器
 fn assistant_page(s: Settings) -> Element {
     let page_scope = Scope::current();
-    let streaming = signal(false);
-    let stream_timer = signal(None::<Timer>);
+    let stream = signal(None::<(u64, Timer)>);
+    let streaming = move || stream.with(Option::is_some);
     let persistent_toast = signal(None::<ToastHandle>);
     let toast_pos = signal(toast_position());
     let attach_note = signal(true);
     let incoming_seq = signal(1usize);
 
-    let stop_stream = move |mark_stopped: bool| {
-        if let Some(t) = stream_timer.get_untracked() {
-            t.cancel();
-            stream_timer.set(None);
-        }
-        if streaming.get_untracked() {
-            streaming.set(false);
-            if mark_stopped {
-                s.assistant_messages.update(|list| {
-                    if let Some(last) = list.last_mut().filter(|m| !m.from_user) {
-                        last.text.push_str("（已手动停止）");
-                    }
-                });
-                toast("已停止生成");
+    // 同步消息可能在回复中途到达，停止时按回复编号查找。
+    let stop_stream = move |manual: bool| {
+        let Some((reply_id, timer)) = stream.get_untracked() else { return };
+        timer.cancel();
+        stream.set(None);
+        s.assistant_messages.update(|list| {
+            if let Some(reply) = list.iter_mut().find(|m| m.id == reply_id) {
+                reply.time = "已停止".to_owned();
+                if manual {
+                    reply.text.push_str("（已手动停止）");
+                }
             }
+        });
+        if manual {
+            toast("已停止生成");
         }
     };
 
-    on_cleanup(move || {
-        if let Some(t) = stream_timer.get_untracked() {
-            t.cancel();
-        }
-    });
+    on_cleanup(move || stop_stream(false));
 
     let models = [
         SelectOption::new("qingshi-pro", "青石 Pro（推理）").keywords("pro tuili reasoning"),
@@ -964,14 +1018,12 @@ fn assistant_page(s: Settings) -> Element {
         let n = incoming_seq.get_untracked();
         incoming_seq.set(n + 1);
         let next_id = s.assistant_messages.with_untracked(|list| list.iter().map(|m| m.id).max().unwrap_or(0) + 1);
-        s.assistant_messages.update(|list| {
-            list.push(ChatMsg {
-                id: next_id,
-                from_user: false,
-                author: "青石助手",
-                time: "刚刚".to_owned(),
-                text: format!("收到第 {n} 条同步动态：如果你正停留在上方历史消息处，底部会出现未读回底按钮，点它即可滚回最新位置。"),
-            });
+        s.assistant_messages.push(ChatMsg {
+            id: next_id,
+            from_user: false,
+            author: "青石助手",
+            time: "刚刚".to_owned(),
+            text: format!("收到第 {n} 条同步动态：如果你正停留在上方历史消息处，底部会出现未读回底按钮，点它即可滚回最新位置。"),
         });
     };
 
@@ -1085,7 +1137,7 @@ fn assistant_page(s: Settings) -> Element {
         .build();
 
     let feed = message_feed(
-        move || s.assistant_messages.get(),
+        s.assistant_messages,
         |m| m.id,
         move |m| {
             let id = m.id;
@@ -1094,7 +1146,9 @@ fn assistant_page(s: Settings) -> Element {
                 .gap(4)
                 .padding_x(12)
                 .padding_y(10)
-                .child(row().gap(8).align(Align::Center).child(badge).child(caption(m.time)))
+                .child(row().gap(8).align(Align::Center).child(badge).child(caption(move || {
+                    s.assistant_messages.with(|list| list.iter().find(|item| item.id == id).map(|item| item.time.clone()).unwrap_or_default())
+                })))
                 .child(body(move || {
                     s.assistant_messages.with(|list| list.iter().find(|item| item.id == id).map(|item| item.text.clone()).unwrap_or_default())
                 }))
@@ -1114,27 +1168,25 @@ fn assistant_page(s: Settings) -> Element {
         let full_reply = format!(
             "已基于模型「{model}」（引用 {scope_count} 个分类、{tag_count} 个标签）收到你的问题：「{prompt}」。\n正在演示流式回复效果：发送按钮此时在原地切换为红色停止键，随时可以点击停止中断输出；完成后会自动切回发送键，整体布局零抖动。"
         );
-        s.assistant_messages.update(|list| {
-            list.push(ChatMsg { id: base_id, from_user: true, author: "你", time: "刚刚".to_owned(), text: prompt });
-            list.push(ChatMsg { id: reply_id, from_user: false, author: "青石助手", time: "生成中".to_owned(), text: String::new() });
-        });
-        streaming.set(true);
+        s.assistant_messages.extend([
+            ChatMsg { id: base_id, from_user: true, author: "你", time: "刚刚".to_owned(), text: prompt },
+            ChatMsg { id: reply_id, from_user: false, author: "青石助手", time: "生成中".to_owned(), text: String::new() },
+        ]);
         let chars: Vec<char> = full_reply.chars().collect();
         let cursor = Rc::new(Cell::new(0usize));
         let start_timer = move || {
             every(Duration::from_millis(55), move || {
                 let at = cursor.get();
                 if at >= chars.len() {
-                    if let Some(t) = stream_timer.get_untracked() {
-                        t.cancel();
-                        stream_timer.set(None);
+                    if let Some((_, timer)) = stream.get_untracked() {
+                        timer.cancel();
+                        stream.set(None);
                     }
                     s.assistant_messages.update(|list| {
                         if let Some(item) = list.iter_mut().find(|m| m.id == reply_id) {
                             item.time = "刚刚".to_owned();
                         }
                     });
-                    streaming.set(false);
                     return;
                 }
                 let end = (at + 4).min(chars.len());
@@ -1151,7 +1203,7 @@ fn assistant_page(s: Settings) -> Element {
             Some(scope) => scope.run(start_timer),
             None => start_timer(),
         };
-        stream_timer.set(Some(timer));
+        stream.set(Some((reply_id, timer)));
     };
 
     let right = column()
@@ -1167,7 +1219,7 @@ fn assistant_page(s: Settings) -> Element {
                 .child(heading("笔记助手"))
                 .child(caption(move || format!("{} 条消息", s.assistant_messages.with(Vec::len))))
                 .child(rect().grow(1))
-                .child(button("模拟新消息").on_click(append_incoming))
+                .child(button("模拟新消息").name("chat:incoming").on_click(append_incoming))
                 .child(button("重置").on_click(move || {
                     stop_stream(false);
                     s.assistant_messages.set(initial_chat());
@@ -1183,7 +1235,7 @@ fn assistant_page(s: Settings) -> Element {
                 .attachment(tag("当前笔记本"))
                 .attachment(row().child_when(move || attach_note.get(), || tag("周会记录.md").tone(Tone::Accent)))
                 .leading(icon_toggle(icons::paperclip(), "附带周会记录", attach_note))
-                .trailing(caption(move || if streaming.get() { "生成中，点右侧红色键可随时停止" } else { "Enter 发送 · Shift+Enter 换行" }))
+                .trailing(caption(move || if streaming() { "生成中，点右侧红色键可随时停止" } else { "Enter 发送 · Shift+Enter 换行" }))
                 .on_submit(on_submit)
                 .on_stop(move || stop_stream(true)),
         );
@@ -1192,106 +1244,158 @@ fn assistant_page(s: Settings) -> Element {
 }
 
 fn about() -> Element {
+    let words = signal(12_840u32);
     page("关于")
         .note("版本 1.4.2（2026-12-02）")
         .child(body("一个安静的笔记应用。所有内容存在这台电脑上，只有你打开同步时才上传。"))
+        .child(
+            group("数字滚动").row(
+                setting("累计字数").note("点击按钮观察里程表滚动与宽度平滑变化").control(
+                    row()
+                        .gap(10)
+                        .align(Align::Baseline)
+                        .child(rolling_number(move || format!("{}", words.get())).font_size(18).font_weight(600))
+                        .child(muted("字"))
+                        .child(button("-120").on_click(move || words.update(|n| *n = n.saturating_sub(120))))
+                        .child(button("+350").on_click(move || words.update(|n| *n = n.saturating_add(350)))),
+                ),
+            ),
+        )
         .child(heading("文字角色"))
         .child(body("标题、小标题、正文、次要文字、说明：五种角色，字号、粗细、颜色都由外观决定，代码里只选角色。"))
         .child(caption("© 2026 青石"))
         .build()
 }
 
-fn main() {
-    let initial = if std::env::args().any(|a| a == "--assistant") { Page::Assistant } else { Page::Look };
-    let current = signal(initial);
-    let settings = Settings::new();
+fn main() -> std::io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let mut file = None;
+    let mut initial = Page::Look;
+    while let Some(arg) = args.next() {
+        if arg == "--note" {
+            let path = args.next().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "--note 后需要 Markdown 路径"))?;
+            file = Some(Snapshot::open(std::path::absolute(path)?)?);
+            initial = Page::Notes;
+            break;
+        }
+        if arg == "--assistant" {
+            initial = Page::Assistant;
+        }
+    }
+    let closing = Rc::new(Cell::new(None));
+    let mounted = closing.clone();
     App::new(move || {
-        commands(move || {
-            vec![
-                command("新建笔记", move || new_note(settings.notes, settings.selected_note)).group("笔记").icon(icons::file_text).shortcut("CmdOrCtrl+N").keywords("xinjian xjbj new"),
-                command("邀请成员", || prompt("邀请成员").placeholder("邮箱").confirm("发送邀请").on_confirm(|v| toast(format!("已邀请 {v}"))).show()).group("成员").icon(icons::users).keywords("yaoqing invite"),
-                command("切换到深色", || aureole::set_appearance_mode(AppearanceMode::Dark)).group("外观").icon(icons::moon).keywords("shense dark"),
-                command("切换到浅色", || aureole::set_appearance_mode(AppearanceMode::Light)).group("外观").icon(icons::sun).keywords("qianse light"),
-            ]
-        });
-        let app = move |(look, bar, sb_mode): (Look, TopBarMode, StatusBarMode)| {
-            aureole::theme::set_theme(look);
-            let title = move || format!("{} · {}", settings.name.get(), current.get().label());
-            let make_bar = || {
-                top_bar(title)
-                    .icon(icons::book_open())
-                    .leading(icon_button(icons::search(), "搜索命令").on_click(open_commands))
-                    .trailing(icon_toggle(icons::bell(), "提醒", settings.messages))
-            };
-            let shell = shell(current);
-            let shell = match bar {
-                TopBarMode::Integrated => shell.top_bar(make_bar().integrated(true)),
-                TopBarMode::Separate => shell.top_bar(make_bar()),
-            };
-            let bar_bottom = status_bar()
-                .translucent(sb_mode == StatusBarMode::Translucent)
-                .leading(
-                    status_item(settings.branch)
-                        .icon(icons::git_branch())
-                        .menu_dynamic(move || {
-                            let cur = settings.branch.get_untracked();
-                            menu()
-                                .header("切换同步分支")
-                                .item("master", move || {
-                                    settings.branch.set("master");
-                                    toast("已切到 master");
-                                })
-                                .checked(cur == "master")
-                                .item("draft", move || {
-                                    settings.branch.set("draft");
-                                    toast("已切到 draft");
-                                })
-                                .checked(cur == "draft")
-                        }),
-                )
-                .leading_separator()
-                .leading(
-                    status_item(move || if settings.synced.get() >= 1.0 { "已同步".to_owned() } else { format!("同步 {}%", (settings.synced.get() * 100.0).round() as u32) })
-                        .dot(move || if settings.synced.get() >= 1.0 { Tone::Success } else { Tone::Warning })
-                        .on_click(move || current.set(Page::Account)),
-                )
-                .trailing(status_item(move || format!("{} 篇笔记", settings.notes.with(Vec::len))))
-                .trailing_separator()
-                .trailing(status_item("UTF-8"))
-                .trailing_separator()
-                .trailing(row().gap(5).align(Align::Center).child(caption("命令")).child(kbd(settings.shortcut_search)).on_click(open_commands));
-            shell
-                .status_bar(bar_bottom)
-                .item(Page::Look, "外观", icons::palette())
-                .item(Page::Assistant, "助手", icons::sparkles())
-                .item(Page::Notes, "笔记", icons::file_text())
-                .badge(move || settings.notes.with(Vec::len))
-                .item(Page::Folders, "文件夹", icons::folder())
-                .item(Page::Todo, "待办", icons::list_todo())
-                .badge(move || settings.todo.with(Vec::len))
-                .item(Page::Members, "成员", icons::users())
-                .section("账户")
-                .item(Page::Account, "账户与同步", icons::user())
-                .item(Page::About, "关于", icons::info())
-                .footer(avatar("梨茶").diameter(28.0))
-                .footer(text(move || format!("{} · 已登录", settings.nickname.get())))
-                .content(move |page| match page {
-                    Page::Look => appearance_page(settings),
-                    Page::Assistant => assistant_page(settings),
-                    Page::Notes => notes(settings.notes, settings.selected_note),
-                    Page::Folders => folders_page(),
-                    Page::Todo => todo_page(settings.todo, settings.todo_tip),
-                    Page::Members => members_page(),
-                    Page::Account => account(settings),
-                    Page::About => about(),
-                })
-                .build()
-        };
-        // 圆角、分组在控件建的时候取：换了样子就重建
-        column().grow(1).child_keyed(move || (settings.look.get(), settings.top_bar.get(), settings.status_bar.get()), app)
+        let settings = Settings::new();
+        mounted.set(file.map(|f| Document::attach(f, settings)));
+        notes_window(signal(initial), settings)
     })
     .title("青石笔记")
     .size(980, 700)
-    .window(shell_window)
+    .window(move |w| shell_window(w).on_close_request(move |event| {
+        let Some(file) = closing.get() else { return };
+        match file.close_action() {
+            CloseAction::Close => {}
+            CloseAction::Wait => {
+                event.prevent_builtin(aureole::Builtin::CLOSE);
+                toast("请等本地笔记保存完成");
+            }
+            CloseAction::ConfirmDiscard => {
+                event.prevent_builtin(aureole::Builtin::CLOSE);
+                if let Some(window) = aureole::current_window() {
+                    confirm("本地笔记尚未保存").note("退出后将丢失本次修改。").danger("放弃并退出")
+                        .on_confirm(move || {
+                            if file.close_action() != CloseAction::Wait { window.close(); }
+                        }).show();
+                }
+            }
+        }
+    }))
     .run();
+    Ok(())
+}
+
+fn notes_window(current: Signal<Page>, settings: Settings) -> Element {
+    commands(move || {
+        vec![
+            command("新建笔记", move || new_note(settings)).group("笔记").icon(icons::file_text).shortcut("CmdOrCtrl+N").keywords("xinjian xjbj new"),
+            command("邀请成员", || prompt("邀请成员").placeholder("邮箱").confirm("发送邀请").on_confirm(|v| toast(format!("已邀请 {v}"))).show()).group("成员").icon(icons::users).keywords("yaoqing invite"),
+            command("切换到深色", || aureole::set_appearance_mode(AppearanceMode::Dark)).group("外观").icon(icons::moon).keywords("shense dark"),
+            command("切换到浅色", || aureole::set_appearance_mode(AppearanceMode::Light)).group("外观").icon(icons::sun).keywords("qianse light"),
+        ]
+    });
+    let app = move |(look, bar, sb_mode): (Look, TopBarMode, StatusBarMode)| {
+        aureole::theme::set_theme(look);
+        let title = move || format!("{} · {}", settings.name.get(), current.get().label());
+        let make_bar = || {
+            top_bar(title)
+                .icon(icons::book_open())
+                .leading(icon_button(icons::search(), "搜索命令").on_click(open_commands))
+                .trailing(icon_toggle(icons::bell(), "提醒", settings.messages))
+        };
+        let shell = shell(current);
+        let shell = match bar {
+            TopBarMode::Integrated => shell.top_bar(make_bar().integrated(true)),
+            TopBarMode::Separate => shell.top_bar(make_bar()),
+        };
+        let bar_bottom = status_bar()
+            .translucent(sb_mode == StatusBarMode::Translucent)
+            .leading(
+                status_item(settings.branch)
+                    .icon(icons::git_branch())
+                    .menu_dynamic(move || {
+                        let cur = settings.branch.get_untracked();
+                        menu()
+                            .header("切换同步分支")
+                            .item("master", move || {
+                                settings.branch.set("master");
+                                toast("已切到 master");
+                            })
+                            .checked(cur == "master")
+                            .item("draft", move || {
+                                settings.branch.set("draft");
+                                toast("已切到 draft");
+                            })
+                            .checked(cur == "draft")
+                    }),
+            )
+            .leading_separator()
+            .leading(
+                status_item(move || if settings.synced.get() >= 1.0 { "已同步".to_owned() } else { format!("同步 {}%", (settings.synced.get() * 100.0).round() as u32) })
+                    .dot(move || if settings.synced.get() >= 1.0 { Tone::Success } else { Tone::Warning })
+                    .on_click(move || current.set(Page::Account)),
+            )
+            .trailing(status_item(move || format!("{} 篇笔记", settings.notes.with(Vec::len))))
+            .trailing_separator()
+            .trailing(status_item("UTF-8"))
+            .trailing_separator()
+            .trailing(row().gap(5).align(Align::Center).child(caption("命令")).child(kbd(settings.shortcut_search)).on_click(open_commands));
+        shell
+            .status_bar(bar_bottom)
+            .item(Page::Look, "外观", icons::palette())
+            .item(Page::Assistant, "助手", icons::sparkles())
+            .item(Page::Notes, "笔记", icons::file_text())
+            .badge(move || settings.notes.with(Vec::len))
+            .item(Page::Folders, "文件夹", icons::folder())
+            .item(Page::Todo, "待办", icons::list_todo())
+            .badge(move || settings.todo.with(Vec::len))
+            .item(Page::Members, "成员", icons::users())
+            .section("账户")
+            .item(Page::Account, "账户与同步", icons::user())
+            .item(Page::About, "关于", icons::info())
+            .footer(avatar("梨茶").diameter(28.0))
+            .footer(text(move || format!("{} · 已登录", settings.nickname.get())))
+            .content(move |page| match page {
+                Page::Look => appearance_page(settings),
+                Page::Assistant => assistant_page(settings),
+                Page::Notes => notes(settings),
+                Page::Folders => folders_page(),
+                Page::Todo => todo_page(settings.todo, settings.todo_tip),
+                Page::Members => members_page(),
+                Page::Account => account(settings),
+                Page::About => about(),
+            })
+            .build()
+    };
+    // 圆角、分组在控件建的时候取：换了样子就重建
+    column().grow(1).child_keyed(move || (settings.look.get(), settings.top_bar.get(), settings.status_bar.get()), app)
 }

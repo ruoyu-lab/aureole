@@ -34,6 +34,8 @@ pub(super) struct AnimState {
     slides: Vec<(NodeId, Option<[f32; 2]>)>,
     /// 上一帧结束时还在动的动画数（含时间线、拖放的影子、共享元素的飞行），见 [`super::FrameStats::animations`]
     moving: usize,
+    /// 有刚启动或刚改目标、还没采样过第一帧的动画：下一帧要立刻出（即使它带帧率上限）
+    dirty: bool,
     /// 看到的动画时钟拖动过几次：拖过（时间跳了，可能往回跳）时所有的轨道重新采样一遍
     seeks: u64,
 }
@@ -73,6 +75,7 @@ impl AnimState {
     /// 这个动画开始运动，每帧推进它
     pub(super) fn queue(&mut self, id: NodeId, index: usize) {
         self.active.push((id, index));
+        self.dirty = true;
     }
 
     /// 这个动画停下了（或者被换掉），不再推进
@@ -83,6 +86,26 @@ impl AnimState {
     /// 正在运动的动画
     pub(super) fn active(&self) -> &[(NodeId, usize)] {
         &self.active
+    }
+
+    /// 正在退场的节点
+    pub(super) fn exiting(&self) -> &[NodeId] {
+        &self.exiting
+    }
+
+    /// 有刚改过目标、还没采样过第一帧的动画
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// 标脏（刚改目标或开始退场，需立即出第一帧）
+    pub(super) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// 这一帧已经推进过在动的动画
+    pub(super) fn clear_dirty(&mut self) {
+        self.dirty = false;
     }
 
     /// 登记要做布局位置过渡的元素
@@ -187,7 +210,8 @@ pub(super) fn instantly<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-pub(super) fn animations_disabled() -> bool {
+/// 当前是否处于 [`without_animation`] 抑制动画的上下文中（包括其触发的带标记副作用）
+pub fn animations_disabled() -> bool {
     WITHOUT_ANIMATION.with(|depth| depth.get() > 0) || reactive::is_tagged_update()
 }
 
@@ -204,7 +228,7 @@ impl Tree {
             for (index, slot) in self.nodes[id].animations.iter_mut().enumerate() {
                 if slot.track.is_some() && !slot.queued {
                     slot.queued = true;
-                    self.anim.active.push((id, index));
+                    self.anim.queue(id, index);
                 }
             }
         }
@@ -305,7 +329,9 @@ impl Tree {
             let noted = track.clone();
             if !slot.queued {
                 slot.queued = true;
-                self.anim.active.push((id, index));
+                self.anim.queue(id, index);
+            } else {
+                self.anim.mark_dirty();
             }
             self.commit.offset(layer_key(id), node.layer_offset());
             self.paint.mark_worlds();
@@ -318,7 +344,22 @@ impl Tree {
     }
 
     pub(crate) fn has_exit(&self, id: NodeId) -> bool {
-        self.nodes.cold(id).is_some_and(|cold| !cold.exit.is_empty())
+        let Some(cold) = self.nodes.cold(id) else { return false };
+        if !cold.exit.is_empty() {
+            return true;
+        }
+        cold.delegate_exit
+            && self.nodes.get(id).is_some_and(|node| node.children.iter().any(|&child| self.has_exit(child)))
+    }
+
+    /// 节点（或委托退场的直接子元素）上是否还有未停下的动画
+    pub(super) fn is_exit_animating(&self, id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(id) else { return false };
+        if node.animations.iter().any(|slot| slot.queued) {
+            return true;
+        }
+        self.nodes.cold(id).is_some_and(|cold| cold.delegate_exit)
+            && node.children.iter().any(|&child| self.is_exit_animating(child))
     }
 
     /// 开始退场：把声明的属性过渡到退场值，动画都停下后由 `finish_exits` 卸载
@@ -327,6 +368,7 @@ impl Tree {
             super::stylesheet::freeze_subtree(self, id);
             self.start_exit(id);
             self.anim.exiting.push(id);
+            self.anim.mark_dirty();
         }
     }
 
@@ -336,7 +378,10 @@ impl Tree {
         self.sync_timeline_layers();
         let Some(node) = self.nodes.get_mut(id) else { return };
         node.exiting = true;
-        let exit = self.nodes.cold(id).map(|cold| cold.exit.clone()).unwrap_or_default();
+        let (exit, delegate_exit) = self.nodes.cold(id).map_or_else(
+            || (Vec::new(), false),
+            |cold| (cold.exit.clone(), cold.delegate_exit),
+        );
         self.accessibility_touch_parent(id);
         // 共享元素开始退场就算离开：接替它的元素马上从它此刻的位置飞过去
         self.depart_subtree(id);
@@ -344,6 +389,36 @@ impl Tree {
         // 焦点、悬停、按下、拖选、拖动、拖放里指向它（或它的子孙）的都清掉
         if self.forget_nodes(Leave::Exit(id)) {
             self.paint.invalidate_by(Some(id), super::paint::PaintWhy::Exit);
+        }
+        // 包装容器委托子元素退场时，把自己正在滑的过渡（如 reorderable 的纵向让位）定格在此刻的位置，
+        // 保证退场行停在原处，且不会拖住卸载时机
+        if delegate_exit {
+            let now = self.anim.now();
+            let freeze: Vec<usize> = self.nodes[id]
+                .animations
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.queued && !exit.iter().any(|(p, _, _)| *p == slot.property))
+                .map(|(i, _)| i)
+                .collect();
+            for index in freeze {
+                let (property, layer) = (self.nodes[id].animations[index].property, self.nodes[id].layer);
+                let mut out = [0.0; MAX_COMPONENTS];
+                if let Some(track) = self.nodes[id].animations[index].track.as_mut() {
+                    let len = track.len();
+                    track.sample(now, &mut out);
+                    track.jump(&out[..len]);
+                    if layer && is_compositor(property) {
+                        self.commit.track(LayerTrack::new(layer_key(id), property, track.clone()));
+                    }
+                    let value = PropertyValue::from_components(property, &out[..len]);
+                    if self.nodes[id].set_value(property, value) && property != PropId::OPACITY {
+                        self.paint.mark_worlds();
+                    }
+                }
+                self.nodes[id].animations[index].queued = false;
+                self.anim.dequeue(id, index);
+            }
         }
         for (property, value, exit_curve) in exit {
             // 没有为这个属性声明曲线：补一个，从当前值出发
@@ -383,6 +458,14 @@ impl Tree {
             }
             self.set_property(id, property, value);
         }
+        if delegate_exit {
+            let children: Vec<NodeId> = self.nodes[id].children.iter().copied().collect();
+            for child in children {
+                if self.has_exit(child) {
+                    self.start_exit(child);
+                }
+            }
+        }
     }
 
     /// 节点还在树里（退场中的也算）
@@ -403,7 +486,7 @@ impl Tree {
         let exiting = mem::take(&mut self.anim.exiting);
         for id in exiting {
             let Some(node) = self.nodes.get(id) else { continue };
-            if node.animations.iter().any(|slot| slot.queued) {
+            if self.is_exit_animating(id) {
                 self.anim.exiting.push(id);
                 continue;
             }
@@ -429,7 +512,10 @@ impl Tree {
             PropId::COLOR => PropertyValue::from(p.color.clone()),
             PropId::SHADOW => PropertyValue::from(p.shadows()),
             PropId::BORDER_WIDTH => PropertyValue::Float(p.border_width),
-            PropId::RADIUS => PropertyValue::Float(p.radius),
+            PropId::RADIUS | PropId::RADIUS_TOP_LEFT => PropertyValue::Float(p.radii[0]),
+            PropId::RADIUS_TOP_RIGHT => PropertyValue::Float(p.radii[1]),
+            PropId::RADIUS_BOTTOM_RIGHT => PropertyValue::Float(p.radii[2]),
+            PropId::RADIUS_BOTTOM_LEFT => PropertyValue::Float(p.radii[3]),
             PropId::OPACITY => PropertyValue::Float(p.opacity),
             PropId::SCALE => PropertyValue::Float(p.scale),
             PropId::ROTATION => PropertyValue::Float(p.rotation),
@@ -440,8 +526,8 @@ impl Tree {
             PropId::BACKDROP_BLUR => PropertyValue::Float(p.backdrop_blur),
             PropId::BACKDROP_SATURATION => PropertyValue::Float(p.backdrop_saturation),
             PropId::FILTER => PropertyValue::Filter(p.effects.as_ref().map(|e| e.filter.clone()).unwrap_or_default()),
-            PropId::STROKE_START => PropertyValue::Float(p.trim[0]),
-            PropId::STROKE_END => PropertyValue::Float(p.trim[1]),
+            PropId::STROKE_START => PropertyValue::Float(p.trim()[0]),
+            PropId::STROKE_END => PropertyValue::Float(p.trim()[1]),
             PropId::LAYOUT_POSITION => PropertyValue::Float(0.0),
             PropId::PATH => PropertyValue::Float(self.nodes.kind::<crate::vector::PathBlock>(id).and_then(|b| b.morph.as_ref()).map_or(1.0, |m| m.progress)),
             PropId::WIDTH => PropertyValue::Float(node.bounds.width),
@@ -480,10 +566,13 @@ impl Tree {
             let len = value.to_components(&mut components);
             match &mut slot.track {
                 None => slot.track = Some(CurveTrack::new(slot.curve, &components[..len], property.tolerance())),
-                // 系统打开了"减少动态效果"：绕 x、y 轴的旋转和透视直接到位
-                Some(track) if animations_disabled() || (property.is_depth() && is_motion_reduced()) => {
+                // `without_animation` 或系统打开了"减少动态效果"（3D 深度属性以及带延迟的过渡直接到位、不等延迟）
+                Some(track) if animations_disabled() || (is_motion_reduced() && (property.is_depth() || !slot.curve.delay().is_zero())) => {
                     // 直接跳到新值；合成层的动画让渲染线程也跳过去
                     track.jump(&components[..len]);
+                    if mem::take(&mut slot.queued) {
+                        self.anim.dequeue(id, index);
+                    }
                     if node.layer && is_compositor(property) {
                         let track = track.clone();
                         self.commit.track(LayerTrack::new(layer_key(id), property, track));
@@ -502,9 +591,13 @@ impl Tree {
                     let from = retarget.then(|| super::inspect::sample_now(track, now));
                     track.retarget(now, &components[..len]);
                     // 零时长和小于弹簧阈值的变化也要采样一次，把终值交给布局和命中测试。
-                    if retarget && !slot.queued {
-                        slot.queued = true;
-                        self.anim.active.push((id, index));
+                    if retarget {
+                        if !slot.queued {
+                            slot.queued = true;
+                            self.anim.queue(id, index);
+                        } else {
+                            self.anim.mark_dirty();
+                        }
                     }
                     // 合成层的变换、透明度动画：把轨道整份交给渲染线程，两边按同一个时刻采样
                     if retarget && node.layer && is_compositor(property) {
@@ -551,7 +644,9 @@ impl Tree {
         }
         if !slot.queued {
             slot.queued = true;
-            self.anim.active.push((id, index));
+            self.anim.queue(id, index);
+        } else {
+            self.anim.mark_dirty();
         }
         if layer && is_compositor(property) {
             let mix = match self.nodes[id].animations[index].mix.as_deref() {
@@ -688,10 +783,13 @@ impl Tree {
         let current = self.current_value(id, property);
         let now = self.anim.now();
         let slot = &mut self.nodes[id].animations[index];
-        if slot.track.is_none() || animations_disabled() {
-            // 初始值不做动画；without_animation 里直接跳到新值
+        if slot.track.is_none() || animations_disabled() || (is_motion_reduced() && !slot.curve.delay().is_zero()) {
+            // 初始值不做动画；without_animation 或减少动态效果下的延迟过渡直接跳到新值
             slot.track = Some(slot.rest(&[1.0]));
             slot.mix = Some(Box::new(Mix::new(target.clone(), target.clone())));
+            if mem::take(&mut slot.queued) {
+                self.anim.dequeue(id, index);
+            }
             self.write(id, property, target);
             return;
         }
@@ -721,7 +819,9 @@ impl Tree {
         slot.mix = Some(Box::new(Mix::new(current, target)));
         if !slot.queued {
             slot.queued = true;
-            self.anim.active.push((id, index));
+            self.anim.queue(id, index);
+        } else {
+            self.anim.mark_dirty();
         }
         #[cfg(feature = "inspect")]
         self.note_mix(id, property, &noted.0, now, &noted.1, &noted.2);

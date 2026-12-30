@@ -83,6 +83,20 @@ struct Bound {
     resend: bool,
     /// 不在合成层上的目标的下标（每帧主线程要写值的只有这些），和有没有合成层上的目标；目标增减时作废，用到时再分
     split: Option<(Vec<u32>, bool)>,
+    /// 上一帧推进时这条时间线是否仍在播放
+    playing: bool,
+    /// 这条时间线的帧率上限（所有轨道都有上限时取最高上限，任一不限则为 `None`）
+    max_frame_rate: Option<f32>,
+}
+
+/// 合并一条时间线内多条轨道的帧率上限：有任一轨道不限则整条不限，否则取最高的上限
+fn timeline_cap(placed: &[Placed]) -> Option<f32> {
+    let mut cap: Option<f32> = None;
+    for p in placed {
+        let fps = p.max_frame_rate?;
+        cap = Some(cap.map_or(fps, |c| c.max(fps)));
+    }
+    cap
 }
 
 /// 不在合成层上的目标的下标，和有没有合成层上的目标
@@ -287,7 +301,11 @@ impl Tree {
                 }
                 Some((entry.playhead.position_at(t), entry.playhead.direction_at(t) != 0.0))
             });
-            let Some((position, playing)) = state else { continue };
+            let Some((position, playing)) = state else {
+                b.playing = false;
+                continue;
+            };
+            b.playing = playing && !b.targets.is_empty();
             if playing {
                 moving += b.targets.len();
             }
@@ -372,7 +390,7 @@ impl Tree {
                     self.hand_back(target, false, true);
                 }
                 if b.on_render {
-                    self.commit.timeline(LayerTimeline { id, playhead: Default::default(), targets: Arc::from([]) });
+                    self.commit.timeline(LayerTimeline { id, playhead: Default::default(), targets: Arc::from([]), max_frame_rate: None });
                 }
                 if let Some(entry) = entries.get_mut(&id)
                     && entry.driver == Some(self.motion.id)
@@ -455,6 +473,7 @@ impl Tree {
         }
         let on_render = old.as_ref().is_some_and(|b| b.on_render);
         let previous = old.map(|b| b.targets).unwrap_or_default();
+        let max_frame_rate = timeline_cap(&placed);
         let mut b = Bound {
             generation: entry.generation,
             version: entry.version,
@@ -466,6 +485,8 @@ impl Tree {
             on_render,
             resend: false,
             split: None,
+            playing: entry.playhead.playing,
+            max_frame_rate,
         };
         self.regroup(id, entry, &mut b, previous, others);
         self.send(id, &mut b);
@@ -548,7 +569,29 @@ impl Tree {
         }
         b.on_render = !targets.is_empty();
         let playhead = b.targets.first().map(|t| *t.playback.playhead()).unwrap_or_default();
-        self.commit.timeline(LayerTimeline { id, playhead, targets });
+        self.commit.timeline(LayerTimeline { id, playhead, targets, max_frame_rate: b.max_frame_rate });
+    }
+
+    /// 登记表或成员有还没同步的变化（新播、暂停、跳转、加减成员）
+    pub(super) fn timelines_need_sync(&self) -> bool {
+        with_registry(|_, changes| changes != self.motion.seen)
+            || !self.motion.changed.is_empty()
+            || !self.motion.removed.is_empty()
+    }
+
+    /// 当前正在播放的时间线的帧率需求：`None` 没有在放；`Some(None)` 至少一条不限；`Some(Some(fps))` 全都有上限且最高为 `fps`
+    pub(super) fn timeline_frame_rate(&self) -> Option<Option<f32>> {
+        let mut cap: Option<f32> = None;
+        for b in self.motion.bound.values() {
+            if !b.playing {
+                continue;
+            }
+            let Some(fps) = b.max_frame_rate else {
+                return Some(None);
+            };
+            cap = Some(cap.map_or(fps, |c| c.max(fps)));
+        }
+        cap.map(Some)
     }
 
     /// 界面里的先后：从根到它的一串子元素序号

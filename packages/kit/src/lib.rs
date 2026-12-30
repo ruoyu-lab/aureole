@@ -24,7 +24,7 @@
 //! | 文字角色 | [`title`]、[`heading`]、[`body`]、[`muted`]、[`caption`] |
 //! | Markdown 视图与独立代码块（零依赖，支持流式增量更新与代码复制） | [`markdown`](fn@markdown)`(源码).on_link_click(\|url\| ..)`、[`code_block`]`("json", 内容)` |
 //! | 工具栏、图标按钮、搜索框 | [`toolbar`]`().child(`[`icon_button`]`(图标, "刷新")).separator().spacer().child(`[`search_field`]`(文字))` |
-//! | 头像、徽标、标签 | [`avatar`]`("梨茶")`、[`badge`]`("3")`、[`tag`]`("已完成").tone(`[`Tone::Success`]`)` |
+//! | 头像、徽标、标签、数字滚动 | [`avatar`]`("梨茶")`、[`badge`]`("3")`、[`tag`]`("已完成").tone(`[`Tone::Success`]`)`、[`rolling_number`]`(\|\| format!("{:.1}", n.get()))` |
 //! | 折叠面板 | [`collapsible`]`("高级").note(..).content(\|\| ..)` |
 //! | 分页 | [`pagination`]`(当前页, \|\| 总页数)` |
 //! | 加载中 | [`spinner`]、[`loading`]`("正在加载")`、[`skeleton`]、[`skeleton_text`]`(3)` |
@@ -107,6 +107,7 @@ mod pagination;
 mod palette;
 pub mod parts;
 mod popover;
+mod rolling_number;
 pub mod search;
 mod shell;
 mod shortcut;
@@ -149,6 +150,7 @@ pub use page::{Page, page};
 pub use pagination::{Pagination, PaginationState, pagination};
 pub use palette::{Command, CommandMatch, CommandPaletteState, command, command_palette_view, commands, open_commands, recent_commands};
 pub use popover::{Popover, PopoverExt, PopoverHandle, PopoverState, popover};
+pub use rolling_number::{RollingNumber, rolling_number};
 pub use shell::{Shell, ShellEntry, ShellState, shell};
 pub use shortcut::{ShortcutField, ShortcutState, kbd, shortcut_field};
 pub use sortable::{Sortable, sortable};
@@ -172,11 +174,11 @@ pub mod prelude {
         Actions, Avatar, Badge, Banner, BannerState, Breadcrumb, BreadcrumbItem, BreadcrumbState, ButtonVariant, CheckList, CheckListState, Children, CodeBlock, Collapsible, CollapsibleState,
         Combobox, ComboboxState, Command, CommandMatch, CommandPaletteState, Composer, ComposerState, Confirm, Dialog, DialogHandle, Drawer, DrawerHandle, Empty, Field, FieldState, Form, FormIssue, ValidationTrigger, Group,
         IconButton, KitTexts, List, ListRow, Markdown, Menu, MenuEntryKind, MenuExt, MenuItem, MenuState, MessageFeed, MessageFeedState, MultiSelect, MultiSelectState, Page, Pagination,
-        PaginationState, Popover, PopoverExt, PopoverHandle, PopoverState, Prompt, SearchField, SearchState, SelectOption, SelectionBar, Setting, Sheet, Shell, ShellEntry, ShellState, ShortcutField,
+        PaginationState, Popover, PopoverExt, PopoverHandle, PopoverState, Prompt, RollingNumber, SearchField, SearchState, SelectOption, SelectionBar, Setting, Sheet, Shell, ShellEntry, ShellState, ShortcutField,
         ShortcutState, Sortable, Split, SplitBackButton, SplitPane, SplitPrimary, SplitState, StatusBar, StatusItem, Step, StepInfo, StepStatus, Stepper, StepperState, TabItem, Tabs, TabsState, Tag, TagInput, TagInputState,
         Toast, ToastHandle, ToastPosition, ToastState, Tone, Toolbar, TopBar, Tree, TreeNode, TreeRow, TreeState, WindowControls, actions, avatar, badge, banner, body, breadcrumb, caption, check_list, code_block,
         collapsible, combobox, command, command_palette_view, commands, composer, confirm, dialog, drawer, empty, field, form, group, heading, host, icon_button, icon_toggle, icons, kbd, kit_texts,
-        list, list_row, loading, markdown, menu, menu_item, message_feed, multi_select, muted, needs_window_controls, open_commands, page, pagination, popover, prompt,
+        list, list_row, loading, markdown, menu, menu_item, message_feed, multi_select, muted, needs_window_controls, open_commands, page, pagination, popover, prompt, rolling_number,
         search_field, selection_bar, set_kit_texts, set_toast_position, setting, sheet, shell, shell_window, shortcut_field, skeleton, skeleton_text, sortable, spinner, split, split_back_button, status_bar, status_item, step, stepper,
         tabs, tag, tag_input, title, toast, toast_position, toast_view, toolbar, top_bar, tree, tree_row, window_controls,
     };
@@ -232,4 +234,11 @@ impl<T: 'static> Stored<T> {
     pub fn try_get(self) -> Option<std::rc::Rc<T>> {
         self.0.try_with(std::rc::Rc::clone)
     }
+}
+
+/// 菜单、命令面板和标签条共用。缺少焦点时，向上从末项开始，向下从首项开始。
+fn cycle_index(current: Option<usize>, delta: isize, len: usize) -> usize {
+    debug_assert!(len > 0);
+    let at = current.unwrap_or(if delta > 0 { len - 1 } else { 0 });
+    (at + delta.rem_euclid(len as isize) as usize) % len
 }

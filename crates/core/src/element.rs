@@ -186,6 +186,8 @@ pub struct Element {
     pub(crate) animations: Vec<(PropId, Curve)>,
     /// 退场时过渡到的值
     pub(crate) exit: Vec<(PropId, PropertyValue, Option<Curve>)>,
+    /// 退场交给直接子元素：容器自己不声明退场，但删掉它时检查子元素有没有退场并让它们播完再整棵卸载
+    pub(crate) delegate_exit: bool,
     /// 加入的关键帧时间线句柄（[`Element::motion_handle`]）
     pub(crate) motion: Vec<u64>,
     /// 滚动视口（`scroll_x` / `scroll_y` / `scroll`）
@@ -235,6 +237,7 @@ impl Default for Element {
             events: Events::default(),
             animations: Vec::new(),
             exit: Vec::new(),
+            delegate_exit: false,
             motion: Vec::new(),
             scroll: None,
             input: None,
@@ -356,6 +359,12 @@ impl Element {
     #[track_caller]
     pub fn from_kind(kind: impl ElementKind) -> Element {
         Element { kind: Some(Box::new(kind)), ..Default::default() }
+    }
+
+    /// 退场交给子元素：框架内部的包装容器（如 `reorderable` 的行外框）用，不对外暴露
+    pub(crate) fn delegate_exit(mut self) -> Self {
+        self.delegate_exit = true;
+        self
     }
 
     /// 元素的种类对象（[`Element::from_kind`] 给的），换成具体的类型：自己的种类在工厂函数之后还要改设置时用

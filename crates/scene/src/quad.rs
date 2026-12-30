@@ -306,3 +306,57 @@ impl Quad {
         self
     }
 }
+
+/// 将四个角的圆角半径按相邻边长等比例缩小（负数按 0 算），保证相邻两角之和不超过所在边长。
+/// 四个角相等时退化为 `r.min(half_size[0].min(half_size[1]))`，与单值处理一致
+#[inline]
+pub fn normalize_radii(radii: [f32; 4], half_size: [f32; 2]) -> [f32; 4] {
+    let r = radii.map(|v| v.max(0.0));
+    let w = (half_size[0] * 2.0).max(0.0);
+    let h = (half_size[1] * 2.0).max(0.0);
+    let mut f = 1.0_f32;
+    let top = r[0] + r[1];
+    if top > w {
+        f = f.min(w / top);
+    }
+    let right = r[1] + r[2];
+    if right > h {
+        f = f.min(h / right);
+    }
+    let bottom = r[2] + r[3];
+    if bottom > w {
+        f = f.min(w / bottom);
+    }
+    let left = r[3] + r[0];
+    if left > h {
+        f = f.min(h / left);
+    }
+    r.map(|v| v * f)
+}
+
+/// 四角独立圆角矩形的精确有符号距离场（内部为负，外部为正），`p` 以矩形中心为原点，`radii` 顺序为 `[左上, 右上, 右下, 左下]`。
+/// 自动按相邻边长等比缩小圆角，与 GPU 着色器和 CPU 光栅共用同一数学定义
+#[inline]
+pub fn sd_rounded_rect(p: [f32; 2], half_size: [f32; 2], radii: [f32; 4]) -> f32 {
+    let r = normalize_radii(radii, half_size);
+    let bx = p[0].abs() - half_size[0];
+    let by = p[1].abs() - half_size[1];
+    let mut d = (bx.max(0.0).powi(2) + by.max(0.0).powi(2)).sqrt() + bx.max(by).min(0.0);
+    let q0 = [-half_size[0] + r[0] - p[0], -half_size[1] + r[0] - p[1]];
+    if q0[0] > 0.0 && q0[1] > 0.0 {
+        d = d.max((q0[0] * q0[0] + q0[1] * q0[1]).sqrt() - r[0]);
+    }
+    let q1 = [p[0] - half_size[0] + r[1], -half_size[1] + r[1] - p[1]];
+    if q1[0] > 0.0 && q1[1] > 0.0 {
+        d = d.max((q1[0] * q1[0] + q1[1] * q1[1]).sqrt() - r[1]);
+    }
+    let q2 = [p[0] - half_size[0] + r[2], p[1] - half_size[1] + r[2]];
+    if q2[0] > 0.0 && q2[1] > 0.0 {
+        d = d.max((q2[0] * q2[0] + q2[1] * q2[1]).sqrt() - r[2]);
+    }
+    let q3 = [-half_size[0] + r[3] - p[0], p[1] - half_size[1] + r[3]];
+    if q3[0] > 0.0 && q3[1] > 0.0 {
+        d = d.max((q3[0] * q3[0] + q3[1] * q3[1]).sqrt() - r[3]);
+    }
+    d
+}

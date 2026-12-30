@@ -40,17 +40,17 @@ impl PanelHandle {
 
     /// 面板当前标题（响应式）。
     pub fn title(&self) -> String {
-        self.state().map_or_else(String::new, |p| p.title)
+        self.dock.inner.state.with(|s| s.panels.get(&self.id).map_or_else(String::new, |p| p.title.clone()))
     }
 
     /// 面板渲染器类型名（响应式）。
     pub fn component(&self) -> String {
-        self.state().map_or_else(String::new, |p| p.component)
+        self.dock.inner.state.with(|s| s.panels.get(&self.id).map_or_else(String::new, |p| p.component.clone()))
     }
 
     /// 读取面板当前自定义参数表（响应式）。
     pub fn params(&self) -> BTreeMap<String, ParamValue> {
-        self.state().map_or_else(BTreeMap::new, |p| p.params)
+        self.dock.inner.state.with(|s| s.panels.get(&self.id).map_or_else(BTreeMap::new, |p| p.params.clone()))
     }
 
     /// 所属面板组句柄（响应式）。
@@ -62,7 +62,7 @@ impl PanelHandle {
 
     /// 面板当前是否可见（位于可见组的前景标签，响应式）。
     pub fn is_visible(&self) -> bool {
-        self.dock.inner.state.with(|s| ops::visible_panels(s).contains(&self.id))
+        self.dock.inner.state.with(|s| ops::panel_visible(s, &self.id))
     }
 
     /// 面板当前是否为工作台活动前景面板（响应式）。
@@ -73,8 +73,7 @@ impl PanelHandle {
     /// 面板当前所在位置类型（响应式）。
     pub fn location(&self) -> Option<GroupLocation> {
         self.dock.inner.state.with(|s| {
-            let group = ops::group_of_panel(s, &self.id)?;
-            ops::location_of(s, &group.id)
+            ops::locate_panel(s, &self.id).map(|entry| entry.location())
         })
     }
 
@@ -85,22 +84,22 @@ impl PanelHandle {
 
     /// 面板内容的最小宽度约束（逻辑像素，响应式）。
     pub fn min_width(&self) -> Option<f32> {
-        self.state().and_then(|p| p.min_width)
+        self.dock.inner.state.with(|s| s.panels.get(&self.id).and_then(|p| p.min_width))
     }
 
     /// 面板内容的最小高度约束（逻辑像素，响应式）。
     pub fn min_height(&self) -> Option<f32> {
-        self.state().and_then(|p| p.min_height)
+        self.dock.inner.state.with(|s| s.panels.get(&self.id).and_then(|p| p.min_height))
     }
 
     /// 面板内容的最大宽度约束（逻辑像素，响应式）。
     pub fn max_width(&self) -> Option<f32> {
-        self.state().and_then(|p| p.max_width)
+        self.dock.inner.state.with(|s| s.panels.get(&self.id).and_then(|p| p.max_width))
     }
 
     /// 面板内容的最大高度约束（逻辑像素，响应式）。
     pub fn max_height(&self) -> Option<f32> {
-        self.state().and_then(|p| p.max_height)
+        self.dock.inner.state.with(|s| s.panels.get(&self.id).and_then(|p| p.max_height))
     }
 
     /// 更新标题。

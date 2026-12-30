@@ -3,12 +3,20 @@ const path = require("node:path");
 const fs = require("node:fs/promises");
 const { LanguageClient } = require("vscode-languageclient/node");
 const { collect } = require("./project");
+const tools = require("./tools");
 let client;
+let localRoot;
+async function tool(name) {
+    const custom = config().get(name === "aureole-lsp" ? "serverPath" : "cliPath");
+    if (custom && custom !== name) return custom;
+    const installed = tools.localTool(localRoot,name);
+    try { await fs.access(installed); return installed; } catch { return name; }
+}
 
 const config = () => vscode.workspace.getConfiguration("aureole");
 async function start(watch) {
     if (client) await client.stop();
-    const server = { command: config().get("serverPath"), args: ["--stdio"] };
+    const server = { command: await tool("aureole-lsp"), args: ["--stdio"] };
     client = new LanguageClient("aureole-lsp", "Aureole", server, {
         documentSelector: ["aureole", "aureole-style"].map(language => ({ language, scheme:"file" })),
         synchronize: { fileEvents: watch }
@@ -115,18 +123,45 @@ async function preview(context) {
 }
 
 async function activate(context) {
+    const version = context.extension.packageJSON.version;
+    localRoot = path.join(context.globalStorageUri.fsPath,"tools",version);
     const watch = vscode.workspace.createFileSystemWatcher("**/*.{aur,aurs}");
     context.subscriptions.push(watch);
     const command = (key, fn) => context.subscriptions.push(vscode.commands.registerCommand("aureole."+key, async () => {
         if (!vscode.workspace.isTrusted) throw Error("仅在受信任的工作区启用");
         try { return await fn(); } catch(error) { vscode.window.showErrorMessage(error.message); }
     }));
+    command("doctor", async () => {
+        const report = await tools.diagnose(await tool("cargo-aureole"), await tool("aureole-lsp"), version);
+        const summary = report.map(item => item.tool+" "+item.version).join(" · ");
+        if (report.every(item => item.ok)) vscode.window.showInformationMessage(summary);
+        else vscode.window.showWarningMessage(summary+"。扩展版本 "+version,"安装匹配的开发工具").then(choice => {
+            if (choice) return vscode.commands.executeCommand("aureole.installTools");
+        });
+        return report;
+    });
+    command("installTools", async () => {
+        await fs.mkdir(localRoot,{recursive:true});
+        await vscode.window.withProgress({location:vscode.ProgressLocation.Notification, title:"安装 Aureole "+version}, () =>
+            tools.run("cargo", tools.installArgs(version,localRoot), {cwd:localRoot,windowsHide:true,maxBuffer:8*1024*1024}));
+        await start(watch);
+        vscode.window.showInformationMessage("已安装 Aureole CLI 和语言服务器。自定义路径设置优先。");
+    });
+    command("newProject", async () => {
+        const parent = await vscode.window.showOpenDialog({canSelectFolders:true,canSelectFiles:false,canSelectMany:false,openLabel:"选择项目父目录"});
+        if (!parent) return;
+        if (parent[0].scheme !== "file") throw Error("需要本地目录");
+        const name = await vscode.window.showInputBox({prompt:"项目名称",validateInput: s => tools.validName(s) ? undefined : "请用字母开头，仅限字母、数字、短横线和下划线"});
+        if (!name) return;
+        const dest = await tools.create(await tool("cargo-aureole"), parent[0].fsPath, name);
+        await vscode.commands.executeCommand("vscode.openFolder",vscode.Uri.file(dest),true);
+    });
     command("preview", () => preview(context));
     command("restartServer", () => start(watch));
     for (const [key, verb] of [["check","check"],["develop","dev"]]) command(key, async () => {
         const cwd = await projectRoot();
         const task = new vscode.Task({type:"aureole",verb},vscode.TaskScope.Workspace,verb,"Aureole",
-            new vscode.ProcessExecution("cargo",["aureole",verb],{cwd}),"$rustc");
+            new vscode.ProcessExecution(await tool("cargo-aureole"),[verb],{cwd}),"$rustc");
         await vscode.tasks.executeTask(task);
     });
     if (vscode.workspace.isTrusted) await start(watch);

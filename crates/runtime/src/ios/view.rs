@@ -28,7 +28,7 @@ use aureole_inline::InlineVec;
 use aureole_core::{ImeRequest, InputEvent, Insets, TextInputState, host};
 
 use crate::ios_text::{KeyRoute, RawIosKey};
-use crate::text_snapshot::{TextEditAction, utf16_slice};
+use crate::text_snapshot::{TextEditAction};
 use crate::ios_touch::TouchPhase;
 
 use super::text_input::{
@@ -159,7 +159,7 @@ define_class!(
             std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let bounds = AureoleTextRange::extract(range)?;
                 let snap = self.ivars().snapshot.borrow();
-                Some(NSString::from_str(utf16_slice(&snap.text, bounds)))
+                Some(NSString::from_str(snap.slice(bounds)))
             }))
             .unwrap_or(None)
         }
@@ -550,10 +550,7 @@ impl AureoleView {
 
     /// 核心推来最新文字快照：和本地快照完全一致时不打扰 UIKit，有差异时通知 `inputDelegate` 重新同步
     pub(super) fn sync_text_input_state(&self, state: Option<&TextInputState>) {
-        let (next, sync) = self.ivars().snapshot.borrow().diff_core(state);
-        if !sync.any_changed() {
-            return;
-        }
+        let Some((next, sync)) = self.ivars().snapshot.borrow().diff_core(state) else { return };
         let delegate = self.load_input_delegate();
         let view_proto = ProtocolObject::from_ref(self);
         if let Some(ref d) = delegate {
@@ -624,7 +621,7 @@ impl AureoleView {
     }
 
     fn forward_touches(&self, touches: &NSSet<UITouch>, phase: TouchPhase) {
-        let mut batch = Vec::with_capacity(touches.count());
+        let mut batch = crate::ios_touch::TouchBatch::with_capacity(touches.count());
         for touch in touches {
             let addr = (&*touch as *const UITouch) as usize;
             let point = touch.locationInView(Some(self));

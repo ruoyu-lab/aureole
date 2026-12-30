@@ -10,15 +10,16 @@ use std::rc::Rc;
 
 use aureole::prelude::*;
 use aureole::{
-    Canvas, CanvasTextStyle, Cursor, ElementMethods, Gradient, Key, KeyEvent, NamedKey, PointerEvent, Rect, Role,
+    Canvas, CanvasTextStyle, ElementMethods, Gradient, Key, KeyEvent, NamedKey, PointerEvent, Rect,
     VectorPath, View, canvas, deg, effect, memo, signal, untracked,
 };
 
 use crate::anim::{AnimLoop, MountIntro, clock_secs, ease_out_cubic, ease_out_quart, exp_approach};
 use crate::curve::rounded_bar_path;
 use crate::export::SvgBuilder;
+use crate::frame::{self, ChartFrame};
 use crate::layout::PlotRect;
-use crate::parts::{self, ChartPalette};
+use crate::parts::ChartPalette;
 use crate::scale::{format_compact_number, format_precise_number};
 use crate::state::{ChartHover, ChartHoverItem, SankeyState};
 use crate::tooltip::{TooltipViewFn, build_tooltip_layer};
@@ -908,342 +909,216 @@ impl SankeyChart {
 
     /// 构建桑基图元素树。
     pub fn build(self) -> Element {
-        let SankeyChart {
-            nodes,
-            source,
-            title,
-            subtitle,
-            unit,
-            node_width,
-            node_gap,
-            link_opacity,
-            show_labels,
-            state,
-            palette: custom_palette,
-            animated,
-            interactive,
-            tooltip_view,
-            overlay_draw,
-            on_node_click,
-            root_style,
-            tooltip_style,
-            empty_text,
-            aria_label,
-            after,
-        } = self;
+        let scene = SankeyScene::new(&self);
+        let canvas = scene.canvas(self.overlay_draw);
+        let card = scene.clone();
+        let size = frame::stage_size(scene.stage_bounds);
+        let tooltip = build_tooltip_layer(move || card.hover_card(), size, self.tooltip_style, self.tooltip_view, self.animated);
+        let layout = scene.layout;
+        let has_data = memo(move || !layout.with(|l| l.nodes.is_empty()));
+        let empty = frame::empty_layer("charts:sankey-empty", has_data, self.empty_text);
+        let label = self.aria_label.or_else(|| self.title.clone()).unwrap_or_else(|| "桑基图".to_owned());
+        let stage = scene.stage(label, self.on_node_click).child(canvas).child(tooltip).child(empty);
+        ChartFrame {
+            name: "charts:sankey-root",
+            style: self.root_style,
+            title: self.title,
+            subtitle: self.subtitle,
+            after: self.after,
+        }
+        .stack([stage])
+    }
+}
 
-        let state = state.unwrap_or_default();
+impl ElementMethods for SankeyChart {
+    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
+        self.after.push(Box::new(f));
+        self
+    }
+}
+
+impl View for SankeyChart {
+    fn into_element(self) -> Element {
+        self.build()
+    }
+}
+
+/// 一张桑基图里各部分共用的句柄与选项。
+#[derive(Clone)]
+struct SankeyScene {
+    state: SankeyState,
+    nodes: Rc<Vec<SankeyNode>>,
+    unit: Rc<String>,
+    node_width: f32,
+    node_gap: f32,
+    link_opacity: f32,
+    show_labels: bool,
+    interactive: bool,
+    stage_bounds: Signal<Rect>,
+    pointer_pos: Signal<[f32; 2]>,
+    palette: Memo<ChartPalette>,
+    links: Memo<Vec<SankeyLink>>,
+    layout: Memo<SankeyLayout>,
+    intro: MountIntro,
+    anim_loop: AnimLoop,
+    /// 路径强调的混合进度，以及上一步的时刻。
+    focus_blend: Rc<RefCell<(f32, f64)>>,
+}
+
+impl SankeyScene {
+    fn new(chart: &SankeyChart) -> Self {
+        let (node_width, node_gap) = (chart.node_width, chart.node_gap);
+        let state = chart.state.unwrap_or_default();
         let stage_bounds = signal(Rect { x: 0.0, y: 0.0, width: 520.0, height: 280.0 });
         let pointer_pos = signal([0.0_f32, 0.0]);
-        let nodes_rc = Rc::new(nodes);
-        let unit_rc = Rc::new(unit);
-
-        let pal_memo = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
-        let links_memo = memo(move || source());
-        let nodes_for_layout = Rc::clone(&nodes_rc);
-        let layout_memo = memo(move || {
-            let links = links_memo.get();
+        let nodes = Rc::new(chart.nodes.clone());
+        let custom_palette = chart.palette.clone();
+        let palette = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
+        let source = Rc::clone(&chart.source);
+        let links = memo(move || source());
+        let nodes_for_layout = Rc::clone(&nodes);
+        let layout = memo(move || {
+            let links = links.get();
             let b = stage_bounds.get();
             let sz = [b.width.max(120.0), b.height.max(120.0)];
-            let pal = pal_memo.get();
+            let pal = palette.get();
             solve_sankey(sz, &nodes_for_layout, &links, node_width, node_gap, &pal)
         });
+        let scene = Self {
+            state,
+            nodes,
+            unit: Rc::new(chart.unit.clone()),
+            node_width,
+            node_gap,
+            link_opacity: chart.link_opacity,
+            show_labels: chart.show_labels,
+            interactive: chart.interactive,
+            stage_bounds,
+            pointer_pos,
+            palette,
+            links,
+            layout,
+            intro: MountIntro::new(chart.animated, 640),
+            anim_loop: AnimLoop::new(chart.animated),
+            focus_blend: Rc::new(RefCell::new((0.0_f32, clock_secs()))),
+        };
+        scene.watch_focus();
+        scene.register_exporter();
+        scene
+    }
 
-        let intro = MountIntro::new(animated, 640);
-        let anim_loop = AnimLoop::new(animated);
-        let focus_blend = Rc::new(RefCell::new((0.0_f32, clock_secs())));
-
-        {
-            let anim_loop = anim_loop.clone();
-            let focus_blend = Rc::clone(&focus_blend);
-            effect(move || {
-                let _ = state.hovered_node();
-                let _ = state.hovered_link();
-                let _ = state.selected_node();
-                if !anim_loop.is_running() {
-                    focus_blend.borrow_mut().1 = clock_secs();
-                }
-                let fb = Rc::clone(&focus_blend);
-                let enabled = anim_loop.is_enabled();
-                anim_loop.ensure_running(move || {
-                    let now = clock_secs();
-                    let has_focus = untracked(|| {
-                        state.hovered_node().is_some()
-                            || state.hovered_link().is_some()
-                            || state.selected_node().is_some()
-                    });
-                    let tgt = if has_focus { 1.0_f32 } else { 0.0_f32 };
-                    let mut st = fb.borrow_mut();
-                    let dt = (now - st.1).clamp(0.0, 0.05) as f32;
-                    st.1 = now;
-                    if !enabled {
-                        st.0 = tgt;
-                        return false;
-                    }
-                    let (next, moving) = exp_approach(st.0, tgt, dt, 0.045, 0.002);
-                    st.0 = next;
-                    moving
+    /// 悬停或选中变化时，接着走路径强调的淡入淡出。
+    fn watch_focus(&self) {
+        let state = self.state;
+        let anim_loop = self.anim_loop.clone();
+        let focus_blend = Rc::clone(&self.focus_blend);
+        effect(move || {
+            let _ = state.hovered_node();
+            let _ = state.hovered_link();
+            let _ = state.selected_node();
+            if !anim_loop.is_running() {
+                focus_blend.borrow_mut().1 = clock_secs();
+            }
+            let fb = Rc::clone(&focus_blend);
+            let enabled = anim_loop.is_enabled();
+            anim_loop.ensure_running(move || {
+                let now = clock_secs();
+                let has_focus = untracked(|| {
+                    state.hovered_node().is_some()
+                        || state.hovered_link().is_some()
+                        || state.selected_node().is_some()
                 });
+                let tgt = if has_focus { 1.0_f32 } else { 0.0_f32 };
+                let mut st = fb.borrow_mut();
+                let dt = (now - st.1).clamp(0.0, 0.05) as f32;
+                st.1 = now;
+                if !enabled {
+                    st.0 = tgt;
+                    return false;
+                }
+                let (next, moving) = exp_approach(st.0, tgt, dt, 0.045, 0.002);
+                st.0 = next;
+                moving
             });
-        }
+        });
+    }
 
-        let unit_svg = Rc::clone(&unit_rc);
-        state.set_exporter(Rc::new(move || {
+    fn register_exporter(&self) {
+        let Self { layout: layout_memo, palette: pal_memo, .. } = *self;
+        let unit = Rc::clone(&self.unit);
+        self.state.set_exporter(Rc::new(move || {
             untracked(|| {
                 let layout = layout_memo.get();
                 let pal = pal_memo.get();
-                export_sankey_svg(&layout, &unit_svg, &pal)
+                export_sankey_svg(&layout, &unit, &pal)
             })
         }));
+    }
 
-        let intro_draw = intro.clone();
-        let anim_loop_draw = anim_loop.clone();
-        let focus_blend_draw = Rc::clone(&focus_blend);
-        let nodes_draw = Rc::clone(&nodes_rc);
-        let unit_draw = Rc::clone(&unit_rc);
-        let overlay_draw_c = overlay_draw.clone();
-        let sankey_canvas = canvas(move |cx: &mut Canvas| {
-            let _tick = anim_loop_draw.subscribe();
-            let sz = cx.size();
-            if sz[0] <= 2.0 || sz[1] <= 2.0 {
-                return;
-            }
-            let links = links_memo.get();
-            let pal = pal_memo.get();
-            let layout = solve_sankey(sz, &nodes_draw, &links, node_width, node_gap, &pal);
-            if layout.nodes.is_empty() {
-                return;
-            }
-
-            let raw_t = intro_draw.raw();
-            let reveal_t = ease_out_quart(raw_t);
-            let node_t = ease_out_cubic(raw_t);
-            let active_focus = state
-                .hovered_link()
-                .map(SankeyHit::Link)
-                .or_else(|| state.hovered_node().map(SankeyHit::Node))
-                .or_else(|| state.selected_node().map(SankeyHit::Node));
-            let traced = active_focus.map(|f| layout.trace_path(f));
-            let blend = focus_blend_draw.borrow().0;
-
-            // 第 1 遍：从左到右展开三次贝塞尔双色渐变流向丝带
-            cx.save();
-            let clip_w = layout.plot.width * reveal_t + 2.0;
-            cx.clip_rect(layout.plot.x - 1.0, 0.0, clip_w, sz[1]);
-            for (li, l) in layout.links.iter().enumerate() {
-                let path = l.ribbon_path();
-                let is_direct = state.hovered_link() == Some(li);
-                let alpha = match &traced {
-                    Some((_, link_on)) => {
-                        let tgt_a = if is_direct {
-                            (link_opacity + 0.36).min(0.84)
-                        } else if link_on.get(li).copied().unwrap_or(false) {
-                            (link_opacity + 0.24).min(0.74)
-                        } else {
-                            0.08
-                        };
-                        link_opacity + (tgt_a - link_opacity) * blend
-                    }
-                    None => link_opacity,
-                };
-                let grad = Gradient::linear(
-                    deg(90.0),
-                    [(0.0, l.source_color.with_alpha(alpha)), (1.0, l.target_color.with_alpha(alpha))],
-                );
-                cx.fill_path(&path, grad);
-            }
-            cx.restore();
-
-            // 第 2 遍：绘制与流向平直衔接、自由外侧圆角的节点柱头与自适应位置标签
-            let last_layer = layout.layer_count.saturating_sub(1);
-            let label_fade = ((raw_t - 0.35) / 0.65).clamp(0.0, 1.0);
-
-            for n in &layout.nodes {
-                let layer_ratio = if last_layer > 0 { (n.layer as f32) / (last_layer as f32) } else { 0.0 };
-                let local_n = ease_out_cubic(((node_t - layer_ratio * 0.28) / 0.72).clamp(0.0, 1.0));
-                if local_n <= 0.01 {
-                    continue;
-                }
-                let node_alpha = match &traced {
-                    Some((node_on, _)) => {
-                        let on = node_on.get(n.index).copied().unwrap_or(false);
-                        let tgt = if on { 1.0 } else { 0.26 };
-                        1.0 + (tgt - 1.0) * blend
-                    }
-                    None => 1.0,
-                };
-                let nh = (n.height * local_n).max(2.0);
-                let ny = n.y + (n.height - nh) * 0.5;
-                let radii = sankey_node_radii(n, nh, &pal);
-                if radii.iter().any(|&v| v > 0.25) {
-                    let path = rounded_bar_path(n.x, ny, n.width, nh, radii);
-                    cx.fill_path(&path, n.color.with_alpha(node_alpha));
-                } else {
-                    cx.fill_rect(n.x, ny, n.width, nh, n.color.with_alpha(node_alpha));
-                }
-
-                if show_labels && label_fade > 0.01 {
-                    let is_right_edge = n.layer == last_layer && last_layer > 0;
-                    let lx = if is_right_edge { n.x - 8.0 } else { n.x + n.width + 8.0 };
-                    let align_h = if is_right_edge { Align::End } else { Align::Start };
-                    let lbl_alpha = node_alpha.max(0.32) * label_fade;
-                    let name_style = CanvasTextStyle::new(pal.tick_font_size)
-                        .color(pal.text.with_alpha(lbl_alpha))
-                        .font_weight(600.0)
-                        .align(align_h, Align::Center);
-                    let val_txt = format!("{}{}", format_compact_number(n.value), unit_draw.as_str());
-                    if n.height >= 28.0 {
-                        let sub_style = CanvasTextStyle::new((pal.tick_font_size - 1.0).max(9.5))
-                            .color(pal.text.with_alpha(lbl_alpha * 0.78))
-                            .font_weight(500.0)
-                            .align(align_h, Align::Center);
-                        cx.text(lx, n.y + n.height * 0.5 - 6.5, n.name.as_str(), &name_style);
-                        cx.text(lx, n.y + n.height * 0.5 + 7.5, val_txt, &sub_style);
-                    } else {
-                        let combined = format!("{} · {val_txt}", n.name);
-                        cx.text(lx, n.y + n.height * 0.5, combined, &name_style);
-                    }
-                }
-            }
-
-            if let Some(draw) = &overlay_draw_c {
-                draw(cx, &layout);
-            }
-        })
-        .name("charts:sankey-canvas")
-        .position(px(0.0), px(0.0))
-        .full_size(true);
-
-        let unit_tip = Rc::clone(&unit_rc);
-        let tooltip_layer = build_tooltip_layer(
-            move || {
-                if !interactive {
-                    return None;
-                }
-                let layout = layout_memo.get();
-                let p = pointer_pos.get();
-
-                if let Some(li) = state.hovered_link()
-                    && let Some(l) = layout.links.get(li)
-                {
-                    let sn = layout.nodes.get(l.source)?;
-                    let tn = layout.nodes.get(l.target)?;
-                    let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { l.mid_point() };
-                    let out_pct = if sn.outflow > 1e-9 { (l.value / sn.outflow) * 100.0 } else { 0.0 };
-                    let in_pct = if tn.inflow > 1e-9 { (l.value / tn.inflow) * 100.0 } else { 0.0 };
-                    return Some(ChartHover {
-                        title: format!("{} → {}", sn.name, tn.name),
-                        x_value: li as f64,
-                        anchor,
-                        items: vec![
-                            ChartHoverItem {
-                                series_index: li,
-                                name: "流向流量".to_owned(),
-                                color: l.source_color,
-                                value: l.value,
-                                formatted_value: format!("{}{}", format_precise_number(l.value), unit_tip.as_str()),
-                                point: l.mid_point(),
-                                point_label: None,
-                            },
-                            ChartHoverItem {
-                                series_index: li,
-                                name: format!("占「{}」流出", sn.name),
-                                color: sn.color,
-                                value: out_pct,
-                                formatted_value: format!("{out_pct:.1}%"),
-                                point: l.mid_point(),
-                                point_label: None,
-                            },
-                            ChartHoverItem {
-                                series_index: li,
-                                name: format!("占「{}」流入", tn.name),
-                                color: tn.color,
-                                value: in_pct,
-                                formatted_value: format!("{in_pct:.1}%"),
-                                point: l.mid_point(),
-                                point_label: None,
-                            },
-                        ],
-                    });
-                }
-
-                if let Some(ni) = state.hovered_node()
-                    && let Some(n) = layout.nodes.get(ni)
-                {
-                    let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { n.center() };
-                    let mut items = vec![ChartHoverItem {
-                        series_index: ni,
-                        name: "节点规模".to_owned(),
-                        color: n.color,
-                        value: n.value,
-                        formatted_value: format!("{}{}", format_precise_number(n.value), unit_tip.as_str()),
-                        point: n.center(),
-                        point_label: None,
-                    }];
-                    if n.inflow > 0.0 {
-                        items.push(ChartHoverItem {
-                            series_index: ni,
-                            name: "总流入".to_owned(),
-                            color: n.color,
-                            value: n.inflow,
-                            formatted_value: format!("{}{}", format_precise_number(n.inflow), unit_tip.as_str()),
-                            point: n.center(),
-                            point_label: None,
-                        });
-                    }
-                    if n.outflow > 0.0 {
-                        items.push(ChartHoverItem {
-                            series_index: ni,
-                            name: "总流出".to_owned(),
-                            color: n.color,
-                            value: n.outflow,
-                            formatted_value: format!("{}{}", format_precise_number(n.outflow), unit_tip.as_str()),
-                            point: n.center(),
-                            point_label: None,
-                        });
-                    }
-                    return Some(ChartHover {
-                        title: n.name.clone(),
-                        x_value: ni as f64,
-                        anchor,
-                        items,
-                    });
-                }
-                None
-            },
-            move || {
-                let b = stage_bounds.get();
-                [b.width, b.height]
-            },
-            tooltip_style,
-            tooltip_view,
-            animated,
-        );
-
-        let has_data = memo(move || !layout_memo.with(|l| l.nodes.is_empty()));
-        let empty_layer = rect()
+    fn canvas(&self, overlay_draw: Option<SankeyOverlayDrawFn>) -> Element {
+        let scene = self.clone();
+        canvas(move |cx: &mut Canvas| scene.paint(cx, overlay_draw.as_ref()))
+            .name("charts:sankey-canvas")
             .position(px(0.0), px(0.0))
             .full_size(true)
-            .stack_order(15)
-            .child_when(move || !has_data.get(), move || {
-                row().name("charts:sankey-empty").style(&parts::EMPTY.style()).full_size(true).child(text(empty_text.clone()))
-            });
+    }
 
-        let intro_mount = intro.clone();
-        let on_click_c = on_node_click.clone();
-        let a11y_title = aria_label.or_else(|| title.clone()).unwrap_or_else(|| "桑基图".to_owned());
+    fn paint(&self, cx: &mut Canvas, overlay_draw: Option<&SankeyOverlayDrawFn>) {
+        self.anim_loop.subscribe();
+        let sz = cx.size();
+        if sz[0] <= 2.0 || sz[1] <= 2.0 {
+            return;
+        }
+        let links = self.links.get();
+        let pal = self.palette.get();
+        let layout = solve_sankey(sz, &self.nodes, &links, self.node_width, self.node_gap, &pal);
+        if layout.nodes.is_empty() {
+            return;
+        }
 
-        let stage = rect()
-            .name("charts:sankey-stage")
-            .grow(1)
-            .min_width(220)
-            .min_height(180)
-            .report_bounds(stage_bounds)
-            .focusable(interactive)
-            .cursor(if interactive { Cursor::Pointer } else { Cursor::Default })
-            .accessibility_role(Role::Region)
-            .accessibility_name(a11y_title)
-            .on_mount(move || intro_mount.start())
+        let state = self.state;
+        let raw_t = self.intro.raw();
+        let active_focus = state
+            .hovered_link()
+            .map(SankeyHit::Link)
+            .or_else(|| state.hovered_node().map(SankeyHit::Node))
+            .or_else(|| state.selected_node().map(SankeyHit::Node));
+        let traced = active_focus.map(|f| layout.trace_path(f));
+        let blend = self.focus_blend.borrow().0;
+        let frame = SankeyFrame { layout: &layout, pal: &pal, traced: traced.as_ref(), blend, raw_t };
+        frame.paint_links(cx, sz[1], self.link_opacity, state.hovered_link());
+        frame.paint_nodes(cx, self.show_labels.then_some(self.unit.as_str()));
+
+        if let Some(draw) = overlay_draw {
+            draw(cx, &layout);
+        }
+    }
+
+    /// 当前悬停的流向或节点的浮卡内容。
+    fn hover_card(&self) -> Option<ChartHover> {
+        if !self.interactive {
+            return None;
+        }
+        let state = self.state;
+        let layout = self.layout.get();
+        let p = self.pointer_pos.get();
+        let unit = self.unit.as_str();
+        let pinned = (p[0] > 0.0 || p[1] > 0.0).then_some(p);
+        if let Some(li) = state.hovered_link()
+            && let Some(l) = layout.links.get(li)
+        {
+            return sankey_link_card(&layout, li, l, pinned, unit);
+        }
+        let ni = state.hovered_node()?;
+        layout.nodes.get(ni).map(|n| sankey_node_card(ni, n, pinned, unit))
+    }
+
+    /// 互动舞台：指针、点击与键盘。
+    fn stage(&self, label: String, on_click: Option<SankeyNodeClickFn>) -> Element {
+        let Self { state, interactive, pointer_pos, stage_bounds, layout: layout_memo, .. } = *self;
+        let intro = self.intro.clone();
+        frame::stage("charts:sankey-stage", [220.0, 180.0], stage_bounds, interactive, label)
+            .on_mount(move || intro.start())
             .on_pointer_move(move |ev: &PointerEvent| {
                 if !interactive {
                     return;
@@ -1267,7 +1142,7 @@ impl SankeyChart {
                 let layout = layout_memo.get_untracked();
                 if let Some(SankeyHit::Node(ni)) = layout.hit_test(ev.position) {
                     state.toggle_selected_node(ni);
-                    if let Some(cb) = &on_click_c
+                    if let Some(cb) = &on_click
                         && let Some(nd) = layout.nodes.get(ni)
                     {
                         cb(ni, nd);
@@ -1313,35 +1188,174 @@ impl SankeyChart {
                     _ => {}
                 }
             })
-            .child(sankey_canvas)
-            .child(tooltip_layer)
-            .child(empty_layer);
+    }
+}
 
-        let mut root = column().name("charts:sankey-root").style(&parts::ROOT.style()).style(&root_style);
-        if title.is_some() || subtitle.is_some() {
-            let mut hdr = column().style(&parts::HEADER.style());
-            if let Some(t) = title {
-                hdr = hdr.child(text(t).style(&parts::TITLE.style()));
-            }
-            if let Some(sub) = subtitle {
-                hdr = hdr.child(text(sub).style(&parts::SUBTITLE.style()));
-            }
-            root = root.child(hdr);
+/// 一条流向的浮卡：流量，以及占来源流出、占去向流入的比例。`pinned` 是指针位置，没有就指在流向中点。
+fn sankey_link_card(layout: &SankeyLayout, li: usize, l: &SankeyLinkLayout, pinned: Option<[f32; 2]>, unit: &str) -> Option<ChartHover> {
+    let sn = layout.nodes.get(l.source)?;
+    let tn = layout.nodes.get(l.target)?;
+    let anchor = pinned.unwrap_or_else(|| l.mid_point());
+    let out_pct = if sn.outflow > 1e-9 { (l.value / sn.outflow) * 100.0 } else { 0.0 };
+    let in_pct = if tn.inflow > 1e-9 { (l.value / tn.inflow) * 100.0 } else { 0.0 };
+    Some(ChartHover {
+        title: format!("{} → {}", sn.name, tn.name),
+        x_value: li as f64,
+        anchor,
+        items: vec![
+            ChartHoverItem {
+                series_index: li,
+                name: "流向流量".to_owned(),
+                color: l.source_color,
+                value: l.value,
+                formatted_value: format!("{}{}", format_precise_number(l.value), unit),
+                point: l.mid_point(),
+                point_label: None,
+            },
+            ChartHoverItem {
+                series_index: li,
+                name: format!("占「{}」流出", sn.name),
+                color: sn.color,
+                value: out_pct,
+                formatted_value: format!("{out_pct:.1}%"),
+                point: l.mid_point(),
+                point_label: None,
+            },
+            ChartHoverItem {
+                series_index: li,
+                name: format!("占「{}」流入", tn.name),
+                color: tn.color,
+                value: in_pct,
+                formatted_value: format!("{in_pct:.1}%"),
+                point: l.mid_point(),
+                point_label: None,
+            },
+        ],
+    })
+}
+
+/// 一个节点的浮卡：规模与总流入、总流出。
+fn sankey_node_card(ni: usize, n: &SankeyNodeLayout, pinned: Option<[f32; 2]>, unit: &str) -> ChartHover {
+    let item = |name: &str, value: f64| ChartHoverItem {
+        series_index: ni,
+        name: name.to_owned(),
+        color: n.color,
+        value,
+        formatted_value: format!("{}{unit}", format_precise_number(value)),
+        point: n.center(),
+        point_label: None,
+    };
+    let mut items = vec![item("节点规模", n.value)];
+    if n.inflow > 0.0 {
+        items.push(item("总流入", n.inflow));
+    }
+    if n.outflow > 0.0 {
+        items.push(item("总流出", n.outflow));
+    }
+    ChartHover { title: n.name.clone(), x_value: ni as f64, anchor: pinned.unwrap_or_else(|| n.center()), items }
+}
+
+/// 一帧里各步绘制共用的量。
+struct SankeyFrame<'a> {
+    layout: &'a SankeyLayout,
+    pal: &'a ChartPalette,
+    /// 强调路径上的节点与流向（没有强调时为空）。
+    traced: Option<&'a (Vec<bool>, Vec<bool>)>,
+    blend: f32,
+    /// 入场进度（未缓动）。
+    raw_t: f32,
+}
+
+impl SankeyFrame<'_> {
+    /// 第 1 遍：从左到右展开三次贝塞尔双色渐变流向丝带。
+    fn paint_links(&self, cx: &mut Canvas, height: f32, link_opacity: f32, hovered_link: Option<usize>) {
+        let Self { layout, traced, blend, .. } = *self;
+        let reveal_t = ease_out_quart(self.raw_t);
+        cx.save();
+        let clip_w = layout.plot.width * reveal_t + 2.0;
+        cx.clip_rect(layout.plot.x - 1.0, 0.0, clip_w, height);
+        for (li, l) in layout.links.iter().enumerate() {
+            let path = l.ribbon_path();
+            let is_direct = hovered_link == Some(li);
+            let alpha = match traced {
+                Some((_, link_on)) => {
+                    let tgt_a = if is_direct {
+                        (link_opacity + 0.36).min(0.84)
+                    } else if link_on.get(li).copied().unwrap_or(false) {
+                        (link_opacity + 0.24).min(0.74)
+                    } else {
+                        0.08
+                    };
+                    link_opacity + (tgt_a - link_opacity) * blend
+                }
+                None => link_opacity,
+            };
+            let grad = Gradient::linear(
+                deg(90.0),
+                [(0.0, l.source_color.with_alpha(alpha)), (1.0, l.target_color.with_alpha(alpha))],
+            );
+            cx.fill_path(&path, grad);
         }
-        root = root.child(stage);
-        after.into_iter().fold(root, |el, f| f(el))
+        cx.restore();
+    }
+
+    /// 第 2 遍：与流向平直衔接、自由外侧圆角的节点柱头，以及（给出单位时）自适应位置的标签。
+    fn paint_nodes(&self, cx: &mut Canvas, label_unit: Option<&str>) {
+        let Self { layout, pal, traced, blend, raw_t } = *self;
+        let node_t = ease_out_cubic(raw_t);
+        let last_layer = layout.layer_count.saturating_sub(1);
+        let label_fade = ((raw_t - 0.35) / 0.65).clamp(0.0, 1.0);
+        for n in &layout.nodes {
+            let layer_ratio = if last_layer > 0 { (n.layer as f32) / (last_layer as f32) } else { 0.0 };
+            let local_n = ease_out_cubic(((node_t - layer_ratio * 0.28) / 0.72).clamp(0.0, 1.0));
+            if local_n <= 0.01 {
+                continue;
+            }
+            let node_alpha = match traced {
+                Some((node_on, _)) => {
+                    let on = node_on.get(n.index).copied().unwrap_or(false);
+                    let tgt = if on { 1.0 } else { 0.26 };
+                    1.0 + (tgt - 1.0) * blend
+                }
+                None => 1.0,
+            };
+            let nh = (n.height * local_n).max(2.0);
+            let ny = n.y + (n.height - nh) * 0.5;
+            let radii = sankey_node_radii(n, nh, pal);
+            if radii.iter().any(|&v| v > 0.25) {
+                let path = rounded_bar_path(n.x, ny, n.width, nh, radii);
+                cx.fill_path(&path, n.color.with_alpha(node_alpha));
+            } else {
+                cx.fill_rect(n.x, ny, n.width, nh, n.color.with_alpha(node_alpha));
+            }
+            if let Some(unit) = label_unit
+                && label_fade > 0.01
+            {
+                let on_left = n.layer == last_layer && last_layer > 0;
+                paint_sankey_label(cx, n, pal, on_left, node_alpha.max(0.32) * label_fade, unit);
+            }
+        }
     }
 }
 
-impl ElementMethods for SankeyChart {
-    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
-        self.after.push(Box::new(f));
-        self
-    }
-}
-
-impl View for SankeyChart {
-    fn into_element(self) -> Element {
-        self.build()
+/// 节点旁的名字与数值：节点够高分两行，否则合成一行。
+fn paint_sankey_label(cx: &mut Canvas, n: &SankeyNodeLayout, pal: &ChartPalette, is_right_edge: bool, lbl_alpha: f32, unit: &str) {
+    let lx = if is_right_edge { n.x - 8.0 } else { n.x + n.width + 8.0 };
+    let align_h = if is_right_edge { Align::End } else { Align::Start };
+    let name_style = CanvasTextStyle::new(pal.tick_font_size)
+        .color(pal.text.with_alpha(lbl_alpha))
+        .font_weight(600.0)
+        .align(align_h, Align::Center);
+    let val_txt = format!("{}{}", format_compact_number(n.value), unit);
+    if n.height >= 28.0 {
+        let sub_style = CanvasTextStyle::new((pal.tick_font_size - 1.0).max(9.5))
+            .color(pal.text.with_alpha(lbl_alpha * 0.78))
+            .font_weight(500.0)
+            .align(align_h, Align::Center);
+        cx.text(lx, n.y + n.height * 0.5 - 6.5, n.name.as_str(), &name_style);
+        cx.text(lx, n.y + n.height * 0.5 + 7.5, val_txt, &sub_style);
+    } else {
+        let combined = format!("{} · {val_txt}", n.name);
+        cx.text(lx, n.y + n.height * 0.5, combined, &name_style);
     }
 }

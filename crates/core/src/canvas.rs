@@ -689,7 +689,7 @@ pub(crate) struct TextItem {
 /// 一个裁剪区域：圆角矩形，在 `transform` 之前的坐标里
 pub(crate) struct ClipShape {
     pub rect: Rect,
-    pub radius: f32,
+    pub radii: [f32; 4],
     pub transform: Affine,
     pub parent: u32,
 }
@@ -821,8 +821,13 @@ impl Canvas {
 
     /// 之后画的东西只在这个圆角矩形里可见（和已有的裁剪取交集）
     pub fn clip_round_rect(&mut self, x: f32, y: f32, width: f32, height: f32, radius: f32) {
+        self.clip_round_rect_radii(x, y, width, height, [radius; 4]);
+    }
+
+    /// 之后画的东西只在这个四角独立圆角矩形里可见（`radii` 顺序：左上、右上、右下、左下；和已有的裁剪取交集）
+    pub fn clip_round_rect_radii(&mut self, x: f32, y: f32, width: f32, height: f32, radii: [f32; 4]) {
         let rect = Rect { x, y, width: width.max(0.0), height: height.max(0.0) };
-        self.rec.clips.push(ClipShape { rect, radius: radius.max(0.0), transform: self.state.transform, parent: self.state.clip });
+        self.rec.clips.push(ClipShape { rect, radii: radii.map(|r| r.max(0.0)), transform: self.state.transform, parent: self.state.clip });
         self.state.clip = self.rec.clips.len() as u32;
     }
 
@@ -835,11 +840,16 @@ impl Canvas {
 
     /// 填充圆角矩形
     pub fn fill_round_rect(&mut self, x: f32, y: f32, width: f32, height: f32, radius: f32, fill: impl Into<Fill>) {
+        self.fill_round_rect_radii(x, y, width, height, [radius; 4], fill);
+    }
+
+    /// 填充四角独立圆角矩形（`radii` 顺序：左上、右上、右下、左下）
+    pub fn fill_round_rect_radii(&mut self, x: f32, y: f32, width: f32, height: f32, radii: [f32; 4], fill: impl Into<Fill>) {
         if width <= 0.0 || height <= 0.0 {
             return;
         }
         let rect = Rect { x, y, width, height };
-        self.shape(rect.center(), [width, height], None, [radius.max(0.0); 4], &fill.into(), None, rect);
+        self.shape(rect.center(), [width, height], None, radii.map(|r| r.max(0.0)), &fill.into(), None, rect);
     }
 
     /// 描矩形的边：线以边为中心，宽 `width`，转角是尖的
@@ -849,13 +859,18 @@ impl Canvas {
 
     /// 描圆角矩形的边：线以边为中心，宽 `line`
     pub fn stroke_round_rect(&mut self, x: f32, y: f32, width: f32, height: f32, radius: f32, line: f32, color: impl Into<Fill>) {
+        self.stroke_round_rect_radii(x, y, width, height, [radius; 4], line, color);
+    }
+
+    /// 描四角独立圆角矩形的边（`radii` 顺序：左上、右上、右下、左下）：线以边为中心，宽 `line`
+    pub fn stroke_round_rect_radii(&mut self, x: f32, y: f32, width: f32, height: f32, radii: [f32; 4], line: f32, color: impl Into<Fill>) {
         if line <= 0.0 {
             return;
         }
         let half = line * 0.5;
         let outer = Rect { x: x - half, y: y - half, width: width + line, height: height + line };
-        let radius = if radius > 0.0 { radius + half } else { 0.0 };
-        self.shape(outer.center(), [outer.width, outer.height], None, [radius; 4], &Fill::Color(Color::TRANSPARENT), Some((line, &color.into())), outer);
+        let radii = radii.map(|r| if r > 0.0 { r + half } else { 0.0 });
+        self.shape(outer.center(), [outer.width, outer.height], None, radii, &Fill::Color(Color::TRANSPARENT), Some((line, &color.into())), outer);
     }
 
     /// 填充圆，圆心 (x, y)

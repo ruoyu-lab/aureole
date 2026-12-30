@@ -167,7 +167,7 @@ impl BandRenderer {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
     pub fn new(count: u32) -> Self {
         let mut renderer = Renderer::default();
-        renderer.set_cache_budget((64 << 20) / count.max(1) as usize);
+        renderer.set_cache_budget(cpu::DEFAULT_CACHE_BUDGET / count.max(1) as usize);
         Self {
             renderer,
             ..Default::default()

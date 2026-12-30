@@ -9,7 +9,7 @@ use super::button::button;
 use super::parts;
 use super::{Changes, Flag, Press, Stored, on_activate, part};
 use aureole_core::{
-    ChangeSource, Element, FieldValue, FileDialog, FileDialogKind, FileDropEvent, FileFilter, FocusHandle, IntoChangeHandler, IntoProp, Prop, Role, State, States, Stroke, Style, VectorPath, View, path,
+    ChangeSource, Element, FieldValue, FileDialog, FileDialogKind, FileDropEvent, FileFilter, FocusHandle, IntoChangeHandler, IntoProp, Prop, Role, State, States, Stroke, Style, View, path,
     row, spawn_local, text,
 };
 
@@ -331,11 +331,6 @@ impl<V: FileValue> FileState<V> {
 /// 选了一个时怎么显示
 type Describe = Rc<dyn Fn(&Path) -> String>;
 
-/// 清除的图标（24 的画布）
-fn cross() -> VectorPath {
-    VectorPath::svg("M7 7 L17 17 M17 7 L7 17").view_box(0.0, 0.0, 24.0, 24.0)
-}
-
 /// 路径的扩展名符合这些类型。没有限制时都符合；比较时不分大小写
 fn matches_filters(path: &Path, filters: &[FileFilter]) -> bool {
     if filters.is_empty() {
@@ -518,7 +513,7 @@ impl<V: FileValue> FilePicker<V> {
                 let press = Press::new();
                 let states = press.states();
                 let el = on_activate(press.attach(row()).accessibility_role(Role::Button).accessibility_name(clear_name.clone()).name(clear_name.clone()), move |source| state.clear(source));
-                part(disabled.apply(el), &parts::file::CLEAR.style(), &clear, &states).child(path(cross()).size(12, 12).stroke(Stroke::new(2.0).round()))
+                part(disabled.apply(el), &parts::file::CLEAR.style(), &clear, &states).child(path(crate::icons::CROSS.clone()).size(12, 12).stroke(Stroke::new(2.0).round()))
             }
         };
         let states = disabled.state(States::new().open(hovering), State::Disabled);

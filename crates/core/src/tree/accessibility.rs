@@ -304,6 +304,12 @@ impl Tree {
         }
     }
 
+    /// 虚拟文字行已登记的逻辑下标。行的角色可以在自身或它的包装节点上。
+    pub(super) fn text_row_index(&self, id: NodeId) -> Option<usize> {
+        let item = |node| self.accessibility.props.get(node).and_then(|p| p.item).map(|(i, _)| i);
+        item(id).or_else(|| item(self.nodes.get(id)?.parent?))
+    }
+
     /// 虚拟列表的一行在第几行、一共几行
     pub(crate) fn accessibility_list_item(&mut self, id: NodeId, index: usize, len: usize) {
         // 行元素自己声明了角色（表格的行）：位置记在它身上，列表包的这一层不算一项
@@ -380,6 +386,16 @@ impl Tree {
         a.dirty.clear();
         a.root_dirty = false;
         a.relayout = false;
+    }
+
+    /// 此刻有键盘焦点、未禁用且接受文字输入的元素对应的无障碍节点编号
+    pub(crate) fn focused_text_input_accessibility_id(&self) -> Option<AxId> {
+        let id = self.text_input_target()?;
+        if self.disabled(id) {
+            return None;
+        }
+        self.nodes.element_kind(id)?.accessibility_provider()?;
+        Some(accessibility_id(id))
     }
 
     /// 上次以来变了的节点；没有辅助技术、什么都没变时是 `None`
@@ -1130,7 +1146,12 @@ fn click(tree: &TreeRef, id: NodeId) {
 fn set_text(tree: &TreeRef, id: NodeId, text: &str) {
     let edited = {
         let mut t = tree.borrow_mut();
-        let client = t.nodes.element_kind(id).is_some_and(|k| k.text_input_client().is_some());
+        // 自带无障碍提供者的元素（输入框、字符网格等）由提供者决定是否接受 SetValue，这里不再绕过它直接调用 replace_range
+        let client = t.nodes.element_kind(id).is_some_and(|k| {
+            k.text_input_client().is_some()
+                && k.accessibility_provider().is_none()
+                && k.input_target().is_none_or(|target| target.wants_text_input())
+        });
         match client {
             true if t.disabled(id) => return,
             true => t.with_client(id, |client, cx| client.replace_range(0..usize::MAX, text, cx)),

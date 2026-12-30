@@ -186,18 +186,38 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Reorderable<T, K> {
                 {
                     let (sizes, k) = (sizes.clone(), k.clone());
                     on_cleanup(move || {
-                        sizes.borrow_mut().remove(&k);
+                        let mut map = sizes.borrow_mut();
+                        if map.get(&k) == Some(&size) {
+                            map.remove(&k);
+                        }
+                        drop(map);
+                        if dragging.with_untracked(|d| d.as_ref().is_some_and(|(x, _)| *x == k)) {
+                            dragging.set(None);
+                        }
+                        if let Some(dragged) = dragged
+                            && dragged.with_untracked(|d| d.as_ref() == Some(&k))
+                        {
+                            dragged.set(None);
+                        }
                         version.update(|v| *v += 1);
                     });
                 }
+                let last_y = Cell::new(0.0f32);
                 let y = {
                     let k = k.clone();
-                    move || slots.with(|s| s.y.get(&k).copied().unwrap_or(0.0))
+                    move || match slots.with(|s| s.y.get(&k).copied()) {
+                        Some(y) => {
+                            last_y.set(y);
+                            y
+                        }
+                        None => last_y.get(),
+                    }
                 };
-                let (payload, start, moved) = (k.clone(), k.clone(), k);
+                let (payload, start, end, moved) = (k.clone(), k.clone(), k.clone(), k);
                 let (keys, commit, grab) = (keys.clone(), commit.clone(), grab.clone());
                 let keys_for_start = keys.clone();
                 column()
+                    .delegate_exit()
                     .position(0, 0)
                     .full_width(true)
                     .translation_y(y)
@@ -216,7 +236,12 @@ impl<T: Clone + 'static, K: Clone + Eq + Hash + 'static> Reorderable<T, K> {
                             }
                         }
                         GesturePhase::End | GesturePhase::Cancel => {
-                            if let Some(dragged) = dragged {
+                            if dragging.with_untracked(|d| d.as_ref().is_some_and(|(x, _)| *x == end)) {
+                                dragging.set(None);
+                            }
+                            if let Some(dragged) = dragged
+                                && dragged.with_untracked(|d| d.as_ref() == Some(&end))
+                            {
                                 dragged.set(None);
                             }
                         }

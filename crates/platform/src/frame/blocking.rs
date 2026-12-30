@@ -74,6 +74,8 @@ impl Stage {
 struct State {
     started: bool,
     paused: bool,
+    // 一个阻塞等待期间可能已经完整地暂停又恢复，直到等刷新线程收到这条通知才清掉。
+    pause_pending: bool,
     stopped: bool,
     /// 线程此刻用的是哪种源
     kind: FrameClockKind,
@@ -124,6 +126,7 @@ impl BlockingClock {
             state: Mutex::new(State {
                 started: false,
                 paused: false,
+                pause_pending: false,
                 stopped: false,
                 kind,
                 frame: None,
@@ -198,20 +201,18 @@ fn drive(shared: &Shared, source: &mut dyn BlockingSource) -> Result<(), String>
     loop {
         {
             let mut state = shared.lock();
-            if !state.stopped && (!state.started || state.paused) {
-                if active {
-                    // 先告诉源要睡了（放掉加速），再回来睡；不拿着锁调用源
-                    drop(state);
-                    source.set_active(false);
-                    active = false;
-                    continue;
-                }
-                // 暂停中刷新的节拍断了：恢复后的第一帧不按间隔丢掉
+            if active && state.pause_pending {
+                // 不持锁调用源。即使主线程已经恢复，也要清理旧节拍、显示器状态和系统时钟加速。
+                drop(state);
+                source.set_active(false);
+                active = false;
                 decimation.reset();
-                while !state.stopped && (!state.started || state.paused) {
-                    state = shared.resume.wait(state).unwrap_or_else(|e| e.into_inner());
-                }
+                continue;
             }
+            while !state.stopped && (!state.started || state.paused) {
+                state = shared.resume.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.pause_pending = false;
             if state.stopped {
                 return Ok(());
             }
@@ -226,6 +227,9 @@ fn drive(shared: &Shared, source: &mut dyn BlockingSource) -> Result<(), String>
         if state.stopped {
             return Ok(());
         }
+        if state.pause_pending {
+            continue;
+        }
         // 源换了节拍（合成器时钟 ↔ 显示器的垂直消隐）：报告新的种类，数刷新重新开始
         if let Some(kind) = kind
             && kind != state.kind
@@ -233,8 +237,8 @@ fn drive(shared: &Shared, source: &mut dyn BlockingSource) -> Result<(), String>
             state.kind = kind;
             decimation.reset();
         }
-        // 暂停期间等到的、比帧率上限还密的不交
-        if state.paused || !decimation.admit(tick.frame.target, tick.period, state.min_gap) {
+        // 比帧率上限还密的不交
+        if !decimation.admit(tick.frame.target, tick.period, state.min_gap) {
             continue;
         }
         state.frame = Some(tick.frame);
@@ -284,6 +288,7 @@ impl FrameClock for BlockingClock {
         state.paused = paused;
         if paused {
             state.frame = None;
+            state.pause_pending = true;
         }
         drop(state);
         if !paused {

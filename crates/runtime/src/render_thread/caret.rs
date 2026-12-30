@@ -198,11 +198,11 @@ impl RenderThread {
                     }
                 }
             }
-            self.gpu.queue.present(texture);
+            super::present(&self.gpu.queue, texture);
             render::commit_transaction();
         }
         #[cfg(not(target_os = "macos"))]
-        self.gpu.queue.present(texture);
+        super::present(&self.gpu.queue, texture);
         match step {
             CaretStep::Show { caret, .. } => self.caret.given(caret),
             CaretStep::Hide { own } => {

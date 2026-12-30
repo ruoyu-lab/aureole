@@ -102,7 +102,14 @@ pub(super) fn shadow(
     spread: f32,
     last: &mut (f32, f32),
 ) -> f32 {
-    let d = distance(sub(p, q.shadow_offset), half, q.radii) - spread;
+    let d = if spread == 0. {
+        distance(sub(p, q.shadow_offset), half, q.radii)
+    } else {
+        let base = scene::normalize_radii(q.radii, half);
+        let half = [(half[0] + spread).max(0.), (half[1] + spread).max(0.)];
+        let radii = base.map(|r| if r <= 0. { 0. } else { (r + spread).max(0.) });
+        distance(sub(p, q.shadow_offset), half, radii)
+    };
     if q.shadow_blur <= 0. {
         return coverage(d, aa);
     }

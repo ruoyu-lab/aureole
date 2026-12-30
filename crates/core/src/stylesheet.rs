@@ -4,6 +4,9 @@
 //! 样式表在构造时按最右简单选择器编译成索引桶（按类名、种类名分桶），只在子树挂载、结构变化、
 //! 类名变化或样式表热更新时增量重算，不进入每帧热路径。链式 API 与 `.aur` / `.aurs` 共用同一套引擎。
 
+mod group;
+pub use group::SelectorGroup;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -224,6 +227,7 @@ pub struct StyleRule {
     /// 可选的响应式条件（返回 `true` 时生效，如窗口宽度断点或深浅外观）
     pub condition: Option<RuleCondition>,
     pub(crate) containers: Vec<ContainerCondition>,
+    pub(crate) filters: Vec<(usize, SelectorGroup)>,
     /// 书写顺序（同特异性时后写的胜出）
     pub order: u32,
 }
@@ -231,7 +235,7 @@ pub struct StyleRule {
 impl StyleRule {
     /// 新建一条规则（`order` 在加入 [`StyleSheet`] 时自动按插入顺序补齐或保留）
     pub fn new(selector: Selector, style: Style) -> Self {
-        Self { selector, style, condition: None, containers: Vec::new(), order: 0 }
+        Self { selector, style, condition: None, containers: Vec::new(), filters: Vec::new(), order: 0 }
     }
 
     /// 查询最近的同名祖先容器的布局框。空名字匹配最近的查询容器，多次调用取交集。
@@ -251,6 +255,7 @@ impl StyleRule {
     }
 }
 
+#[derive(Clone, Default)]
 struct CompiledSheet {
     rules: Vec<StyleRule>,
     /// 按最右段部位名分桶（`::part` 规则只访问真正标有该部位的节点，常规节点零开销）
@@ -266,25 +271,40 @@ struct CompiledSheet {
 }
 
 impl CompiledSheet {
-    fn build(mut rules: Vec<StyleRule>, scoped: bool) -> Self {
-        let mut by_part: HashMap<Box<str>, Vec<usize>> = HashMap::new();
-        let mut by_class: HashMap<Box<str>, Vec<usize>> = HashMap::new();
-        let mut by_tag: HashMap<Box<str>, Vec<usize>> = HashMap::new();
-        let mut universal = Vec::new();
-        for (idx, rule) in rules.iter_mut().enumerate() {
-            rule.order = idx as u32;
-            let Some(target) = rule.selector.target() else { continue };
-            if let Some(part) = &target.part {
-                by_part.entry(part.clone()).or_default().push(idx);
-            } else if let Some(first_class) = target.classes.first() {
-                by_class.entry(first_class.clone()).or_default().push(idx);
-            } else if let Some(tag) = &target.tag {
-                by_tag.entry(tag.clone()).or_default().push(idx);
+    fn push(&mut self, mut rule: StyleRule) {
+        let idx = self.rules.len();
+        rule.order = idx as u32;
+        if let Some(target) = rule.selector.target()
+            && !self.index(idx, target)
+        {
+            let mut keys = Vec::new();
+            let last = rule.selector.segments.len() - 1;
+            let indexed = rule.filters.iter().any(|(i, group)| *i == last && group.index_keys(&mut keys));
+            if indexed {
+                for key in keys { self.index(idx, key); }
             } else {
-                universal.push(idx);
+                self.universal.push(idx);
             }
         }
-        Self { rules, by_part, by_class, by_tag, universal, scoped }
+        self.rules.push(rule);
+    }
+
+    fn index(&mut self, idx: usize, target: &CompoundSelector) -> bool {
+        let (bucket, key) = if let Some(name) = &target.part {
+            (&mut self.by_part, name)
+        } else if let Some(name) = target.classes.first() {
+            (&mut self.by_class, name)
+        } else if let Some(name) = &target.tag {
+            (&mut self.by_tag, name)
+        } else {
+            return false;
+        };
+        if let Some(indices) = bucket.get_mut(key) {
+            indices.push(idx);
+        } else {
+            bucket.insert(key.clone(), vec![idx]);
+        }
+        true
     }
 
     pub(crate) fn candidates(&self, tag: Option<&str>, part: Option<&str>, classes: &[Box<str>], out: &mut Vec<usize>) {
@@ -324,33 +344,38 @@ impl StyleSheet {
 
     /// 由一组规则构建并编译索引表
     pub fn from_rules(rules: Vec<StyleRule>) -> Self {
-        if rules.is_empty() {
-            Self(None)
-        } else {
-            Self(Some(Rc::new(CompiledSheet::build(rules, false))))
-        }
+        if rules.is_empty() { return Self::new(); }
+        let mut compiled = CompiledSheet::default();
+        compiled.rules.reserve(rules.len());
+        for rule in rules { compiled.push(rule); }
+        Self(Some(Rc::new(compiled)))
+    }
+
+    // 未共享时原地追加，包括最右段的索引。首次写入已共享的样式表时才复制。
+    fn compiled_mut(&mut self) -> &mut CompiledSheet {
+        Rc::make_mut(self.0.get_or_insert_with(Default::default))
+    }
+
+    /// 追加一条完整规则，保留已有的条件和选择器组。
+    pub fn push(mut self, rule: StyleRule) -> Self {
+        self.compiled_mut().push(rule);
+        self
     }
 
     /// 追加一条规则并返回新的样式表
     pub fn rule(self, selector: Selector, style: Style) -> Self {
-        let scoped = self.is_scoped();
-        let mut rules = self.0.as_ref().map_or_else(Vec::new, |c| c.rules.clone());
-        rules.push(StyleRule::new(selector, style));
-        Self(Some(Rc::new(CompiledSheet::build(rules, scoped))))
+        self.push(StyleRule::new(selector, style))
     }
 
     /// 追加一条带响应式条件（如 `@media`）的规则
     pub fn rule_when(self, selector: Selector, style: Style, condition: impl IntoProp<bool>) -> Self {
-        let scoped = self.is_scoped();
-        let mut rules = self.0.as_ref().map_or_else(Vec::new, |c| c.rules.clone());
-        rules.push(StyleRule::new(selector, style).when(condition));
-        Self(Some(Rc::new(CompiledSheet::build(rules, scoped))))
+        self.push(StyleRule::new(selector, style).when(condition))
     }
 
     /// 标记为组件作用域隔离样式表：挂载该样式表的节点成为作用域边界，外层样式表不再渗入其内部后代
-    pub fn scoped(self) -> Self {
-        let rules = self.0.as_ref().map_or_else(Vec::new, |c| c.rules.clone());
-        Self(Some(Rc::new(CompiledSheet::build(rules, true))))
+    pub fn scoped(mut self) -> Self {
+        self.compiled_mut().scoped = true;
+        self
     }
 
     /// 是否启用了组件作用域隔离
@@ -366,18 +391,14 @@ impl StyleSheet {
     }
 
     /// 合并另一份样式表（`other` 的规则排在后面，同特异性时后加入的优先）
-    pub fn extend(self, other: &StyleSheet) -> Self {
-        let scoped = self.is_scoped() || other.is_scoped();
-        let Some(other) = &other.0 else {
-            return if scoped && !self.is_scoped() { self.scoped() } else { self };
-        };
-        let mut rules = self.0.as_ref().map_or_else(Vec::new, |c| c.rules.clone());
-        rules.extend(other.rules.iter().cloned());
-        if rules.is_empty() && !scoped {
-            Self(None)
-        } else {
-            Self(Some(Rc::new(CompiledSheet::build(rules, scoped))))
-        }
+    pub fn extend(mut self, other: &StyleSheet) -> Self {
+        let Some(other) = &other.0 else { return self };
+        if self.0.is_none() { return Self(Some(other.clone())); }
+        let compiled = self.compiled_mut();
+        compiled.scoped |= other.scoped;
+        compiled.rules.reserve(other.rules.len());
+        for rule in &other.rules { compiled.push(rule.clone()); }
+        self
     }
 
     /// 是否不包含任何规则

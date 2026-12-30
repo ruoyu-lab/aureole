@@ -75,6 +75,27 @@ impl HeightIndex {
         self.heights.len()
     }
 
+    /// 追加未测行。新节点的覆盖区间可能跨入旧前缀，合并它左边的完整区间。
+    fn extend_unmeasured(&mut self, len: usize) {
+        let old = self.len();
+        debug_assert!(len >= old);
+        self.heights.resize(len, f32::NAN);
+        self.sums.reserve(len - old);
+        self.counts.reserve(len - old);
+        for i in old + 1..=len {
+            let start = i - lowest_one(i);
+            let mut k = i - 1;
+            let (mut sum, mut count) = (0.0, 0);
+            while k > start {
+                sum += self.sums[k];
+                count += self.counts[k];
+                k &= k - 1;
+            }
+            self.sums.push(sum);
+            self.counts.push(count);
+        }
+    }
+
     /// 没量过的行按多高算
     fn estimate(&self) -> f64 {
         match self.given {
@@ -215,7 +236,7 @@ where
     T: Clone + 'static,
     K: Eq + Hash + 'static,
     KF: Fn(&T) -> K + 'static,
-    VF: Fn(T) -> V + 'static,
+    VF: Fn(usize, T) -> V + 'static,
     V: View,
 {
     fn mount(self: Box<Self>, tree: &TreeRef, parent: NodeId, slot: usize) {
@@ -238,8 +259,27 @@ where
         {
             let (list, keyed, key) = (list.clone(), keyed.clone(), key.clone());
             let weak = Rc::downgrade(tree);
+            // 各视口独立记住上次读取的版本。一次批量里既重排又追加，也不能沿用旧前缀。
+            let mut previous = None;
             Effect::new(move || {
-                let delta = items.with(|items| untracked(|| rebuild(&list, &keyed, &*key, items, estimate, &weak)));
+                let delta = items.with(|rows| untracked(|| {
+                    let revision = match items.storage {
+                        super::Storage::Signal(source) if items.skip.is_none() => source.prefix_revision(),
+                        _ => None,
+                    };
+                    if revision.is_some() && previous == revision {
+                        let mut state = list.borrow_mut();
+                        if let RowLayout::Measured(index) = &mut state.layout
+                            && rows.len() >= index.len()
+                        {
+                            index.extend_unmeasured(rows.len());
+                            return 0.0;
+                        }
+                    }
+                    let delta = rebuild(&list, &keyed, &*key, rows, estimate, &weak);
+                    previous = revision;
+                    delta
+                }));
                 if let Some(tree) = weak.upgrade() {
                     tree::list_changed(&tree, parent, delta);
                 }
@@ -297,7 +337,7 @@ where
                     let k = key(&item);
                     let (node, scope) = old.remove(&k).unwrap_or_else(|| {
                         let scope = owner.run(Scope::new);
-                        let node = scope.run(|| tree::mount_in(&tree, parent, column().child(view(item)).into_element()));
+                        let node = scope.run(|| tree::mount_in(&tree, parent, column().child(view(index, item)).into_element()));
                         (node, scope)
                     });
                     next.push((index, k, node, scope));

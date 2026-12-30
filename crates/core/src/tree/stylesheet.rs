@@ -6,6 +6,8 @@
 //!   并将样式表动态绑定放进节点独立的 [`Scope`]，重算或卸载时自动释放旧副作用；
 //! - 元素直接设的内联属性（`inline_props`）永远优先于样式表规则；失配属性精准调用注册表 `reset` 归位。
 
+mod report;
+
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -18,7 +20,7 @@ use crate::layout::Direction;
 use crate::property::registry::{Entry, KindMask, PropId, PropSet, PropType, Slot};
 use crate::property::Prop;
 use crate::style::{DISABLED, FOCUSED, HOVERED, OwnStates, PRESSED, States, Style, TRACKABLE};
-use crate::stylesheet::{Combinator, CompoundSelector, ElementSheetProps, RuleCondition, Selector, StyleSheet, split_classes};
+use crate::stylesheet::{Combinator, CompoundSelector, ElementSheetProps, RuleCondition, SelectorGroup, StyleRule, StyleSheet, split_classes};
 
 use crate::style::{AppliedStyle, AppliedStyles};
 
@@ -50,8 +52,33 @@ pub(crate) struct NodeSheetState {
     pub(super) own_states: Option<OwnStates>,
     /// 元素自带的外部状态（来自 `style_with`）
     extra_states: Option<States>,
+    /// 挂载的地方单独定了外观、颜色（见 [`crate::provide_appearance`]、[`crate::theme::provide_theme`]）：
+    /// 样式在挂载的作用域以外求值，要带过去
+    local: LocalLook,
     /// 本节点的安排掩码（滚动、绕排、网格），校验 `applies_to` 用
     kind_mask: KindMask,
+}
+
+/// 挂载的地方自己定的外观和颜色
+#[derive(Clone, Copy, Default)]
+struct LocalLook {
+    appearance: Option<crate::system::LocalAppearance>,
+    theme: Option<crate::theme::LocalTheme>,
+}
+
+impl LocalLook {
+    fn here() -> Self {
+        Self { appearance: crate::system::local_appearance(), theme: crate::theme::local_theme() }
+    }
+
+    fn provide(self) {
+        if let Some(appearance) = self.appearance {
+            reactive::provide_context(appearance);
+        }
+        if let Some(theme) = self.theme {
+            reactive::provide_context(theme);
+        }
+    }
 }
 
 impl Default for NodeSheetState {
@@ -73,6 +100,7 @@ impl Default for NodeSheetState {
             frozen: false,
             own_states: None,
             extra_states: None,
+            local: LocalLook::default(),
             kind_mask: KindMask::CONTAINER,
         }
     }
@@ -114,6 +142,8 @@ impl NodeSheetState {
 /// 元素树持有的全局样式表表项与脏标记。
 #[derive(Default)]
 pub(super) struct StyleSheets {
+    // 仅测试代理请求报告时记录，普通窗口不保留规则、闭包和来源副本。
+    pub(super) reports: Option<Box<report::Captures>>,
     /// 每个挂载了 `.stylesheet(..)` 的子树根节点与其当前生效的样式表
     pub(super) roots: HashMap<NodeId, StyleSheet>,
     /// 是否需要在本帧布局前重算样式表匹配
@@ -178,13 +208,19 @@ pub(super) fn attach(
     kind_mask: KindMask,
     own_states: Option<OwnStates>,
 ) {
-    let in_sheet = tree.borrow().stylesheets.mounting_depth > 0;
+    let (in_sheet, tracing) = {
+        let t = tree.borrow();
+        (t.stylesheets.mounting_depth > 0, t.stylesheets.reports.is_some())
+    };
     let Some(props) = sheet_props else {
+        if tracing && !in_sheet && let Some(name) = &part && let Some(reports) = &mut tree.borrow_mut().stylesheets.reports {
+            reports.parts.insert(id, name.clone());
+        }
         if in_sheet || own_states.is_some() {
             let base_styles = if in_sheet { applied_styles.into_vec() } else { Vec::new() };
             let mut t = tree.borrow_mut();
             if let Some(cold) = t.nodes.cold_mut(id) {
-                cold.sheet = Some(Box::new(NodeSheetState { part: if in_sheet { part } else { None }, inline_props, base_styles, default_direction, kind_mask, own_states, ..Default::default() }));
+                cold.sheet = Some(Box::new(NodeSheetState { part: if in_sheet { part } else { None }, inline_props, base_styles, default_direction, kind_mask, own_states, local: LocalLook::here(), ..Default::default() }));
             }
             if in_sheet {
                 t.stylesheets.mark_dirty();
@@ -223,6 +259,7 @@ pub(super) fn attach(
                 frozen: false,
                 own_states,
                 extra_states,
+                local: LocalLook::here(),
                 kind_mask,
             };
             for (name, _) in &toggle_classes {
@@ -323,6 +360,7 @@ pub(super) fn attach(
 
 /// 节点卸载前销毁其样式表子作用域（释放全部样式表副作用）。
 pub(super) fn dispose_node(tree: &mut Tree, id: NodeId) {
+    if let Some(reports) = &mut tree.stylesheets.reports { reports.remove(&id); }
     if let Some(scope) = tree.nodes.cold_mut(id).and_then(|c| c.sheet.as_deref_mut()).and_then(|s| s.scope.take()) {
         scope.dispose();
     }
@@ -339,6 +377,7 @@ pub(super) fn freeze_subtree(tree: &mut Tree, root: NodeId) {
         let Some(node) = tree.nodes.get(id) else { continue };
         pending.extend(node.children.iter().copied());
         pending.extend(tree.overlays.hosts_of(id));
+        if let Some(reports) = &mut tree.stylesheets.reports { reports.remove(&id); }
         if let Some(sheet) = tree.nodes.cold_mut(id).and_then(|c| c.sheet.as_deref_mut()) {
             sheet.frozen = true;
             if let Some(scope) = sheet.scope.take() {
@@ -420,7 +459,7 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>, index
         guard: Guard,
     }
 
-    let (hits, base_styles, default_direction, inline_props, prev_sheet_props, kind_mask, extra_states) = {
+    let (hits, base_styles, default_direction, inline_props, prev_sheet_props, kind_mask, extra_states, trace_sheets) = {
         let t = tree.borrow();
         if !t.nodes.contains_key(id) {
             return;
@@ -461,7 +500,7 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>, index
             let rules = sheet.rules();
             for &idx in candidates.iter() {
                 let rule = &rules[idx];
-                if let Some(guard) = index.selector(&t, id, &rule.selector) {
+                if let Some(guard) = index.selector(&t, id, rule, sheet) {
                     let mut condition = rule.condition.clone();
                     let mut matched = true;
                     for (name, test) in &rule.containers {
@@ -477,7 +516,7 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>, index
                     let style = rule.style.with_state_mask(target_states);
                     hits.push(MatchHit {
                         sheet_depth: *sheet_depth,
-                        specificity: rule.selector.specificity(),
+                        specificity: rule.specificity(),
                         order: rule.order,
                         style,
                         condition,
@@ -486,7 +525,8 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>, index
                 }
             }
         }
-        (hits, base_styles, default_direction, inline_props, prev_sheet_props, kind_mask, extra_states)
+        let trace_sheets = t.stylesheets.reports.is_some().then_some(active_sheets);
+        (hits, base_styles, default_direction, inline_props, prev_sheet_props, kind_mask, extra_states, trace_sheets)
     };
 
     #[cfg(feature = "inspect")]
@@ -536,8 +576,16 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>, index
     let touches_direction = base_styles.iter().any(|(bs, _, _)| bs.touches(PropId::DIRECTION))
         || hits.iter().any(|h| h.style.touches(PropId::DIRECTION));
     // flush 在挂载作用域以外执行。重算后的媒体查询仍须订阅本节点所属的窗口。
-    let scope = tree.borrow().layout.metrics().map_or_else(Scope::new, |metrics| metrics.child_scope());
-    let (new_props, new_anims) = scope.run(|| {
+    // 纯静态规则仍然参与层叠和失配回退，但没有需要随规则一起释放的绑定。
+    let fixed = base_styles.iter().all(|(style, _, on)| on.is_none() && style.is_static_declaration())
+        && hits.iter().all(|hit| matches!(hit.guard, Guard::Always) && hit.condition.is_none() && hit.style.is_static_declaration());
+    let scope = (!fixed).then(|| tree.borrow().layout.metrics().map_or_else(Scope::new, |metrics| metrics.child_scope()));
+    let mut trace = trace_sheets.as_ref().map(|_| report::Trace::new(&states, needed_own_mask));
+    let resolve = || {
+        if !fixed {
+            let local = tree.borrow().nodes.cold(id).and_then(|c| c.sheet.as_deref()).map(|s| s.local).unwrap_or_default();
+            local.provide();
+        }
         let mut merged = Style::new();
         if touches_direction && let Some(dir) = default_direction {
             merged = merged.direction(dir);
@@ -564,6 +612,9 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>, index
             let on = (guard.is_some() || condition.is_some()).then(|| {
                 reactive::memo(move || condition.as_ref().is_none_or(|test| test()) && guard.as_ref().is_none_or(|test| test()))
             });
+            if let (Some(trace), Some(sheets)) = (&mut trace, &trace_sheets) {
+                trace.record(sheets, hit.sheet_depth, hit.order, hit.specificity, &hit.style, on);
+            }
             merge_applied(&mut merged, &mut cond_states, &hit.style, on);
         }
         for (bs, _, on) in base_styles.iter().filter(|(bs, _, _)| !bs.is_part()) {
@@ -583,12 +634,19 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>, index
             bind_prop(tree, id, entry);
         }
         (written, anims)
-    });
+    };
+    let (new_props, new_anims) = match scope {
+        Some(scope) => scope.run(resolve),
+        None => resolve(),
+    };
 
     // 4. 还原之前命中过、本次失配（且未被内联覆盖）的属性，并写入新过渡与新作用域
     let mut restore_default_dir = None;
     {
         let mut t = tree.borrow_mut();
+        if let (Some(reports), Some(trace)) = (&mut t.stylesheets.reports, trace) {
+            reports.traces.insert(id, trace);
+        }
         for prop in PropId::all() {
             if prev_sheet_props.contains(prop) && !new_props.contains(prop) && !inline_props.contains(prop) {
                 if prop == PropId::DIRECTION && default_direction.is_some() {
@@ -606,7 +664,7 @@ fn recompute_node(tree: &TreeRef, id: NodeId, candidates: &mut Vec<usize>, index
         if let Some(cold) = t.nodes.cold_mut(id) {
             let state = cold.sheet.get_or_insert_with(|| Box::new(NodeSheetState { inline_props, default_direction, kind_mask, ..Default::default() }));
             state.sheet_props = new_props;
-            state.scope = Some(scope);
+            state.scope = scope;
         }
     }
     if let Some(dir) = restore_default_dir {
@@ -651,12 +709,42 @@ fn ensure_node_states(tree: &TreeRef, id: NodeId, mask: u16) -> Signal<u16> {
             let event = if is_editor { EventType::Focus } else { EventType::KeyboardFocus };
             t.nodes.add_handler(id, event, Handler::Flag(owned(move |focused| set(FOCUSED, focused))));
         }
-        if new_bits & DISABLED != 0 {
-            set(DISABLED, is_disabled);
+        // 选择器可能在悬停或聚焦期间才通过类名更新变成候选。补上当前状态，
+        // 不必等用户先移出再移入。仅更新刚开始追踪的位，保留既有的显式状态。
+        let mut initial = 0;
+        if new_bits & HOVERED != 0 && t.router.hovered().contains(&id) { initial |= HOVERED; }
+        if new_bits & PRESSED != 0 && t.router.press_feedback_mut().contains(&id) { initial |= PRESSED; }
+        if new_bits & FOCUSED != 0 {
+            let focused = if is_editor { t.router.focused() } else { t.router.keyboard_focus() };
+            if focused == Some(id) { initial |= FOCUSED; }
+        }
+        if is_disabled { initial |= DISABLED; }
+        drop(t);
+        let old = bits.get_untracked();
+        if (old ^ initial) & new_bits != 0 {
+            bits.set((old & !new_bits) | (initial & new_bits));
         }
     }
 
     bits
+}
+
+/// 固定显示一个状态：状态位照着 `shown` 写，换走时还回真实的样子（见 [`crate::Element::show_state`]）
+pub(super) fn show_state(tree: &TreeRef, id: NodeId, shown: Box<dyn Fn() -> Option<crate::State>>) {
+    let weak = Rc::downgrade(tree);
+    let last = std::cell::Cell::new(0u16);
+    reactive::Effect::new(move || {
+        let bit = shown().map_or(0, crate::State::bit) & TRACKABLE;
+        let before = last.replace(bit);
+        if bit == before {
+            return;
+        }
+        let Some(tree) = weak.upgrade() else { return };
+        let bits = ensure_node_states(&tree, id, bit | before);
+        let disabled = tree.borrow().nodes.get(id).and_then(|n| n.input.as_deref()).is_some_and(|i| i.disabled);
+        let gone = if disabled { before & !DISABLED } else { before };
+        bits.update(|b| *b = (*b & !gone) | bit);
+    });
 }
 
 fn depth_of(tree: &Tree, mut id: NodeId) -> usize {
@@ -691,14 +779,15 @@ fn node_part(tree: &Tree, id: NodeId) -> Option<&str> {
     tree.nodes.cold(id).and_then(|c| c.sheet.as_deref()).and_then(|s| s.part.as_deref())
 }
 
-type Prefix = Vec<(CompoundSelector, Option<Combinator>)>;
+type Segment = (CompoundSelector, Option<Combinator>);
 
 /// 仅在本次样式重算内复用。首次查询某组兄弟时一次登记全组，避免逐个找下标。
 #[derive(Default)]
 struct MatchIndex {
     positions: HashMap<NodeId, usize>,
     // 静态 A ~ B 只需记录每个父节点下第一个 A 的位置，避免 B 多时反复扫描整段兄弟。
-    first_match: HashMap<NodeId, HashMap<Prefix, usize>>,
+    // 仅在本轮内以规则地址和段数标识前缀，保留所属样式表，防止热替换后地址被重用。
+    first_match: HashMap<(NodeId, *const StyleRule, usize), (usize, StyleSheet)>,
 }
 
 impl MatchIndex {
@@ -713,7 +802,9 @@ impl MatchIndex {
 
     fn matches(&mut self, tree: &Tree, id: NodeId, seg: &CompoundSelector) -> bool {
         let classes = tree.nodes.cold(id).and_then(|c| c.sheet.as_deref()).map_or(&[][..], |s| s.classes.as_slice());
-        if frozen(tree, id) || !seg.matches_static(node_tag(tree, id), node_part(tree, id), classes) {
+        let tag = if seg.tag.is_some() { node_tag(tree, id) } else { None };
+        let part = if seg.part.is_some() { node_part(tree, id) } else { None };
+        if frozen(tree, id) || !seg.matches_static(tag, part, classes) {
             return false;
         }
         seg.positions.is_empty() || self.siblings(tree, id).is_some_and(|(siblings, index)| {
@@ -721,22 +812,57 @@ impl MatchIndex {
         })
     }
 
-    /// 目标状态由 Style 自己处理。其余段从右向左匹配，保留所有可能成立的状态路径。
-    fn selector(&mut self, tree: &Tree, id: NodeId, selector: &Selector) -> Option<Guard> {
-        let ((target, _), prefix) = selector.segments.split_last()?;
-        if !self.matches(tree, id, target) {
-            return None;
+    // 静态分支在匹配时立即折叠。只给可能成立的动态分支建立状态依赖。
+    fn group(&mut self, tree: &Tree, id: NodeId, filter: &SelectorGroup) -> Option<Guard> {
+        match filter {
+            SelectorGroup::Compound(s) => self.matches(tree, id, s)
+                .then(|| Guard::Always.require(id, s.states, s.excluded_states)),
+            SelectorGroup::All(items) => items.iter().try_fold(Guard::Always, |guard, item| {
+                self.group(tree, id, item).map(|test| guard.and(test))
+            }),
+            SelectorGroup::Is(items) | SelectorGroup::Where(items) => {
+                Guard::any(items.iter().filter_map(|item| self.group(tree, id, item)))
+            }
+            SelectorGroup::Not(items) => match Guard::any(items.iter().filter_map(|item| self.group(tree, id, item))) {
+                None => Some(Guard::Always),
+                Some(Guard::Always) => None,
+                Some(guard) => Some(Guard::Not(Box::new(guard))),
+            },
         }
-        self.prefix(tree, id, prefix).map(|guard| guard.require(id, 0, target.excluded_states))
     }
 
-    fn prefix(&mut self, tree: &Tree, child: NodeId, prefix: &[(CompoundSelector, Option<Combinator>)]) -> Option<Guard> {
+    fn filters(&mut self, tree: &Tree, id: NodeId, index: usize, filters: &[(usize, SelectorGroup)]) -> Option<Guard> {
+        let mut guard = Guard::Always;
+        for (i, group) in filters {
+            if *i == index {
+                guard = guard.and(self.group(tree, id, group)?);
+            }
+        }
+        Some(guard)
+    }
+
+    /// 目标段的直接正向状态由 Style 处理，组合条件与其余段交给响应式守卫。
+    fn selector(&mut self, tree: &Tree, id: NodeId, rule: &StyleRule, sheet: &StyleSheet) -> Option<Guard> {
+        let ((target, _), prefix) = rule.selector.segments.split_last()?;
+        if !self.matches(tree, id, target) { return None; }
+        if rule.filters.is_empty() {
+            if prefix.is_empty() { return Some(Guard::Always.require(id, 0, target.excluded_states)); }
+            return self.prefix(tree, id, prefix, rule, sheet).map(|g| g.require(id, 0, target.excluded_states));
+        }
+        if rule.filters.iter().any(|(i, _)| *i > prefix.len()) { return None; }
+        let local = self.filters(tree, id, prefix.len(), &rule.filters)?;
+        let guard = self.prefix(tree, id, prefix, rule, sheet)?;
+        Some(guard.and(local).require(id, 0, target.excluded_states))
+    }
+
+    fn prefix(&mut self, tree: &Tree, child: NodeId, prefix: &[Segment], rule: &StyleRule, sheet: &StyleSheet) -> Option<Guard> {
         let Some(((seg, comb), rest)) = prefix.split_last() else { return Some(Guard::Always) };
         let candidate = |this: &mut Self, id: NodeId| {
-            if !this.matches(tree, id, seg) {
-                return None;
+            if !this.matches(tree, id, seg) { return None; }
+            let mut guard = if rest.is_empty() { Guard::Always } else { this.prefix(tree, id, rest, rule, sheet)? };
+            if !rule.filters.is_empty() {
+                guard = guard.and(this.filters(tree, id, rest.len(), &rule.filters)?);
             }
-            let guard = this.prefix(tree, id, rest)?;
             Some(guard.require(id, seg.states, seg.excluded_states))
         };
         match (*comb)? {
@@ -751,15 +877,17 @@ impl MatchIndex {
             }
             Combinator::FollowingSibling => {
                 let (siblings, idx) = self.siblings(tree, child)?;
-                if prefix.iter().all(|(part, _)| part.states == 0 && part.excluded_states == 0) {
+                if prefix.iter().all(|(part, _)| part.states == 0 && part.excluded_states == 0)
+                    && !rule.filters.iter().any(|(i, f)| *i < prefix.len() && f.dynamic())
+                {
                     let parent = tree.nodes.get(child)?.parent?;
-                    let first = match self.first_match.get(&parent).and_then(|found| found.get(prefix)) {
-                        Some(&first) => first,
-                        None => {
-                            let first = siblings.iter().position(|&id| candidate(self, id).is_some()).unwrap_or(siblings.len());
-                            self.first_match.entry(parent).or_default().insert(prefix.to_vec(), first);
-                            first
-                        }
+                    let key = (parent, std::ptr::from_ref(rule), prefix.len());
+                    let first = if let Some((first, _)) = self.first_match.get(&key) {
+                        *first
+                    } else {
+                        let first = siblings.iter().position(|&id| candidate(self, id).is_some()).unwrap_or(siblings.len());
+                        self.first_match.insert(key, (first, sheet.clone()));
+                        first
                     };
                     return (first < idx).then_some(Guard::Always);
                 }
@@ -775,9 +903,17 @@ enum Guard {
     State(NodeId, u16, u16),
     Both(Box<(Guard, Guard)>),
     Any(Vec<Guard>),
+    Not(Box<Guard>),
 }
 
 impl Guard {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Always, x) | (x, Self::Always) => x,
+            (a, b) => Self::Both(Box::new((a, b))),
+        }
+    }
+
     fn require(self, id: NodeId, positive: u16, negative: u16) -> Self {
         if positive | negative == 0 { return self; }
         let condition = Self::State(id, positive, negative);
@@ -829,6 +965,10 @@ impl Guard {
                 let (left, right) = *pair;
                 let (a, b) = (left.bind(tree), right.bind(tree));
                 Rc::new(move || a() && b())
+            }
+            Self::Not(guard) => {
+                let test = guard.bind(tree);
+                Rc::new(move || !test())
             }
             Self::Any(choices) => {
                 let tests: Vec<_> = choices.into_iter().map(|choice| choice.bind(tree)).collect();

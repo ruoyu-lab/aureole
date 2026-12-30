@@ -83,8 +83,8 @@ impl<K: Clone + PartialEq + 'static> TabsState<K> {
         if shared.items.is_empty() {
             return;
         }
-        let at = shared.items.iter().position(|item| item.key == self.selected.get_untracked()).unwrap_or(0) as isize;
-        let next = (at + delta).rem_euclid(shared.items.len() as isize) as usize;
+        let at = self.selected.with_untracked(|key| shared.items.iter().position(|item| &item.key == key));
+        let next = crate::cycle_index(at, delta, shared.items.len());
         if let Some(item) = shared.items.get(next) {
             let key = item.key.clone();
             drop(shared);
@@ -97,9 +97,17 @@ impl<K: Clone + PartialEq + 'static> TabsState<K> {
         self.shared.get().indicator_key.clone()
     }
 
-    /// 处理左右方向键切换；消费了按键时返回 `true`
+    /// 处理左右方向键和 Home、End 切换；消费了按键时返回 `true`
     pub fn handle_key(self, e: &KeyEvent) -> bool {
-        if e.is("ArrowRight") {
+        if e.composing { return false; }
+        if e.is("Home") || e.is("End") {
+            let shared = self.shared.get();
+            let item = if e.is("Home") { shared.items.first() } else { shared.items.last() };
+            let Some(key) = item.map(|item| item.key.clone()) else { return false };
+            drop(shared);
+            self.select(key);
+            true
+        } else if e.is("ArrowRight") {
             self.step(1);
             true
         } else if e.is("ArrowLeft") {

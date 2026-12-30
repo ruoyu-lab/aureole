@@ -183,8 +183,11 @@ fn main() {
 }
 
 fn build_workbench_app() -> Element {
+    workbench(Dock::with_layout(default_code_layout(), framed(DockOptions::new())))
+}
+
+fn workbench(dock: Dock) -> Element {
     let style = signal(WorkbenchStyle::Islands);
-    let dock = Dock::with_layout(default_code_layout(), framed(DockOptions::new()));
     let workspaces = signal({
         let ws = Workspaces::<()>::new("代码工作台", Some(dock.layout_untracked()));
         let ws = ws.save_as("专注阅读").keep_layout(focus_reading_layout());

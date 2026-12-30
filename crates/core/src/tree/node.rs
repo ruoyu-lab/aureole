@@ -103,6 +103,8 @@ pub(super) struct Cold {
     pub(super) slots: Vec<ChildSlot>,
     /// 被移除时要过渡到的属性值
     pub(super) exit: Vec<(PropId, PropertyValue, Option<Curve>)>,
+    /// 包装容器委托子元素执行退场动画（`reorderable` 的行包装层）
+    pub(super) delegate_exit: bool,
     /// 元素上登记的处理器（见 `handlers.rs`）
     pub(super) handlers: HandlerList,
     #[cfg(feature = "inspect")]
@@ -240,7 +242,10 @@ impl NodeStore {
     pub(super) fn referenced_shaders(&self, skip: Option<NodeId>) -> Vec<u16> {
         self.hot
             .iter()
-            .filter_map(|(id, node)| (Some(id) != skip && node.paint.shader > 0).then_some(node.paint.shader))
+            .filter_map(|(id, node)| {
+                let s = node.paint.shader_id();
+                (Some(id) != skip && s > 0).then_some(s)
+            })
             .collect()
     }
 

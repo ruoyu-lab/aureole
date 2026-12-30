@@ -24,6 +24,7 @@ const MONO: &str = "SF Mono, Menlo, Consolas, DejaVu Sans Mono";
 /// 一种词元的默认样子：颜色跟着当前外观（[`SyntaxTheme::from_theme`]，和代码编辑器同一套），粗体的字重 600。
 /// 斜体在画片段时按 [`SyntaxTheme`] 加（注释、文档注释）
 fn syntax(kind: TokenKind) -> Style {
+    if aureole::theme::is_unstyled() { return Style::new(); }
     let style = Style::new().color(move || SyntaxTheme::from_theme().style_for(kind).color);
     if SyntaxTheme::light().style_for(kind).bold { style.font_weight(600.0) } else { style }
 }
@@ -87,7 +88,7 @@ pub static TASK_BOX: Part = Part::new("kit.markdown.task_box", |m| {
         .border(1, tone(|p| p.indicator))
         .background(tone(|p| p.surface))
         .selected(|s| s.background(tone(|p| p.accent)).border_color(tone(|p| p.accent)).color(tone(|p| p.on_accent)))
-});
+}).unstyled(|s, _| s.border(1, tone(|p| p.indicator)));
 /// 任务列表方框内的对勾（偶数尺寸，与方框同心对齐）
 pub static TASK_MARK: Part = Part::new("kit.markdown.task_mark", |m| {
     let mark = if m.control_height < 28.0 { 10.0 } else { 12.0 };
@@ -181,7 +182,7 @@ pub static SYNTAX_REMOVED: Part = Part::new("kit.markdown.syntax.removed", |_| s
 pub static RULE: Part = Part::new("kit.markdown.rule", |m| {
     let gap = lerp(m, 4.0, 6.0);
     Style::new().height(1).shrink(0).margin_top(gap).margin_bottom(gap).background(tone(|p| p.line))
-});
+}).unstyled(|s, _| s.background(tone(|p| p.border)));
 /// 表格外框（用 1 像素内边距露出外框线底色，避免被单元格不透明背景盖住）
 pub static TABLE: Part = Part::new("kit.markdown.table", |m| {
     Style::new().min_width(0).radius(code_box_radius(m)).padding(1).background(tone(|p| p.border)).clip(true)

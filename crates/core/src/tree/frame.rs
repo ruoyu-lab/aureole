@@ -180,7 +180,8 @@ fn write_back(tree: &TreeRef, laid_out: bool) -> Writers {
     let overlays = overlays::flush(tree);
     let input = interaction::flush(tree);
     let images = animated::flush(tree);
-    let measures = laid_out && measure::flush(tree);
+    let measured = laid_out && measure::flush(tree);
+    let measures = measure::flush_window(tree) || measured;
     let timelines = timeline::flush(tree);
     let canvases = kinds::flush_updates(tree);
     let exits = anim::flush_exits(tree);
@@ -206,6 +207,7 @@ impl Tree {
         self.after_layout(now);
         self.place(&stats);
         self.run_reveals();
+        self.restore_virtual_selection();
         self.paint_phase(&mut stats);
         stats.shared_text_layouts = std::mem::take(&mut self.text.label_hits);
         stats.cross_frame_text_layouts = std::mem::take(&mut self.text.cross_frame_hits);
@@ -232,6 +234,7 @@ impl Tree {
             self.requeue_animations();
             self.resample_timelines();
         }
+        self.anim.clear_dirty();
         self.step_animations(time);
         self.step_flights(time);
         let timelines = self.step_timelines(time);

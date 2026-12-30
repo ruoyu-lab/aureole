@@ -27,11 +27,20 @@ function serve() {
                     break;
                 }
                 case "attach":
+                    loop.visible(data.visible);
                     loop.attach(data.canvas);
+                    break;
+                case "visibility":
+                    loop.visible(data.visible);
                     break;
                 case "input":
                     if (data.inputTime != null) loop.markInput(data.inputTime);
-                    for (const event of data.events) loop.input(...event);
+                    for (const event of data.events) {
+                        const result = loop.input(...event);
+                        if (event[0] === "copy" && typeof result === "string" && result) {
+                            postMessage({ type: "clipboard", text: result });
+                        }
+                    }
                     if (data.ack) postMessage({ type: "ack" });
                     break;
                 case "measure": {

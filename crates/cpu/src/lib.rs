@@ -2,7 +2,7 @@
 //! 图集在帧间保留。像素在线性光下预乘合成，最终输出直通 RGBA8 sRGB。
 mod blend;
 mod cache;
-pub use cache::CacheStats;
+pub use cache::{CacheStats, DEFAULT_CACHE_BUDGET};
 mod clip;
 mod color;
 mod damage;
@@ -89,17 +89,8 @@ fn inverse([a, b, c, d]: Pixel) -> Option<Pixel> {
 fn sub([x, y]: Point, [a, b]: Point) -> Point {
     [x - a, y - b]
 }
-fn distance([x, y]: Point, [w, h]: Point, r: Pixel) -> f32 {
-    let i = match (x < 0., y < 0.) {
-        (true, true) => 0,
-        (false, true) => 1,
-        (false, false) => 2,
-        (true, false) => 3,
-    };
-    let r = r[i].min(w.min(h)).max(0.);
-    let x = x.abs() - w + r;
-    let y = y.abs() - h + r;
-    x.max(y).min(0.) + (x.max(0.).powi(2) + y.max(0.).powi(2)).sqrt() - r
+fn distance(p: Point, half: Point, r: Pixel) -> f32 {
+    scene::sd_rounded_rect(p, half, r)
 }
 fn coverage(d: f32, scale: f32) -> f32 {
     (0.5 - d * scale).clamp(0., 1.)
@@ -151,9 +142,15 @@ impl Renderer {
         self.workers = workers;
     }
 
-    /// 设置各分组共享的光栅缓存预算。默认 64 MiB，0 关闭，降低时立即淘汰旧条目。
+    /// 设置各分组共享的光栅缓存预算。移动端默认 32 MiB，桌面默认 64 MiB，0 关闭，降低时立即淘汰旧条目。
     pub fn set_cache_budget(&mut self, bytes: usize) {
         self.cache.set_budget(bytes);
+    }
+    /// 释放可以重新生成的像素、分组、遮罩和渐变缓存，保留图集与应用设置。
+    pub fn release_caches(&mut self) {
+        self.buffer = Vec::new();
+        self.effects = effects::Effects::default();
+        self.cache.clear();
     }
     /// 最近一次绘制的缓存统计。
     pub fn cache_stats(&self) -> CacheStats {
@@ -621,13 +618,14 @@ impl Frame<'_> {
         let skip_center = (q.kind == Quad::SHADOW || opaque_gradient)
             && inv == LayerTransform::IDENTITY.linear
             && local == inv;
-        let radius = q.radii.into_iter().fold(0., f32::max);
+        let norm = scene::normalize_radii(q.radii, half);
+        let radius = norm.into_iter().fold(0., f32::max);
         for py in area.top..area.bottom {
             // 独立外阴影在形状完全覆盖处的贡献恒为零。左右两端都在内部时跳过整段。
             let (mut l, mut r) = (area.left, area.left);
             if skip_center {
                 let ly = (py as f32 + 0.5) / scale - layer.offset[1] - center[1];
-                let inset = if ly.abs() + radius > half[1] {
+                let inset = if ly < -half[1] + norm[0].max(norm[1]) || ly > half[1] - norm[2].max(norm[3]) {
                     radius
                 } else {
                     0.

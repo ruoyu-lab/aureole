@@ -136,6 +136,7 @@ export function bandSurface(context, limit, single, auto) {
             return single(view, sample);
         }
     }
+    draw.trim = () => { if (!pending) release(); };
     draw.stop = () => { stopped = true; release(); };
     return draw;
 }

@@ -68,35 +68,49 @@ fn filter_options<K>(options: &[SelectOption<K>], query: &str) -> Vec<usize> {
     if q.is_empty() {
         return (0..options.len()).collect();
     }
+    let mut query = search::Query::new(q);
     let mut scored: Vec<(i32, usize)> = options
         .iter()
         .enumerate()
-        .filter_map(|(i, opt)| search::matches(q, &opt.label, &[&opt.keywords]).map(|hit| (hit.score, i)))
+        .filter_map(|(i, opt)| query.score(&opt.label, &[&opt.keywords]).map(|score| (score, i)))
         .collect();
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     scored.into_iter().map(|(_, i)| i).collect()
 }
 
-fn next_enabled<K>(options: &[SelectOption<K>], filtered: &[usize], current: Option<usize>, delta: isize) -> Option<usize> {
-    let enabled: Vec<usize> = filtered.iter().copied().filter(|&i| options.get(i).is_some_and(|o| !o.disabled)).collect();
-    if enabled.is_empty() {
-        return None;
-    }
-    let at = current.and_then(|c| enabled.iter().position(|&i| i == c));
-    let next = match at {
-        Some(pos) => (pos as isize + delta).rem_euclid(enabled.len() as isize) as usize,
-        None if delta >= 0 => 0,
-        None => enabled.len() - 1,
-    };
-    Some(enabled[next])
+// 未筛选时下标与位置相同。筛选后保留原序号，导航只沿移动方向略过禁用项。
+fn navigate<K>(options: &[SelectOption<K>], list: &[usize], current: Option<usize>, e: &KeyEvent) -> Option<Option<usize>> {
+    let down = e.is("ArrowDown");
+    let up = e.is("ArrowUp");
+    if !down && !up && !e.is("Home") && !e.is("End") { return None; }
+    let reverse = up || e.is("End");
+    let at = current.filter(|_| down || up).and_then(|id| {
+        if list.get(id) == Some(&id) { Some(id) } else { list.iter().position(|&i| i == id) }
+    });
+    let start = at.map_or(if reverse { list.len() } else { 0 }, |pos| if reverse { pos } else { pos + 1 });
+    let (left, right) = list.split_at(start);
+    let enabled = |&i: &usize| !options[i].disabled;
+    Some(if reverse {
+        right.iter().chain(left).rev().copied().find(enabled)
+    } else {
+        right.iter().chain(left).copied().find(enabled)
+    })
 }
 
-fn first_enabled<K>(options: &[SelectOption<K>], filtered: &[usize]) -> Option<usize> {
-    filtered.iter().copied().find(|&i| options.get(i).is_some_and(|o| !o.disabled))
-}
-
-fn last_enabled<K>(options: &[SelectOption<K>], filtered: &[usize]) -> Option<usize> {
-    filtered.iter().copied().rev().find(|&i| options.get(i).is_some_and(|o| !o.disabled))
+fn filtering<K: 'static>(
+    options: Rc<[SelectOption<K>]>, query: Signal<String>, open: Signal<bool>,
+    active: Signal<Option<usize>>, follow: Signal<bool>,
+) -> Memo<Vec<usize>> {
+    let source = options.clone();
+    let filtered = memo(move || query.with(|q| filter_options(&source, q)));
+    Effect::new(move || {
+        let first = filtered.with(|list| list.iter().copied().find(|&i| !options[i].disabled));
+        if open.get_untracked() {
+            active.set(first);
+            follow.set(true);
+        }
+    });
+    filtered
 }
 
 fn read_flag(flag: &Option<Prop<bool>>) -> bool {
@@ -111,7 +125,7 @@ fn read_flag(flag: &Option<Prop<bool>>) -> bool {
 
 struct ComboboxShared<K: 'static> {
     value: Signal<Option<K>>,
-    options: Vec<SelectOption<K>>,
+    options: Rc<[SelectOption<K>]>,
     open: Signal<bool>,
     query: Signal<String>,
     filtered: Memo<Vec<usize>>,
@@ -166,7 +180,7 @@ impl<K: Clone + PartialEq + 'static> ComboboxState<K> {
         let initial = shared
             .value
             .with_untracked(|v| v.as_ref().and_then(|val| shared.options.iter().position(|o| &o.value == val && !o.disabled)))
-            .or_else(|| first_enabled(&shared.options, &(0..shared.options.len()).collect::<Vec<_>>()));
+            .or_else(|| shared.options.iter().position(|item| !item.disabled));
         shared.active.set(initial);
         shared.follow.set(true);
         shared.open.set(true);
@@ -207,7 +221,7 @@ impl<K: Clone + PartialEq + 'static> ComboboxState<K> {
     }
 
     /// 全部选项列表
-    pub fn options(self) -> Vec<SelectOption<K>> {
+    pub fn options(self) -> Rc<[SelectOption<K>]> {
         self.shared.get().options.clone()
     }
 
@@ -244,6 +258,7 @@ impl<K: Clone + PartialEq + 'static> ComboboxState<K> {
     /// 指针悬停时更新高亮项（不触发键盘滚动跟随）
     pub fn set_active(self, index: Option<usize>) {
         let shared = self.shared.get();
+        if index.is_some_and(|i| shared.options.get(i).is_none_or(|o| o.disabled)) { return; }
         shared.follow.set(false);
         shared.active.set(index);
     }
@@ -310,6 +325,7 @@ impl<K: Clone + PartialEq + 'static> ComboboxState<K> {
 
     /// 处理弹窗内的键盘导航（↑↓/Home/End/回车/Esc）；消费按键时返回 `true`
     pub fn handle_key(self, e: &KeyEvent) -> bool {
+        if e.composing || self.is_disabled() { return false; }
         if e.is("Escape") {
             self.close(true);
             return true;
@@ -322,19 +338,7 @@ impl<K: Clone + PartialEq + 'static> ComboboxState<K> {
         }
         let next = {
             let shared = self.shared.get();
-            shared.filtered.with_untracked(|list| {
-                if e.is("ArrowDown") {
-                    Some(next_enabled(&shared.options, list, shared.active.get_untracked(), 1))
-                } else if e.is("ArrowUp") {
-                    Some(next_enabled(&shared.options, list, shared.active.get_untracked(), -1))
-                } else if e.is("Home") {
-                    Some(first_enabled(&shared.options, list))
-                } else if e.is("End") {
-                    Some(last_enabled(&shared.options, list))
-                } else {
-                    None
-                }
-            })
+            shared.filtered.with_untracked(|list| navigate(&shared.options, list, shared.active.get_untracked(), e))
         };
         if let Some(target) = next {
             let shared = self.shared.get();
@@ -490,16 +494,8 @@ impl<K: Clone + PartialEq + 'static> Combobox<K> {
         let query = signal(String::new());
         let active = signal(None::<usize>);
         let follow = signal(false);
-        let opts_for_filter = options.clone();
-        let filtered = memo(move || query.with(|q| filter_options(&opts_for_filter, q)));
-        let opts_for_effect = options.clone();
-        Effect::new(move || {
-            let list = filtered.get();
-            if open.get_untracked() {
-                active.set(first_enabled(&opts_for_effect, &list));
-                follow.set(true);
-            }
-        });
+        let options: Rc<[_]> = options.into();
+        let filtered = filtering(options.clone(), query, open, active, follow);
         let state = ComboboxState {
             shared: crate::Stored::new(ComboboxShared { value, options, open, query, filtered, active, follow, focus: focus.unwrap_or_else(FocusHandle::new), disabled, on_change }),
         };
@@ -682,7 +678,7 @@ element_methods!([K: Clone + PartialEq + 'static] Combobox<K>);
 struct MultiSelectShared<K: 'static> {
     value: Signal<Vec<K>>,
     selected_set: Memo<Rc<HashSet<K>>>,
-    options: Vec<SelectOption<K>>,
+    options: Rc<[SelectOption<K>]>,
     open: Signal<bool>,
     query: Signal<String>,
     filtered: Memo<Vec<usize>>,
@@ -831,7 +827,7 @@ impl<K: Clone + Eq + Hash + 'static> MultiSelectState<K> {
         }
         let shared = self.shared.get();
         shared.query.set(String::new());
-        shared.active.set(first_enabled(&shared.options, &(0..shared.options.len()).collect::<Vec<_>>()));
+        shared.active.set(shared.options.iter().position(|item| !item.disabled));
         shared.follow.set(true);
         shared.open.set(true);
     }
@@ -903,6 +899,7 @@ impl<K: Clone + Eq + Hash + 'static> MultiSelectState<K> {
     /// 指针悬停设置高亮项
     pub fn set_active(self, index: Option<usize>) {
         let shared = self.shared.get();
+        if index.is_some_and(|i| shared.options.get(i).is_none_or(|o| o.disabled)) { return; }
         shared.follow.set(false);
         shared.active.set(index);
     }
@@ -924,6 +921,7 @@ impl<K: Clone + Eq + Hash + 'static> MultiSelectState<K> {
 
     /// 处理弹窗键盘导航（↑↓/Home/End/回车切换选中/Esc 关闭/空搜索退格删最后胶囊）
     pub fn handle_key(self, e: &KeyEvent) -> bool {
+        if e.composing || self.is_disabled() { return false; }
         if e.is("Escape") {
             self.close(true);
             return true;
@@ -939,19 +937,7 @@ impl<K: Clone + Eq + Hash + 'static> MultiSelectState<K> {
         }
         let next = {
             let shared = self.shared.get();
-            shared.filtered.with_untracked(|list| {
-                if e.is("ArrowDown") {
-                    Some(next_enabled(&shared.options, list, shared.active.get_untracked(), 1))
-                } else if e.is("ArrowUp") {
-                    Some(next_enabled(&shared.options, list, shared.active.get_untracked(), -1))
-                } else if e.is("Home") {
-                    Some(first_enabled(&shared.options, list))
-                } else if e.is("End") {
-                    Some(last_enabled(&shared.options, list))
-                } else {
-                    None
-                }
-            })
+            shared.filtered.with_untracked(|list| navigate(&shared.options, list, shared.active.get_untracked(), e))
         };
         if let Some(target) = next {
             let shared = self.shared.get();
@@ -1143,16 +1129,8 @@ impl<K: Clone + Eq + Hash + 'static> MultiSelect<K> {
         let active = signal(None::<usize>);
         let follow = signal(false);
         let selected_set = memo(move || value.with(|v| Rc::new(v.iter().cloned().collect::<HashSet<_>>())));
-        let opts_for_filter = options.clone();
-        let filtered = memo(move || query.with(|q| filter_options(&opts_for_filter, q)));
-        let opts_for_effect = options.clone();
-        Effect::new(move || {
-            let list = filtered.get();
-            if open.get_untracked() {
-                active.set(first_enabled(&opts_for_effect, &list));
-                follow.set(true);
-            }
-        });
+        let options: Rc<[_]> = options.into();
+        let filtered = filtering(options.clone(), query, open, active, follow);
         let state = MultiSelectState {
             shared: crate::Stored::new(MultiSelectShared {
                 value,

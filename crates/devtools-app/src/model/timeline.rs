@@ -2,6 +2,26 @@
 
 use super::*;
 
+/// 在选中帧及其之前的慢帧里反复出现的原因，耗时指整帧，并非该元素独占时间。
+#[derive(Debug, PartialEq)]
+pub struct SlowCause {
+    /// 能定位到的元素。
+    pub node: Option<u64>,
+    /// 元素名称、阶段与属性。
+    pub label: String,
+    /// 出现过该原因的超预算帧数。
+    pub frames: usize,
+    /// 最慢一帧的编号。
+    pub worst: u64,
+    /// 最慢一帧的主线程或渲染线程总耗时（毫秒）。
+    pub ms: f32,
+}
+
+fn offset(all: &VecDeque<(u64, FrameSample)>, n: u64) -> Option<usize> {
+    let i = usize::try_from(n.checked_sub(all.front()?.0)?).ok()?;
+    (all.get(i)?.0 == n).then_some(i)
+}
+
 impl Model {
     // ---- 时间线 ----
 
@@ -297,7 +317,44 @@ impl Model {
 
     /// 选中的帧
     pub fn frame(&self, n: u64) -> Option<FrameSample> {
-        self.frames.with(|all| all.iter().rev().find(|(m, _)| *m == n).map(|(_, f)| f.clone()))
+        self.frames.with(|all| Some(all.get(offset(all, n)?)?.1.clone()))
+    }
+
+    /// 统计到选中帧为止最近 120 帧的慢帧原因。跳过检查器画框，按帧去重。
+    pub fn slow_causes(&self, n: u64) -> Vec<SlowCause> {
+        let budget = self.budget();
+        self.frames.with(|all| {
+            let Some(end) = offset(all, n) else { return Vec::new() };
+            let mut counts = HashMap::<_, SlowCause>::new();
+            for (number, frame) in all.range(end.saturating_sub(119)..=end) {
+                let total = frame_total(frame);
+                if total <= budget || frame.paint.as_ref().is_some_and(|p| p.is_inspector_only()) { continue; }
+                let mut seen = HashSet::new();
+                let mut record = |node, label: &str, stage: &str, reason: &str| {
+                    let key = (node, stage.to_owned(), reason.to_owned());
+                    if !seen.insert(key.clone()) { return; }
+                    let cause = counts.entry(key).or_insert_with(|| SlowCause {
+                        node, label: format!("{stage} · {label} {reason}"), frames: 0, worst: *number, ms: total,
+                    });
+                    cause.frames += 1;
+                    if total > cause.ms { cause.ms = total; cause.worst = *number; }
+                };
+                if let Some(layout) = &frame.layout {
+                    for c in &layout.causes { record(c.node, &c.label, "布局", &c.why); }
+                }
+                if let Some(paint) = &frame.paint {
+                    for c in &paint.causes {
+                        if !c.inspector && !(paint.rebuilt && c.patch) {
+                            record(c.node, &c.label, "重画", c.property.as_deref().unwrap_or(&c.why));
+                        }
+                    }
+                }
+            }
+            let mut rows: Vec<_> = counts.into_values().collect();
+            rows.sort_by(|a,b| b.frames.cmp(&a.frames).then(b.ms.total_cmp(&a.ms)).then(a.label.cmp(&b.label)).then(a.node.cmp(&b.node)));
+            rows.truncate(6);
+            rows
+        })
     }
 
     /// 一段动画
@@ -313,12 +370,19 @@ impl Model {
             _ => None,
         };
         let found = self.frames.with_untracked(|all| {
-            let over: Vec<u64> = all.iter().filter(|(_, f)| frame_total(f) > budget).map(|(n, _)| *n).collect();
+            let over = |(_, f): &&(u64, FrameSample)| frame_total(f) > budget;
             match (current, forward) {
-                (Some(c), true) => over.into_iter().find(|n| *n > c),
-                (Some(c), false) => over.into_iter().rev().find(|n| *n < c),
-                (None, _) => over.last().copied(),
-            }
+                (Some(c), true) => {
+                    let first = all.front()?.0;
+                    let start = c.saturating_add(1).saturating_sub(first).min(all.len() as u64) as usize;
+                    all.range(start..).find(over)
+                }
+                (Some(c), false) => {
+                    let end = c.saturating_sub(all.front()?.0).min(all.len() as u64) as usize;
+                    all.range(..end).rev().find(over)
+                }
+                (None, _) => all.iter().rev().find(over),
+            }.map(|(n, _)| *n)
         });
         if let Some(n) = found {
             self.select(Selection::Frame(n));

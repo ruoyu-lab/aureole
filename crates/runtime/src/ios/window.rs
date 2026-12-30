@@ -141,7 +141,7 @@ pub(super) struct IosHostWindow {
     pub output: RefCell<OutputState>,
     pub background: Option<Color>,
     pub last_external: Cell<u64>,
-    pub suspended: Rc<Cell<bool>>,
+    pub surface: Rc<crate::mobile::MobileSurface>,
     pub view: Retained<AureoleView>,
     pub view_controller: Retained<AureoleViewController>,
     pub ime: Cell<Option<ImeRequest>>,
@@ -169,16 +169,16 @@ impl HostWindow for IosHostWindow {
     }
 
     fn submit(&self, now: f64, frame: Option<RenderFrame>) {
-        if self.suspended.get() {
+        if self.surface.suspended() {
             return;
         }
         let external = render::external_revision();
         let input = self.input_latency.as_ref().and_then(crate::InputLatency::submit);
         match frame {
-            Some(RenderFrame { scene, layers, atlas, caret, .. }) => {
+            Some(RenderFrame { scene, supply, layers, atlas, caret, .. }) => {
                 self.last_external.set(external);
                 self.output().update(scene.as_ref().map(|s| s.list.extended), &self.sender);
-                let _ = self.sender.send(RenderMsg::Frame { scene, layers, atlas, caret, input });
+                let _ = self.sender.send(RenderMsg::Frame { scene, supply, layers, atlas, caret, input });
             }
             None => {
                 self.output().update(None, &self.sender);
@@ -204,7 +204,7 @@ impl HostWindow for IosHostWindow {
         true
     }
 
-    fn set_text_input_state(&self, state: Option<&TextInputState>) {
+    fn set_text_input_state(&self, state: Option<&TextInputState>, _client_changed: bool) {
         self.view.sync_text_input_state(state);
     }
 
@@ -236,12 +236,14 @@ pub(super) struct IosOpenWindow {
     pub scope: Scope,
     pub render_thread: RefCell<Option<JoinHandle<()>>>,
     pub touches: RefCell<TouchTracker>,
-    pub suspended: Rc<Cell<bool>>,
-    pub _ui_window: Retained<UIWindow>,
+    pub surface: Rc<crate::mobile::MobileSurface>,
+    pub scene: crate::mobile::SceneBinding,
+    pub ui_window: Retained<UIWindow>,
     pub view: Retained<AureoleView>,
     pub _keyboard: KeyboardObserver,
     pub present_mode: render::PresentMode,
     pub max_frame_latency: u32,
+    pub max_frame_rate: Cell<Option<f32>>,
 }
 
 impl IosOpenWindow {

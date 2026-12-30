@@ -58,18 +58,23 @@ struct Config {
     on_copy: Option<CopyHandler>,
     image: Option<ImageResolver>,
     copy_button: bool,
+    code_header: bool,
     styles: MarkdownStyles,
     /// 整个 Markdown / CodeBlock 实例共用的惰性语法配色缓存（同一主题下只探测一次，不随代码块重建反复创建临时树）
-    syntax: Memo<[ResolvedSyntax; SYNTAX_COUNT]>,
+    syntax: Option<Memo<[ResolvedSyntax; SYNTAX_COUNT]>>,
 }
 
-fn shared_syntax_memo(code_text_style: &Style) -> Memo<[ResolvedSyntax; SYNTAX_COUNT]> {
-    let base_for_probe = part::CODE_TEXT.style().extend(code_text_style);
+fn shared_syntax_memo(code_text_style: &Style) -> Option<Memo<[ResolvedSyntax; SYNTAX_COUNT]>> {
     let syntax_styles: [Style; SYNTAX_COUNT] = SYNTAX_PARTS.map(|p| p.style());
-    memo(move || {
+    // 没有任何词元样式时按普通代码正文排版，省掉分词和临时探测树。用户改写某个部位会重新启用高亮。
+    if syntax_styles.iter().all(Style::is_empty) {
+        return None;
+    }
+    let base_for_probe = part::CODE_TEXT.style().extend(code_text_style);
+    Some(memo(move || {
         let _ = palette();
         probe_syntax_styles(&base_for_probe, &syntax_styles)
-    })
+    }))
 }
 
 /// Markdown 视图，[`markdown`] 建
@@ -77,6 +82,7 @@ pub struct Markdown {
     source: Prop<String>,
     selectable: bool,
     copy_button: bool,
+    code_header: bool,
     on_link: Option<LinkHandler>,
     on_copy: Option<CopyHandler>,
     image: Option<ImageResolver>,
@@ -100,6 +106,7 @@ pub fn markdown<S: Into<String> + 'static>(source: impl IntoProp<S>) -> Markdown
         source: crate::text_prop(source),
         selectable: true,
         copy_button: true,
+        code_header: true,
         on_link: None,
         on_copy: None,
         image: None,
@@ -118,6 +125,12 @@ impl Markdown {
     /// 是否在围栏代码块顶部显示一键复制按钮（默认 `true`）
     pub fn show_copy_button(mut self, show: bool) -> Self {
         self.copy_button = show;
+        self
+    }
+
+    /// 是否显示代码块顶部写着语言名、放着复制按钮的那一条（默认 `true`）；浮层里地方小，只要代码时关掉
+    pub fn show_code_header(mut self, show: bool) -> Self {
+        self.code_header = show;
         self
     }
 
@@ -219,9 +232,9 @@ impl Markdown {
 
     /// 建成元素。一般不用调用：直接放进 `.child(..)`
     pub fn build(self) -> Element {
-        let Markdown { source, selectable, copy_button, on_link, on_copy, image, styles, after } = self;
+        let Markdown { source, selectable, copy_button, code_header, on_link, on_copy, image, styles, after } = self;
         let syntax = shared_syntax_memo(&styles.code_text);
-        let cfg = Config { on_link, on_copy, image, copy_button, styles, syntax };
+        let cfg = Config { on_link, on_copy, image, copy_button, code_header, styles, syntax };
 
         let mut root = column().style(&part::ROOT.style()).name("markdown").accessibility_role(Role::Document);
         if selectable {
@@ -265,6 +278,7 @@ pub struct CodeBlock {
     lang: Prop<String>,
     source: Prop<String>,
     copy_button: bool,
+    code_header: bool,
     on_copy: Option<CopyHandler>,
     selectable: bool,
     styles: MarkdownStyles,
@@ -283,6 +297,7 @@ pub fn code_block<L: Into<String> + 'static, S: Into<String> + 'static>(lang: im
         lang: crate::text_prop(lang),
         source: crate::text_prop(source),
         copy_button: true,
+        code_header: true,
         on_copy: None,
         selectable: true,
         styles: MarkdownStyles::default(),
@@ -294,6 +309,12 @@ impl CodeBlock {
     /// 是否显示右上角「复制」按钮（默认 `true`）
     pub fn show_copy_button(mut self, show: bool) -> Self {
         self.copy_button = show;
+        self
+    }
+
+    /// 是否显示顶部写着语言名、放着复制按钮的那一条（默认 `true`）；浮层里地方小，只要代码时关掉
+    pub fn show_code_header(mut self, show: bool) -> Self {
+        self.code_header = show;
         self
     }
 
@@ -347,9 +368,9 @@ impl CodeBlock {
 
     /// 建成元素。一般不用调用：直接放进 `.child(..)`
     pub fn build(self) -> Element {
-        let CodeBlock { lang, source, copy_button, on_copy, selectable, styles, after } = self;
+        let CodeBlock { lang, source, copy_button, code_header, on_copy, selectable, styles, after } = self;
         let syntax = shared_syntax_memo(&styles.code_text);
-        let cfg = Rc::new(Config { on_link: None, image: None, on_copy, copy_button, styles, syntax });
+        let cfg = Rc::new(Config { on_link: None, image: None, on_copy, copy_button, code_header, styles, syntax });
         let body = match (lang, source) {
             (Prop::Static(l), Prop::Static(s)) => render_code_block(&l, &s, &cfg),
             (lang, source) => {
@@ -484,7 +505,7 @@ fn render_inline_image(alt: &str, url: &str, cfg: &Config) -> Element {
 fn render_code_block(lang: &str, code: &str, cfg: &Config) -> Element {
     let mut box_el = column().style(&part::CODE_BOX.style()).style(&cfg.styles.code_box).name("markdown:code");
 
-    if !lang.is_empty() || cfg.copy_button {
+    if cfg.code_header && (!lang.is_empty() || cfg.copy_button) {
         let mut header = row().style(&part::CODE_HEADER.style()).style(&cfg.styles.code_header);
         header = if lang.is_empty() {
             header.child(rect().grow(1))
@@ -676,10 +697,12 @@ fn probe_syntax_styles(base: &Style, styles: &[Style; SYNTAX_COUNT]) -> [Resolve
     })
 }
 
-fn render_code_content(lang: &str, code: &str, code_text_style: &Style, resolved: Memo<[ResolvedSyntax; SYNTAX_COUNT]>) -> Element {
+fn render_code_content(lang: &str, code: &str, code_text_style: &Style, resolved: Option<Memo<[ResolvedSyntax; SYNTAX_COUNT]>>) -> Element {
+    let plain = || text(code.to_owned()).style(&part::CODE_TEXT.style()).style(code_text_style).name("markdown:code_text").shrink(0);
+    let Some(resolved) = resolved else { return plain(); };
     let tokens = highlight::highlight(Language::from_fence(lang), code);
     if tokens.is_empty() || matches!(tokens.as_slice(), [tok] if tok.kind == TokenKind::Plain) {
-        return text(code.to_owned()).style(&part::CODE_TEXT.style()).style(code_text_style).name("markdown:code_text").shrink(0);
+        return plain();
     }
     let mut rt = rich_text().style(&part::CODE_TEXT.style()).style(code_text_style).name("markdown:code_text").shrink(0);
     for tok in tokens {
@@ -695,7 +718,7 @@ fn styled_code_span(slice: String, kind: TokenKind, resolved: Memo<[ResolvedSynt
         return seg;
     };
     let seg = seg.color(move || resolved.get()[idx].color).font_weight(move || resolved.get()[idx].weight);
-    if SyntaxTheme::light().style_for(kind).italic { seg.italic(true) } else { seg }
+    if !aureole::theme::is_unstyled() && SyntaxTheme::light().style_for(kind).italic { seg.italic(true) } else { seg }
 }
 
 fn render_blockquote(blocks: &[Block], list_depth: usize, cfg: &Config) -> Element {

@@ -6,7 +6,7 @@ use super::parts;
 use super::{Changes, Flag, Press, Stored, on_activate, on_key_capture, part};
 use aureole_core::{
     Align, Builtin, ChangeSource, Element, FieldChangeEvent, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, KeyEvent, PointerEvent, Prop,
-    PropagationPhase, RangeValue, Role, State, States, Style, VectorPath, View, grid, path, row, text_field,
+    PropagationPhase, RangeValue, Role, State, States, Style, View, grid, path, row, text_field,
 };
 
 /// 数字输入的构建器；[`number_field`] 是整数的简写。
@@ -304,7 +304,7 @@ impl NumberField {
                     if focus.is_focused() { e.prevent_builtin(Builtin::FOCUS); }
                 });
             let el = on_activate(el, move |source| state.step_by(steps, source));
-            let mark = path(VectorPath::svg("")).style(&icon.style());
+            let mark = path(crate::icons::EMPTY.clone()).style(&icon.style());
             part(el, &parts::number::BUTTON.style(), &button, &states).child(mark)
         };
         let field = {

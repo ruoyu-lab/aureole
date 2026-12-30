@@ -2,7 +2,15 @@
 
 use super::parts;
 use super::on_activate;
-use aureole_core::{Element, Role, View, row};
+use aureole_core::{Combinator, CompoundSelector, Element, Role, Selector, Style, StyleSheet, View, row};
+
+thread_local! {
+    // 只给直接的文字子项提供默认值，保留显式多行和自定义内容的排版。
+    static CAPTIONS: StyleSheet = StyleSheet::new().rule(
+        Selector::simple(CompoundSelector::tag("button")).then(Combinator::Child, CompoundSelector::tag("text")),
+        Style::new().max_lines(1).min_width(0),
+    );
+}
 
 /// 按钮：里面放 `content`（文字，或者任何元素；后面还能 `.child(..)` 接着加，横着排、间距 6）。
 /// 返回的就是元素，接着用元素的链式方法：`.on_click(..)`、`.disabled(..)`、`.style(&s)`、`.width(..)`、
@@ -36,5 +44,11 @@ pub fn button(content: impl View) -> Element {
     // 没有部位：悬停、焦点、按下、禁用由样式对象让元素自己记（禁用是元素的 `.disabled(..)`，后面再设也算）
     let el = row().tag_name("button").focusable(true).accessibility_role(Role::Button).style(&parts::button::ROOT.style());
     // 按钮的点击交给使用的人加的 on_click，之后停止传播（外面的可点击元素不再收到）
-    on_activate(el.child(content), |_| {})
+    on_activate(el.child(content.into_element().stylesheet(CAPTIONS.with(Clone::clone))), |_| {})
+}
+
+/// 显示动作标题，随可用条件启用或禁用，点击时执行同一个动作。
+pub fn action_button(action: &aureole_core::Action) -> Element {
+    let (test, run) = (action.clone(), action.clone());
+    button(action.label().to_owned()).disabled(move || !test.is_enabled()).on_click(move || run.run())
 }

@@ -115,15 +115,6 @@ impl CheckboxState {
     }
 }
 
-/// 勾和横线的形状（24 的画布）
-fn check() -> VectorPath {
-    VectorPath::svg("M5 12.5 L10 17 L19 7").view_box(0.0, 0.0, 24.0, 24.0)
-}
-
-fn dash() -> VectorPath {
-    VectorPath::svg("M6 12 H18").view_box(0.0, 0.0, 24.0, 24.0)
-}
-
 /// 方框、单选圆里的记号：位置叠在一起，按"该不该显示"（交给样式对象的勾选状态）显示
 fn mark_path(shape: VectorPath) -> Element {
     path(shape).position(0, 0).size(12, 12).stroke(Stroke::new(3.0).round())
@@ -224,10 +215,10 @@ impl Checkbox {
         let base = disabled.state(press.states(), State::Disabled);
         let on = move || checked.get() || mixed.get();
 
-        let tick = part(mark_path(check()), &parts::checkbox::MARK.style(), &mark, &base.clone().checked(move || checked.get() && !mixed.get()));
+        let tick = part(mark_path(crate::icons::CHECK.clone()), &parts::checkbox::MARK.style(), &mark, &base.clone().checked(move || checked.get() && !mixed.get()));
         let mut marks = rect().size(12, 12).child(tick);
         if !matches!(mixed, Flag::Off) {
-            marks = marks.child(part(mark_path(dash()), &parts::checkbox::MARK.style(), &mark, &base.clone().checked(move || mixed.get())));
+            marks = marks.child(part(mark_path(crate::icons::DASH.clone()), &parts::checkbox::MARK.style(), &mark, &base.clone().checked(move || mixed.get())));
         }
         let square = part(row(), &parts::checkbox::BOX.style(), &indicator, &base.clone().checked(on)).child(marks);
 

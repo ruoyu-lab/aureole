@@ -78,19 +78,51 @@ pub struct Window {
     pub(crate) backdrop: WindowMaterial,
     pub(crate) present_mode: PresentMode,
     pub(crate) max_frame_latency: u32,
+    pub(crate) max_frame_rate: Option<f32>,
     pub(crate) input_latency: Option<crate::InputLatency>,
+}
+
+/// 修整帧率上限：只接受正的有限值，最高 1000Hz
+pub(crate) fn sanitize_frame_rate(fps: f32) -> Option<f32> {
+    (fps.is_finite() && fps > 0.0).then_some(fps.min(1000.0))
 }
 
 /// 关窗口前问一下的处理器
 pub(crate) type OnCloseRequest = Rc<dyn Fn(&CloseRequest)>;
 
-/// 用户请求关闭窗口（点了关闭按钮、按了系统的关闭快捷键），见 [`Window::on_close_request`]
-#[derive(Debug, Default)]
+/// 用户请求关闭窗口的原因，见 [`CloseRequest::reason`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum CloseReason {
+    /// 关闭这个窗口（点了窗口的关闭按钮、按了关闭窗口的快捷键等）
+    Window,
+    /// 退出整个应用（应用菜单里的"退出"、`Cmd+Q`、程序坞里的"退出"、系统注销等）
+    Quit,
+}
+
+/// 用户请求关闭窗口（点了关闭按钮、按了关闭快捷键，或者用户要退出整个应用），见 [`Window::on_close_request`]
+#[derive(Debug)]
 pub struct CloseRequest {
+    reason: CloseReason,
     prevented: Cell<Builtin>,
 }
 
+impl Default for CloseRequest {
+    fn default() -> Self {
+        Self::new(CloseReason::Window)
+    }
+}
+
 impl CloseRequest {
+    pub(crate) fn new(reason: CloseReason) -> Self {
+        Self { reason, prevented: Cell::new(Builtin::empty()) }
+    }
+
+    /// 这次关闭请求的原因：关闭单个窗口（[`CloseReason::Window`]），还是退出整个应用（[`CloseReason::Quit`]）
+    pub fn reason(&self) -> CloseReason {
+        self.reason
+    }
+
     /// 取消内置行为：`Builtin::CLOSE`（或 `Builtin::ALL`）是不关窗口
     pub fn prevent_builtin(&self, builtin: Builtin) {
         self.prevented.set(self.prevented.get() | builtin);
@@ -126,6 +158,7 @@ impl Window {
             backdrop: WindowMaterial::Opaque,
             present_mode: PresentMode::Vsync,
             max_frame_latency: DEFAULT_MAX_FRAME_LATENCY,
+            max_frame_rate: None,
             input_latency: None,
         }
     }
@@ -258,22 +291,46 @@ impl Window {
         self
     }
 
+    /// 限制整个窗口的出帧上限（每秒最多 `fps` 帧）；同时存在开发工具限帧或系统低电量模式时取较小值。
+    /// 输入到达后的第一帧不跳过；运行期可用 [`WindowHandle::set_max_frame_rate`] 动态修改或取消。
+    /// 非正数或非有限值视为不限
+    pub fn max_frame_rate(mut self, fps: f32) -> Self {
+        self.max_frame_rate = sanitize_frame_rate(fps);
+        self
+    }
+
     /// 采集本窗口的输入到呈现延迟。每个窗口单独使用一个 [`crate::InputLatency`]。
     pub fn input_latency(mut self, probe: crate::InputLatency) -> Self {
         self.input_latency = Some(probe);
         self
     }
 
-    /// 用户点关闭按钮时先问一下：调用 `e.prevent_builtin(Builtin::CLOSE)` 就不关（比如有没保存的修改）。
-    /// [`WindowHandle::close`] 不经过这里
+    /// 用户点关闭按钮、从应用菜单或程序坞退出时先问一下：调用 `e.prevent_builtin(Builtin::CLOSE)` 就不关
+    /// （比如有没保存的修改），用 [`CloseRequest::reason`] 区分是关单个窗口（[`CloseReason::Window`]）还是退出整个应用（[`CloseReason::Quit`]）。
+    /// 退出时每个窗口都问，有一个不让关就不退出。[`WindowHandle::close`] 和 [`quit`] 不经过这里
+    ///
+    /// 关窗口时收起来、退出时先问的写法：
     ///
     /// ```no_run
     /// # use aureole::prelude::*;
-    /// # use aureole::{Builtin, CloseRequest};
+    /// # use aureole::{Builtin, CloseReason, CloseRequest};
     /// let dirty = signal(true);
+    /// let asking_quit = signal(false);
     /// Window::new(|| text("编辑器")).on_close_request(move |e: &CloseRequest| {
-    ///     if dirty.get_untracked() {
-    ///         e.prevent_builtin(Builtin::CLOSE);
+    ///     match e.reason() {
+    ///         CloseReason::Window => {
+    ///             // 点关闭按钮时收起来，不关窗口
+    ///             e.prevent_builtin(Builtin::CLOSE);
+    ///             if let Some(w) = current_window() {
+    ///                 w.set_minimized(true);
+    ///             }
+    ///         }
+    ///         CloseReason::Quit if dirty.get_untracked() => {
+    ///             // 退出应用时有未保存修改：先拦下，确认后再调 `aureole::quit()`
+    ///             e.prevent_builtin(Builtin::CLOSE);
+    ///             asking_quit.set(true);
+    ///         }
+    ///         _ => {}
     ///     }
     /// });
     /// ```
@@ -442,6 +499,12 @@ impl WindowHandle {
     /// Windows 上打开窗口时没有设材质的，之后也设不上
     pub fn set_backdrop(self, backdrop: WindowMaterial) {
         request(Request::Backdrop(self, backdrop));
+    }
+
+    /// 动态设置或取消整个窗口的帧率上限（`None` 或非正、非有限值表示不限，回到显示器刷新率）。
+    /// 同时存在开发工具限帧或系统低电量模式时取较小值；输入到达后的第一帧不跳过
+    pub fn set_max_frame_rate(self, fps: Option<f32>) {
+        request(Request::MaxFrameRate(self, fps.and_then(sanitize_frame_rate)));
     }
 
     /// 改系统窗口按钮（macOS 的红绿灯）的位置，见 [`Window::title_bar_controls_position`]
@@ -679,6 +742,13 @@ pub fn quit() {
     wake();
 }
 
+/// 用户要退出（应用菜单里的"退出"、程序坞）：先问每个窗口的 [`Window::on_close_request`]，有一个不让关就不退
+#[cfg(feature = "menus")]
+pub(crate) fn ask_to_quit() {
+    with_registry(|r| r.requests.push(Request::AskQuit));
+    wake();
+}
+
 /// 窗口的响应式状态，信号放在该窗口自己的作用域里，关窗时释放；旧句柄读到关窗那一刻的值（见 `Last`）
 #[derive(Clone, Copy)]
 pub(crate) struct State {
@@ -734,9 +804,14 @@ pub(crate) enum Request {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     AskClose(WindowHandle),
     Quit,
+    /// 用户要退出：每个窗口都让关才退出
+    #[cfg_attr(not(feature = "menus"), allow(dead_code))]
+    AskQuit,
     /// 换窗口的材质
     #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     Backdrop(WindowHandle, WindowMaterial),
+    /// 改窗口的帧率上限
+    MaxFrameRate(WindowHandle, Option<f32>),
     /// 隐藏了的标题栏的度量可能变了（平台通知过来）：重新读
     #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
     TitleBarChanged(WindowHandle),

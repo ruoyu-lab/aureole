@@ -416,203 +416,54 @@ impl SceneOp {
     /// 重放单条操作（`undo == true` 执行逆操作，`undo == false` 执行正操作）
     pub(super) fn apply(&self, s: &mut SceneInner, undo: bool, prebuilt: &[Rebuilt]) {
         match self {
-            Self::AddMesh { id, data, edit_mesh, stream } => {
-                if undo {
-                    s.meshes.remove(id);
-                } else {
-                    let v = s.next_version();
-                    let mut rec = MeshRecord::from_parts(Arc::clone(data), v, edit_mesh.clone());
-                    rec.restore_stream(stream.as_ref());
-                    s.meshes.insert(*id, rec);
-                }
-            }
-            Self::RemoveMesh { id, data, edit_mesh, stream } => {
-                if undo {
-                    let v = s.next_version();
-                    let mut rec = MeshRecord::from_parts(Arc::clone(data), v, edit_mesh.clone());
-                    rec.restore_stream(stream.as_ref());
-                    s.meshes.insert(*id, rec);
-                } else {
-                    s.meshes.remove(id);
-                }
-            }
+            // 资源：增加的逆操作是删掉，删掉的逆操作是放回去
+            Self::AddMesh { id, data, edit_mesh, stream } => put_mesh(s, *id, !undo, data, edit_mesh.as_ref(), stream.as_ref()),
+            Self::RemoveMesh { id, data, edit_mesh, stream } => put_mesh(s, *id, undo, data, edit_mesh.as_ref(), stream.as_ref()),
             Self::MoveVertices { id, before, after } => {
                 if let Some(rec) = s.meshes.get_mut(id) {
-                    (if undo { before } else { after }).apply(rec);
+                    pick(undo, before, after).apply(rec);
                 }
             }
-            Self::ReplaceMesh { id, before_stream, before_data, before_edit, after_data, after_edit, bake } => {
-                let (target_data, target_edit) = if undo { (before_data, before_edit) } else { (after_data, after_edit) };
-                let resolved = match target_data {
-                    Some(d) => Some((target_edit.clone(), Arc::clone(d))),
-                    None => target_edit.as_ref().map(|source| {
-                        let bake = *bake && !undo;
-                        let (edit, data) = prebuilt.iter().find(|(r, _)| r.bake == bake && r.source.same_as(source))
-                            .map(|(_, result)| result.clone())
-                            .unwrap_or_else(|| Rebuild { source: source.clone(), bake }.run());
-                        (Some(edit), data)
-                    }),
-                };
-                if let Some((edit, data)) = resolved {
-                    let v = s.next_version();
-                    if let Some(rec) = s.meshes.get_mut(id) {
-                        rec.data = data;
-                        rec.restore_stream(if undo { before_stream.as_ref() } else { None });
-                        rec.version = v;
-                        rec.partial_writes.clear();
-                        rec.bvh = None;
-                        rec.edit_bvh = None;
-                        rec.evaluation = 0;
-                        rec.deformation = Default::default();
-                        rec.edit_mesh = edit;
-                    }
-                }
-            }
-            Self::UpdateMeshVertices { id, first_vertex, before, after, before_edit } => {
-                let slice = if undo { before } else { after };
-                let v = s.next_version();
-                if let Some(rec) = s.meshes.get_mut(id) {
-                    let end = first_vertex.saturating_add(slice.len());
-                    if end <= rec.data.vertices.len() {
-                        rec.patch_vertices(*first_vertex, slice);
-                        rec.edit_bvh = None;
-                        rec.version = v;
-                        rec.partial_writes.clear();
-                        rec.evaluation = 0;
-                        rec.deformation = Default::default();
-                        rec.edit_mesh = if undo { before_edit.clone() } else { None };
-                    }
-                }
-            }
-            Self::UpdateMeshCustom { id, first_vertex, before_len, before, after } => {
-                let v = s.next_version();
-                if let Some(rec) = s.meshes.get_mut(id) {
-                    let data = Arc::make_mut(&mut rec.data);
-                    if undo {
-                        let end = first_vertex.saturating_add(before.len());
-                        if data.custom.len() < end {
-                            data.custom.resize(end, [0.0; 4]);
-                        }
-                        data.custom[*first_vertex..end].copy_from_slice(before);
-                        data.custom.truncate(*before_len);
-                    } else {
-                        let end = first_vertex.saturating_add(after.len());
-                        if data.custom.len() < end {
-                            data.custom.resize(end, [0.0; 4]);
-                        }
-                        data.custom[*first_vertex..end].copy_from_slice(after);
-                    }
-                    rec.version = v;
-                    rec.partial_writes.clear();
-                }
-            }
-            Self::AddTexture { id, source } => {
-                if undo {
-                    s.textures.remove(id);
-                } else {
-                    let v = s.next_version();
-                    s.textures.insert(*id, TextureRecord::from_source(source.clone(), v));
-                }
-            }
-            Self::RemoveTexture { id, source } => {
-                if undo {
-                    let v = s.next_version();
-                    s.textures.insert(*id, TextureRecord::from_source(source.clone(), v));
-                } else {
-                    s.textures.remove(id);
-                }
-            }
-            Self::AddMaterial { id, mat } => {
-                if undo {
-                    s.materials.remove(id);
-                } else {
-                    let v = s.next_version();
-                    s.materials.insert(*id, MaterialRecord { mat: mat.clone(), version: v });
-                }
-            }
+            Self::ReplaceMesh { .. } => self.replace_mesh(s, undo, prebuilt),
+            Self::UpdateMeshVertices { .. } => self.update_mesh_vertices(s, undo),
+            Self::UpdateMeshCustom { .. } => self.update_mesh_custom(s, undo),
+            Self::AddTexture { id, source } => put_texture(s, *id, !undo, source),
+            Self::RemoveTexture { id, source } => put_texture(s, *id, undo, source),
+            Self::AddMaterial { id, mat } => put_mat(s, *id, !undo, mat),
+            Self::RemoveMaterial { id, mat } => put_mat(s, *id, undo, mat),
             Self::UpdateMaterial { id, before, after } => {
                 let v = s.next_version();
                 if let Some(rec) = s.materials.get_mut(id) {
-                    rec.mat = if undo { before.clone() } else { after.clone() };
+                    rec.mat = pick(undo, before, after).clone();
                     rec.version = v;
                 }
             }
-            Self::RemoveMaterial { id, mat } => {
-                if undo {
-                    let v = s.next_version();
-                    s.materials.insert(*id, MaterialRecord { mat: mat.clone(), version: v });
-                } else {
-                    s.materials.remove(id);
-                }
-            }
-            Self::AddShader { id, source } => {
-                if undo {
-                    s.shaders.remove(id);
-                } else {
-                    let v = s.next_version();
-                    s.shaders.insert(*id, ShaderRecord { source: Arc::clone(source), version: v, gpu_error: None });
-                }
-            }
+            Self::AddShader { id, source } => put_shader(s, *id, !undo, source),
+            Self::RemoveShader { id, source } => put_shader(s, *id, undo, source),
             Self::ReplaceShader { id, before, after } => {
                 let v = s.next_version();
                 if let Some(rec) = s.shaders.get_mut(id) {
-                    rec.source = Arc::clone(if undo { before } else { after });
+                    rec.source = Arc::clone(pick(undo, before, after));
                     rec.version = v;
                     rec.gpu_error = None;
                 }
             }
-            Self::RemoveShader { id, source } => {
-                if undo {
-                    let v = s.next_version();
-                    s.shaders.insert(*id, ShaderRecord { source: Arc::clone(source), version: v, gpu_error: None });
-                } else {
-                    s.shaders.remove(id);
-                }
-            }
-            Self::AddLines { id, data } => {
-                if undo {
-                    s.lines.remove(id);
-                } else {
-                    let v = s.next_version();
-                    s.lines.insert(*id, ShapeRecord { data: Arc::clone(data), version: v });
-                }
-            }
+            Self::AddLines { id, data } => put_lines(s, *id, !undo, data),
+            Self::RemoveLines { id, data } => put_lines(s, *id, undo, data),
             Self::ReplaceLines { id, before, after } => {
                 let v = s.next_version();
                 if let Some(rec) = s.lines.get_mut(id) {
-                    rec.data = Arc::clone(if undo { before } else { after });
+                    rec.data = Arc::clone(pick(undo, before, after));
                     rec.version = v;
                 }
             }
-            Self::RemoveLines { id, data } => {
-                if undo {
-                    let v = s.next_version();
-                    s.lines.insert(*id, ShapeRecord { data: Arc::clone(data), version: v });
-                } else {
-                    s.lines.remove(id);
-                }
-            }
-            Self::AddPoints { id, data } => {
-                if undo {
-                    s.points.remove(id);
-                } else {
-                    let v = s.next_version();
-                    s.points.insert(*id, ShapeRecord { data: Arc::clone(data), version: v });
-                }
-            }
+            Self::AddPoints { id, data } => put_points(s, *id, !undo, data),
+            Self::RemovePoints { id, data } => put_points(s, *id, undo, data),
             Self::ReplacePoints { id, before, after } => {
                 let v = s.next_version();
                 if let Some(rec) = s.points.get_mut(id) {
-                    rec.data = Arc::clone(if undo { before } else { after });
+                    rec.data = Arc::clone(pick(undo, before, after));
                     rec.version = v;
-                }
-            }
-            Self::RemovePoints { id, data } => {
-                if undo {
-                    let v = s.next_version();
-                    s.points.insert(*id, ShapeRecord { data: Arc::clone(data), version: v });
-                } else {
-                    s.points.remove(id);
                 }
             }
             Self::AddSkin { id, skin } => {
@@ -633,42 +484,14 @@ impl SceneOp {
                     s.nodes.insert(*id, (**node).clone());
                 }
             }
-            Self::RemoveNode { id, node, reparented_children, before_selection, before_element_selection } => {
-                if undo {
-                    s.nodes.insert(*id, (**node).clone());
-                    for &cid in reparented_children {
-                        if let Some(child) = s.nodes.get_mut(&cid) {
-                            child.parent = Some(*id);
-                        }
-                    }
-                    s.selection = before_selection.clone();
-                    if let Some(es) = before_element_selection {
-                        s.element_selections.insert(*id, es.clone());
-                    }
-                } else {
-                    s.nodes.remove(id);
-                    for &cid in reparented_children {
-                        if let Some(child) = s.nodes.get_mut(&cid) {
-                            child.parent = node.parent;
-                        }
-                    }
-                    s.selection.retain(|&sel| sel != *id);
-                    s.element_selections.remove(id);
-                    if s.edit_target == Some(*id) {
-                        s.edit_target = None;
-                        s.edit_mode = ElementMode::Object;
-                    }
-                    if s.hover == Some(*id) {
-                        s.hover = None;
-                    }
-                }
-            }
-            Self::SetTransform { id, before_tf, before_anchor, after_tf, after_anchor } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.transform = if undo { *before_tf } else { *after_tf };
-                    node.anchor = if undo { *before_anchor } else { *after_anchor };
-                }
-            }
+            Self::RemoveNode { .. } => self.remove_node(s, undo),
+
+            // 节点的属性
+            Self::SetTransform { id, before_tf, before_anchor, after_tf, after_anchor }
+            | Self::SetNodeAnchor { id, before_anchor, before_tf, after_anchor, after_tf } => edit_node(s, id, |node| {
+                node.transform = *pick(undo, before_tf, after_tf);
+                node.anchor = *pick(undo, before_anchor, after_anchor);
+            }),
             Self::SetTransforms { entries } => {
                 if undo {
                     for d in entries.iter().rev() {
@@ -686,140 +509,271 @@ impl SceneOp {
                     }
                 }
             }
-            Self::SetParent { id, before_parent, before_anchor, after_parent, after_anchor } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.parent = if undo { *before_parent } else { *after_parent };
-                    node.anchor = if undo { *before_anchor } else { *after_anchor };
-                }
-            }
-            Self::SetNodeAnchor { id, before_anchor, before_tf, after_anchor, after_tf } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.anchor = if undo { *before_anchor } else { *after_anchor };
-                    node.transform = if undo { *before_tf } else { *after_tf };
-                }
-            }
-            Self::SetNodeMat { id, before, after } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.mat = if undo { *before } else { *after };
-                }
-            }
-            Self::SetNodeSkin { id, before, after } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.skin = if undo { *before } else { *after };
-                }
-            }
-            Self::SetMorphWeights { id, before, after } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.morph_weights = if undo { before.clone() } else { after.clone() };
-                }
-            }
-            Self::SetVisible { id, before, after } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.visible = if undo { *before } else { *after };
-                }
-            }
-            Self::SetCastShadows { id, before, after } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.cast_shadows = if undo { *before } else { *after };
-                }
-            }
-            Self::SetNodeLods { id, before, after } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.lods = if undo { before.clone() } else { after.clone() };
-                }
-            }
-            Self::SetFrustumCull { id, before, after } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.frustum_cull = if undo { *before } else { *after };
-                }
-            }
-            Self::SetCollidable { id, before, after } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.collidable = if undo { *before } else { *after };
-                }
-            }
-            Self::SetClippable { id, before, after } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.clippable = if undo { *before } else { *after };
-                }
-            }
-            Self::SetInstances { id, before, after } => {
-                if let Some(node) = s.nodes.get_mut(id) {
-                    node.instances = Arc::clone(if undo { before } else { after });
-                }
-            }
+            Self::SetParent { id, before_parent, before_anchor, after_parent, after_anchor } => edit_node(s, id, |node| {
+                node.parent = *pick(undo, before_parent, after_parent);
+                node.anchor = *pick(undo, before_anchor, after_anchor);
+            }),
+            Self::SetNodeMat { id, before, after } => edit_node(s, id, |node| node.mat = *pick(undo, before, after)),
+            Self::SetNodeSkin { id, before, after } => edit_node(s, id, |node| node.skin = *pick(undo, before, after)),
+            Self::SetMorphWeights { id, before, after } => edit_node(s, id, |node| node.morph_weights = pick(undo, before, after).clone()),
+            Self::SetVisible { id, before, after } => edit_node(s, id, |node| node.visible = *pick(undo, before, after)),
+            Self::SetCastShadows { id, before, after } => edit_node(s, id, |node| node.cast_shadows = *pick(undo, before, after)),
+            Self::SetNodeLods { id, before, after } => edit_node(s, id, |node| node.lods = pick(undo, before, after).clone()),
+            Self::SetFrustumCull { id, before, after } => edit_node(s, id, |node| node.frustum_cull = *pick(undo, before, after)),
+            Self::SetCollidable { id, before, after } => edit_node(s, id, |node| node.collidable = *pick(undo, before, after)),
+            Self::SetClippable { id, before, after } => edit_node(s, id, |node| node.clippable = *pick(undo, before, after)),
+            Self::SetInstances { id, before, after } => edit_node(s, id, |node| node.instances = Arc::clone(pick(undo, before, after))),
             Self::SetLineStyle { id, before, after } => {
                 if let Some((_, cur)) = s.nodes.get_mut(id).and_then(|n| n.lines.as_mut()) {
-                    *cur = if undo { *before } else { *after };
+                    *cur = *pick(undo, before, after);
                 }
             }
             Self::SetPointStyle { id, before, after } => {
                 if let Some((_, cur)) = s.nodes.get_mut(id).and_then(|n| n.points.as_mut()) {
-                    *cur = if undo { *before } else { *after };
+                    *cur = *pick(undo, before, after);
                 }
             }
-            Self::SetOrigin {
-                before_origin,
-                after_origin,
-                before_nodes,
-                after_nodes,
-                before_points,
-                after_points,
-                before_spots,
-                after_spots,
-                before_clips,
-                after_clips,
-                before_box,
-                after_box,
-            } => {
-                let origin = if undo { *before_origin } else { *after_origin };
-                let shift = (origin - s.origin).as_vec3();
-                for rec in s.instance_batches.values_mut() {
-                    rec.batch.transforms.shift(shift);
-                }
-                s.origin = origin;
-                let nodes = if undo { before_nodes } else { after_nodes };
-                for &(nid, pos) in nodes {
-                    if let Some(n) = s.nodes.get_mut(&nid) {
-                        n.transform.translation = pos;
-                    }
-                }
-                let pts = if undo { before_points } else { after_points };
-                for (l, &p) in s.point_lights.iter_mut().zip(pts) {
-                    l.position = p;
-                }
-                let spts = if undo { before_spots } else { after_spots };
-                for (l, &p) in s.spot_lights.iter_mut().zip(spts) {
-                    l.position = p;
-                }
-                s.clip_planes = if undo { before_clips.clone() } else { after_clips.clone() };
-                s.clip_box = if undo { *before_box } else { *after_box };
-            }
-            Self::SetAutoOrigin { before, after } => s.auto_origin = if undo { *before } else { *after },
-            Self::SetClipPlanes { before, after } => s.clip_planes = if undo { before.clone() } else { after.clone() },
-            Self::SetClipBox { before, after } => s.clip_box = if undo { *before } else { *after },
-            Self::SetSelection { before, after } => s.selection = if undo { before.clone() } else { after.clone() },
+
+            // 场景自己的
+            Self::SetOrigin { .. } => self.set_origin(s, undo),
+            Self::SetAutoOrigin { before, after } => s.auto_origin = *pick(undo, before, after),
+            Self::SetClipPlanes { before, after } => s.clip_planes = pick(undo, before, after).clone(),
+            Self::SetClipBox { before, after } => s.clip_box = *pick(undo, before, after),
+            Self::SetSelection { before, after } => s.selection = pick(undo, before, after).clone(),
             Self::SetElementSelection { node, before, after } => {
-                let target = if undo { before } else { after };
+                let target = pick(undo, before, after);
                 if target.is_empty() {
                     s.element_selections.remove(node);
                 } else {
                     s.element_selections.insert(*node, target.clone());
                 }
             }
-            Self::SetSelectionStyle { before, after } => s.selection_style = if undo { *before } else { *after },
+            Self::SetSelectionStyle { before, after } => s.selection_style = *pick(undo, before, after),
             Self::SetEnvironment { before, after, rebuild_env } => {
-                s.environment = if undo { (**before).clone() } else { (**after).clone() };
+                s.environment = (**pick(undo, before, after)).clone();
                 if *rebuild_env {
                     s.env_version += 1;
                 }
             }
-            Self::SetDirectionalLight { before, after } => s.directional_light = if undo { *before } else { *after },
-            Self::SetPointLights { before, after } => s.point_lights = if undo { before.clone() } else { after.clone() },
-            Self::SetSpotLights { before, after } => s.spot_lights = if undo { before.clone() } else { after.clone() },
-            Self::SetGrid { before, after } => s.grid = if undo { *before } else { *after },
-            Self::SetShadingMode { before, after } => s.shading = if undo { *before } else { *after },
+            Self::SetDirectionalLight { before, after } => s.directional_light = *pick(undo, before, after),
+            Self::SetPointLights { before, after } => s.point_lights = pick(undo, before, after).clone(),
+            Self::SetSpotLights { before, after } => s.spot_lights = pick(undo, before, after).clone(),
+            Self::SetGrid { before, after } => s.grid = *pick(undo, before, after),
+            Self::SetShadingMode { before, after } => s.shading = *pick(undo, before, after),
         }
+    }
+
+    /// 换掉整个网格；大网格没存三角数据，用锁外先算好的，没有才当场从 `EditMesh` 重建
+    fn replace_mesh(&self, s: &mut SceneInner, undo: bool, prebuilt: &[Rebuilt]) {
+        let Self::ReplaceMesh { id, before_stream, before_data, before_edit, after_data, after_edit, bake } = self else { return };
+        let (target_data, target_edit) = if undo { (before_data, before_edit) } else { (after_data, after_edit) };
+        let resolved = match target_data {
+            Some(d) => Some((target_edit.clone(), Arc::clone(d))),
+            None => target_edit.as_ref().map(|source| {
+                let bake = *bake && !undo;
+                let (edit, data) = prebuilt.iter().find(|(r, _)| r.bake == bake && r.source.same_as(source))
+                    .map(|(_, result)| result.clone())
+                    .unwrap_or_else(|| Rebuild { source: source.clone(), bake }.run());
+                (Some(edit), data)
+            }),
+        };
+        if let Some((edit, data)) = resolved {
+            let v = s.next_version();
+            if let Some(rec) = s.meshes.get_mut(id) {
+                rec.data = data;
+                rec.restore_stream(if undo { before_stream.as_ref() } else { None });
+                rec.version = v;
+                rec.partial_writes.clear();
+                rec.bvh = None;
+                rec.edit_bvh = None;
+                rec.evaluation = 0;
+                rec.deformation = Default::default();
+                rec.edit_mesh = edit;
+            }
+        }
+    }
+
+    /// 改回或重做一段顶点
+    fn update_mesh_vertices(&self, s: &mut SceneInner, undo: bool) {
+        let Self::UpdateMeshVertices { id, first_vertex, before, after, before_edit } = self else { return };
+        let slice = if undo { before } else { after };
+        let v = s.next_version();
+        if let Some(rec) = s.meshes.get_mut(id) {
+            let end = first_vertex.saturating_add(slice.len());
+            if end <= rec.data.vertices.len() {
+                rec.patch_vertices(*first_vertex, slice);
+                rec.edit_bvh = None;
+                rec.version = v;
+                rec.partial_writes.clear();
+                rec.evaluation = 0;
+                rec.deformation = Default::default();
+                rec.edit_mesh = if undo { before_edit.clone() } else { None };
+            }
+        }
+    }
+
+    /// 改回或重做一段自定义顶点数据；撤销时恢复到原来的长度
+    fn update_mesh_custom(&self, s: &mut SceneInner, undo: bool) {
+        let Self::UpdateMeshCustom { id, first_vertex, before_len, before, after } = self else { return };
+        let v = s.next_version();
+        if let Some(rec) = s.meshes.get_mut(id) {
+            let data = Arc::make_mut(&mut rec.data);
+            if undo {
+                let end = first_vertex.saturating_add(before.len());
+                if data.custom.len() < end {
+                    data.custom.resize(end, [0.0; 4]);
+                }
+                data.custom[*first_vertex..end].copy_from_slice(before);
+                data.custom.truncate(*before_len);
+            } else {
+                let end = first_vertex.saturating_add(after.len());
+                if data.custom.len() < end {
+                    data.custom.resize(end, [0.0; 4]);
+                }
+                data.custom[*first_vertex..end].copy_from_slice(after);
+            }
+            rec.version = v;
+            rec.partial_writes.clear();
+        }
+    }
+
+    /// 删掉节点，孩子接到它的父节点上；撤销时连同孩子、选中一起还原
+    fn remove_node(&self, s: &mut SceneInner, undo: bool) {
+        let Self::RemoveNode { id, node, reparented_children, before_selection, before_element_selection } = self else { return };
+        if undo {
+            s.nodes.insert(*id, (**node).clone());
+            for &cid in reparented_children {
+                if let Some(child) = s.nodes.get_mut(&cid) {
+                    child.parent = Some(*id);
+                }
+            }
+            s.selection = before_selection.clone();
+            if let Some(es) = before_element_selection {
+                s.element_selections.insert(*id, es.clone());
+            }
+        } else {
+            s.nodes.remove(id);
+            for &cid in reparented_children {
+                if let Some(child) = s.nodes.get_mut(&cid) {
+                    child.parent = node.parent;
+                }
+            }
+            s.selection.retain(|&sel| sel != *id);
+            s.element_selections.remove(id);
+            if s.edit_target == Some(*id) {
+                s.edit_target = None;
+                s.edit_mode = ElementMode::Object;
+            }
+            if s.hover == Some(*id) {
+                s.hover = None;
+            }
+        }
+    }
+
+    /// 换场景原点，跟着平移过的东西一起换
+    fn set_origin(&self, s: &mut SceneInner, undo: bool) {
+        let Self::SetOrigin {
+        before_origin,
+        after_origin,
+        before_nodes,
+        after_nodes,
+        before_points,
+        after_points,
+        before_spots,
+        after_spots,
+        before_clips,
+        after_clips,
+        before_box,
+        after_box,
+    } = self else { return };
+        let origin = if undo { *before_origin } else { *after_origin };
+        let shift = (origin - s.origin).as_vec3();
+        for rec in s.instance_batches.values_mut() {
+            rec.batch.transforms.shift(shift);
+        }
+        s.origin = origin;
+        let nodes = if undo { before_nodes } else { after_nodes };
+        for &(nid, pos) in nodes {
+            if let Some(n) = s.nodes.get_mut(&nid) {
+                n.transform.translation = pos;
+            }
+        }
+        let pts = if undo { before_points } else { after_points };
+        for (l, &p) in s.point_lights.iter_mut().zip(pts) {
+            l.position = p;
+        }
+        let spts = if undo { before_spots } else { after_spots };
+        for (l, &p) in s.spot_lights.iter_mut().zip(spts) {
+            l.position = p;
+        }
+        s.clip_planes = if undo { before_clips.clone() } else { after_clips.clone() };
+        s.clip_box = if undo { *before_box } else { *after_box };
+    }
+}
+
+fn pick<'t, T>(undo: bool, before: &'t T, after: &'t T) -> &'t T {
+    if undo { before } else { after }
+}
+
+fn edit_node(s: &mut SceneInner, id: &NodeId, edit: impl FnOnce(&mut Node3D)) {
+    if let Some(node) = s.nodes.get_mut(id) {
+        edit(node);
+    }
+}
+
+fn put_mesh(s: &mut SceneInner, id: MeshId, present: bool, data: &Arc<MeshData>, edit_mesh: Option<&EditSource>, stream: Option<&MeshStream>) {
+    if present {
+        let v = s.next_version();
+        let mut rec = MeshRecord::from_parts(Arc::clone(data), v, edit_mesh.cloned());
+        rec.restore_stream(stream);
+        s.meshes.insert(id, rec);
+    } else {
+        s.meshes.remove(&id);
+    }
+}
+
+fn put_texture(s: &mut SceneInner, id: TextureId, present: bool, source: &TextureSource) {
+    if present {
+        let v = s.next_version();
+        s.textures.insert(id, TextureRecord::from_source(source.clone(), v));
+    } else {
+        s.textures.remove(&id);
+    }
+}
+
+fn put_mat(s: &mut SceneInner, id: MaterialId, present: bool, mat: &Material3D) {
+    if present {
+        let v = s.next_version();
+        s.materials.insert(id, MaterialRecord { mat: mat.clone(), version: v });
+    } else {
+        s.materials.remove(&id);
+    }
+}
+
+fn put_shader(s: &mut SceneInner, id: ShaderId, present: bool, source: &Arc<str>) {
+    if present {
+        let v = s.next_version();
+        s.shaders.insert(id, ShaderRecord { source: Arc::clone(source), version: v, gpu_error: None });
+    } else {
+        s.shaders.remove(&id);
+    }
+}
+
+fn put_lines(s: &mut SceneInner, id: LinesId, present: bool, data: &Arc<LineSet>) {
+    if present {
+        let v = s.next_version();
+        s.lines.insert(id, ShapeRecord { data: Arc::clone(data), version: v });
+    } else {
+        s.lines.remove(&id);
+    }
+}
+
+fn put_points(s: &mut SceneInner, id: PointsId, present: bool, data: &Arc<PointSet>) {
+    if present {
+        let v = s.next_version();
+        s.points.insert(id, ShapeRecord { data: Arc::clone(data), version: v });
+    } else {
+        s.points.remove(&id);
     }
 }
 

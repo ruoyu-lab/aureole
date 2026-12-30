@@ -29,4 +29,12 @@ impl Element {
         self.interaction().measure.push(rect);
         self
     }
+
+    /// 每帧把元素此刻画在窗口里的位置写进 `rect`，变了才写。和 [`Self::report_bounds`] 不同，算上滚动偏移和变换
+    /// （转过的元素给外接矩形），用来在界面上面另画一层跟着元素走的东西，比如圈出一个控件。
+    /// 被滚动视口裁掉的部分也算在内。
+    pub fn report_window_bounds(mut self, rect: Signal<Rect>) -> Self {
+        self.interaction().window_measure.push(rect);
+        self
+    }
 }

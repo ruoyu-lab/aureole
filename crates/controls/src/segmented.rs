@@ -20,11 +20,11 @@ use aureole_core::{
 /// enum View { List, Grid, Map }
 /// let view = signal(View::List);
 /// Segmented::new(view).option(View::List, "列表").option(View::Grid, "网格").option(View::Map, "地图");
-/// // 选中的底块换项时滑过去；每段一样宽（整条给了宽度时）
-/// segmented(view, [(View::List, "列表"), (View::Grid, "网格")]).sliding(true).width(240).item_style(&Style::new().grow(1));
+/// // 选中的底块换项时滑过去；每段都按同一基准分配宽度
+/// segmented(view, [(View::List, "列表"), (View::Grid, "网格")]).sliding(true).width(240).item_style(&Style::new().basis(0));
 /// ```
 ///
-/// 部位：整条（`.style`，浅灰的底、四周留 2 的空）、每一段（[`Segmented::item_style`]，按文字的宽度）、
+/// 部位：整条（`.style`，浅灰的底、四周留 2 的空）、每一段（[`Segmented::item_style`]，按文字取自然宽度，余宽均分）、
 /// 垫在选中那段下面的底块（[`Segmented::indicator_style`]，白底细线框，铺满那一段）。
 /// 状态：每一段有自己的悬停、按下，整条的焦点、禁用，勾选是"这一段是选中的"。
 ///

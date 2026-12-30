@@ -1,8 +1,8 @@
-//! 表格剪贴板。制表符分列，换行分行，带分隔符或引号的字段使用双引号转义。
+//! 表格剪贴板和 CSV。使用调用方选择的分隔符分列，换行分行，带分隔符或引号的字段使用双引号转义。
 use super::TableError;
 
-pub(super) fn field(out: &mut String, value: &str) {
-    if value.contains(['\t', '\n', '\r', '"']) {
+pub(crate) fn field(delimiter: char, out: &mut String, value: &str) {
+    if value.contains([delimiter, '\n', '\r', '"']) {
         out.push('"');
         for c in value.chars() {
             if c == '"' {
@@ -16,7 +16,7 @@ pub(super) fn field(out: &mut String, value: &str) {
     }
 }
 
-pub(super) fn parse(text: &str, height: usize, width: usize) -> Result<Vec<Vec<String>>, TableError> {
+pub(crate) fn parse(delimiter: char, text: &str, height: usize, width: usize) -> Result<Vec<Vec<String>>, TableError> {
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut chars = text.chars().peekable();
@@ -34,13 +34,13 @@ pub(super) fn parse(text: &str, height: usize, width: usize) -> Result<Vec<Vec<S
                 }
             }
         } else {
-            while let Some(c) = chars.next_if(|c| !matches!(c, '\r' | '\n' | '\t')) {
+            while let Some(c) = chars.next_if(|c| *c != delimiter && !matches!(c, '\r' | '\n')) {
                 value.push(c);
             }
         }
         row.push(value);
         match chars.next() {
-            Some('\t') => continue,
+            Some(c) if c == delimiter => continue,
             Some('\r') => { chars.next_if_eq(&'\n'); }
             Some('\n') | None => {}
             _ => return Err(TableError::InvalidText),

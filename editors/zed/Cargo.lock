@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "aureole-zed"
-version = "0.0.1-beta.8"
+version = "0.0.1-beta.9"
 dependencies = [
  "zed_extension_api",
 ]

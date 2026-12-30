@@ -234,7 +234,7 @@ impl Runtime {
     }
 
     /// 正在重新计算的节点这一次是谁引起的：顺着标记的记录往上走到最初写的那个信号
-    fn cause_of(&self, id: NodeId) -> Option<Cause> {
+    pub(crate) fn cause_of(&self, id: NodeId) -> Option<Cause> {
         let records = self.records();
         let metas = records.meta.borrow();
         let mut links = Vec::new();
@@ -263,6 +263,7 @@ impl Runtime {
         let records = self.records();
         if let Some(meta) = records.meta.borrow_mut().get_mut(id) {
             meta.runs += 1;
+            bump(records);
         }
     }
 
@@ -362,6 +363,48 @@ pub fn nodes() -> Vec<NodeInfo> {
     with_runtime(|rt| {
         let ids: Vec<NodeId> = rt.records().meta.borrow().keys().collect();
         ids.into_iter().filter_map(|id| rt.info(id, false)).collect()
+    })
+}
+
+/// 先按创建位置和绑定过滤，再格式化最多 `limit` 项。第二个返回值包含被过滤的节点。
+/// 过滤函数在读取元数据时执行，应当是纯函数。
+pub fn filtered_nodes(limit: usize, mut include: impl FnMut(&Location<'static>, Option<Label>) -> bool) -> (Vec<NodeInfo>, usize) {
+    with_runtime(|rt| {
+        let metas = rt.records().meta.borrow();
+        let total = metas.keys().count();
+        let ids = metas.iter().filter(|(_, m)| include(m.location, m.label)).take(limit).map(|(id, _)| id).collect::<Vec<_>>();
+        drop(metas);
+        (ids.into_iter().filter_map(|id| rt.info(id, false)).collect(), total)
+    })
+}
+
+/// 依赖图节点，不读取或格式化信号的值。
+pub fn description(id: u64) -> Option<(NodeKind, &'static Location<'static>, Option<Label>)> {
+    with_runtime(|rt| rt.records().meta.borrow().get(node_id(id)).map(|m| (m.kind, m.location, m.label)))
+}
+
+/// 逐层查找上游或下游的边。返回（父节点、相邻节点、深度）及是否截断。
+/// 叶子之外的节点只展开一次，保留汇合到同一节点的多条边。
+pub fn dependency_edges(id: u64, downstream: bool, depth: u8, limit: usize) -> (Vec<(u64, u64, u8)>, bool) {
+    use std::collections::{HashSet, VecDeque};
+    with_runtime(|rt| {
+        let mut seen = HashSet::from([id]);
+        let mut queue = VecDeque::from([(id, 0u8)]);
+        let mut edges = Vec::new();
+        while let Some((parent, level)) = queue.pop_front() {
+            let ids = rt.neighbors(node_id(parent), downstream, limit.saturating_sub(edges.len()).saturating_add(1));
+            if level == depth {
+                if !ids.is_empty() { return (edges, true); }
+                continue;
+            }
+            for next in ids {
+                if edges.len() == limit { return (edges, true); }
+                let next = raw(next);
+                edges.push((parent, next, level + 1));
+                if seen.insert(next) { queue.push_back((next, level + 1)); }
+            }
+        }
+        (edges, false)
     })
 }
 

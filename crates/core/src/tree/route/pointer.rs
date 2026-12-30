@@ -292,7 +292,8 @@ fn press(tree: &TreeRef, button: MouseButton) {
 pub(super) fn focus_and_select(tree: &TreeRef, prevented: Builtin, clicks: u32) {
     let callbacks = {
         let mut t = tree.borrow_mut();
-        let (target, callbacks) = if prevented.contains(Builtin::FOCUS) { (t.router.focused(), Vec::new()) } else { t.focus_on_press() };
+        // 不拿焦点时，按在已经有焦点的文字上照样选字；按在别处不碰它的插入点和选区
+        let (target, callbacks) = if prevented.contains(Builtin::FOCUS) { (t.focus_target_under_pointer(), Vec::new()) } else { t.focus_on_press() };
         t.press_link();
         let target = target.filter(|&id| t.is_text(id) && t.router.focused() == Some(id) && !prevented.contains(Builtin::TEXT_SELECT));
         if let (Some(id), Some(point)) = (target, t.router.pointer()) {

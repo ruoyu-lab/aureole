@@ -318,6 +318,16 @@ pub trait IntoProp<T> {
     /// 转成属性值
     fn into_prop(self) -> Prop<T>;
 
+    /// 设计变量可能比提供它的组件活得久。只有直接绑定的信号和派生值需要处理失效句柄。
+    #[doc(hidden)]
+    fn into_token_prop(self) -> Prop<Option<T>>
+    where
+        Self: Sized,
+        T: 'static,
+    {
+        self.into_prop().map(Some)
+    }
+
     /// 按需读取。直接传入的闭包和信号不需要额外装箱。
     #[doc(hidden)]
     fn into_reader(self) -> impl Fn() -> T + 'static
@@ -351,6 +361,10 @@ impl<T: 'static, F: Fn() -> T + 'static> IntoProp<T> for F {
         Prop::Dynamic(Box::new(self))
     }
 
+    fn into_token_prop(self) -> Prop<Option<T>> {
+        Prop::Dynamic(Box::new(move || Some(self())))
+    }
+
     fn into_reader(self) -> impl Fn() -> T + 'static {
         self
     }
@@ -365,6 +379,10 @@ impl<T: Clone + 'static> IntoProp<T> for Signal<T> {
         Prop::Dynamic(Box::new(move || self.get()))
     }
 
+    fn into_token_prop(self) -> Prop<Option<T>> {
+        Prop::Dynamic(Box::new(move || self.try_get()))
+    }
+
     fn into_reader(self) -> impl Fn() -> T + 'static {
         move || self.get()
     }
@@ -377,6 +395,10 @@ impl<T: Clone + 'static> IntoProp<T> for Signal<T> {
 impl<T: Clone + PartialEq + 'static> IntoProp<T> for Memo<T> {
     fn into_prop(self) -> Prop<T> {
         Prop::Dynamic(Box::new(move || self.get()))
+    }
+
+    fn into_token_prop(self) -> Prop<Option<T>> {
+        Prop::Dynamic(Box::new(move || self.try_get()))
     }
 
     fn into_reader(self) -> impl Fn() -> T + 'static {

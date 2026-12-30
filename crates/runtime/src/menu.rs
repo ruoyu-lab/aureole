@@ -119,22 +119,29 @@ impl Submenu {
 /// 菜单项
 pub struct MenuItem {
     pub(crate) text: Prop<String>,
-    pub(crate) shortcut: Option<String>,
+    pub(crate) shortcut: Option<Prop<String>>,
     pub(crate) disabled: Option<Prop<bool>>,
     pub(crate) checked: Option<Signal<bool>>,
     pub(crate) on_click: Option<Rc<dyn Fn()>>,
 }
 
 impl MenuItem {
+    /// 用共享动作建立菜单项。键位由窗口键位表处理，以便输入控件优先使用编辑键。
+    pub fn action(action: &aureole_core::Action) -> Self {
+        let (test, run) = (action.clone(), action.clone());
+        Self::new(action.label().to_owned()).disabled(move || !test.is_enabled()).on_click(move || run.run())
+    }
+
     /// 文字可以绑定信号
     pub fn new<S: Into<String> + 'static>(text: impl IntoProp<S>) -> Self {
         Self { text: text.into_prop().map(S::into), shortcut: None, disabled: None, checked: None, on_click: None }
     }
 
     /// 快捷键，例如 `"CmdOrCtrl+N"`、`"Shift+CmdOrCtrl+S"`、`"Alt+F4"`。
-    /// 菜单的快捷键先于窗口收到按键：不要占用输入框要用的 `CmdOrCtrl+C/V/X/A/Z`
-    pub fn shortcut(mut self, shortcut: impl Into<String>) -> Self {
-        self.shortcut = Some(shortcut.into());
+    /// 菜单的快捷键先于窗口收到按键：不要占用输入框要用的 `CmdOrCtrl+C/V/X/A/Z`。
+    /// 能绑定信号（让用户自己改快捷键的应用），空的是没有快捷键
+    pub fn shortcut<S: Into<String> + 'static>(mut self, shortcut: impl IntoProp<S>) -> Self {
+        self.shortcut = Some(shortcut.into_prop().map(S::into));
         self
     }
 
@@ -328,12 +335,12 @@ fn install_menu_bar(menu: Menu, app_name: &str, main: &MainThreadSender) -> bool
     let entries = model(menu.entries, &mut bindings);
     // Windows 的菜单栏长在窗口里，系统只翻译落在挂着它的窗口里的快捷键：没挂菜单栏的窗口（隐藏了标题栏、无边框）里
     // 照样要起作用，另外登记成全应用的快捷键（挂着菜单栏的窗口里按键先被系统翻译掉，不会触发两次）
-    let shortcuts = if cfg!(target_os = "windows") { shortcuts_of(&entries) } else { Vec::new() };
+    let shortcuts = if cfg!(target_os = "windows") { shortcuts_of(&entries, &bindings) } else { Vec::new() };
     match service.set_menu_bar(MenuModel { entries }, app_name, forward(main)) {
         Ok(()) => {
             bind(bindings, move |id, update| service.update_item(id, update));
             for (chord, id) in shortcuts {
-                aureole_core::shortcut(&chord, move || {
+                follow_shortcut(chord, move || {
                     if !is_disabled(id) {
                         dispatch_menu(id);
                     }
@@ -406,6 +413,29 @@ enum Binding {
     Text(MenuItemId, Box<dyn Fn() -> String>),
     Disabled(MenuItemId, Box<dyn Fn() -> bool>),
     Checked(MenuItemId, Signal<bool>),
+    Shortcut(MenuItemId, Rc<dyn Fn() -> String>),
+}
+
+/// 登记成全应用的快捷键；绑定了信号的跟着换
+fn follow_shortcut(chord: Prop<String>, run: impl Fn() + 'static) {
+    let run = Rc::new(run);
+    let register = move |chord: &str| {
+        let run = run.clone();
+        (!chord.is_empty()).then(|| aureole_core::shortcut(chord, move || run()))
+    };
+    match chord {
+        Prop::Static(chord) => drop(register(&chord)),
+        Prop::Dynamic(f) => {
+            let now = Cell::new(None::<aureole_core::Shortcut>);
+            Effect::new(move || {
+                let chord = f();
+                if let Some(old) = now.take() {
+                    old.cancel();
+                }
+                now.set(register(&chord));
+            });
+        }
+    }
 }
 
 thread_local! {
@@ -429,13 +459,22 @@ fn is_disabled(id: MenuItemId) -> bool {
 }
 
 /// 菜单模型里带快捷键的菜单项：快捷键的写法和编号
-fn shortcuts_of(entries: &[MenuEntry]) -> Vec<(String, MenuItemId)> {
+fn shortcuts_of(entries: &[MenuEntry], bindings: &[Binding]) -> Vec<(Prop<String>, MenuItemId)> {
+    let bound = |id: MenuItemId| {
+        bindings.iter().find_map(|b| match b {
+            Binding::Shortcut(one, f) if *one == id => {
+                let f = f.clone();
+                Some(Prop::Dynamic(Box::new(move || f()) as Box<dyn Fn() -> String>))
+            }
+            _ => None,
+        })
+    };
     let mut out = Vec::new();
     for entry in entries {
         match entry {
             MenuEntry::Separator => {}
-            MenuEntry::Submenu(submenu) => out.extend(shortcuts_of(&submenu.entries)),
-            MenuEntry::Item(item) => out.extend(item.shortcut.clone().map(|chord| (chord, item.id))),
+            MenuEntry::Submenu(submenu) => out.extend(shortcuts_of(&submenu.entries, bindings)),
+            MenuEntry::Item(item) => out.extend(bound(item.id).or_else(|| item.shortcut.clone().map(Prop::Static)).map(|chord| (chord, item.id))),
         }
     }
     out
@@ -484,9 +523,20 @@ fn model(entries: Vec<Entry>, bindings: &mut Vec<Binding>) -> Vec<MenuEntry> {
                     bindings.push(Binding::Checked(id, signal));
                     reactive::untracked(|| signal.get())
                 });
+                let shortcut = match item.shortcut {
+                    None => None,
+                    Some(Prop::Static(shortcut)) => Some(shortcut),
+                    Some(Prop::Dynamic(f)) => {
+                        let f: Rc<dyn Fn() -> String> = Rc::from(f);
+                        let shortcut = reactive::untracked(|| f());
+                        bindings.push(Binding::Shortcut(id, f));
+                        Some(shortcut)
+                    }
+                };
+                let shortcut = shortcut.filter(|s| !s.is_empty());
                 let (signal, on_click) = (item.checked, item.on_click);
                 register(id, Scope::current(), move || click(signal, on_click.as_deref()));
-                MenuEntry::Item(MenuItemModel { id, text, shortcut: item.shortcut, disabled, checked })
+                MenuEntry::Item(MenuItemModel { id, text, shortcut, disabled, checked })
             }
         })
         .collect()
@@ -507,6 +557,7 @@ fn bind(bindings: Vec<Binding>, update: impl Fn(MenuItemId, MenuItemUpdate) -> R
             Binding::Checked(id, signal) => {
                 Effect::new(move || change(id, MenuItemUpdate { checked: Some(signal.get()), ..Default::default() }))
             }
+            Binding::Shortcut(id, f) => Effect::new(move || change(id, MenuItemUpdate { shortcut: Some(f()), ..Default::default() })),
         };
     }
 }
@@ -525,7 +576,7 @@ fn bind_shortcuts(entries: Vec<Entry>) {
                     Some(Prop::Dynamic(f)) => Rc::from(f),
                 };
                 let (checked, on_click) = (item.checked, item.on_click);
-                aureole_core::shortcut(&chord, move || {
+                follow_shortcut(chord, move || {
                     if !reactive::untracked(|| disabled()) {
                         click(checked, on_click.as_deref());
                     }
@@ -577,10 +628,10 @@ fn register_tray(handler: Rc<dyn Fn()>, scope: Option<Scope>) {
     HANDLERS.with(|h| h.borrow_mut().tray = Some((handler, scope)));
 }
 
-/// 菜单项被点了（在主线程、事件循环里）。平台在应用菜单里补上的"退出"（Windows）走框架的 [`crate::quit`]
+/// 菜单项被点了（在主线程、事件循环里）。平台在应用菜单里补上的"退出"先问每个窗口能不能关
 pub(crate) fn dispatch_menu(id: MenuItemId) {
     if id == MenuItemId::QUIT {
-        crate::window::quit();
+        crate::window::ask_to_quit();
         return;
     }
     let handler = HANDLERS.with(|h| h.borrow().menu.get(&id).cloned());

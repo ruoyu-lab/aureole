@@ -11,7 +11,6 @@ use fontique::{
 };
 use harfrust::{Direction, Feature, Script, ShaperFont};
 use icu_properties::{CodePointSetData, props::EmojiPresentation};
-use icu_segmenter::{LineSegmenter, WordSegmenter};
 use skrifa::{
     Font, MetadataProvider, Tag,
     instance::{LocationRef, Size},
@@ -385,10 +384,8 @@ impl RangedBuilder<'_> {
         if s.is_empty() {
             return;
         }
-        let lines = LineSegmenter::new_for_non_complex_scripts(Default::default());
-        let words = WordSegmenter::new_for_non_complex_scripts(Default::default());
-        let mut breaks = lines.segment_str(s).peekable();
-        let mut boundaries = words.segment_str(s).peekable();
+        let mut breaks = super::breaks::line_breaks(s).peekable();
+        let mut boundaries = super::breaks::word_breaks(s).peekable();
         let emojis = CodePointSetData::new::<EmojiPresentation>();
         let mut script = s
             .chars()

@@ -184,6 +184,9 @@ fn update_entries(entries: &mut [MenuEntry], id: MenuItemId, update: &MenuItemUp
                 if update.checked.is_some() {
                     item.checked = update.checked;
                 }
+                if let Some(shortcut) = &update.shortcut {
+                    item.shortcut = Some(shortcut.clone()).filter(|s| !s.is_empty());
+                }
                 return true;
             }
             MenuEntry::Submenu(submenu) => {

@@ -132,6 +132,12 @@ impl Images {
         &self.layout
     }
 
+    /// 图片图集此刻的物理像素尺寸 `[宽, 高]`
+    pub fn atlas_size(&self) -> [u32; 2] {
+        let s = self.atlas.size();
+        [s.width, s.height]
+    }
+
     /// 平时绑定的第 2 组：图集 + 占位纹理
     pub fn default_group(&self) -> &wgpu::BindGroup {
         &self.default

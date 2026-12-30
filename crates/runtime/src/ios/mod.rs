@@ -178,6 +178,14 @@ pub(super) fn on_open_urls(urls: Vec<String>, is_launch: bool) {
     open::push(open::OpenRequest::new(source).urls(urls));
 }
 
+fn scene_id(scene: &UIScene) -> usize {
+    std::ptr::from_ref(scene).addr()
+}
+
+pub(super) fn owns_scene(scene: &UIScene) -> bool {
+    current_open_window().is_some_and(|open| open.scene.owns(scene_id(scene)))
+}
+
 /// 场景连上时建立全屏 `UIWindow`、`AureoleViewController` 和 `AureoleView`，并打开主窗口
 pub(super) fn on_scene_connect(scene: &UIScene) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -185,9 +193,21 @@ pub(super) fn on_scene_connect(scene: &UIScene) {
         return;
     };
     let Ok(window_scene) = scene.retain().downcast::<UIWindowScene>() else { return };
-    let already_open = RUNTIME.with(|slot| slot.borrow().as_ref().is_some_and(|rt| rt.window.is_some()));
-    if already_open {
-        tracing::warn!("iOS 仅支持单个窗口，忽略额外的窗口场景");
+    if let Some(open) = current_open_window() {
+        if !open.scene.reconnect(scene_id(scene)) {
+            tracing::warn!("iOS 仅支持单个窗口，忽略额外的窗口场景");
+            return;
+        }
+        // 根视图构建器只能调用一次。复用原窗口、控制器、信号和编辑状态。
+        let scale = window_scene.screen().scale().max(1.0);
+        open.ui_window.setWindowScene(Some(&window_scene));
+        open.view.setContentScaleFactor(scale);
+        open.ui_window.makeKeyAndVisible();
+        let size = open.view.bounds().size;
+        on_layout(size.width as f32, size.height as f32, scale);
+        open.host.tree().set_safe_area(read_safe_area(&open.view));
+        open.host.window().accessibility.view_did_appear();
+        // 真正恢复 GPU 表面要等 sceneWillEnterForeground。
         return;
     }
 
@@ -232,7 +252,7 @@ pub(super) fn on_scene_connect(scene: &UIScene) {
     }
     let Some(options) = main_options else { return };
 
-    let Window { build, title, background, backdrop, color_output, present_mode, max_frame_latency, input_latency, .. } = options;
+    let Window { build, title, background, backdrop, color_output, present_mode, max_frame_latency, max_frame_rate, input_latency, .. } = options;
     if !backdrop.is_opaque() {
         tracing::debug!(?backdrop, "iOS 不支持窗口材质，窗口保持不透明背景");
     }
@@ -264,7 +284,8 @@ pub(super) fn on_scene_connect(scene: &UIScene) {
     let accessibility = IosAccessibility::new(&view, main_handle, tree.downgrade());
 
     let max_rate = refresh_rate.unwrap_or(120.0).max(60.0);
-    let clock_options = FrameClockOptions { rate: FrameRateRange::up_to(max_rate), waker: None };
+    let rate = ios_rate(max_rate, max_frame_rate);
+    let clock_options = FrameClockOptions { rate, waker: None };
     let StartedRender { sender, output, refill, clock, render_thread } = match session::start_render_session(RenderSessionConfig {
         handle: main_handle,
         native: &*native_dyn,
@@ -290,7 +311,7 @@ pub(super) fn on_scene_connect(scene: &UIScene) {
         }
     };
 
-    let suspended = Rc::new(Cell::new(false));
+    let surface_state = Rc::new(crate::mobile::MobileSurface::default());
     if let Some(probe) = input_latency.as_ref().and_then(crate::InputLatency::late_probe) {
         let _ = sender.send(RenderMsg::LateProbe(probe));
     }
@@ -302,7 +323,7 @@ pub(super) fn on_scene_connect(scene: &UIScene) {
         output: RefCell::new(output),
         background,
         last_external: Cell::new(render::external_revision()),
-        suspended: suspended.clone(),
+        surface: surface_state.clone(),
         view: view.clone(),
         view_controller: view_controller.clone(),
         ime: Cell::new(None),
@@ -316,6 +337,8 @@ pub(super) fn on_scene_connect(scene: &UIScene) {
         clock,
         session::window_ticker(main_handle, &host, sender, &refill, &hooks, |_| {}, |_| {}, |_| {}),
     );
+    pacer.set_max_frame_rate(max_frame_rate);
+    let _ = host.window().sender.send(RenderMsg::MaxFrameRate(max_frame_rate));
     let keyboard = KeyboardObserver::register(ui_window.clone(), view.clone().into_super());
 
     let open = Rc::new(IosOpenWindow {
@@ -326,12 +349,14 @@ pub(super) fn on_scene_connect(scene: &UIScene) {
         scope,
         render_thread: RefCell::new(Some(render_thread)),
         touches: RefCell::new(Default::default()),
-        suspended,
-        _ui_window: ui_window,
+        surface: surface_state,
+        scene: crate::mobile::SceneBinding::new(scene_id(scene)),
+        ui_window,
         view,
         _keyboard: keyboard,
         present_mode,
         max_frame_latency,
+        max_frame_rate: Cell::new(max_frame_rate),
     });
 
     RUNTIME.with(|slot| {
@@ -372,7 +397,7 @@ pub(super) fn on_layout(width: f32, height: f32, scale: f64) {
     let viewport = physical_viewport([phys_w, phys_h], scale);
     let logical = [phys_w as f32 / viewport.scale_factor, phys_h as f32 / viewport.scale_factor];
     sync_state(open.handle, &*open.native);
-    if open.suspended.get() {
+    if open.surface.suspended() {
         let _ = open.host.window().sender.send(RenderMsg::Resize(viewport));
         let event = InputEvent::new(host::clock::now_duration(), InputKind::Resize { size: logical, scale_factor: viewport.scale_factor });
         win_reg::with_current(open.handle, || {
@@ -425,6 +450,7 @@ pub(super) fn on_safe_area(insets: Insets) {
 /// 软键盘挡住视图底部的高度变化
 pub(super) fn on_keyboard_inset(inset: f32) {
     let Some(open) = current_open_window() else { return };
+    if open.surface.background() { return; }
     win_reg::with_current(open.handle, || {
         open.host.tree().set_keyboard_inset(inset);
     });
@@ -436,11 +462,8 @@ pub(super) fn on_keyboard_inset(inset: f32) {
 /// 触摸事件批次
 pub(super) fn on_touches(phase: TouchPhase, batch: &[(usize, [f32; 2])]) {
     let Some(open) = current_open_window() else { return };
-    let time = host::clock::now_duration();
-    let events: Vec<InputEvent> = {
-        let mut tracker = open.touches.borrow_mut();
-        batch.iter().filter_map(|&(key, pos)| tracker.translate(key, phase, pos, time)).collect()
-    };
+    if !open.surface.accepts_input() { return; }
+    let events = open.touches.borrow_mut().batch(phase, batch, 1.0, host::clock::now_duration());
     if events.is_empty() {
         return;
     }
@@ -458,6 +481,7 @@ pub(super) fn on_touches(phase: TouchPhase, batch: &[(usize, [f32; 2])]) {
 /// 来自 `UITextInput` / `UIKeyInput` 的编辑动作：派发给核心元素树并唤醒下一帧
 pub(super) fn on_text_edit_action(action: TextEditAction) {
     let Some(open) = current_open_window() else { return };
+    if !open.surface.accepts_input() { return; }
     let time = host::clock::now_duration();
     if let Some(probe) = &open.host.window().input_latency {
         probe.native();
@@ -483,6 +507,7 @@ pub(super) fn on_text_edit_action(action: TextEditAction) {
 /// 来自外接硬件键盘的按键事件批次：派发给核心元素树并唤醒下一帧
 pub(super) fn on_key_events(events: &[InputEvent]) {
     let Some(open) = current_open_window() else { return };
+    if !open.surface.accepts_input() { return; }
     if !events.is_empty() && let Some(probe) = &open.host.window().input_latency {
         probe.native();
     }
@@ -537,6 +562,7 @@ fn cancel_active_touches(open: &IosOpenWindow) {
 /// 场景即将失活（来电、控制中心、切换应用）：取消进行中的触摸并通知失焦
 pub(super) fn on_resign_active() {
     let Some(open) = current_open_window() else { return };
+    if !open.surface.set_active(false) { return; }
     cancel_active_touches(&open);
     open.view.reset_hardware_keys();
     let event = InputEvent::new(host::clock::now_duration(), InputKind::WindowFocus(false));
@@ -548,6 +574,9 @@ pub(super) fn on_resign_active() {
 /// 场景重新活跃：通知获焦并刷新系统深浅外观
 pub(super) fn on_become_active(scene: &UIScene) {
     // 分享扩展在别的应用里交来的东西：回到前面时取走，交给 `App::on_open`
+    if current_open_window().is_some_and(|open| open.surface.background()) {
+        on_enter_foreground(scene);
+    }
     for shared in platform::ios::shared::take() {
         let request = open::shared_request(shared.text, shared.files);
         if !request.is_empty() {
@@ -558,6 +587,9 @@ pub(super) fn on_become_active(scene: &UIScene) {
         sync_scene_appearance(&window_scene);
     }
     let Some(open) = current_open_window() else { return };
+    // 场景首次回前台时图层可能仍不可用。重新活跃是一次有效的恢复机会，仍遵守重试截止时间。
+    if open.surface.suspended() && owns_scene(scene) { resume_surface(&open); }
+    if !open.surface.set_active(true) { return; }
     let event = InputEvent::new(host::clock::now_duration(), InputKind::WindowFocus(true));
     win_reg::with_current(open.handle, || {
         open.host.input(event);
@@ -567,17 +599,15 @@ pub(super) fn on_become_active(scene: &UIScene) {
 
 /// 进入后台：停止出帧、取消触摸、等待渲染线程交还 GPU 表面，并通知应用生命周期钩子
 pub(super) fn on_enter_background() {
-    if let Some(open) = current_open_window()
-        && !open.suspended.replace(true)
-    {
+    let Some(open) = current_open_window() else { return };
+    if !open.surface.transition(true) { return; }
+    // UIKit 可能先送场景失活，也可能直接断开。收起旧键盘时系统未必再通知高度。
+    on_resign_active();
+    open.host.tree().set_keyboard_inset(0.);
+    host::clear_image_cache();
+    if open.surface.detach() {
         open.pacer.borrow().set_suspended(true);
         open.host.tree().set_occluded(true);
-        cancel_active_touches(&open);
-        open.view.reset_hardware_keys();
-        let focus = InputEvent::new(host::clock::now_duration(), InputKind::WindowFocus(false));
-        win_reg::with_current(open.handle, || {
-            open.host.input(focus);
-        });
         // 等待渲染线程清缓存、排空在途 GPU 命令并释放表面（iOS 后台严禁触碰 GPU）
         let (ack_tx, ack_rx) = sync_channel(1);
         if open.host.window().sender.send(RenderMsg::Suspend(ack_tx)).is_ok()
@@ -585,12 +615,8 @@ pub(super) fn on_enter_background() {
         {
             tracing::warn!("进后台等待渲染线程交还表面超时");
         }
-        RUNTIME.with(|slot| {
-            if let Some(rt) = slot.borrow().as_ref() {
-                rt.driver.schedule(None);
-            }
-        });
     }
+    schedule_next(None);
     if let Some(hooks) = current_hooks() {
         hooks.lifecycle(LifecycleEvent::Background);
     }
@@ -601,48 +627,30 @@ pub(super) fn on_enter_foreground(scene: &UIScene) {
     if let Ok(window_scene) = scene.retain().downcast::<UIWindowScene>() {
         sync_scene_appearance(&window_scene);
     }
-    if let Some(open) = current_open_window()
-        && open.suspended.get()
-    {
-        let viewport = physical_viewport(open.native.inner_size(), open.native.scale_factor());
-        let extended = open.host.window().output.borrow().is_extended();
-        let rebuilt = RUNTIME.with(|slot| {
-            let guard = slot.borrow();
-            let rt = guard.as_ref()?;
-            let shared = rt.gpu.borrow();
-            let gpu = shared.gpu()?;
-            match open.native.create_surface(shared.instance()) {
-                Ok(surface) => {
-                    let caps = surface.get_capabilities(&gpu.adapter);
-                    let config = render_thread::surface_config(&caps, viewport, extended, false, open.present_mode, open.max_frame_latency)?;
-                    // UIKit 要求 `UIView` 的 `CAMetalLayer` 属性必须在主线程配置
-                    render_thread::configure(&surface, &gpu.device, &config);
-                    Some((surface, caps, config))
-                }
-                Err(error) => {
-                    tracing::error!("回前台重建 GPU 表面失败：{error}");
-                    None
-                }
-            }
-        });
-        if let Some((surface, caps, config)) = rebuilt {
-            let _ = open.host.window().sender.send(RenderMsg::Resume { surface, caps, config, viewport });
-            open.suspended.set(false);
-            open.host.tree().set_occluded(false);
-            open.pacer.borrow().set_suspended(false);
-            if let Some(hooks) = current_hooks() {
-                hooks.lifecycle(LifecycleEvent::Foreground);
-            }
-            // 立即补画一帧，不等下一次显示链接到达
-            let frame_now = open.pacer.borrow().frame_now_handle();
-            let _ = frame_now.run();
-            open.pacer.borrow().wake_up();
-            return;
-        }
-    }
+    let Some(open) = current_open_window() else { return };
+    if !open.surface.transition(false) { return; }
+    resume_surface(&open);
     if let Some(hooks) = current_hooks() {
         hooks.lifecycle(LifecycleEvent::Foreground);
     }
+    turn();
+}
+
+fn resume_surface(open: &IosOpenWindow) {
+    let restored = open.surface.restore(Instant::now(), || {
+        RUNTIME.with(|slot| {
+            let guard = slot.borrow();
+            let Some(rt) = guard.as_ref() else { return false };
+            crate::mobile::install(&*open.native, &rt.gpu.borrow(), open.host.window().output.borrow().is_extended(),
+                open.present_mode, open.max_frame_latency, &open.host.window().sender)
+        })
+    });
+    if !restored { return; }
+    open.host.tree().set_occluded(false);
+    open.pacer.borrow().set_suspended(false);
+    let frame_now = open.pacer.borrow().frame_now_handle();
+    let _ = frame_now.run();
+    open.pacer.borrow().wake_up();
 }
 
 /// 系统内存紧张：清理图片解码留存缓存与 GPU 分组/离屏纹理缓存，并通知应用
@@ -657,8 +665,17 @@ pub(super) fn on_memory_warning() {
     }
 }
 
-/// 场景断开连接时清理主窗口资源
-pub(super) fn on_scene_disconnect() {
+/// 场景断开并不意味着进程退出。归还系统表面，保留唯一的窗口和它的响应式作用域。
+pub(super) fn on_scene_disconnect(scene: &UIScene) {
+    let Some(open) = current_open_window() else { return };
+    if !open.scene.disconnect(scene_id(scene)) { return; }
+    on_enter_background();
+    open.ui_window.setHidden(true);
+    open.ui_window.setWindowScene(None);
+}
+
+/// 只有进程结束才真正销毁主窗口。
+fn close_main_window() {
     let open = RUNTIME.with(|slot| slot.borrow_mut().as_mut().and_then(|rt| rt.window.take()));
     if let Some(open) = open {
         if let Some(hooks) = current_hooks() {
@@ -674,7 +691,7 @@ pub(super) fn on_scene_disconnect() {
 
 /// 应用即将退出时执行退出钩子
 pub(super) fn on_terminate() {
-    on_scene_disconnect();
+    close_main_window();
     if let Some(hooks) = current_hooks() {
         hooks.exit();
     }
@@ -697,15 +714,23 @@ pub(super) fn turn() {
     crate::performance::woke();
     let ran = host::run_ready_tasks();
     restart_render_threads();
-    let (fired, next_timer) = host::run_due_timers();
+    let open = current_open_window();
+    if let Some(open) = &open && open.surface.deadline().is_some_and(|at| Instant::now() >= at) {
+        resume_surface(open);
+    }
+    let (fired, next_timer) = if open.is_some_and(|w| w.surface.background()) {
+        (false, None)
+    } else {
+        host::run_due_timers()
+    };
     process_requests();
 
     let Some(open) = current_open_window() else {
-        schedule_next(next_timer.map(|d| Instant::now() + d));
+        schedule_next(next_timer.and_then(|d| Instant::now().checked_add(d)));
         return;
     };
-    if open.suspended.get() {
-        schedule_next(None);
+    if open.surface.suspended() {
+        schedule_next(next_wake([open.surface.deadline(), next_timer.and_then(|d| Instant::now().checked_add(d))]));
         return;
     }
     if ran || fired || open.host.tree().needs_frame() {
@@ -719,7 +744,7 @@ pub(super) fn turn() {
     open.pacer.borrow().maybe_sleep(false);
 
     let now = Instant::now();
-    let deadline = next_wake([open.pacer.borrow().deadline(), next_timer.map(|d| now + d)]);
+    let deadline = next_wake([open.pacer.borrow().deadline(), next_timer.and_then(|d| now.checked_add(d))]);
     schedule_next(deadline);
 }
 
@@ -764,7 +789,7 @@ fn process_requests() {
                 Request::Close(handle) | Request::AskClose(handle) => {
                     tracing::warn!(?handle, "iOS 不支持由应用主动关闭主窗口");
                 }
-                Request::Quit => {
+                Request::Quit | Request::AskQuit => {
                     tracing::warn!("iOS 应用由系统管理生命周期，忽略主动退出请求");
                 }
                 Request::Backdrop(_, backdrop) => {
@@ -775,8 +800,25 @@ fn process_requests() {
                         });
                     }
                 }
+                Request::MaxFrameRate(handle, fps) => {
+                    if let Some(open) = current_open_window().filter(|w| w.handle == handle) {
+                        open.max_frame_rate.set(fps);
+                        let max_rate = open.native.refresh_rate().unwrap_or(120.0).max(60.0);
+                        open.pacer.borrow().set_rate_hint(ios_rate(max_rate, fps));
+                        open.pacer.borrow().set_max_frame_rate(fps);
+                        let _ = open.host.window().sender.send(RenderMsg::MaxFrameRate(fps));
+                    }
+                }
                 Request::TitleBarChanged(_) => {}
             }
         }
+    }
+}
+
+fn ios_rate(max_rate: f32, cap: Option<f32>) -> FrameRateRange {
+    let base = FrameRateRange::up_to(max_rate);
+    match cap {
+        Some(cap) => FrameRateRange::new(base.min.min(cap), base.max.min(cap), base.preferred.min(cap)).sanitized(),
+        None => base.sanitized(),
     }
 }

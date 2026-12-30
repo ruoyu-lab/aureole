@@ -56,6 +56,7 @@ pub(crate) fn key_down(tree: &TreeRef, input: &KeyInput) -> bool {
     }
     // 标了优先的快捷键抢在所有元素之前
     if let Some(shortcut) = find_shortcut(&event, true) {
+        crate::actions::interrupt_sequence();
         batch(|| shortcut());
         return true;
     }
@@ -93,6 +94,10 @@ pub(crate) fn key_down(tree: &TreeRef, input: &KeyInput) -> bool {
         }
     });
     if event.is_propagation_stopped() {
+        crate::actions::interrupt_sequence();
+        return true;
+    }
+    if crate::actions::dispatch(&event, focused) {
         return true;
     }
     if let Some(shortcut) = find_shortcut(&event, false) {
@@ -212,7 +217,7 @@ fn release(tree: &TreeRef, held: Held, modifiers: Modifiers) -> bool {
     if listeners.is_empty() {
         return false;
     }
-    batch(|| listeners.iter().for_each(|l| l(&event)));
+    batch(|| listeners.iter().filter_map(std::rc::Weak::upgrade).for_each(|l| l(&event)));
     true
 }
 

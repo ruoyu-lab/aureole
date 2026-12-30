@@ -14,6 +14,9 @@ use crate::drawer::Sheet;
 use crate::host::{close_dialog, close_dialog_notify, next_id, open_dialog};
 use crate::parts::dialog as part;
 
+/// 靠左的第三个按钮：字、点了做什么
+type Extra<'a> = (&'a str, Rc<dyn Fn()>);
+
 /// 确认框与输入框共用的外框骨架（外框卡片、无障碍角色与标题、可选说明、可选主体、底部平台顺序动作条）
 struct StandardDialogFrame<'a> {
     name: &'static str,
@@ -23,6 +26,7 @@ struct StandardDialogFrame<'a> {
     confirm: Option<&'a str>,
     danger: bool,
     cancel: Option<&'a str>,
+    extra: Option<Extra<'a>>,
     on_confirm: Rc<dyn Fn()>,
     on_cancel: Rc<dyn Fn()>,
     body: Option<Element>,
@@ -61,10 +65,16 @@ fn build_standard_dialog(frame: StandardDialogFrame<'_>) -> Element {
         Some(label) => aureole::Prop::Static(label.to_owned()),
         None => aureole::Prop::Dynamic(Box::new(|| crate::texts::with_kit_texts(|t| t.cancel.clone()))),
     };
+    let mut bar = row().style(&part::ACTIONS.style()).style(frame.actions_style);
+    // 靠左的那个排在最前面：不能让焦点默认落在它上面，一按回车就把修改丢了
+    let focused = frame.extra.is_some() && !frame.danger;
+    if let Some((label, on_click)) = frame.extra {
+        bar = bar.child(button(label.to_owned()).name("dialog:extra").on_click(move || on_click())).child(rect().grow(1));
+    }
     el.child(buttons(
-        row().style(&part::ACTIONS.style()).style(frame.actions_style),
+        bar,
         "dialog",
-        Some(ConfirmButton { label: confirm_label, on_click: frame.on_confirm, danger: frame.danger, style: frame.confirm_style.clone() }),
+        Some(ConfirmButton { label: confirm_label, on_click: frame.on_confirm, danger: frame.danger, focused, style: frame.confirm_style.clone() }),
         Some(CancelButton { label: cancel_label, on_click: frame.on_cancel, style: frame.cancel_style.clone() }),
     ))
 }
@@ -76,6 +86,7 @@ pub struct Confirm {
     confirm: Option<String>,
     danger: bool,
     cancel: Option<String>,
+    extra: Option<(String, Rc<dyn Fn()>)>,
     on_confirm: Rc<dyn Fn()>,
     on_cancel: Rc<dyn Fn()>,
     dialog_style: Style,
@@ -94,6 +105,7 @@ pub fn confirm(title: impl Into<String>) -> Confirm {
         confirm: None,
         danger: false,
         cancel: None,
+        extra: None,
         on_confirm: Rc::new(|| {}),
         on_cancel: Rc::new(|| {}),
         dialog_style: Style::new(),
@@ -128,6 +140,12 @@ impl Confirm {
     /// 取消按钮的字
     pub fn cancel(mut self, label: impl Into<String>) -> Self {
         self.cancel = Some(label.into());
+        self
+    }
+
+    /// 靠左再放一个按钮：不是确认也不是取消的第三条路（关闭没保存的文件时的“不保存”）
+    pub fn extra(mut self, label: impl Into<String>, handler: impl Fn() + 'static) -> Self {
+        self.extra = Some((label.into(), Rc::new(handler)));
         self
     }
 
@@ -181,7 +199,7 @@ impl Confirm {
 
     /// 弹出来（在调用它的窗口里）
     pub fn show(self) {
-        let Confirm { title, message, confirm, danger, cancel, on_confirm, on_cancel, dialog_style, title_style, note_style, actions_style, confirm_style, cancel_style } = self;
+        let Confirm { title, message, confirm, danger, cancel, extra, on_confirm, on_cancel, dialog_style, title_style, note_style, actions_style, confirm_style, cancel_style } = self;
         let id = next_id();
         let dismiss = on_cancel.clone();
         let view = Rc::new(move || {
@@ -194,6 +212,14 @@ impl Confirm {
                 close_dialog(id);
                 aureole::detached(|| no());
             });
+            let extra = extra.as_ref().map(|(label, handler)| {
+                let handler = handler.clone();
+                let run: Rc<dyn Fn()> = Rc::new(move || {
+                    close_dialog(id);
+                    aureole::detached(|| handler());
+                });
+                (label.as_str(), run)
+            });
             build_standard_dialog(StandardDialogFrame {
                 name: "confirm",
                 role: Role::AlertDialog,
@@ -202,6 +228,7 @@ impl Confirm {
                 confirm: confirm.as_deref(),
                 danger,
                 cancel: cancel.as_deref(),
+                extra,
                 on_confirm: ok,
                 on_cancel: no,
                 body: None,
@@ -377,6 +404,7 @@ impl Prompt {
                 confirm: confirm.as_deref(),
                 danger: false,
                 cancel: cancel.as_deref(),
+                extra: None,
                 on_confirm: ok,
                 on_cancel: no,
                 body: Some(field),

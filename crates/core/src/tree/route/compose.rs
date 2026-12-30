@@ -126,8 +126,7 @@ impl Tree {
 
     /// 有焦点的文字输入客户端此刻的文字、选区与组字范围快照（用于同步应答系统文字输入协议的宿主）；
     /// 没有焦点或客户端不提供上下文（如密码框）时返回 `None`
-    pub(crate) fn text_input_state(&self) -> Option<(NodeId, TextInputState)> {
-        let id = self.text_input_target()?;
+    pub(crate) fn text_input_state(&self, id: NodeId) -> Option<TextInputState> {
         let client = self.nodes.element_kind(id)?.text_input_client()?;
         let (text, selection) = client.surrounding()?;
         let len = text.len();
@@ -139,7 +138,7 @@ impl Tree {
             a..b
         });
         let base = client.surrounding_base();
-        Some((id, TextInputState { text, selection: sel_start..sel_end, composing, base }))
+        Some(TextInputState { text, selection: sel_start..sel_end, composing, base })
     }
 
     /// 窗口要怎么设系统的文字输入：焦点上的元素要文字输入时，是插入点区域（窗口坐标）和用途；不要时为 `None`

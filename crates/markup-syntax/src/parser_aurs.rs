@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::ir::{
-    ChildPositionIr, CombinatorIr, CompoundSelectorIr, ContainerIr, DeclIr, MediaCondIr, RuleIr, SelectorIr, SheetIr, StateIr,
+    ChildPositionIr, CombinatorIr, CompoundSelectorIr, ContainerIr, DeclIr, MediaCondIr, RuleIr, SelectorGroupIr, SelectorIr, SheetIr, StateIr,
     StyleUse, VarDeclIr,
 };
 use crate::lexer::{is_class_char, is_ident_continue, is_ident_start};
@@ -745,6 +745,15 @@ impl<'a> SheetParser<'a> {
             if paren_depth == 0 && stops.contains(&c) {
                 return Ok(out);
             }
+            if paren_depth == 0 && c == ':' && stops.contains(&';') {
+                let last = out.split_whitespace().next_back().unwrap_or_default();
+                if crate::schema::is_style_prop(last) && out.trim_start().len() > last.len() {
+                    let head = self.src[..self.pos].trim_end();
+                    let at = head.strip_suffix(last).map_or(self.pos, str::len);
+                    return Err(Diagnostic::new(format!("属性 `{last}` 前缺少声明分隔符"), Span::new(at, self.pos + 1))
+                        .with_hint("在上一条声明末尾补上分号 `;`，然后再写下一项属性"));
+                }
+            }
             match c {
                 '"' | '\'' => in_quote = Some(c),
                 '(' => paren_depth += 1,
@@ -919,17 +928,28 @@ fn parse_selector_list(
 ) -> Result<Vec<SelectorIr>, Diagnostic> {
     let mut out = Vec::new();
     let mut start = 0;
-    for segment in header.split(',') {
-        let piece = segment.trim();
-        let offset = base_offset + start + segment.len() - segment.trim_start().len();
-        if piece.is_empty() {
-            return Err(Diagnostic::new("逗号前后必须有选择器", Span::new(offset, offset)));
+    let mut depth = 0;
+    // 组内的逗号分隔复合分支，只有最外层逗号才创建独立选择器。
+    for (end, ch) in header.char_indices().chain(std::iter::once((header.len(), ','))) {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Err(Diagnostic::new("选择器中多余的右括号", Span::new(base_offset + end, base_offset + end + 1))),
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                let segment = &header[start..end];
+                let piece = segment.trim();
+                let offset = base_offset + end - segment.trim_start().len();
+                if piece.is_empty() {
+                    return Err(Diagnostic::new("逗号前后必须有选择器", Span::new(offset, offset)));
+                }
+                append_flattened_selector(piece, offset, parents, &mut out)?;
+                start = end + 1;
+            }
+            _ => {}
         }
-        append_flattened_selector(piece, offset, parents, &mut out)?;
-        start += segment.len() + 1;
     }
-    if out.is_empty() {
-        return Err(Diagnostic::new("选择器列表为空", Span::new(base_offset, base_offset + header.len())));
+    if depth != 0 {
+        return Err(Diagnostic::new("选择器缺少右括号", Span::new(base_offset + start, base_offset + header.len())));
     }
     Ok(out)
 }
@@ -1065,7 +1085,7 @@ fn parse_position(name: &str, s: &str, pos: &mut usize, base: usize) -> Result<O
 
 fn parse_selector_chain(s: &str, base_offset: usize) -> Result<SelectorIr, Diagnostic> {
     let mut pos = 0usize;
-    let first = parse_compound_segments(s, &mut pos, base_offset)?;
+    let first = parse_compound_segments(s, &mut pos, base_offset, 0)?;
     let mut iter = first.into_iter();
     let head = iter.next().expect("parse_compound_segments 至少返回一段");
     let mut rest: Vec<(CombinatorIr, CompoundSelectorIr)> =
@@ -1091,7 +1111,7 @@ fn parse_selector_chain(s: &str, base_offset: usize) -> Result<SelectorIr, Diagn
                 Span::new(base_offset + pos, base_offset + pos + 1),
             ));
         };
-        let next_segs = parse_compound_segments(s, &mut pos, base_offset)?;
+        let next_segs = parse_compound_segments(s, &mut pos, base_offset, 0)?;
         let mut next_iter = next_segs.into_iter();
         if let Some(first_next) = next_iter.next() {
             rest.push((comb, first_next));
@@ -1106,7 +1126,7 @@ fn parse_selector_chain(s: &str, base_offset: usize) -> Result<SelectorIr, Diagn
 
 /// 解析连续的一组复合段：支持普通复合选择器以及带 `::part` 的部位链（如 `slider:disabled::thumb:hover`、
 /// `my_card::header`、`::thumb`），遇到 `::part` 时自动拆分为后代部位段。
-fn parse_compound_segments(s: &str, pos: &mut usize, base_offset: usize) -> Result<Vec<CompoundSelectorIr>, Diagnostic> {
+fn parse_compound_segments(s: &str, pos: &mut usize, base_offset: usize, depth: u8) -> Result<Vec<CompoundSelectorIr>, Diagnostic> {
     let start = *pos;
     let mut segments: Vec<CompoundSelectorIr> = Vec::new();
     let mut compound = CompoundSelectorIr::default();
@@ -1168,20 +1188,8 @@ fn parse_compound_segments(s: &str, pos: &mut usize, base_offset: usize) -> Resu
                 *pos += s[*pos..].chars().next().unwrap().len_utf8();
             }
             let st_name = &s[sstart..*pos];
-            if st_name == "not" {
-                let at = *pos;
-                let Some((inner, _)) = s[at..].strip_prefix('(').and_then(|v| v.split_once(')')) else {
-                    return Err(Diagnostic::new("请使用 :not(.class) 或 :not(:state)", Span::new(base_offset + sstart, base_offset + at)));
-                };
-                *pos += inner.len() + 2;
-                let inner = inner.trim();
-                if let Some(cls) = inner.strip_prefix('.').filter(|s| !s.is_empty() && s.chars().all(is_class_char)) {
-                    compound.excluded_classes.push(cls.to_owned());
-                } else if let Some(state) = inner.strip_prefix(':').and_then(StateIr::from_name) {
-                    compound.excluded_states.push(state);
-                } else {
-                    return Err(Diagnostic::new("not 每次只排除一个类或交互状态", Span::new(base_offset+sstart, base_offset+*pos)));
-                }
+            if matches!(st_name, "is" | "where" | "not") {
+                compound.groups.push(parse_group(st_name, s, pos, base_offset, depth)?);
                 matched_any = true;
                 continue;
             }
@@ -1197,7 +1205,7 @@ fn parse_compound_segments(s: &str, pos: &mut usize, base_offset: usize) -> Resu
                     format!("未知的状态选择器 `:{st_name}`"),
                     Span::new(base_offset + sstart.saturating_sub(1), base_offset + *pos),
                 )
-                .with_hint("支持的状态有 :hover、:focus、:pressed、:selected、:checked、:open、:disabled 和 :first_child、:last_child、:only_child、:nth_child、:nth_last_child。部位选择器请用双冒号 `::部位名`"));
+                .with_hint("支持的状态有 :hover、:focus、:pressed、:selected、:checked、:open、:disabled、:is(...)、:where(...)、:not(...) 和 :first_child、:last_child、:only_child、:nth_child、:nth_last_child。部位选择器请用双冒号 `::部位名`"));
             };
             if !compound.states.contains(&state) {
                 compound.states.push(state);
@@ -1216,4 +1224,38 @@ fn parse_compound_segments(s: &str, pos: &mut usize, base_offset: usize) -> Resu
     }
     segments.push(compound);
     Ok(segments)
+}
+
+fn parse_group(name: &str, s: &str, pos: &mut usize, base: usize, depth: u8) -> Result<SelectorGroupIr, Diagnostic> {
+    let start = *pos - name.len() - 1;
+    let error = |end| Span::new(base + start, base + end);
+    if depth >= 16 {
+        return Err(Diagnostic::new("选择器组嵌套超过 16 层", error(*pos)));
+    }
+    if !s[*pos..].starts_with('(') {
+        return Err(Diagnostic::new(format!("请使用 `:{name}(.primary, :disabled)`"), error(*pos)));
+    }
+    *pos += 1;
+    let mut branches = Vec::new();
+    loop {
+        *pos = s.len() - s[*pos..].trim_start().len();
+        let from = *pos;
+        if *pos == s.len() || s[*pos..].starts_with([',', ')']) {
+            return Err(Diagnostic::new(format!("`:{name}` 中缺少选择器"), error((*pos + 1).min(s.len()))));
+        }
+        let mut segments = parse_compound_segments(s, pos, base, depth + 1)?;
+        *pos = s.len() - s[*pos..].trim_start().len();
+        if segments.len() != 1 || !s[*pos..].starts_with([',', ')']) {
+            return Err(Diagnostic::new(format!("`:{name}` 的每一项只匹配同一元素，不能使用关系组合子"),
+                Span::new(base + from, base + *pos + s[*pos..].chars().next().map_or(0, char::len_utf8))));
+        }
+        branches.push(segments.pop().expect("恰好一段"));
+        *pos += 1;
+        if s.as_bytes()[*pos - 1] == b')' { break; }
+    }
+    Ok(match name {
+        "is" => SelectorGroupIr::Is(branches),
+        "where" => SelectorGroupIr::Where(branches),
+        _ => SelectorGroupIr::Not(branches),
+    })
 }

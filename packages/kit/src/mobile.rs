@@ -108,7 +108,8 @@ pub(crate) fn sheet_drag_offset(translation_y: f32) -> f32 {
 /// - 原地从下方滑入、原地向下滑出，退场不抖动不瞬移。
 pub(crate) fn bottom_sheet(content: Element, on_dismiss: Rc<dyn Fn()>) -> Element {
     let m = aureole::theme::metrics();
-    let top_radius = if m.radius <= 0.0 { 0.0 } else { m.panel_radius.max(14.0) };
+    let plain = aureole::theme::is_unstyled();
+    let top_radius = if plain || m.radius <= 0.0 { 0.0 } else { m.panel_radius.max(14.0) };
     let shown = signal(false);
     let drag_y = signal(0.0f32);
     let measured_h = signal(Rect::default());
@@ -129,12 +130,9 @@ pub(crate) fn bottom_sheet(content: Element, on_dismiss: Rc<dyn Fn()>) -> Elemen
 
     // 内层卡片：底部多延出 top_radius 并被外层 clip(true) 裁掉，视觉上仅上方两角圆角、底部贴齐底边；
     // 拖动期间用 without_animation 实时跟手，松手未关闭时由 slide() 平滑弹回
-    let card = column()
-        .width(pct(100))
-        .radius(top_radius)
-        .background(tone(|p| p.surface))
-        .border(1, tone(|p| p.line))
-        .shadow(m.overlay_shadow)
+    let card = column().width(pct(100)).background(tone(|p| p.surface));
+    let card = if plain { card } else { card.radius(top_radius).border(1, tone(|p| p.line)).shadow(m.overlay_shadow) };
+    let card = card
         .margin_bottom(-top_radius)
         .padding_bottom(top_radius)
         .child(handle)

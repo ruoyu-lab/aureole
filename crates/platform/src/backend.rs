@@ -993,7 +993,8 @@ pub trait NotificationService: Send + Sync {
 pub struct MenuItemId(pub u64);
 
 impl MenuItemId {
-    /// 平台在应用菜单里补上的"退出"（Windows）：点了送回这个编号，调用方按自己的方式退出（关窗口、结束事件循环）。
+    /// 平台在应用菜单里补上的"退出"：点了送回这个编号，调用方按自己的方式退出（先问窗口能不能关，再关窗口、结束事件循环）。
+    /// macOS 上从程序坞退出、注销时系统请应用退出，也送这个编号。
     /// 调用方自己的菜单项不要用它
     pub const QUIT: Self = Self(u64::MAX);
 }
@@ -1051,6 +1052,8 @@ pub struct MenuItemUpdate {
     pub disabled: Option<bool>,
     /// 勾选
     pub checked: Option<bool>,
+    /// 快捷键，写法同 [`MenuItemModel::shortcut`]，空的是去掉
+    pub shortcut: Option<String>,
 }
 
 /// 菜单项被点了（在系统的线程或主线程上调用，调用方自己转回主线程）

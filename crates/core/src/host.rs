@@ -108,6 +108,13 @@ pub fn clear_image_cache() {
     crate::image::clear_retained_cache();
 }
 
+/// 系统文字快照按核心的字素边界执行退格，保持组合字符与表情序列完整。
+pub fn last_grapheme_start(text: &str) -> usize {
+    let Some((at, last)) = text.char_indices().next_back() else { return 0 };
+    if at == 0 || (last.is_ascii() && last != '\n' && text.as_bytes()[at - 1].is_ascii()) { return at; }
+    crate::segmentation::graphemes(text).take_while(|&at| at < text.len()).last().unwrap_or(0)
+}
+
 /// 统一的时钟：定时器、`sleep`、帧时间、输入事件的时间戳都读它，所以几样东西之间的先后、间隔对得上。
 /// 从进程里第一次读它的时刻算起；测试工具里是虚拟时间
 pub mod clock {
@@ -172,8 +179,9 @@ pub trait HostWindow {
         false
     }
     /// 有焦点的文字输入客户端的文字、选区与组字范围快照；没有焦点、焦点不接文字输入或客户端不提供上下文（如密码框）时为 `None`。
+    /// 切换客户端时 `client_changed` 为真，即使两个输入框内容相同也应更新输入连接。
     /// 仅在 [`Self::wants_text_input_state`] 为 `true` 且焦点客户端变化或其文字、选区、组字范围真的变了时调用
-    fn set_text_input_state(&self, state: Option<&TextInputState>) {
+    fn set_text_input_state(&self, state: Option<&TextInputState>, _client_changed: bool) {
         let _ = state;
     }
     /// 指针形状。每次输入之后、重新布局或重画之后调用，自己去重
@@ -226,6 +234,9 @@ pub struct Scene {
 pub struct RenderFrame {
     /// 新的显示列表和合成层；显示列表没变时为 `None`
     pub scene: Option<Scene>,
+    /// 显示列表没变、但渲染线程经 [`Handback::request_display_list`] 请求补给时附上的此刻显示列表；
+    /// 只用来重建局部重画的变化追踪历史，不用重新上传 GPU，渲染线程交给渲染器后马上放手
+    pub supply: Option<Arc<DisplayList>>,
     /// 合成层的变化（动画的新状态、卸载的层、改过的滚动状态、这一帧的时间）
     pub layers: Box<LayerUpdates>,
     /// 这一帧新放进图集的内容，绘制前上传
@@ -400,6 +411,13 @@ impl WindowTree {
         tree::accessibility_action(&self.0, request);
     }
 
+    /// 此刻有键盘焦点、未禁用且接受文字输入的元素对应的无障碍节点编号。
+    ///
+    /// 若元素树当前正被借用（避免重入），或当前焦点不在可编辑文字输入元素上，返回 `None`。
+    pub fn focused_text_input_accessibility_id(&self) -> Option<accesskit::NodeId> {
+        self.0.try_borrow().ok()?.focused_text_input_accessibility_id()
+    }
+
     /// 拖到应用外面结束了：`accepted` 是有没有被接住，立刻交给源元素的 `on_drag_out_end`。
     /// 系统的回调里不方便碰元素树时，写进 [`DragOutRequest::result`]，下一帧交给源元素
     pub fn finish_drag_out(&self, accepted: bool) {
@@ -459,7 +477,8 @@ pub struct WindowHost<W> {
     /// 主指针是一根手指：这期间不理会鼠标的移动和按键（系统把触摸转成的鼠标、真的鼠标都不该打断这根手指）
     primary_finger: Cell<bool>,
     /// 上次推给宿主的文字输入快照（带客户端节点编号，用于焦点在同内容输入框间切换时也能同步、未变时不重复推送）
-    last_text_input: RefCell<Option<(NodeId, Rc<TextInputState>)>>,
+    last_text_target: Cell<Option<NodeId>>,
+    last_text_input: RefCell<Option<Rc<TextInputState>>>,
 }
 
 /// 处理输入期间立着的标记：处理完（或者处理器 panic 了）都放倒，之后的输入不会一直排队
@@ -482,6 +501,7 @@ impl<W: HostWindow> WindowHost<W> {
             dispatching: Cell::new(false),
             pending: RefCell::default(),
             primary_finger: Cell::new(false),
+            last_text_target: Cell::new(None),
             last_text_input: RefCell::new(None),
         }
     }
@@ -683,28 +703,23 @@ impl<W: HostWindow> WindowHost<W> {
         if !self.window.wants_text_input_state() {
             return;
         }
-        let current_target = self.tree.0.borrow().text_input_target();
-        let last_target = self.last_text_input.borrow().as_ref().map(|(id, _)| *id);
-        if !check_content && current_target == last_target {
-            return;
-        }
-        let next = self.tree.0.borrow().text_input_state();
-        let notify = {
-            let mut last = self.last_text_input.borrow_mut();
-            let same = match (&*last, &next) {
-                (None, None) => true,
-                (Some((prev_id, prev_state)), Some((cur_id, cur_state))) => prev_id == cur_id && **prev_state == *cur_state,
-                _ => false,
-            };
-            if same {
-                return;
-            }
-            let next_rc = next.map(|(id, state)| (id, Rc::new(state)));
-            let notify = next_rc.as_ref().map(|(_, state)| Rc::clone(state));
-            *last = next_rc;
-            notify
-        };
-        self.window.set_text_input_state(notify.as_deref());
+        let tree = self.tree.0.borrow();
+        let target = tree.text_input_target();
+        let changed = target != self.last_text_target.get();
+        if !check_content && !changed { return; }
+        let next = target.and_then(|id| tree.text_input_state(id));
+        drop(tree);
+        if !changed && self.last_text_input.borrow().as_deref() == next.as_ref() { return; }
+        self.last_text_target.set(target);
+        let state = next.map(Rc::new);
+        self.last_text_input.replace(state.clone());
+        self.window.set_text_input_state(state.as_deref(), changed);
+    }
+
+    /// 异步输入队列清空后按最近一次核心快照确认结果。即使某次编辑被校验器拒绝、内容没变也能纠正乐观编辑。
+    pub fn confirm_text_input(&self) {
+        let state = self.last_text_input.borrow().clone();
+        self.window.set_text_input_state(state.as_deref(), false);
     }
 
     /// 手指放上、抬起之后：主指针是不是手指
@@ -737,11 +752,20 @@ impl<W: HostWindow> WindowHost<W> {
         let send = stats.repainted || !atlas.is_empty() || !t.render_idle();
         // 插入点交给系统闪烁、收回来：要在取走显示列表之前（交出时按它算着色器特性）
         let caret = t.caret_handoff(now, send, self.window.uses_system_caret());
-        let frame = send.then(|| RenderFrame {
-            scene: t.take_scene(),
-            layers: Box::new(t.take_layer_updates()),
-            atlas,
-            caret,
+        let frame = send.then(|| {
+            let scene = t.take_scene();
+            let supply = if t.handback().take_display_list_request() && scene.is_none() {
+                Some(t.display_list())
+            } else {
+                None
+            };
+            RenderFrame {
+                scene,
+                supply,
+                layers: Box::new(t.take_layer_updates()),
+                atlas,
+                caret,
+            }
         });
         drop(t);
         self.window.submit(now, frame);

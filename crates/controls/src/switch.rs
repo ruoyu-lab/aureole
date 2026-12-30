@@ -16,13 +16,13 @@ use aureole_core::{ChangeSource, Element, FieldValue, FocusHandle, IntoChangeHan
 /// switch(wifi).label("无线局域网");
 /// // 改样子：方一点的轨道，打开时绿色；圆钮滑过去
 /// let track = Style::new().radius(4).checked(|s| s.background(Color::hex(0x1f9a6b)));
-/// let thumb = Style::new().radius(3).transition(Property::TranslationX, Spring::smooth());
+/// let thumb = Style::new().radius(3).transition(Property::LayoutPosition, Spring::smooth());
 /// switch(wifi).label("自动同步").track_style(&track).thumb_style(&thumb);
 /// ```
 ///
 /// 部位：外壳（`.style`，开关和文字排成的一行）、轨道（[`Switch::track_style`]）、圆钮（[`Switch::thumb_style`]）。
-/// 默认：32 × 18 的灰色轨道，14 的白色圆钮离边 2；打开时轨道是强调色、圆钮在右边（勾选状态下 `translation_x(14)`）；
-/// 禁用时变淡。没有动画：圆钮直接到位，要滑过去就在圆钮的样式对象里声明平移的过渡。
+/// 默认：32 × 18 的灰色轨道，14 的白色圆钮离边 2；打开时轨道是强调色、圆钮在右边（按轨道内侧对齐）；
+/// 禁用时变淡。没有动画：圆钮直接到位，要滑过去就在圆钮的样式对象里声明布局位置过渡。
 /// 状态：悬停、按下、焦点、禁用（整行的），勾选（打开着）。
 ///
 /// 键盘：Tab 走到，空格或回车切换。对辅助技术是开关，名字是旁边的文字；只有开关时用 `.accessibility_name(..)` 起名字。
@@ -170,7 +170,7 @@ impl Switch {
         self
     }
 
-    /// 改圆钮的样子：打开时的位置是勾选状态下的平移
+    /// 改圆钮的样子，位置由轨道的内边距和对齐方式决定
     pub fn thumb_style(mut self, style: &Style) -> Self {
         self.thumb = self.thumb.extend(style);
         self

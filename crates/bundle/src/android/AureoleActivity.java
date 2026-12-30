@@ -18,7 +18,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
-import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
@@ -139,37 +138,39 @@ public class AureoleActivity extends Activity {
     static native void nativeNotification(int id, int action, String data, boolean current);
     static native void nativeCreate(AureoleActivity activity, float density, boolean dark, boolean reduceMotion, float refresh);
     static native void nativeConfig(float density, boolean dark, boolean reduceMotion, float refresh);
-    static native void nativeSurfaceChanged(Object surface, int width, int height);
-    static native void nativeSurfaceDestroyed(Object surface);
+    static native boolean nativeSurfaceChanged(long generation, Object surface, int width, int height);
+    static native void nativeSurfaceDestroyed(long generation);
     static native void nativeInsets(float top, float right, float bottom, float left, float keyboard);
-    static native void nativeTouch(int phase, int[] ids, float[] xs, float[] ys);
+    static native void nativeTouch(int phase, int count, float[] points);
     static native boolean nativeKey(boolean down, int code, int unicode, int meta, int repeat);
     static native void nativeBack();
     static native void nativeFocus(boolean focused);
     static native void nativeLifecycle(int event);
     static native void nativeOpenUrl(String url, boolean launch);
     static native void nativeShared(String text, String[] paths);
-    static native boolean nativeImeCompose(String text);
-    static native boolean nativeImeCommit(String text);
-    static native boolean nativeImeFinish();
-    static native boolean nativeImeDelete(int before, int after);
-    static native boolean nativeImeSelect(int start, int end);
-    static native boolean nativeImeRegion(int start, int end);
-    static native boolean nativeImeEnter();
-    static native boolean nativeImeBackspace();
-    static native String nativeImeTextBefore(int n);
-    static native String nativeImeTextAfter(int n);
-    static native String nativeImeSelectedText();
-    static native int[] nativeImeState();
-    static native String nativeImeText();
+    static native long nativeImeSession();
+    static native boolean nativeImeCompose(long session, String text);
+    static native boolean nativeImeCommit(long session, String text);
+    static native boolean nativeImeFinish(long session);
+    static native boolean nativeImeDelete(long session, int before, int after, boolean codePoints);
+    static native boolean nativeImeSelect(long session, int start, int end);
+    static native boolean nativeImeRegion(long session, int start, int end);
+    static native boolean nativeImeEnter(long session);
+    static native boolean nativeImeBackspace(long session);
+    static native String nativeImeTextBefore(long session, int n);
+    static native String nativeImeTextAfter(long session, int n);
+    static native String nativeImeSelectedText(long session);
+    static native int[] nativeImeState(long session);
+    static native String nativeImeText(long session);
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         current = this;
-        System.loadLibrary(libraryName());
         if (!dirsReady) {
-            prepareDirs();
+            System.loadLibrary("__AUREOLE_LIBRARY__");
+            File files = getFilesDir();
+            nativeDirs(files.getPath(), getCacheDir().getPath(), new File(files, RESOURCE_ASSETS).getPath());
             dirsReady = true;
         }
         imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -192,22 +193,21 @@ public class AureoleActivity extends Activity {
         // 框架的画面在底下，盖在上面的原生视图（手机上的页面视图）放在同一个布局里
         root = new FrameLayout(this);
         root.addView(view, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        Configuration config = getResources().getConfiguration();
+        nativeCreate(this, density(), isDark(config), reduceMotion(), refreshRate());
         setContentView(root);
         view.requestFocus();
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(0, AureoleActivity::nativeBack);
         }
-        Configuration config = getResources().getConfiguration();
-        nativeCreate(this, density(), isDark(config), reduceMotion(), refreshRate());
         aureoleSetDarkBars(isDark(config));
         openUrlOf(getIntent(), true);
         sharedOf(getIntent());
         notificationOf(getIntent());
     }
 
-    /// 应用的目录交给框架（在起框架的主线程之前）。打包时带上的资源第一次启动、每次更新以后从 APK 解压到私有目录，
-    /// 应用照普通文件读（`aureole::resource_dir()`）；没变时直接用上次解压的
-    private void prepareDirs() {
+    /// 在框架线程上准备只读资源。完整拷贝并发布以后才进入应用 main。
+    public void aureolePrepareResources() throws IOException {
         File files = getFilesDir();
         File resources = new File(files, RESOURCE_ASSETS);
         File stampFile = new File(files, RESOURCE_ASSETS + ".stamp");
@@ -218,16 +218,20 @@ public class AureoleActivity extends Activity {
         } catch (PackageManager.NameNotFoundException e) {
             // 拿不到时每次都解压
         }
-        if (stamp.isEmpty() || !stamp.equals(readText(stampFile))) {
-            deleteTree(resources);
-            try {
-                copyAssets(getAssets(), RESOURCE_ASSETS, resources);
-                writeText(stampFile, stamp);
-            } catch (IOException e) {
-                Log.e("aureole", "解压资源失败", e);
-            }
-        }
-        nativeDirs(files.getPath(), getCacheDir().getPath(), resources.getPath());
+        if (!stamp.isEmpty() && resources.isDirectory() && stamp.equals(readText(stampFile))) return;
+        File staged = new File(files, RESOURCE_ASSETS + ".staging");
+        deleteTree(staged);
+        copyAssets(getAssets(), RESOURCE_ASSETS, staged);
+        deleteTree(resources);
+        if (!staged.renameTo(resources)) throw new IOException("无法发布应用资源目录");
+        writeText(stampFile, stamp);
+    }
+
+    /// 系统的启动统计需要等到应用真正提交了第一帧。
+    public void aureoleFirstFrame() {
+        runOnUiThread(() -> {
+            if (isCurrent(this) && !isFinishing()) reportFullyDrawn();
+        });
     }
 
     /// 把 APK 里 `path` 下的东西拷到 `to`（文件夹递归；AssetManager 对文件列出来是空的）
@@ -243,8 +247,7 @@ public class AureoleActivity extends Activity {
             return;
         }
         if (path.equals(RESOURCE_ASSETS)) {
-            // 没带资源：留一个空目录
-            to.mkdirs();
+            if (!to.isDirectory() && !to.mkdirs()) throw new IOException("建不了 " + to);
             return;
         }
         byte[] buffer = new byte[64 * 1024];
@@ -324,17 +327,6 @@ public class AureoleActivity extends Activity {
         String folder = "aureole-shared/" + System.currentTimeMillis();
         // 拷文件可能要一会儿：不占界面线程
         new Thread(() -> nativeShared(shared, copyUris(this, folder, streams)), "aureole-shared").start();
-    }
-
-    /// 库名：清单里 `org.aureole.lib_name` 写的（打包工具按应用的可执行文件名写）
-    private String libraryName() {
-        try {
-            ApplicationInfo info = getPackageManager().getApplicationInfo(getPackageName(), PackageManager.GET_META_DATA);
-            String name = info.metaData != null ? info.metaData.getString("org.aureole.lib_name") : null;
-            return name != null ? name : "main";
-        } catch (PackageManager.NameNotFoundException e) {
-            return "main";
-        }
     }
 
     private float density() {
@@ -1777,6 +1769,8 @@ public class AureoleActivity extends Activity {
 
     public void aureoleShowKeyboard(int inputType, int imeOptions) {
         runOnUiThread(() -> {
+            if (!isCurrent(this)) return;
+            view.connection = null;
             view.textActive = true;
             view.inputType = inputType;
             view.imeOptions = imeOptions;
@@ -1792,6 +1786,8 @@ public class AureoleActivity extends Activity {
 
     public void aureoleHideKeyboard() {
         runOnUiThread(() -> {
+            if (!isCurrent(this)) return;
+            view.connection = null;
             view.textActive = false;
             imm.hideSoftInputFromWindow(view.getWindowToken(), 0);
             imm.restartInput(view);
@@ -1799,7 +1795,11 @@ public class AureoleActivity extends Activity {
     }
 
     public void aureoleRestartInput() {
-        runOnUiThread(() -> imm.restartInput(view));
+        runOnUiThread(() -> {
+            if (!isCurrent(this)) return;
+            view.connection = null;
+            imm.restartInput(view);
+        });
     }
 
     public void aureoleUpdateSelection(int start, int end, int composingStart, int composingEnd) {
@@ -2246,24 +2246,53 @@ public class AureoleActivity extends Activity {
             }
         }
 
+        // 回调都在 UI 线程。系统可在旧活动的销毁回调前装好另一个同地址的表面。
+        private static long nextGeneration;
+        private long generation;
+        private int retries;
+        private int width, height;
+        private final Runnable retrySurface = this::deliverSurface;
+        private static final int[] RETRY_MS = {16, 50, 150, 500};
+
         @Override
         public void surfaceCreated(SurfaceHolder holder) {
+            generation = ++nextGeneration;
         }
 
         @Override
         public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-            if (isCurrent(getContext())) {
-                nativeSurfaceChanged(holder.getSurface(), width, height);
+            removeCallbacks(retrySurface);
+            this.width = width;
+            this.height = height;
+            retries = 0;
+            deliverSurface();
+        }
+
+        private void deliverSurface() {
+            if (generation == 0 || !isCurrent(getContext()) || width <= 0 || height <= 0) return;
+            Surface surface = getHolder().getSurface();
+            if (surface.isValid() && nativeSurfaceChanged(generation, surface, width, height)) return;
+            if (retries < RETRY_MS.length) {
+                postDelayed(retrySurface, RETRY_MS[retries++]);
+            } else {
+                android.util.Log.w("Aureole", "Surface unavailable after retries");
             }
         }
 
         @Override
         public void surfaceDestroyed(SurfaceHolder holder) {
-            nativeSurfaceDestroyed(holder.getSurface());
+            removeCallbacks(retrySurface);
+            long ended = generation;
+            generation = 0;
+            if (ended != 0) nativeSurfaceDestroyed(ended);
         }
+
+        // UI 线程写入，JNI 在方法返回前复制这一批。每根手指依次存编号和两个坐标。
+        private final float[] points = new float[32 * 3];
 
         @Override
         public boolean onTouchEvent(MotionEvent event) {
+            if (!isCurrent(getContext())) return false;
             int action = event.getActionMasked();
             switch (action) {
                 case MotionEvent.ACTION_DOWN:
@@ -2286,21 +2315,25 @@ public class AureoleActivity extends Activity {
             return true;
         }
 
-        private static void sendPointer(MotionEvent event, int phase, int index) {
-            nativeTouch(phase, new int[] {event.getPointerId(index)}, new float[] {event.getX(index)}, new float[] {event.getY(index)});
+        private void sample(MotionEvent event, int index, int offset) {
+            points[offset] = event.getPointerId(index);
+            points[offset + 1] = event.getX(index);
+            points[offset + 2] = event.getY(index);
         }
 
-        private static void sendAll(MotionEvent event, int phase) {
+        private void sendPointer(MotionEvent event, int phase, int index) {
+            sample(event, index, 0);
+            nativeTouch(phase, 1, points);
+        }
+
+        private void sendAll(MotionEvent event, int phase) {
             int count = event.getPointerCount();
-            int[] ids = new int[count];
-            float[] xs = new float[count];
-            float[] ys = new float[count];
-            for (int i = 0; i < count; i++) {
-                ids[i] = event.getPointerId(i);
-                xs[i] = event.getX(i);
-                ys[i] = event.getY(i);
+            if (phase == 3 || count > points.length / 3) {
+                nativeTouch(3, 0, points);
+                return;
             }
-            nativeTouch(phase, ids, xs, ys);
+            for (int i = 0; i < count; i++) sample(event, i, 3 * i);
+            nativeTouch(phase, count, points);
         }
 
         private static boolean sendKey(boolean down, KeyEvent event) {
@@ -2328,37 +2361,50 @@ public class AureoleActivity extends Activity {
             return textActive;
         }
 
+        private AureoleInputConnection connection;
+
         @Override
         public InputConnection onCreateInputConnection(EditorInfo out) {
-            if (!textActive) {
+            connection = null;
+            if (!textActive || !isCurrent(getContext())) {
                 return null;
             }
+            long session = nativeImeSession();
+            if (session == 0) return null;
             out.inputType = inputType;
             out.imeOptions = imeOptions;
-            int[] state = nativeImeState();
-            if (state != null) {
-                out.initialSelStart = state[0];
-                out.initialSelEnd = state[1];
-                String text = nativeImeText();
-                if (Build.VERSION.SDK_INT >= 30 && text != null) {
-                    out.setInitialSurroundingText(text);
-                }
+            int[] state = nativeImeState(session);
+            if (state == null) return null;
+            out.initialSelStart = state[0];
+            out.initialSelEnd = state[1];
+            if (Build.VERSION.SDK_INT >= 30) {
+                String text = nativeImeText(session);
+                if (text != null) out.setInitialSurroundingText(text);
             }
-            return new AureoleInputConnection(this);
+            connection = new AureoleInputConnection(this, session);
+            return connection;
         }
     }
 
     // ---- 输入法连接：问的、改的都转给框架里的文字快照 ----
 
     static final class AureoleInputConnection extends BaseInputConnection {
-        private final View view;
+        private final AureoleView view;
         private final InputMethodManager imm;
         private int batch;
 
-        AureoleInputConnection(View view) {
+        private final long session;
+
+        AureoleInputConnection(AureoleView view, long session) {
             super(view, false);
+            this.session = session;
             this.view = view;
             this.imm = (InputMethodManager) view.getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+        }
+
+        // restartInput 和关闭不是同步的，旧连接不能再读写新编辑器的快照。
+        private boolean active() {
+            return view.connection == this && view.textActive && isCurrent(view.getContext());
         }
 
         /// 输入法改了文字以后回报新的选区和组字范围（一批改动的话等这一批改完）。
@@ -2371,7 +2417,8 @@ public class AureoleActivity extends Activity {
         }
 
         private void report() {
-            int[] state = nativeImeState();
+            if (!active()) return;
+            int[] state = nativeImeState(session);
             if (state != null) {
                 imm.updateSelection(view, state[0], state[1], state[2], state[3]);
             }
@@ -2379,12 +2426,14 @@ public class AureoleActivity extends Activity {
 
         @Override
         public boolean beginBatchEdit() {
+            if (!active()) return false;
             batch++;
             return true;
         }
 
         @Override
         public boolean endBatchEdit() {
+            if (!active()) return false;
             if (batch > 0 && --batch == 0) {
                 report();
             }
@@ -2393,6 +2442,7 @@ public class AureoleActivity extends Activity {
 
         @Override
         public void closeConnection() {
+            if (view.connection == this) view.connection = null;
             batch = 0;
             super.closeConnection();
         }
@@ -2403,69 +2453,77 @@ public class AureoleActivity extends Activity {
 
         @Override
         public boolean commitText(CharSequence text, int newCursorPosition) {
-            return edited(nativeImeCommit(text.toString()));
+            if (!active()) return false;
+            return edited(nativeImeCommit(session, text.toString()));
         }
 
         @Override
         public boolean setComposingText(CharSequence text, int newCursorPosition) {
-            return edited(nativeImeCompose(text.toString()));
+            if (!active()) return false;
+            return edited(nativeImeCompose(session, text.toString()));
         }
 
         @Override
         public boolean finishComposingText() {
-            nativeImeFinish();
+            if (!active()) return false;
+            nativeImeFinish(session);
             return edited(true);
         }
 
         @Override
         public boolean deleteSurroundingText(int before, int after) {
-            return edited(nativeImeDelete(before, after));
+            if (!active() || before < 0 || after < 0) return false;
+            return edited(nativeImeDelete(session, before, after, false));
         }
 
         @Override
         public boolean deleteSurroundingTextInCodePoints(int before, int after) {
-            String head = orEmpty(nativeImeTextBefore(before * 2));
-            String tail = orEmpty(nativeImeTextAfter(after * 2));
-            int b = head.length() - head.offsetByCodePoints(head.length(), -Math.min(before, head.codePointCount(0, head.length())));
-            int a = tail.offsetByCodePoints(0, Math.min(after, tail.codePointCount(0, tail.length())));
-            return edited(nativeImeDelete(b, a));
+            if (!active() || before < 0 || after < 0) return false;
+            return edited(nativeImeDelete(session, before, after, true));
         }
 
         @Override
         public boolean setSelection(int start, int end) {
-            return edited(nativeImeSelect(start, end));
+            if (!active()) return false;
+            return edited(nativeImeSelect(session, start, end));
         }
 
         @Override
         public boolean setComposingRegion(int start, int end) {
-            return edited(nativeImeRegion(start, end));
+            if (!active()) return false;
+            return edited(nativeImeRegion(session, start, end));
         }
 
         @Override
         public CharSequence getTextBeforeCursor(int n, int flags) {
-            return orEmpty(nativeImeTextBefore(n));
+            if (!active()) return null;
+            return orEmpty(nativeImeTextBefore(session, n));
         }
 
         @Override
         public CharSequence getTextAfterCursor(int n, int flags) {
-            return orEmpty(nativeImeTextAfter(n));
+            if (!active()) return null;
+            return orEmpty(nativeImeTextAfter(session, n));
         }
 
         @Override
         public CharSequence getSelectedText(int flags) {
-            return nativeImeSelectedText();
+            if (!active()) return null;
+            return nativeImeSelectedText(session);
         }
 
         @Override
         public int getCursorCapsMode(int reqModes) {
-            String before = orEmpty(nativeImeTextBefore(1024));
+            if (!active()) return 0;
+            String before = orEmpty(nativeImeTextBefore(session, 1024));
             return TextUtils.getCapsMode(before, before.length(), reqModes);
         }
 
         @Override
         public ExtractedText getExtractedText(ExtractedTextRequest request, int flags) {
-            String text = nativeImeText();
-            int[] state = nativeImeState();
+            if (!active()) return null;
+            String text = nativeImeText(session);
+            int[] state = nativeImeState(session);
             if (text == null || state == null) {
                 return null;
             }
@@ -2481,19 +2539,21 @@ public class AureoleActivity extends Activity {
 
         @Override
         public boolean performEditorAction(int actionCode) {
-            return nativeImeEnter();
+            if (!active()) return false;
+            return nativeImeEnter(session);
         }
 
         /// 有的输入法不改文字，直接发删除键、回车键
         @Override
         public boolean sendKeyEvent(KeyEvent event) {
+            if (!active()) return false;
             int code = event.getKeyCode();
             if (code == KeyEvent.KEYCODE_DEL || code == KeyEvent.KEYCODE_ENTER || code == KeyEvent.KEYCODE_NUMPAD_ENTER) {
                 if (event.getAction() == KeyEvent.ACTION_DOWN) {
                     if (code == KeyEvent.KEYCODE_DEL) {
-                        edited(nativeImeBackspace());
+                        edited(nativeImeBackspace(session));
                     } else {
-                        nativeImeEnter();
+                        nativeImeEnter(session);
                     }
                 }
                 return true;

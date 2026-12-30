@@ -49,11 +49,13 @@ mod stored;
 
 pub use effect::{Effect, effect};
 pub use memo::{Memo, memo};
-pub use scope::Scope;
+pub use scope::{OwnedScope, Scope};
 pub use signal::{Signal, signal};
 pub use stored::{StoredValue, stored_value};
 
 use runtime::with_runtime;
+#[doc(hidden)]
+pub use runtime::{CleanupRegistration, Panics};
 
 /// 批量更新：期间的写入只标记，结束时统一执行受影响的副作用，每个最多一次
 pub fn batch<R>(f: impl FnOnce() -> R) -> R {
@@ -63,13 +65,15 @@ pub fn batch<R>(f: impl FnOnce() -> R) -> R {
 /// 当前作用域（或正在执行的副作用、派生值的这一次执行）释放时调用 `f`。
 /// 用来释放作用域之外的资源，比如定时器、外部订阅。
 ///
-/// 只有作用域释放才执行：在所有作用域之外调用时永远不会执行，线程结束时还没释放的作用域也不执行
-/// （响应式运行时那时已经在析构，读不了信号），闭包连同捕获的值直接丢掉。
+/// 只在作用域释放时执行。没有当前作用域时直接丢弃闭包和捕获值。
+/// 线程结束时还没释放的作用域不执行回调，运行时析构期间不能再读信号。
 ///
 /// 执行时同一作用域里的节点都还在（"卸载时保存草稿"可以直接读作用域里的信号），读取不订阅；
 /// 清理函数里的写入等这次释放做完再执行副作用
 pub fn on_cleanup(f: impl FnOnce() + 'static) {
-    with_runtime(|rt| rt.on_cleanup(Box::new(f)))
+    with_runtime(|rt| {
+        if rt.owner().is_some() { rt.on_cleanup(Box::new(f)); }
+    });
 }
 
 /// 现在就执行已经排队的副作用，即使在 [`batch`] 中间。批量更新结束时如果又有写入，

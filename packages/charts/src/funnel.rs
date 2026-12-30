@@ -6,16 +6,17 @@ use std::rc::Rc;
 
 use aureole::prelude::*;
 use aureole::{
-    Canvas, CanvasTextStyle, Cursor, ElementMethods, Key, KeyEvent, NamedKey, PointerEvent, Rect, Role, Stroke,
+    Canvas, CanvasTextStyle, ElementMethods, Key, KeyEvent, NamedKey, PointerEvent, Rect, Stroke,
     VectorPath, View, canvas, effect, memo, signal, untracked,
 };
 
 use crate::anim::{AnimLoop, RevealTrack, clock_secs, ease_out_cubic, exp_approach};
 use crate::color_scale::ColorScale;
 use crate::export::SvgBuilder;
+use crate::frame::{self, ChartFrame};
 use crate::layout::PlotRect;
 use crate::legend::{LegendEntry, LegendPosition, build_legend};
-use crate::parts::{self, ChartPalette};
+use crate::parts::ChartPalette;
 use crate::scale::{format_compact_number, format_precise_number};
 use crate::state::{ChartHover, ChartHoverItem, FunnelState};
 use crate::tooltip::{TooltipViewFn, build_tooltip_layer};
@@ -509,364 +510,357 @@ impl FunnelChart {
 
     /// 构建漏斗图元素树。
     pub fn build(self) -> Element {
-        let FunnelChart {
-            source,
-            title,
-            subtitle,
-            sort,
-            align,
-            gap,
-            min_width_ratio,
-            show_labels,
-            show_conversion,
-            legend_position,
-            state,
-            palette: custom_palette,
-            animated,
-            interactive,
-            tooltip_view,
-            overlay_draw,
-            on_click,
-            root_style,
-            legend_style,
-            legend_item_style,
-            tooltip_style,
-            empty_text,
-            aria_label,
-            after,
-        } = self;
+        let scene = FunnelScene::new(&self);
+        let canvas = scene.canvas(self.overlay_draw);
+        let card = scene.clone();
+        let size = frame::stage_size(scene.stage_bounds);
+        let tooltip = build_tooltip_layer(move || card.hover_card(), size, self.tooltip_style, self.tooltip_view, self.animated);
+        let stages = scene.stages;
+        let has_data = memo(move || !stages.get().is_empty());
+        let empty = frame::empty_layer("charts:funnel-empty", has_data, self.empty_text);
+        let label = self.aria_label.or_else(|| self.title.clone()).unwrap_or_else(|| "转化漏斗图".to_owned());
+        let stage = scene.stage(label, self.on_click).child(canvas).child(tooltip).child(empty);
+        let (legend_style, legend_item_style) = (self.legend_style, self.legend_item_style);
+        ChartFrame {
+            name: "charts:funnel-root",
+            style: self.root_style,
+            title: self.title,
+            subtitle: self.subtitle,
+            after: self.after,
+        }
+        .with_legend(self.legend_position, || scene.legend(legend_style.clone(), legend_item_style.clone()), [stage])
+    }
+}
 
-        let state = state.unwrap_or_default();
+impl ElementMethods for FunnelChart {
+    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
+        self.after.push(Box::new(f));
+        self
+    }
+}
+
+impl View for FunnelChart {
+    fn into_element(self) -> Element {
+        self.build()
+    }
+}
+
+struct FunnelAnimState {
+    reveals: Vec<RevealTrack>,
+    focus_weights: Vec<f32>,
+    last_time: f64,
+    mounted: bool,
+}
+
+impl FunnelAnimState {
+    /// 阶段数或显隐变了；已经上屏时返回 `true`，表示要接着走动画。
+    fn retarget(&mut self, visible: &[bool], enabled: bool, now: f64) -> bool {
+        let count = visible.len();
+        while self.reveals.len() < count {
+            self.reveals.push(RevealTrack::settled(if enabled && self.mounted { 0.0 } else { 1.0 }));
+        }
+        self.reveals.truncate(count);
+        self.focus_weights.resize(count, 0.0);
+        if self.mounted {
+            self.reveal(visible, enabled, now, |shown| if shown { 0.42 } else { 0.28 });
+        }
+        self.mounted
+    }
+
+    /// 上屏：可见的阶段从中轴展开。
+    fn mount(&mut self, visible: &[bool], enabled: bool, now: f64) {
+        self.mounted = true;
+        self.reveals.resize(visible.len(), RevealTrack::settled(if enabled { 0.0 } else { 1.0 }));
+        self.reveal(visible, enabled, now, |_| 0.50);
+    }
+
+    fn reveal(&mut self, visible: &[bool], enabled: bool, now: f64, secs: impl Fn(bool) -> f64) {
+        for (track, &shown) in self.reveals.iter_mut().zip(visible) {
+            let target = if shown { 1.0 } else { 0.0 };
+            if enabled {
+                track.animate_to(now, target, secs(shown));
+            } else {
+                *track = RevealTrack::settled(target);
+            }
+        }
+    }
+
+    /// 走一步，返回是否还没停稳。
+    fn step(&mut self, now: f64, focus: Option<usize>, enabled: bool) -> bool {
+        let dt = (now - self.last_time).clamp(0.0, 0.05) as f32;
+        self.last_time = now;
+        let mut active = false;
+        for rev in &mut self.reveals {
+            if !enabled {
+                *rev = RevealTrack::settled(rev.target());
+            } else if rev.step(now) {
+                active = true;
+            }
+        }
+        for (idx, fw) in self.focus_weights.iter_mut().enumerate() {
+            let tgt = if focus == Some(idx) { 1.0_f32 } else { 0.0_f32 };
+            if !enabled {
+                *fw = tgt;
+            } else {
+                let (next, moving) = exp_approach(*fw, tgt, dt, 0.05, 0.002);
+                *fw = next;
+                if moving {
+                    active = true;
+                }
+            }
+        }
+        active
+    }
+}
+
+/// 决定各阶段几何的选项。
+#[derive(Clone, Copy)]
+struct FunnelShape {
+    sort: FunnelSort,
+    align: FunnelAlign,
+    gap: f32,
+    min_width_ratio: f32,
+    show_conversion: bool,
+}
+
+impl FunnelShape {
+    fn solve(self, size: [f32; 2], stages: &[FunnelStage], visible: &[bool], pal: &ChartPalette) -> FunnelLayout {
+        let Self { sort, align, gap, min_width_ratio, show_conversion } = self;
+        solve_funnel(size, stages, visible, sort, align, gap, min_width_ratio, show_conversion, pal)
+    }
+}
+
+/// 一张漏斗图里各部分共用的句柄与选项。
+#[derive(Clone)]
+struct FunnelScene {
+    state: FunnelState,
+    shape: FunnelShape,
+    show_labels: bool,
+    interactive: bool,
+    stage_bounds: Signal<Rect>,
+    pointer_pos: Signal<[f32; 2]>,
+    palette: Memo<ChartPalette>,
+    stages: Memo<Vec<FunnelStage>>,
+    layout: Memo<FunnelLayout>,
+    anim_loop: AnimLoop,
+    anim: Rc<RefCell<FunnelAnimState>>,
+}
+
+impl FunnelScene {
+    fn new(chart: &FunnelChart) -> Self {
+        let state = chart.state.unwrap_or_default();
+        let shape = FunnelShape {
+            sort: chart.sort,
+            align: chart.align,
+            gap: chart.gap,
+            min_width_ratio: chart.min_width_ratio,
+            show_conversion: chart.show_conversion,
+        };
         let stage_bounds = signal(Rect { x: 0.0, y: 0.0, width: 440.0, height: 280.0 });
         let pointer_pos = signal([0.0_f32, 0.0]);
-
-        let pal_memo = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
-        let stages_memo = memo(move || source());
-        let layout_memo = memo(move || {
-            let stages = stages_memo.get();
+        let custom_palette = chart.palette.clone();
+        let palette = memo(move || custom_palette.clone().unwrap_or_else(ChartPalette::from_theme));
+        let source = Rc::clone(&chart.source);
+        let stages = memo(move || source());
+        let layout = memo(move || {
+            let stages = stages.get();
             let vis = state.visibility_vec(stages.len());
             let b = stage_bounds.get();
             let sz = [b.width.max(120.0), b.height.max(120.0)];
-            let pal = pal_memo.get();
-            solve_funnel(sz, &stages, &vis, sort, align, gap, min_width_ratio, show_conversion, &pal)
+            shape.solve(sz, &stages, &vis, &palette.get())
         });
-
-        // 120Hz 双向展开/收起 + 悬停柔和强调动画
-        let anim_loop = AnimLoop::new(animated);
-        let init_n = stages_memo.get_untracked().len();
-        let anim_state = Rc::new(RefCell::new(FunnelAnimState {
-            reveals: (0..init_n).map(|_| RevealTrack::settled(if anim_loop.is_enabled() { 0.0 } else { 1.0 })).collect(),
-            focus_weights: vec![0.0; init_n],
+        let anim_loop = AnimLoop::new(chart.animated);
+        let count = stages.get_untracked().len();
+        let shown = if anim_loop.is_enabled() { 0.0 } else { 1.0 };
+        let anim = FunnelAnimState {
+            reveals: (0..count).map(|_| RevealTrack::settled(shown)).collect(),
+            focus_weights: vec![0.0; count],
             last_time: clock_secs(),
             mounted: false,
-        }));
-
-        let kick_anim = {
-            let anim_loop = anim_loop.clone();
-            let anim_state = Rc::clone(&anim_state);
-            Rc::new(move || {
-                if !anim_loop.is_running() {
-                    anim_state.borrow_mut().last_time = clock_secs();
-                }
-                let anim_state = Rc::clone(&anim_state);
-                let enabled = anim_loop.is_enabled();
-                anim_loop.ensure_running(move || {
-                    let now = clock_secs();
-                    let hovered = untracked(|| state.hovered().or_else(|| state.selected()));
-                    let mut st = anim_state.borrow_mut();
-                    let dt = (now - st.last_time).clamp(0.0, 0.05) as f32;
-                    st.last_time = now;
-                    let mut active = false;
-                    for rev in &mut st.reveals {
-                        if !enabled {
-                            *rev = RevealTrack::settled(rev.target());
-                        } else if rev.step(now) {
-                            active = true;
-                        }
-                    }
-                    for (idx, fw) in st.focus_weights.iter_mut().enumerate() {
-                        let tgt = if hovered == Some(idx) { 1.0_f32 } else { 0.0_f32 };
-                        if !enabled {
-                            *fw = tgt;
-                        } else {
-                            let (next, moving) = exp_approach(*fw, tgt, dt, 0.05, 0.002);
-                            *fw = next;
-                            if moving {
-                                active = true;
-                            }
-                        }
-                    }
-                    active
-                });
-            })
         };
+        let scene = Self {
+            state,
+            shape,
+            show_labels: chart.show_labels,
+            interactive: chart.interactive,
+            stage_bounds,
+            pointer_pos,
+            palette,
+            stages,
+            layout,
+            anim_loop,
+            anim: Rc::new(RefCell::new(anim)),
+        };
+        scene.watch_stages();
+        scene.register_exporter();
+        scene
+    }
 
-        // 监听阶段显隐、悬停与选中状态，驱动双向显隐动画
-        {
-            let anim_state = Rc::clone(&anim_state);
-            let kick_anim = Rc::clone(&kick_anim);
-            let enabled = anim_loop.is_enabled();
-            effect(move || {
-                let stages = stages_memo.get();
-                let vis = state.visibility_vec(stages.len());
-                let _ = state.hovered();
-                let _ = state.selected();
-                let now = clock_secs();
-                let mut st = anim_state.borrow_mut();
-                let is_mounted = st.mounted;
-                while st.reveals.len() < stages.len() {
-                    st.reveals.push(RevealTrack::settled(if enabled && is_mounted { 0.0 } else { 1.0 }));
-                }
-                st.reveals.truncate(stages.len());
-                st.focus_weights.resize(stages.len(), 0.0);
-                if st.mounted {
-                    for (i, &is_vis) in vis.iter().enumerate() {
-                        let tgt = if is_vis { 1.0 } else { 0.0 };
-                        let dur = if is_vis { 0.42 } else { 0.28 };
-                        if enabled {
-                            st.reveals[i].animate_to(now, tgt, dur);
-                        } else {
-                            st.reveals[i] = RevealTrack::settled(tgt);
-                        }
-                    }
-                    drop(st);
-                    kick_anim();
-                }
-            });
+    /// 阶段显隐、悬停与选中变化时，走双向展开 / 收起与强调的过渡。
+    fn watch_stages(&self) {
+        let scene = self.clone();
+        effect(move || {
+            let Self { state, stages, .. } = scene;
+            let vis = state.visibility_vec(stages.get().len());
+            let _ = state.hovered();
+            let _ = state.selected();
+            let mounted = scene.anim.borrow_mut().retarget(&vis, scene.anim_loop.is_enabled(), clock_secs());
+            if mounted {
+                scene.kick();
+            }
+        });
+    }
+
+    fn kick(&self) {
+        if !self.anim_loop.is_running() {
+            self.anim.borrow_mut().last_time = clock_secs();
         }
+        let state = self.state;
+        let anim = Rc::clone(&self.anim);
+        let enabled = self.anim_loop.is_enabled();
+        self.anim_loop.ensure_running(move || {
+            let now = clock_secs();
+            let focus = untracked(|| state.hovered().or_else(|| state.selected()));
+            anim.borrow_mut().step(now, focus, enabled)
+        });
+    }
 
-        // 注册 SVG 导出闭包
-        state.set_exporter(Rc::new(move || {
+    fn mount(&self) {
+        let vis = untracked(|| self.state.visibility_vec(self.stages.get().len()));
+        self.anim.borrow_mut().mount(&vis, self.anim_loop.is_enabled(), clock_secs());
+        self.kick();
+    }
+
+    fn register_exporter(&self) {
+        let Self { layout, palette, shape, .. } = *self;
+        self.state.set_exporter(Rc::new(move || {
             untracked(|| {
-                let layout = layout_memo.get();
-                let pal = pal_memo.get();
-                export_funnel_svg(&layout, show_conversion, &pal)
+                let layout = layout.get();
+                let pal = palette.get();
+                export_funnel_svg(&layout, shape.show_conversion, &pal)
             })
         }));
+    }
 
-        // 主画布绘制
-        let anim_loop_draw = anim_loop.clone();
-        let anim_state_draw = Rc::clone(&anim_state);
-        let overlay_draw_c = overlay_draw.clone();
-        let funnel_canvas = canvas(move |cx: &mut Canvas| {
-            let _tick = anim_loop_draw.subscribe();
-            let sz = cx.size();
-            if sz[0] <= 2.0 || sz[1] <= 2.0 {
-                return;
-            }
-            let stages = stages_memo.get();
-            let vis = state.visibility_vec(stages.len());
-            let pal = pal_memo.get();
-            let layout = solve_funnel(sz, &stages, &vis, sort, align, gap, min_width_ratio, show_conversion, &pal);
-            if layout.stages.is_empty() {
-                return;
-            }
-            let active_focus = state.hovered().or_else(|| state.selected());
-            let anim = anim_state_draw.borrow();
-            let n = layout.stages.len().max(1);
-
-            for st in &layout.stages {
-                let rev = anim.reveals.get(st.index).map_or(1.0, |r| r.cur);
-                if rev <= 0.004 {
-                    continue;
-                }
-                let fw = anim.focus_weights.get(st.index).copied().unwrap_or(0.0);
-                let delay = (st.rank as f32 / (n as f32)) * 0.24;
-                let local_t = ease_out_cubic(((rev - delay) / (1.0 - delay).max(0.2)).clamp(0.0, 1.0));
-                if local_t <= 0.004 {
-                    continue;
-                }
-
-                let dimmed = active_focus.is_some() && active_focus != Some(st.index);
-                let alpha = (if dimmed { 0.42 } else { 0.94 + 0.06 * fw }) * local_t;
-                let expand = 3.0 * fw;
-
-                let anchor_x = match align {
-                    FunnelAlign::Center => layout.plot.x + layout.plot.width * 0.5,
-                    FunnelAlign::Left => layout.plot.x,
-                    FunnelAlign::Right => layout.plot.right(),
-                };
-                let scale_pt = |pt: [f32; 2], is_right: bool| -> [f32; 2] {
-                    let dx = (pt[0] - anchor_x) * local_t;
-                    let ex = if is_right { expand } else { -expand };
-                    let ex_adj = match align {
-                        FunnelAlign::Center => ex,
-                        FunnelAlign::Left => if is_right { expand * 1.5 } else { 0.0 },
-                        FunnelAlign::Right => if is_right { 0.0 } else { -expand * 1.5 },
-                    };
-                    [anchor_x + dx + ex_adj, pt[1]]
-                };
-
-                let p0 = scale_pt(st.polygon[0], false);
-                let p1 = scale_pt(st.polygon[1], true);
-                let p2 = scale_pt(st.polygon[2], true);
-                let p3 = scale_pt(st.polygon[3], false);
-
-                let path = VectorPath::builder()
-                    .move_to(p0[0], p0[1])
-                    .line_to(p1[0], p1[1])
-                    .line_to(p2[0], p2[1])
-                    .line_to(p3[0], p3[1])
-                    .close()
-                    .build();
-                cx.fill_path(&path, st.color.with_alpha(alpha));
-
-                // 内部高对比名称与数值
-                let cur_min_w = (p1[0] - p0[0]).min(p2[0] - p3[0]);
-                let stage_h = st.y_bottom - st.y_top;
-                if show_labels && local_t > 0.55 && stage_h >= 20.0 {
-                    let fg = ColorScale::contrast_text(st.color).with_alpha(((local_t - 0.55) / 0.45).clamp(0.0, 1.0));
-                    let full_lbl = format!("{} · {}{}", st.name, format_compact_number(st.value), st.unit);
-                    let lbl_style = CanvasTextStyle::new(pal.axis_title_size)
-                        .color(fg)
-                        .font_weight(600.0)
-                        .align(Align::Center, Align::Center);
-                    let label_cx = (p0[0] + p1[0] + p2[0] + p3[0]) * 0.25;
-                    let est_full = estimate_text_width(&full_lbl, pal.axis_title_size);
-                    if est_full + 16.0 <= cur_min_w {
-                        cx.text(label_cx, st.center[1], full_lbl, &lbl_style);
-                    } else if estimate_text_width(&st.name, pal.axis_title_size) + 12.0 <= cur_min_w {
-                        cx.text(label_cx, st.center[1], st.name.as_str(), &lbl_style);
-                    }
-                }
-
-                // 右侧转化率标注
-                if show_conversion && layout.has_conversion_column && local_t > 0.35 {
-                    let fade = ((local_t - 0.35) / 0.65).clamp(0.0, 1.0);
-                    let mid_rx = (p1[0] + p2[0]) * 0.5;
-                    let text_x = layout.plot.right() + 14.0;
-                    let line_col = if active_focus == Some(st.index) { st.color } else { pal.axis.with_alpha(0.7) };
-                    cx.line(
-                        [mid_rx + 5.0, st.center[1]],
-                        [text_x - 6.0, st.center[1]],
-                        Stroke::new(if active_focus == Some(st.index) { 1.4 } else { 1.0 }),
-                        line_col.with_alpha(fade),
-                    );
-                    let txt = if st.rank == 0 { "100%".to_owned() } else { format!("{:.1}%", st.step_rate * 100.0) };
-                    let txt_col = if active_focus == Some(st.index) { pal.text } else { pal.label };
-                    let conv_style = CanvasTextStyle::new(pal.tick_font_size)
-                        .color(txt_col.with_alpha(fade))
-                        .font_weight(if active_focus == Some(st.index) { 600.0 } else { 500.0 })
-                        .align(Align::Start, Align::Center);
-                    let tw = estimate_text_width(&txt, pal.tick_font_size);
-                    cx.text(text_x, st.center[1], txt, &conv_style);
-                    if st.rank > 0 {
-                        let total_txt = format!("总 {:.0}%", st.overall_rate * 100.0);
-                        let sub_style = CanvasTextStyle::new((pal.tick_font_size - 1.5).max(9.5))
-                            .color(pal.label.with_alpha(0.75 * fade))
-                            .align(Align::Start, Align::Center);
-                        cx.text(text_x + tw + 6.0, st.center[1], total_txt, &sub_style);
-                    }
-                }
-            }
-
-            if let Some(draw) = &overlay_draw_c {
-                draw(cx, &layout);
-            }
-        })
-        .name("charts:funnel-canvas")
-        .position(px(0.0), px(0.0))
-        .full_size(true);
-
-        let tooltip_layer = build_tooltip_layer(
-            move || {
-                if !interactive {
-                    return None;
-                }
-                let idx = state.hovered()?;
-                let layout = layout_memo.get();
-                let st = layout.stages.iter().find(|s| s.index == idx)?;
-                let p = pointer_pos.get();
-                let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { st.center };
-                Some(ChartHover {
-                    title: st.name.clone(),
-                    x_value: idx as f64,
-                    anchor,
-                    items: vec![
-                        ChartHoverItem {
-                            series_index: idx,
-                            name: "规模".to_owned(),
-                            color: st.color,
-                            value: st.value,
-                            formatted_value: format!("{}{}", format_precise_number(st.value), st.unit),
-                            point: st.center,
-                            point_label: None,
-                        },
-                        ChartHoverItem {
-                            series_index: idx,
-                            name: "环比转化".to_owned(),
-                            color: st.color,
-                            value: st.step_rate * 100.0,
-                            formatted_value: format!("{:.1}%", st.step_rate * 100.0),
-                            point: st.center,
-                            point_label: None,
-                        },
-                        ChartHoverItem {
-                            series_index: idx,
-                            name: "累计总转化".to_owned(),
-                            color: st.color,
-                            value: st.overall_rate * 100.0,
-                            formatted_value: format!("{:.1}%", st.overall_rate * 100.0),
-                            point: st.center,
-                            point_label: None,
-                        },
-                    ],
-                })
-            },
-            move || {
-                let b = stage_bounds.get();
-                [b.width, b.height]
-            },
-            tooltip_style,
-            tooltip_view,
-            animated,
-        );
-
-        let has_data = memo(move || !stages_memo.get().is_empty());
-        let empty_layer = rect()
+    fn canvas(&self, overlay_draw: Option<FunnelOverlayDrawFn>) -> Element {
+        let scene = self.clone();
+        canvas(move |cx: &mut Canvas| scene.paint(cx, overlay_draw.as_ref()))
+            .name("charts:funnel-canvas")
             .position(px(0.0), px(0.0))
             .full_size(true)
-            .stack_order(15)
-            .child_when(move || !has_data.get(), move || {
-                row().name("charts:funnel-empty").style(&parts::EMPTY.style()).full_size(true).child(text(empty_text.clone()))
-            });
+    }
 
-        let anim_mount = Rc::clone(&anim_state);
-        let kick_mount = Rc::clone(&kick_anim);
-        let enabled = anim_loop.is_enabled();
-        let on_click_c = on_click.clone();
-        let a11y_title = aria_label.or_else(|| title.clone()).unwrap_or_else(|| "转化漏斗图".to_owned());
-        let stage = rect()
-            .name("charts:funnel-stage")
-            .grow(1)
-            .min_width(180)
-            .min_height(160)
-            .report_bounds(stage_bounds)
-            .focusable(interactive)
-            .cursor(if interactive { Cursor::Pointer } else { Cursor::Default })
-            .accessibility_role(Role::Region)
-            .accessibility_name(a11y_title)
-            .on_mount(move || {
-                let vis = untracked(|| {
-                    let stages = stages_memo.get();
-                    state.visibility_vec(stages.len())
-                });
-                let now = clock_secs();
-                {
-                    let mut st = anim_mount.borrow_mut();
-                    st.mounted = true;
-                    st.reveals.resize(vis.len(), RevealTrack::settled(if enabled { 0.0 } else { 1.0 }));
-                    for (i, &v) in vis.iter().enumerate() {
-                        let tgt = if v { 1.0 } else { 0.0 };
-                        if enabled {
-                            st.reveals[i].animate_to(now, tgt, 0.50);
-                        } else {
-                            st.reveals[i] = RevealTrack::settled(tgt);
-                        }
-                    }
-                }
-                kick_mount();
-            })
+    fn paint(&self, cx: &mut Canvas, overlay_draw: Option<&FunnelOverlayDrawFn>) {
+        self.anim_loop.subscribe();
+        let sz = cx.size();
+        if sz[0] <= 2.0 || sz[1] <= 2.0 {
+            return;
+        }
+        let Self { state, shape, show_labels, .. } = *self;
+        let stages = self.stages.get();
+        let vis = state.visibility_vec(stages.len());
+        let pal = self.palette.get();
+        let layout = shape.solve(sz, &stages, &vis, &pal);
+        if layout.stages.is_empty() {
+            return;
+        }
+        let active_focus = state.hovered().or_else(|| state.selected());
+        let anim = self.anim.borrow();
+        let n = layout.stages.len().max(1);
+
+        for st in &layout.stages {
+            let rev = anim.reveals.get(st.index).map_or(1.0, |r| r.cur);
+            if rev <= 0.004 {
+                continue;
+            }
+            let fw = anim.focus_weights.get(st.index).copied().unwrap_or(0.0);
+            let delay = (st.rank as f32 / (n as f32)) * 0.24;
+            let local_t = ease_out_cubic(((rev - delay) / (1.0 - delay).max(0.2)).clamp(0.0, 1.0));
+            if local_t <= 0.004 {
+                continue;
+            }
+
+            let dimmed = active_focus.is_some() && active_focus != Some(st.index);
+            let alpha = (if dimmed { 0.42 } else { 0.94 + 0.06 * fw }) * local_t;
+            let quad = funnel_quad(&layout, st, shape.align, local_t, 3.0 * fw);
+            let [p0, p1, p2, p3] = quad;
+            let path = VectorPath::builder()
+                .move_to(p0[0], p0[1])
+                .line_to(p1[0], p1[1])
+                .line_to(p2[0], p2[1])
+                .line_to(p3[0], p3[1])
+                .close()
+                .build();
+            cx.fill_path(&path, st.color.with_alpha(alpha));
+
+            if show_labels && local_t > 0.55 && st.y_bottom - st.y_top >= 20.0 {
+                let fade = ((local_t - 0.55) / 0.45).clamp(0.0, 1.0);
+                paint_funnel_label(cx, st, &pal, &quad, fade);
+            }
+            if shape.show_conversion && layout.has_conversion_column && local_t > 0.35 {
+                let fade = ((local_t - 0.35) / 0.65).clamp(0.0, 1.0);
+                let from_x = (p1[0] + p2[0]) * 0.5;
+                paint_funnel_conversion(cx, st, &pal, from_x, layout.plot.right() + 14.0, active_focus == Some(st.index), fade);
+            }
+        }
+
+        if let Some(draw) = overlay_draw {
+            draw(cx, &layout);
+        }
+    }
+
+    /// 当前悬停阶段的浮卡内容。
+    fn hover_card(&self) -> Option<ChartHover> {
+        if !self.interactive {
+            return None;
+        }
+        let idx = self.state.hovered()?;
+        let layout = self.layout.get();
+        let st = layout.stages.iter().find(|s| s.index == idx)?;
+        let p = self.pointer_pos.get();
+        let anchor = if p[0] > 0.0 || p[1] > 0.0 { p } else { st.center };
+        Some(ChartHover {
+            title: st.name.clone(),
+            x_value: idx as f64,
+            anchor,
+            items: vec![
+                ChartHoverItem {
+                    series_index: idx,
+                    name: "规模".to_owned(),
+                    color: st.color,
+                    value: st.value,
+                    formatted_value: format!("{}{}", format_precise_number(st.value), st.unit),
+                    point: st.center,
+                    point_label: None,
+                },
+                ChartHoverItem {
+                    series_index: idx,
+                    name: "环比转化".to_owned(),
+                    color: st.color,
+                    value: st.step_rate * 100.0,
+                    formatted_value: format!("{:.1}%", st.step_rate * 100.0),
+                    point: st.center,
+                    point_label: None,
+                },
+                ChartHoverItem {
+                    series_index: idx,
+                    name: "累计总转化".to_owned(),
+                    color: st.color,
+                    value: st.overall_rate * 100.0,
+                    formatted_value: format!("{:.1}%", st.overall_rate * 100.0),
+                    point: st.center,
+                    point_label: None,
+                },
+            ],
+        })
+    }
+
+    /// 互动舞台：指针、点击与键盘。
+    fn stage(&self, label: String, on_click: Option<FunnelClickFn>) -> Element {
+        let Self { state, interactive, pointer_pos, stage_bounds, layout: layout_memo, stages: stages_memo, .. } = *self;
+        let scene = self.clone();
+        frame::stage("charts:funnel-stage", [180.0, 160.0], stage_bounds, interactive, label)
+            .on_mount(move || scene.mount())
             .on_pointer_move(move |ev: &PointerEvent| {
                 if !interactive {
                     return;
@@ -886,7 +880,7 @@ impl FunnelChart {
                 let layout = layout_memo.get_untracked();
                 if let Some(idx) = layout.hit_test(ev.position) {
                     state.toggle_selected(idx);
-                    if let Some(cb) = &on_click_c {
+                    if let Some(cb) = &on_click {
                         let stages = untracked(|| stages_memo.get());
                         if let Some(st) = stages.get(idx) {
                             cb(idx, st);
@@ -930,81 +924,96 @@ impl FunnelChart {
                     _ => {}
                 }
             })
-            .child(funnel_canvas)
-            .child(tooltip_layer)
-            .child(empty_layer);
+    }
 
-        let build_legend_el = || {
-            let leg_style = legend_style.clone();
-            let item_style = legend_item_style.clone();
-            build_legend(
-                move || {
-                    let stages = stages_memo.get();
-                    let pal = pal_memo.get();
-                    stages
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| LegendEntry {
-                            index: i,
-                            name: s.name.clone(),
-                            color: s.color.unwrap_or_else(|| pal.color_at(i)),
-                            visible: state.is_stage_visible(i),
-                        })
-                        .collect()
-                },
-                leg_style,
-                item_style,
-                move |idx| state.toggle_stage(idx),
-                move |idx| state.set_hovered(idx),
-            )
+    fn legend(&self, style: Style, item_style: Style) -> Element {
+        let Self { state, stages: stages_memo, palette: pal_memo, .. } = *self;
+        build_legend(
+            move || {
+                let stages = stages_memo.get();
+                let pal = pal_memo.get();
+                stages
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| LegendEntry {
+                        index: i,
+                        name: s.name.clone(),
+                        color: s.color.unwrap_or_else(|| pal.color_at(i)),
+                        visible: state.is_stage_visible(i),
+                    })
+                    .collect()
+            },
+            style,
+            item_style,
+            move |idx| state.toggle_stage(idx),
+            move |idx| state.set_hovered(idx),
+        )
+    }
+}
+
+/// 一个阶段当前的四个角（左上、右上、右下、左下）：按进度从对齐轴展开，悬停时外扩。
+fn funnel_quad(layout: &FunnelLayout, st: &FunnelStageLayout, align: FunnelAlign, local_t: f32, expand: f32) -> [[f32; 2]; 4] {
+    let anchor_x = match align {
+        FunnelAlign::Center => layout.plot.x + layout.plot.width * 0.5,
+        FunnelAlign::Left => layout.plot.x,
+        FunnelAlign::Right => layout.plot.right(),
+    };
+    let scale_pt = |pt: [f32; 2], is_right: bool| -> [f32; 2] {
+        let dx = (pt[0] - anchor_x) * local_t;
+        let ex = if is_right { expand } else { -expand };
+        let ex_adj = match align {
+            FunnelAlign::Center => ex,
+            FunnelAlign::Left => if is_right { expand * 1.5 } else { 0.0 },
+            FunnelAlign::Right => if is_right { 0.0 } else { -expand * 1.5 },
         };
+        [anchor_x + dx + ex_adj, pt[1]]
+    };
+    let [top_left, top_right, bottom_right, bottom_left] = st.polygon;
+    [scale_pt(top_left, false), scale_pt(top_right, true), scale_pt(bottom_right, true), scale_pt(bottom_left, false)]
+}
 
-        let mut root = column().name("charts:funnel-root").style(&parts::ROOT.style()).style(&root_style);
-        let has_header = title.is_some() || subtitle.is_some();
-        if has_header || legend_position == LegendPosition::Top {
-            let mut top_row = row().width(pct(100)).align(Align::End).justify(Justify::SpaceBetween).gap(12).wrap(true);
-            if has_header {
-                let mut hdr = column().style(&parts::HEADER.style());
-                if let Some(t) = title {
-                    hdr = hdr.child(text(t).style(&parts::TITLE.style()));
-                }
-                if let Some(sub) = subtitle {
-                    hdr = hdr.child(text(sub).style(&parts::SUBTITLE.style()));
-                }
-                top_row = top_row.child(hdr);
-            }
-            if legend_position == LegendPosition::Top {
-                top_row = top_row.child(build_legend_el());
-            }
-            root = root.child(top_row);
-        }
-
-        root = root.child(stage);
-        if legend_position == LegendPosition::Bottom {
-            root = root.child(build_legend_el());
-        }
-        after.into_iter().fold(root, |el, f| f(el))
+/// 阶段内部的高对比名称与数值：放不下先去掉数值，再放不下不画。
+fn paint_funnel_label(cx: &mut Canvas, st: &FunnelStageLayout, pal: &ChartPalette, &[p0, p1, p2, p3]: &[[f32; 2]; 4], fade: f32) {
+    let cur_min_w = (p1[0] - p0[0]).min(p2[0] - p3[0]);
+    let fg = ColorScale::contrast_text(st.color).with_alpha(fade);
+    let full_lbl = format!("{} · {}{}", st.name, format_compact_number(st.value), st.unit);
+    let lbl_style = CanvasTextStyle::new(pal.axis_title_size)
+        .color(fg)
+        .font_weight(600.0)
+        .align(Align::Center, Align::Center);
+    let label_cx = (p0[0] + p1[0] + p2[0] + p3[0]) * 0.25;
+    let est_full = estimate_text_width(&full_lbl, pal.axis_title_size);
+    if est_full + 16.0 <= cur_min_w {
+        cx.text(label_cx, st.center[1], full_lbl, &lbl_style);
+    } else if estimate_text_width(&st.name, pal.axis_title_size) + 12.0 <= cur_min_w {
+        cx.text(label_cx, st.center[1], st.name.as_str(), &lbl_style);
     }
 }
 
-impl ElementMethods for FunnelChart {
-    fn element(mut self, f: impl FnOnce(Element) -> Element + 'static) -> Self {
-        self.after.push(Box::new(f));
-        self
+/// 右侧转化率标注：引线、环比与累计。
+fn paint_funnel_conversion(cx: &mut Canvas, st: &FunnelStageLayout, pal: &ChartPalette, mid_rx: f32, text_x: f32, focused: bool, fade: f32) {
+    let line_col = if focused { st.color } else { pal.axis.with_alpha(0.7) };
+    cx.line(
+        [mid_rx + 5.0, st.center[1]],
+        [text_x - 6.0, st.center[1]],
+        Stroke::new(if focused { 1.4 } else { 1.0 }),
+        line_col.with_alpha(fade),
+    );
+    let txt = if st.rank == 0 { "100%".to_owned() } else { format!("{:.1}%", st.step_rate * 100.0) };
+    let txt_col = if focused { pal.text } else { pal.label };
+    let conv_style = CanvasTextStyle::new(pal.tick_font_size)
+        .color(txt_col.with_alpha(fade))
+        .font_weight(if focused { 600.0 } else { 500.0 })
+        .align(Align::Start, Align::Center);
+    let tw = estimate_text_width(&txt, pal.tick_font_size);
+    cx.text(text_x, st.center[1], txt, &conv_style);
+    if st.rank > 0 {
+        let total_txt = format!("总 {:.0}%", st.overall_rate * 100.0);
+        let sub_style = CanvasTextStyle::new((pal.tick_font_size - 1.5).max(9.5))
+            .color(pal.label.with_alpha(0.75 * fade))
+            .align(Align::Start, Align::Center);
+        cx.text(text_x + tw + 6.0, st.center[1], total_txt, &sub_style);
     }
-}
-
-impl View for FunnelChart {
-    fn into_element(self) -> Element {
-        self.build()
-    }
-}
-
-struct FunnelAnimState {
-    reveals: Vec<RevealTrack>,
-    focus_weights: Vec<f32>,
-    last_time: f64,
-    mounted: bool,
 }
 
 fn estimate_text_width(s: &str, font_size: f32) -> f32 {

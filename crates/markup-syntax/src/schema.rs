@@ -141,6 +141,10 @@ pub const CORE_PROPS: &[PropSpec] = &[
     // 绘制与外观
     PropSpec { name: "background", kind: PropKind::Fill, styleable: true },
     PropSpec { name: "radius", kind: PropKind::Float, styleable: true },
+    PropSpec { name: "radius_top_left", kind: PropKind::Float, styleable: true },
+    PropSpec { name: "radius_top_right", kind: PropKind::Float, styleable: true },
+    PropSpec { name: "radius_bottom_right", kind: PropKind::Float, styleable: true },
+    PropSpec { name: "radius_bottom_left", kind: PropKind::Float, styleable: true },
     PropSpec { name: "border_width", kind: PropKind::Float, styleable: true },
     PropSpec { name: "border_color", kind: PropKind::Fill, styleable: true },
     PropSpec { name: "shadow", kind: PropKind::Structured, styleable: true },
@@ -223,6 +227,7 @@ pub const SHORTHAND_PROPS: &[&str] = &[
     "full_width",
     "full_height",
     "full_size",
+    "radii",
     "border",
     "margin",
     "margin_x",
@@ -384,7 +389,8 @@ pub fn is_animatable(name: &str) -> bool {
     matches!(name,
         "width" | "height" | "padding" | "padding_x" | "padding_y" | "padding_left" | "padding_right"
         | "padding_top" | "padding_bottom" | "gap" | "gap_x" | "gap_y" | "layout_position"
-        | "background" | "radius" | "border_width" | "border_color" | "shadow" | "opacity" | "scale"
+        | "background" | "radius" | "radius_top_left" | "radius_top_right" | "radius_bottom_right"
+        | "radius_bottom_left" | "border_width" | "border_color" | "shadow" | "opacity" | "scale"
         | "rotation" | "translation_x" | "translation_y" | "rotation_x" | "rotation_y" | "perspective"
         | "blur" | "backdrop_blur" | "backdrop_saturation" | "path" | "stroke_start" | "stroke_end"
         | "filter" | "color"

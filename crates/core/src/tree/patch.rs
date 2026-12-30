@@ -57,7 +57,7 @@ pub(super) fn regular(flags: PaintFlags) -> bool {
 /// 能原地修补的属性：只改形状图元里的圆角、填充色、边框、一层外投影
 pub(super) fn patches(property: crate::property::PropId) -> bool {
     use crate::property::PropId;
-    matches!(property, PropId::BACKGROUND | PropId::BORDER_COLOR | PropId::BORDER_WIDTH | PropId::RADIUS | PropId::SHADOW)
+    property.is_radius() || matches!(property, PropId::BACKGROUND | PropId::BORDER_COLOR | PropId::BORDER_WIDTH | PropId::RADIUS | PropId::SHADOW)
 }
 
 /// "节点 → 图元"的表和等着修补的节点

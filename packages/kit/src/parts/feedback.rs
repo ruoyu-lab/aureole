@@ -115,7 +115,7 @@ pub mod loading {
     pub static SKELETON: Part = Part::new("kit.loading.skeleton", |m| {
         let h = m.font_size;
         Style::new().width(pct(100)).height(h).radius(clamped_radius(m.radius, h)).background(tone(|p| p.fill_pressed))
-    });
+    }).unstyled(|s, _| s.background(tone(|p| p.fill_pressed)));
 }
 
 /// 提示横幅（[`crate::banner`]）：形状由 `ROOT`/`ICON` 定，各色调底色与图标色由对应色调部位提供；
@@ -160,4 +160,12 @@ pub mod banner {
     pub static TITLE: Part = Part::new("kit.banner.title", |m| words(m.font_size, 600.0).color(tone(|p| p.text)));
     /// 补充
     pub static NOTE: Part = Part::new("kit.banner.note", |m| words(m.font_size, 400.0).color(tone(|p| p.muted)));
+}
+
+/// 数字滚动（[`crate::rolling_number`]）：默认不硬设字号与颜色，全部从上下文继承
+pub mod rolling_number {
+    use super::*;
+
+    /// 根元素
+    pub static ROOT: Part = Part::new("kit.rolling_number", |_| Style::new().shrink(0));
 }

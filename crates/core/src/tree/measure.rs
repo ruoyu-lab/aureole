@@ -14,6 +14,8 @@ type CellSizeSignal = Signal<Option<[f32; 2]>>;
 #[derive(Default)]
 pub(super) struct Measures {
     list: Vec<Measured>,
+    /// 要窗口里实际位置的元素（[`crate::Element::report_window_bounds`]）：滚动、变换都会让它变，每帧都看
+    window: Vec<(NodeId, Signal<Rect>, Option<Rect>)>,
     pub(super) cycles: usize,
     #[cfg(feature = "char-grid")]
     char_grids: Vec<MeasuredCell>,
@@ -23,6 +25,10 @@ impl Measures {
     /// 登记一个元素：之后每次重新布局都把它的位置和大小写进信号
     pub(super) fn add(&mut self, id: NodeId, signal: Signal<Rect>) {
         self.list.push(Measured { id, signal, last: None, prior: None, query: false });
+    }
+
+    pub(super) fn add_window(&mut self, id: NodeId, signal: Signal<Rect>) {
+        self.window.push((id, signal, None));
     }
 
     pub(super) fn add_container(&mut self, id: NodeId, signal: Signal<Rect>) {
@@ -91,8 +97,22 @@ impl Tree {
                 // 只拦截本帧查询容器的 A→B→A 反馈，不阻止正常 resize 或普通 report_bounds。
                 if m.query && m.prior == Some(rect) {
                     self.measures.cycles += 1;
-                    let name = self.nodes.cold(m.id).and_then(|n| n.sheet.as_deref()?.container_name()).unwrap_or("");
-                    tracing::warn!(container = name, previous = ?m.last, current = ?rect, "容器查询在同一帧反复切换，请固定查询轴的参照");
+                    if self.measures.cycles == 1 {
+                        let cold = self.nodes.cold(m.id);
+                        let container = cold.and_then(|n| n.sheet.as_deref()?.container_name()).unwrap_or("");
+                        let name = self.nodes.name(m.id).unwrap_or("");
+                        let tag = cold.and_then(|n| n.tag).unwrap_or("");
+                        let previous = m.last.expect("记录了上轮尺寸");
+                        let axis = match (previous.width != rect.width, previous.height != rect.height) {
+                            (true, true) => "宽高",
+                            (true, false) => "宽度",
+                            (false, true) => "高度",
+                            _ => "位置",
+                        };
+                        tracing::warn!(container, name, tag, node = m.id.raw(), axis,
+                            previous = ?previous, current = ?rect,
+                            "容器查询在同一帧反复切换。检查 @container 条件是否改变了被查询的尺寸，给外层容器指定独立的宽度或高度。");
+                    }
                     continue;
                 }
                 m.prior = m.last;
@@ -123,6 +143,33 @@ impl Tree {
         self.measures.char_grids = grids;
         changes
     }
+}
+
+/// 写回元素在窗口里的实际位置（已释放树的借用），返回有没有写
+pub(super) fn flush_window(tree: &TreeRef) -> bool {
+    let changes: Vec<(Signal<Rect>, Rect)> = {
+        let mut t = tree.borrow_mut();
+        if t.measures.window.is_empty() {
+            return false;
+        }
+        let mut list = std::mem::take(&mut t.measures.window);
+        list.retain(|(id, ..)| t.nodes.contains_key(*id));
+        let mut changes = Vec::new();
+        for (id, signal, last) in &mut list {
+            let Some(rect) = t.screen_rect(*id) else { continue };
+            if *last != Some(rect) {
+                *last = Some(rect);
+                changes.push((*signal, rect));
+            }
+        }
+        t.measures.window = list;
+        changes
+    };
+    if changes.is_empty() {
+        return false;
+    }
+    without_animation(|| batch(|| changes.iter().for_each(|(signal, rect)| signal.set(*rect))));
+    true
 }
 
 /// 布局之后（已释放树的借用）写回测量结果，返回有没有写

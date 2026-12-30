@@ -3,6 +3,48 @@ use super::*;
 use aureole_core::accessibility::accesskit::{Action, NodeId, Role, TreeId, Toggled};
 use serde_json::json;
 
+/// 单次粘贴文本上限（4 MiB），防止异常剪贴板输入耗尽内存。
+const MAX_PASTE_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    static WEB_CLIPBOARD: RefCell<Option<String>> = const { RefCell::new(None) };
+    static WEB_COPIED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+struct WebSystem;
+
+impl aureole_core::host::SystemBackend for WebSystem {
+    fn appearance(&self) -> Appearance {
+        Appearance::Light
+    }
+
+    fn is_motion_reduced(&self) -> bool {
+        false
+    }
+
+    fn accent_color(&self) -> Option<Color> {
+        None
+    }
+
+    fn open_url(&self, _: &str) -> bool {
+        false
+    }
+
+    fn read_clipboard(&self) -> Option<String> {
+        WEB_CLIPBOARD.with(|c| c.borrow().clone())
+    }
+
+    fn write_clipboard(&self, text: String) -> bool {
+        WEB_CLIPBOARD.with(|c| *c.borrow_mut() = Some(text.clone()));
+        WEB_COPIED.with(|c| *c.borrow_mut() = Some(text));
+        true
+    }
+}
+
+pub(super) fn install_clipboard_backend() {
+    aureole_core::host::set_system_backend(WebSystem);
+}
+
 #[derive(Default)]
 pub(super) struct Bridge {
     pub active: Cell<bool>,
@@ -128,5 +170,29 @@ impl WebWindow {
             return false;
         }
         self.input(InputKind::KeyDown(KeyInput::new(Key::Named(NamedKey::Backspace), Modifiers::empty())))
+    }
+
+    /// 触发当前焦点控件的复制（如表格选区、可选中文本），同步返回写入剪贴板的明文。
+    pub fn copy(&self) -> String {
+        if self.host.window().bridge.ime.get().is_some_and(|r| r.purpose == ImePurpose::Password) {
+            return String::new();
+        }
+        WEB_COPIED.with(|c| *c.borrow_mut() = None);
+        let primary = aureole_core::conventions().primary_modifier;
+        self.input(InputKind::KeyDown(KeyInput::new(Key::Character("c".into()), primary)));
+        self.input(InputKind::KeyUp(KeyInput::new(Key::Character("c".into()), primary)));
+        WEB_COPIED.with(|c| c.borrow_mut().take()).unwrap_or_default()
+    }
+
+    /// 将宿主剪贴板纯文本交给当前焦点控件的粘贴处理器（如可编辑表格矩阵粘贴）。
+    pub fn paste(&self, text: String) -> bool {
+        if text.is_empty() || text.len() > MAX_PASTE_BYTES {
+            return false;
+        }
+        WEB_CLIPBOARD.with(|c| *c.borrow_mut() = Some(text));
+        let primary = aureole_core::conventions().primary_modifier;
+        let handled = self.input(InputKind::KeyDown(KeyInput::new(Key::Character("v".into()), primary)));
+        self.input(InputKind::KeyUp(KeyInput::new(Key::Character("v".into()), primary)));
+        handled
     }
 }

@@ -195,11 +195,25 @@ fn check_declarations(
     flagged: &std::collections::HashSet<Span>,
     out: &mut Vec<LspDiagnostic>,
 ) {
-    for decl in declarations {
-        if !flagged.contains(&decl.span.offset(delta))
-            && let Err(err) = markup::compile_style_ir(std::slice::from_ref(decl))
-        {
+    // 只比较同一声明块里的普通属性。嵌套、伪类和媒体查询有各自独立的作用范围。
+    let mut later = std::collections::HashMap::new();
+    for decl in declarations.iter().rev() {
+        if flagged.contains(&decl.span.offset(delta)) { continue; }
+        if let Err(err) = markup::compile_style_ir(std::slice::from_ref(decl)) {
             out.push(from_syntax_diag(idx, text, err.shift(delta), Severity::Error));
+            continue;
+        }
+        if matches!(decl.prop.as_str(), "transition" | "animation") { continue; }
+        let start = decl.span.start + delta;
+        if let Some(&next) = later.get(decl.prop.as_str()) {
+            let at = idx.position_at(text, next);
+            let issue = SyntaxDiagnostic::new(
+                format!("`{}` 已被同一声明块第 {} 行的同名属性覆盖，删除或合并重复声明", decl.prop, at.line + 1),
+                Span::new(start, start + decl.prop.len()),
+            );
+            out.push(from_syntax_diag(idx, text, issue, Severity::Warning));
+        } else {
+            later.insert(decl.prop.as_str(), start);
         }
     }
 }

@@ -24,8 +24,10 @@
 //! 只有带内容的元素才有这个对象，绘制时只有它们才多一次虚调用；容器走原来的快路径。
 
 mod accessibility;
+mod animated;
 mod input;
 
+pub use animated::AnimatedNumber;
 pub use crate::tree::take_ignored_children;
 use std::any::Any;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -216,6 +218,15 @@ pub enum NextFrame {
     Continuous,
 }
 
+/// 合并两个下一帧需求：[`NextFrame::Continuous`] 最紧，其次两个 [`NextFrame::At`] 取较早的，[`NextFrame::Idle`] 最松
+pub fn combine_next_frame(a: NextFrame, b: NextFrame) -> NextFrame {
+    match (a, b) {
+        (NextFrame::Continuous, _) | (_, NextFrame::Continuous) => NextFrame::Continuous,
+        (NextFrame::At(x), NextFrame::At(y)) => NextFrame::At(x.min(y)),
+        (NextFrame::Idle, other) | (other, NextFrame::Idle) => other,
+    }
+}
+
 /// 父元素给的空间（[`ElementKind::measure`]）
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AvailableSpace {
@@ -401,15 +412,22 @@ impl UpdateContext {
 
 /// 推进时钟时能用的（[`ElementKind::tick`]）
 pub struct TickContext {
-    /// 这一帧的时间，秒
+    /// 这一帧的宿主时间，秒
     pub(crate) seconds: f64,
+    /// 这一帧的动画时间（经 [`crate::animation_clock`] 换算），秒
+    pub(crate) anim_seconds: f64,
     pub(crate) focused: bool,
 }
 
 impl TickContext {
-    /// 这一帧的时间（从统一的时钟起算；测试工具里是虚拟时间）
+    /// 这一帧的宿主时间（从统一的时钟起算；测试工具里是虚拟时间；插入点闪烁等不跟动画时钟走的用它）
     pub fn now(&self) -> Duration {
         Duration::from_secs_f64(self.seconds.max(0.0))
+    }
+
+    /// 这一帧的动画时间（经 [`crate::animation_clock`] 换算；暂停、慢放、拖动都会反映在这里）
+    pub fn animation_time(&self) -> Duration {
+        Duration::from_secs_f64(self.anim_seconds.max(0.0))
     }
 
     /// 元素有键盘焦点

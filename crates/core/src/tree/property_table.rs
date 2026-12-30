@@ -36,6 +36,7 @@ use crate::text::{InlineAlign, TextAlign};
 use crate::vector::{VectorPath, Stroke};
 use crate::visual_effects::{BlendMode, Filter, Mask};
 
+// anim 中的整数是公开枚举的判别值，与绑定顺序无关。新增动画属性分配未使用的新值。
 props! {
     // ---- 名字、共享元素 ----
 
@@ -353,7 +354,7 @@ props! {
     /// 和 [`Element::full_width`]、[`Element::size`]、[`Element::full_size`] 设的是同一个宽度，后调用的算数
     /// （组件默认跟着内容宽，调用的地方接着 `.full_width(true)` 或 `.width(..)` 就能改掉）
     width: Length = Length::Auto => {
-        order: 240, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 240, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [26 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_size(id, PropId::WIDTH, v),
         read: |t, id| style(t, id).map(|s| length_of(s.size.width)),
@@ -362,7 +363,7 @@ props! {
 
     /// 高度，同 [`Element::width`]；和 [`Element::full_height`] 也是后调用的算数
     height: Length = Length::Auto => {
-        order: 250, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 250, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [27 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_size(id, PropId::HEIGHT, v),
         read: |t, id| style(t, id).map(|s| length_of(s.size.height)),
@@ -371,7 +372,7 @@ props! {
 
     /// 四边内边距。与后续轴向、单边设置按声明顺序合并，支持整组过渡。
     padding: Length = Length::Px(0.0) => {
-        order: 260, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 260, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [28 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_spacing(id, PropId::PADDING, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.top)),
@@ -380,7 +381,7 @@ props! {
 
     /// 行列间距。与轴向设置按声明顺序合并，支持整组过渡。
     gap: Length = Length::Px(0.0) => {
-        order: 270, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 270, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [29 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_spacing(id, PropId::GAP, v),
         read: |t, id| style(t, id).map(|s| length_of(s.gap.width)),
@@ -389,7 +390,7 @@ props! {
 
     /// 左右内边距，同设左、右两边。
     padding_x: Length = Length::Px(0.0) => {
-        order: 280, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 280, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [30 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_spacing(id, PropId::PADDING_X, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.left)),
@@ -398,7 +399,7 @@ props! {
 
     /// 上下内边距，同设上、下两边。
     padding_y: Length = Length::Px(0.0) => {
-        order: 290, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 290, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [31 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_spacing(id, PropId::PADDING_Y, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.top)),
@@ -407,7 +408,7 @@ props! {
 
     /// 左内边距。
     padding_left: Length = Length::Px(0.0) => {
-        order: 292, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 292, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [32 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_spacing(id, PropId::PADDING_LEFT, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.left)),
@@ -416,7 +417,7 @@ props! {
 
     /// 右内边距。
     padding_right: Length = Length::Px(0.0) => {
-        order: 294, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 294, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [33 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_spacing(id, PropId::PADDING_RIGHT, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.right)),
@@ -425,7 +426,7 @@ props! {
 
     /// 上内边距。
     padding_top: Length = Length::Px(0.0) => {
-        order: 296, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 296, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [34 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_spacing(id, PropId::PADDING_TOP, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.top)),
@@ -434,7 +435,7 @@ props! {
 
     /// 下内边距。
     padding_bottom: Length = Length::Px(0.0) => {
-        order: 298, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 298, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [35 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_spacing(id, PropId::PADDING_BOTTOM, v),
         read: |t, id| style(t, id).map(|s| length_of(s.padding.bottom)),
@@ -578,7 +579,7 @@ props! {
 
     /// 列间距（横向）。
     gap_x: Length = Length::Px(0.0) => {
-        order: 430, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 430, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [51 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_spacing(id, PropId::GAP_X, v),
         read: |t, id| style(t, id).map(|s| length_of(s.gap.width)),
@@ -587,7 +588,7 @@ props! {
 
     /// 行间距（纵向）。
     gap_y: Length = Length::Px(0.0) => {
-        order: 440, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 440, storage: Layout, dirty: LAYOUT, applies: ANY, inherited: false, anim: [52 => Number, 1e-2],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_spacing(id, PropId::GAP_Y, v),
         read: |t, id| style(t, id).map(|s| length_of(s.gap.height)),
@@ -754,7 +755,7 @@ props! {
     /// 元素是一个合成层，滑动时只更新层的偏移，不重新布局、不重建图元；大小的变化不做过渡。
     /// 值是布局算出来的位置（相对父元素），不能设
     layout_position: [f32; 2] = [0.0; 2] => {
-        order: 580, storage: Layout, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [Offset, 1e-2],
+        order: 580, storage: Layout, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [70 => Offset, 1e-2],
         method: manual, style: false, late: false, bind: typed,
         write: |_, _, _| {},
         read: |t, id| {
@@ -771,25 +772,65 @@ props! {
     /// 背景：纯色或渐变（[`crate::Gradient`]），可以绑定，可做动画（[`Property::Background`]，
     /// 纯色和渐变、渐变和渐变之间都能过渡）
     background: Fill = Fill::Color(Color::TRANSPARENT) => {
-        order: 600, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [Fill, 1e-3],
+        order: 600, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [71 => Fill, 1e-3],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::BACKGROUND, PropertyValue::from(v)),
         read: |t, id| fill(animated(t, id, PropId::BACKGROUND)),
         reset: [],
     }
 
-    /// 四个角相同的圆角半径，可做动画（[`Property::Radius`]）
+    /// 四个角相同的圆角半径，同时设四个角；可做动画（[`Property::Radius`]，过渡和退场作用于四个角）
     radius: f32 = 0.0 => {
-        order: 610, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 610, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [72 => Number, 1e-2],
         method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.set_property(id, PropId::RADIUS, PropertyValue::Float(v)),
-        read: |t, id| number(animated(t, id, PropId::RADIUS)),
+        write: |t, id, v| {
+            for &part in PropId::RADIUS.targets() {
+                t.set_property(id, part, PropertyValue::Float(v));
+            }
+        },
+        read: |t, id| number(animated(t, id, PropId::RADIUS_TOP_LEFT)),
+        reset: [],
+    }
+
+    /// 左上角的圆角半径，可做动画（[`Property::RadiusTopLeft`]）
+    radius_top_left: f32 = 0.0 => {
+        order: 612, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [73 => Number, 1e-2],
+        method: exact, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_property(id, PropId::RADIUS_TOP_LEFT, PropertyValue::Float(v)),
+        read: |t, id| number(animated(t, id, PropId::RADIUS_TOP_LEFT)),
+        reset: [],
+    }
+
+    /// 右上角的圆角半径，可做动画（[`Property::RadiusTopRight`]）
+    radius_top_right: f32 = 0.0 => {
+        order: 614, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [74 => Number, 1e-2],
+        method: exact, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_property(id, PropId::RADIUS_TOP_RIGHT, PropertyValue::Float(v)),
+        read: |t, id| number(animated(t, id, PropId::RADIUS_TOP_RIGHT)),
+        reset: [],
+    }
+
+    /// 右下角的圆角半径，可做动画（[`Property::RadiusBottomRight`]）
+    radius_bottom_right: f32 = 0.0 => {
+        order: 616, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [75 => Number, 1e-2],
+        method: exact, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_property(id, PropId::RADIUS_BOTTOM_RIGHT, PropertyValue::Float(v)),
+        read: |t, id| number(animated(t, id, PropId::RADIUS_BOTTOM_RIGHT)),
+        reset: [],
+    }
+
+    /// 左下角的圆角半径，可做动画（[`Property::RadiusBottomLeft`]）
+    radius_bottom_left: f32 = 0.0 => {
+        order: 618, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [76 => Number, 1e-2],
+        method: exact, style: true, late: false, bind: typed,
+        write: |t, id, v| t.set_property(id, PropId::RADIUS_BOTTOM_LEFT, PropertyValue::Float(v)),
+        read: |t, id| number(animated(t, id, PropId::RADIUS_BOTTOM_LEFT)),
         reset: [],
     }
 
     /// 边框宽度，逻辑像素，向内画（不占布局空间）。可做动画（[`Property::BorderWidth`]）
     border_width: f32 = 0.0 => {
-        order: 620, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 620, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [77 => Number, 1e-2],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::BORDER_WIDTH, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::BORDER_WIDTH)),
@@ -799,7 +840,7 @@ props! {
     /// 边框颜色：纯色或渐变（[`crate::Gradient`]，铺满元素的框，沿圆角一圈都对），
     /// 可做动画（[`Property::BorderColor`]，纯色和渐变、渐变和渐变之间都能过渡）
     border_color: Fill = Fill::Color(Color::TRANSPARENT) => {
-        order: 630, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [Fill, 1e-3],
+        order: 630, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [78 => Fill, 1e-3],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::BORDER_COLOR, PropertyValue::from(v)),
         read: |t, id| fill(animated(t, id, PropId::BORDER_COLOR)),
@@ -830,7 +871,7 @@ props! {
     ///     .on_press(move |down| pressed.set(down));
     /// ```
     shadow: Shadows = Shadows::default() => {
-        order: 640, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [Shadow, 1e-3],
+        order: 640, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [79 => Shadow, 1e-3],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::SHADOW, PropertyValue::from(v)),
         read: |t, id| animated(t, id, PropId::SHADOW)?.into_shadows(),
@@ -905,7 +946,7 @@ props! {
 
     /// 透明度，会乘到所有子元素上，可做动画（[`Property::Opacity`]，合成层，由渲染线程推进）
     opacity: f32 = 1.0 => {
-        order: 700, storage: Paint, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [Number, 1e-3, compositor],
+        order: 700, storage: Paint, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [87 => Number, 1e-3, compositor],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::OPACITY, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::OPACITY)),
@@ -914,7 +955,7 @@ props! {
 
     /// 绕中心缩放，连同子元素；不影响布局。可做动画（[`Property::Scale`]，合成层）
     scale: f32 = 1.0 => {
-        order: 710, storage: Paint, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [Number, 1e-4, compositor],
+        order: 710, storage: Paint, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [88 => Number, 1e-4, compositor],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::SCALE, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::SCALE)),
@@ -922,9 +963,10 @@ props! {
     }
 
     /// 绕中心旋转（[`Angle`]：`deg(45)`、`rad(..)`、`turns(..)`），正值顺时针，连同子元素；不影响布局。
-    /// 可做动画（[`Property::Rotation`]，合成层）
+    /// 可做动画（[`Property::Rotation`]，合成层）；在 [`crate::Keyframes`] 与 [`crate::Element::exit`] 里直接写 `deg(..)`、`turns(..)`
+    /// （如 `Keyframes::new(deg(-3)).at(ms(400), deg(3))`、`.exit(Property::Rotation, deg(90))`），直接写小数会当弧度
     rotation: Angle = Angle::ZERO => {
-        order: 720, storage: Paint, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [Number, 1e-4, compositor],
+        order: 720, storage: Paint, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [89 => Number, 1e-4, compositor],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::ROTATION, PropertyValue::from(v)),
         read: |t, id| number(animated(t, id, PropId::ROTATION)).map(scene::rad),
@@ -933,7 +975,7 @@ props! {
 
     /// 水平平移，逻辑像素，连同子元素；不影响布局。可做动画（[`Property::TranslationX`]，合成层）
     translation_x: f32 = 0.0 => {
-        order: 730, storage: Paint, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [Number, 1e-2, compositor],
+        order: 730, storage: Paint, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [90 => Number, 1e-2, compositor],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::TRANSLATION_X, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::TRANSLATION_X)),
@@ -942,7 +984,7 @@ props! {
 
     /// 竖直平移，逻辑像素。可做动画（[`Property::TranslationY`]，合成层）
     translation_y: f32 = 0.0 => {
-        order: 740, storage: Paint, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [Number, 1e-2, compositor],
+        order: 740, storage: Paint, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [91 => Number, 1e-2, compositor],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::TRANSLATION_Y, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::TRANSLATION_Y)),
@@ -964,7 +1006,7 @@ props! {
     /// 和 [`Element::rotation_y`] 一样，转过的元素按透视画（近大远小），见 [`Element::perspective`]。
     /// 用 `.transition(Property::RotationX, ..)` 声明过渡时由渲染线程推进
     rotation_x: Angle = Angle::ZERO => {
-        order: 760, storage: Depth, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [Number, 1e-4, depth],
+        order: 760, storage: Depth, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [93 => Number, 1e-4, depth],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::ROTATION_X, PropertyValue::from(v)),
         read: |t, id| number(animated(t, id, PropId::ROTATION_X)).map(scene::rad),
@@ -985,7 +1027,7 @@ props! {
     ///     .child(face("背面", Color::hex(0x4a6fa5)).rotation_y(deg(180)).position(0, 0));
     /// ```
     rotation_y: Angle = Angle::ZERO => {
-        order: 770, storage: Depth, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [Number, 1e-4, depth],
+        order: 770, storage: Depth, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [94 => Number, 1e-4, depth],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::ROTATION_Y, PropertyValue::from(v)),
         read: |t, id| number(animated(t, id, PropId::ROTATION_Y)).map(scene::rad),
@@ -996,7 +1038,7 @@ props! {
     /// 视点在变换中心（[`Element::transform_origin`]）的正前方。`f32::INFINITY` 是没有透视。
     /// 没设时用父元素的 [`Element::child_perspective`]，父元素也没设时是 1000。可以做动画（[`Property::Perspective`]）
     perspective: f32 = 0.0 => {
-        order: 780, storage: Depth, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [Number, 1e-2, depth],
+        order: 780, storage: Depth, dirty: COMPOSITOR, applies: ANY, inherited: false, anim: [95 => Number, 1e-2, depth],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::PERSPECTIVE, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::PERSPECTIVE)),
@@ -1043,7 +1085,7 @@ props! {
 
     /// 把自己连同子元素模糊，标准差是 `sigma` 逻辑像素，可做动画（[`Property::Blur`]）
     blur: f32 = 0.0 => {
-        order: 830, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [Number, 1e-2, compositor],
+        order: 830, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [100 => Number, 1e-2, compositor],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::BLUR, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::BLUR)),
@@ -1053,7 +1095,7 @@ props! {
     /// 背景模糊（毛玻璃）：自己的形状里显示后面内容模糊后的样子，标准差 `sigma` 逻辑像素。
     /// 再配一个半透明的背景色当作玻璃的颜色。可做动画（[`Property::BackdropBlur`]）
     backdrop_blur: f32 = 0.0 => {
-        order: 840, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [Number, 1e-2],
+        order: 840, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [101 => Number, 1e-2],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::BACKDROP_BLUR, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::BACKDROP_BLUR)),
@@ -1062,7 +1104,7 @@ props! {
 
     /// 背景模糊的饱和度，1 不变；系统的毛玻璃通常在 1.5 ~ 1.8 之间，颜色更鲜艳
     backdrop_saturation: f32 = 1.0 => {
-        order: 850, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [Number, 1e-3],
+        order: 850, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [102 => Number, 1e-3],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::BACKDROP_SATURATION, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::BACKDROP_SATURATION)),
@@ -1073,7 +1115,7 @@ props! {
     /// 用 `.transition(Property::Path, 曲线)` 声明）。两条路径的段数、子路径数可以不同；中途再换时从此刻的样子接着变。
     /// 不能做退场值和关键帧
     path: VectorPath = VectorPath::svg("") => {
-        order: 860, storage: Content, dirty: LAYOUT | PAINT, applies: PATH, inherited: false, anim: [Path, 1e-3],
+        order: 860, storage: Content, dirty: LAYOUT | PAINT, applies: PATH, inherited: false, anim: [103 => Path, 1e-3],
         method: manual, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_path(id, v),
         read: |t, id| path_block(t, id)?.path.clone(),
@@ -1091,7 +1133,7 @@ props! {
 
     /// 描边从哪里开始画（按每条子路径的长度比例，0..1，默认 0），可做动画（[`Property::StrokeStart`]）
     stroke_start: f32 = 0.0 => {
-        order: 880, storage: Paint, dirty: PAINT, applies: PATH, inherited: false, anim: [Number, 1e-3],
+        order: 880, storage: Paint, dirty: PAINT, applies: PATH, inherited: false, anim: [105 => Number, 1e-3],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::STROKE_START, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::STROKE_START)),
@@ -1100,7 +1142,7 @@ props! {
 
     /// 描边画到哪里（0..1，默认 1）。对它做动画（[`Property::StrokeEnd`]）就是线条被"描出来"的效果
     stroke_end: f32 = 1.0 => {
-        order: 890, storage: Paint, dirty: PAINT, applies: PATH, inherited: false, anim: [Number, 1e-3],
+        order: 890, storage: Paint, dirty: PAINT, applies: PATH, inherited: false, anim: [106 => Number, 1e-3],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::STROKE_END, PropertyValue::Float(v)),
         read: |t, id| number(animated(t, id, PropId::STROKE_END)),
@@ -1113,18 +1155,18 @@ props! {
         method: manual, style: true, late: false, bind: typed,
         write: |t, id, v| {
             let index = t.register_shader(id, &v);
-            t.update_paint(id, |p| p.shader = index);
+            t.update_paint(id, |p| p.set_shader_id(index));
         },
         read: |t, id| t.shader_of(id),
-        reset: [|t, id| t.update_paint(id, |p| p.shader = 0)],
+        reset: [|t, id| t.update_paint(id, |p| p.set_shader_id(0))],
     }
 
     /// 传给自定义着色器的 4 个数（`in.params`），可以绑定信号
     shader_params: [f32; 4] = [0.0; 4] => {
         order: 910, storage: Paint, dirty: PAINT, applies: ANY, inherited: false, anim: [],
         method: exact, style: true, late: false, bind: typed,
-        write: |t, id, v| t.update_paint(id, |p| p.shader_params = v),
-        read: |t, id| Some(t.nodes.get(id)?.paint.shader_params),
+        write: |t, id, v| t.update_paint(id, |p| p.set_shader_params(v)),
+        read: |t, id| Some(t.nodes.get(id)?.paint.shader_params()),
         reset: [],
     }
 
@@ -1134,7 +1176,7 @@ props! {
     /// 只有一个图元（一张图片、一块颜色）时直接在那个图元上算，不离屏；否则先画进离屏纹理，合成时算。
     /// 滤镜参数在动、内容没变时不重画内容，直接用缓存的纹理
     filter: Filter = Filter::NONE => {
-        order: 920, storage: VisualEffects, dirty: PAINT, applies: ANY, inherited: false, anim: [Filter, 1e-3, compositor],
+        order: 920, storage: VisualEffects, dirty: PAINT, applies: ANY, inherited: false, anim: [109 => Filter, 1e-3, compositor],
         method: exact, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::FILTER, PropertyValue::Filter(v)),
         read: |t, id| match animated(t, id, PropId::FILTER)? {
@@ -1238,7 +1280,7 @@ props! {
     /// 也可以是渐变：铺满元素自己的框，文字和路径露出框里对应位置的颜色；子孙继承时各自铺满自己的框。
     /// 都没设时是调色板的正文颜色，跟着应用的外观（[`crate::appearance`]）
     color: Fill = Fill::Color(crate::theme::Palette::LIGHT.text) => {
-        order: 1020, storage: Text, dirty: PAINT, applies: ANY, inherited: true, anim: [Fill, 1e-3],
+        order: 1020, storage: Text, dirty: PAINT, applies: ANY, inherited: true, anim: [119 => Fill, 1e-3],
         method: into, style: true, late: false, bind: typed,
         write: |t, id, v| t.set_property(id, PropId::COLOR, PropertyValue::from(v)),
         read: |t, id| t.nodes.get(id)?.text.color.clone(),

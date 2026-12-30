@@ -40,13 +40,16 @@ pub struct Gpu {
     generation: u32,
     /// 建好的时刻：重新创建出来的设备用了多久才又丢失（[`STABLE_AFTER`]）
     created: Instant,
-    /// 这个设备丢失后接班的（[`Gpu::recover`] 的结果）：几个调用方同时发现丢失时共用一个，
-    /// 拿着更早设备的（窗口登记、打印）顺着它找到最新的
-    successor: Mutex<Option<Result<Arc<Gpu>, GpuError>>>,
     /// 设备内共享，恢复 GPU 时换一份，不能跨设备使用。
     pub(crate) modules: Arc<crate::pipeline::Modules>,
     /// 这个设备的管线缓存（设了目录、后端支持时），见 `disk_cache.rs`
     pub(crate) disk: Option<Arc<crate::disk_cache::DiskCache>>,
+    // Rust 按声明顺序析构字段。GL 队列、设备和管线释放时仍需持有，必须在接班设备之前解锁。
+    #[cfg(not(target_arch = "wasm32"))]
+    releasing_gl: Option<EglAccess>,
+    /// 这个设备丢失后接班的（[`Gpu::recover`] 的结果）：几个调用方同时发现丢失时共用一个，
+    /// 拿着更早设备的（窗口登记、打印）顺着它找到最新的
+    successor: Mutex<Option<Result<Arc<Gpu>, GpuError>>>,
 }
 
 /// 选 GPU 的偏好（[`Gpu::request`]）
@@ -301,7 +304,20 @@ pub fn instance() -> wgpu::Instance {
     create_instance(wgpu::InstanceDescriptor::new_without_display_handle_from_env())
 }
 
+// Android 16 模拟器的 Vulkan 驱动会在 vkSetDebugUtilsObjectNameEXT 中崩溃。
+// 该驱动也无法处理着色器调试信息中的 WGSL 源语言编号。关闭实例的调试元数据，保留验证和错误回调。
+#[cfg(target_os = "android")]
+fn android_debug_metadata(flags: &mut wgpu::InstanceFlags, backends: wgpu::Backends, ranchu: impl FnOnce() -> bool) {
+    if flags.contains(wgpu::InstanceFlags::DEBUG) && backends.contains(wgpu::Backends::VULKAN) && ranchu() {
+        flags.remove(wgpu::InstanceFlags::DEBUG);
+    }
+}
+
 fn create_instance(mut descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
+    #[cfg(target_os = "android")]
+    android_debug_metadata(&mut descriptor.flags, descriptor.backends, || {
+        std::path::Path::new("/vendor/lib64/hw/vulkan.ranchu.so").is_file()
+    });
     pick_dx12_compiler(&mut descriptor.backend_options.dx12);
     // Windows ARM 同时初始化多个后端会在驱动加载阶段发生访问冲突。
     // 只覆盖实例创建，后续枚举、选设备和编译都不持有这把锁。
@@ -452,16 +468,23 @@ impl Gpu {
         generation: u32,
     ) -> Result<Self, GpuError> {
         let start = Instant::now();
-        let adapters: Vec<wgpu::Adapter> = crate::wait::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
+        #[cfg(not(target_arch = "wasm32"))]
+        let _egl = wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::GL)
+            .then(|| EglAccess::enter(instance));
+        let mut adapters: Vec<wgpu::Adapter> = crate::wait::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
             .into_iter()
             .filter(|adapter| surface.is_none_or(|surface| adapter.is_surface_supported(surface)))
             .collect();
         tracing::debug!(target: STARTUP_LOG, "枚举 GPU 适配器（{} 个能用）：{:.1} ms", adapters.len(), start.elapsed().as_secs_f64() * 1000.0);
-        let candidates: Vec<Candidate> = adapters.iter().map(|a| Candidate::of(&a.get_info(), display)).collect();
+        let mut candidates: Vec<Candidate> = adapters.iter().map(|a| Candidate::of(&a.get_info(), display)).collect();
         let (chosen, failed) = choose(&candidates, preference, |i| open_device(&adapters[i], requirements));
         let mut tried: Vec<(GpuInfo, String)> =
             failed.into_iter().map(|(i, reason)| (GpuInfo::of(&adapters[i].get_info()), reason)).collect();
-        let mut chosen = chosen.map(|(i, device)| (adapters[i].clone(), device));
+        let mut chosen = chosen.map(|(i, device)| {
+            candidates.swap_remove(i);
+            (adapters.swap_remove(i), device)
+        });
+        drop_gl_adapters(&mut adapters, &candidates);
         // 枚举出来的都不行：让 wgpu 按表面直接找（有的后端只有带着表面才找得到适配器），先硬件再软件
         if chosen.is_none() {
             let power = match preference {
@@ -527,7 +550,9 @@ impl Gpu {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         // 枚举时每个适配器都建了一份设备（DX12）、一份实例（Vulkan）：没用上的放掉要几百毫秒（这台机器上 8 个适配器约 450 毫秒），
         // 不放在启动的路上，交给后台线程
-        release_in_background(move || drop(adapters));
+        if !adapters.is_empty() {
+            release_in_background(move || drop(adapters));
+        }
         Ok(Self {
             adapter,
             device,
@@ -542,6 +567,8 @@ impl Gpu {
             id,
             generation,
             created: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
+            releasing_gl: None,
             successor: Mutex::new(None),
             modules: Arc::default(),
             disk,
@@ -620,6 +647,49 @@ impl Drop for Gpu {
             disk.save();
         }
         wait_for_background_releases();
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.info.backend == GpuBackend::Gl {
+            self.releasing_gl = Some(EglAccess::enter(&self.instance));
+        }
+    }
+}
+
+// EGL 的枚举锁只覆盖驱动调用，不覆盖返回后的适配器析构。不同调用者可能持有
+// 同一实例的不同克隆；按实例身份互斥枚举、选设备和 GL 资源释放，不在全局锁内调用驱动。
+#[cfg(not(target_arch = "wasm32"))]
+static SELECTING: (Mutex<Vec<wgpu::Instance>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+
+#[cfg(not(target_arch = "wasm32"))]
+struct EglAccess(wgpu::Instance);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EglAccess {
+    fn enter(instance: &wgpu::Instance) -> Self {
+        let (list, available) = &SELECTING;
+        let held = list.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = available.wait_while(held, |v| v.contains(instance)).unwrap_or_else(|e| e.into_inner());
+        held.push(instance.clone());
+        Self(instance.clone())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for EglAccess {
+    fn drop(&mut self) {
+        let (list, available) = &SELECTING;
+        list.lock().unwrap_or_else(|e| e.into_inner()).retain(|instance| *instance != self.0);
+        available.notify_all();
+    }
+}
+
+// 同一实例多次枚举得到的 GL 适配器共享 EGL 上下文。wgpu-hal 在析构时会把它绑定到
+// 当前线程；如果交给后台线程，就会和下一次枚举或设备恢复争用上下文（EGL_BAD_ACCESS）。
+// 按倒序移除，避免交换时打乱尚未检查的索引。其他后端仍可在后台释放。
+fn drop_gl_adapters<A>(adapters: &mut Vec<A>, candidates: &[Candidate]) {
+    for (i, candidate) in candidates.iter().enumerate().rev() {
+        if candidate.backend == wgpu::Backend::Gl {
+            adapters.swap_remove(i);
+        }
     }
 }
 

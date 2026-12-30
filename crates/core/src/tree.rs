@@ -107,8 +107,8 @@ pub(crate) use scrolling::{list_changed, wheel};
 use depth::NodeExtra;
 pub(crate) use node::NodeId;
 use node::{ChildSlot, Cold, Node, NodeStore, layer_key, layer_node};
-use anim::{AnimSlot, AnimState, animations_disabled, is_motion_reduced};
-pub use anim::without_animation;
+use anim::{AnimSlot, AnimState, is_motion_reduced};
+pub use anim::{animations_disabled, without_animation};
 use commit::Commit;
 use layout::LayoutState;
 use paint::{Paint, PaintState};
@@ -322,6 +322,8 @@ pub(crate) struct Tree {
     overrides: sources::Overrides,
     /// 子树作用域样式表与增量重算脏标记（见 `tree/stylesheet.rs`）
     stylesheets: stylesheet::StyleSheets,
+    /// 局部主题的文字、选区与滚动条缺省色。按边界根节点保存，退场时保留最后一帧。
+    theme_roots: std::collections::HashMap<NodeId, DefaultColors>,
     /// 开发工具在某个状态下改的值（见 `tree/sources.rs`）
     #[cfg(feature = "inspect")]
     state_overrides: sources::StateOverrides,
@@ -361,6 +363,7 @@ impl Tree {
             caret_given: None,
             overrides: sources::Overrides::default(),
             stylesheets: stylesheet::StyleSheets::default(),
+            theme_roots: Default::default(),
             #[cfg(feature = "inspect")]
             state_overrides: sources::StateOverrides::default(),
             #[cfg(feature = "inspect")]
@@ -488,13 +491,11 @@ impl Tree {
     }
 
     /// 接下来要什么时候的帧：[`NextFrame::Continuous`] 是每帧都要（[`Self::wants_frames`] 的那些情况）；
-    /// [`NextFrame::At`] 是只有元素种类要在某个时刻（统一时钟的读数，见 [`crate::kinds::TickContext::now`]）出一帧，
-    /// 比如插入点下一次换亮灭：窗口在那之前睡着，到点出一帧；[`NextFrame::Idle`] 是都不要
+    /// [`NextFrame::At`] 是只有带帧率上限的动画或元素种类要在某个时刻（统一时钟的读数，见 [`crate::kinds::TickContext::now`]）
+    /// 出一帧：窗口在那之前睡着，到点出一帧；[`NextFrame::Idle`] 是都不要
     pub(crate) fn next_frame(&self) -> NextFrame {
-        let busy = self.commit.clock_changed()
-            || self.anim.busy()
+        let continuous = self.commit.clock_changed()
             || self.drag_drop.busy()
-            || (self.shared.flying() > 0 && crate::clock::running())
             || !self.scrolls_idle()
             || self.layout.is_dirty()
             || self.stylesheets.is_dirty()
@@ -502,17 +503,57 @@ impl Tree {
             || self.paint.has_patches()
             || self.router.is_hover_dirty()
             || self.images.playing();
-        let next = if busy { NextFrame::Continuous } else { self.kinds_next_frame() };
+        if continuous {
+            return NextFrame::Continuous;
+        }
+        let next = crate::kinds::combine_next_frame(self.animation_next_frame(), self.kinds_next_frame());
         // 开发工具让重画的地方闪一下：新闪的马上画，闪完的到点拿掉
         #[cfg(feature = "inspect")]
         if let Some(flash) = self.flash_frame() {
-            return match (next, flash) {
-                (NextFrame::Continuous, _) | (_, NextFrame::Continuous) => NextFrame::Continuous,
-                (NextFrame::At(a), NextFrame::At(b)) => NextFrame::At(a.min(b)),
-                (NextFrame::Idle, flash) | (flash, NextFrame::Idle) => flash,
-            };
+            return crate::kinds::combine_next_frame(next, flash);
         }
         next
+    }
+
+    /// 动画（属性过渡、退场、时间线、共享元素飞行、拖放影子）的出帧需求：
+    /// 只要有不限帧率的在动或刚改过目标还没出首帧就返回 `Continuous`；
+    /// 只有带上限的在动时，按其中最高的上限对齐到统一动画时钟的下一格，返回 `NextFrame::At`
+    fn animation_next_frame(&self) -> NextFrame {
+        if !crate::clock::running() {
+            return NextFrame::Idle;
+        }
+        if self.anim.is_dirty()
+            || self.drag_drop.animating()
+            || self.shared.flying() > 0
+            || self.timelines_need_sync()
+        {
+            return NextFrame::Continuous;
+        }
+        let mut cap: Option<f32> = None;
+        for &(id, index) in self.anim.active() {
+            let Some(slot) = self.nodes.get(id).and_then(|n| n.animations.get(index)) else { continue };
+            let Some(fps) = slot.curve.max_frame_rate() else {
+                return NextFrame::Continuous;
+            };
+            cap = Some(cap.map_or(fps, |c| c.max(fps)));
+        }
+        // 退场中的节点所有动画都停下后要立刻出一帧卸载
+        for &id in self.anim.exiting() {
+            if !self.is_exit_animating(id) {
+                return NextFrame::Continuous;
+            }
+        }
+        match self.timeline_frame_rate() {
+            Some(None) => return NextFrame::Continuous,
+            Some(Some(fps)) => cap = Some(cap.map_or(fps, |c| c.max(fps))),
+            None => {}
+        }
+        let Some(fps) = cap else {
+            return NextFrame::Idle;
+        };
+        let host = self.anim.host();
+        let next_host = crate::clock::next_grid_host_time(host, fps);
+        NextFrame::At(std::time::Duration::from_secs_f64(next_host.max(0.0)))
     }
 
     /// 渲染线程交回滚动状态的地方（创建渲染线程时交给它）
@@ -637,6 +678,7 @@ impl Tree {
             sheet: None,
             slots: Vec::new(),
             exit: mem::take(&mut element.exit),
+            delegate_exit: element.delegate_exit,
             handlers: mem::take(&mut element.events.handlers),
             #[cfg(feature = "inspect")]
             inspection: element.inspection.take(),
@@ -741,6 +783,7 @@ impl Tree {
         let mut stack = vec![id];
         while let Some(id) = stack.pop() {
             stylesheet::dispose_node(self, id);
+            if !self.theme_roots.is_empty() { self.theme_roots.remove(&id); }
             if !self.scrolls.sticky.is_empty() { self.scrolls.sticky.remove(&id); }
             let content = self.nodes.take_kind(id);
             let Some(node) = self.nodes.remove(id) else { continue };
@@ -781,6 +824,7 @@ impl Tree {
         }
         self.forget_overrides();
         // 焦点、悬停、按下、拖选、链接、拖动、拖放里指向卸载了的节点的都清掉
+        self.park_text_selection();
         self.forget_nodes(Leave::Unmount);
         self.nodes.restructured();
         self.kinds.retain(|id| self.nodes.contains_key(id));
@@ -819,12 +863,30 @@ impl Tree {
         }
     }
 
+    /// 富文本、网格和滚动条绘制时不经过文字继承，按逻辑父级找到局部主题。
+    fn colors_for(&self, id: NodeId) -> &DefaultColors {
+        if !self.theme_roots.is_empty() {
+            let mut next = Some(id);
+            while let Some(node) = next {
+                if let Some(colors) = self.theme_roots.get(&node) { return colors; }
+                next = self.nodes.get(node).and_then(|n| n.parent).or_else(|| self.overlays.owner_of(node));
+            }
+        }
+        self.paint.colors()
+    }
+
     /// 沿树向下计算继承的文字样式，写进文字和输入框；只有样式真的变了才重新排版
     fn resolve_styles(&mut self) {
         let colors = *self.paint.colors();
         let root = Inherited::root(colors.text, colors.selection);
-        let mut stack: Vec<(NodeId, Inherited)> = self.nodes.roots().iter().copied().map(|id| (id, root.clone())).collect();
-        while let Some((id, parent)) = stack.pop() {
+        let mut stack: Vec<_> = self.nodes.roots().iter().copied().map(|id| (id, root.clone(), None)).collect();
+        while let Some((id, mut parent, mut local)) = stack.pop() {
+            if !self.theme_roots.is_empty() && let Some(defaults) = self.theme_roots.get(&id) {
+                parent.color = Fill::Color(defaults.text);
+                parent.selection = defaults.selection;
+                local = Some(id);
+            }
+            let colors = local.and_then(|root| self.theme_roots.get(&root)).unwrap_or(&colors);
             let node = &mut self.nodes[id];
             let own = &node.text;
             let inherited = Inherited {
@@ -860,10 +922,10 @@ impl Tree {
             let selection = inherited.selection;
             // 文字是默认的正文色时，输入框的占位文字用默认的占位色（自己定了文字颜色时按它变淡）
             let placeholder = (inherited.color == Fill::Color(colors.text)).then_some(colors.placeholder);
-            stack.extend(node.children.iter().chain(node.mask().as_ref()).map(|&child| (child, inherited.clone())));
+            stack.extend(node.children.iter().chain(node.mask().as_ref()).map(|&child| (child, inherited.clone(), local)));
             // 浮层的内容从声明它的元素继承
             if let Some(input) = &node.input {
-                stack.extend(input.overlays.iter().map(|&host| (host, inherited.clone())));
+                stack.extend(input.overlays.iter().map(|&host| (host, inherited.clone(), local)));
             }
             if let Some(kind) = self.nodes.element_kind_mut(id) {
                 let cx = StyleContext { style, selection, inactive: colors.rich.inactive, placeholder };
@@ -931,7 +993,7 @@ impl Tree {
                     // 裁剪子元素的元素的圆角也是裁剪的形状，不修补
                     if faded {
                         self.paint.patch_opacity(id);
-                    } else if patch::patches(property) && !(property == PropId::RADIUS && node.flags.contains(paint::PaintFlags::CLIP)) {
+                    } else if patch::patches(property) && !((property == PropId::RADIUS || property.is_radius()) && node.flags.contains(paint::PaintFlags::CLIP)) {
                         self.paint.patch(id, property);
                     } else {
                         self.paint.invalidate_by(Some(id), paint::PaintWhy::Property(property));
@@ -1193,7 +1255,7 @@ impl Tree {
 
     /// 元素用的自定义着色器
     fn shader_of(&self, id: NodeId) -> Option<Shader> {
-        let index = self.nodes.get(id)?.paint.shader;
+        let index = self.nodes.get(id)?.paint.shader_id();
         self.paint.shader(index)
     }
 

@@ -101,17 +101,17 @@ pub struct MessageFeed {
     after: crate::ElementCalls,
 }
 
-/// 创建一个贴底虚拟消息流：`items` 返回消息列表（读信号），`key` 给每条稳定键，`row` 构建单条消息视图。
+/// 创建一个贴底虚拟消息流：`items` 直接传入向量信号或列表读取器，`key` 给每条稳定键，`row` 构建单条消息视图。
 /// 默认按内容自动实测行高（`measured()`），消息等高时可调用 [`.row_height(...)`](MessageFeed::row_height) 进一步提速。
 ///
 /// ```no_run
 /// # use aureole::prelude::*;
 /// # use aureole_kit::prelude::*;
 /// let msgs = signal(vec![(1u64, "你好".to_owned())]);
-/// message_feed(move || msgs.get(), |(id, _)| *id, |(_, body)| text(body).padding(10));
+/// message_feed(msgs, |(id, _)| *id, |(_, body)| text(body).padding(10));
 /// ```
 pub fn message_feed<T, K, V>(
-    items: impl Fn() -> Vec<T> + 'static,
+    items: impl aureole::IntoListSource<T>,
     key: impl Fn(&T) -> K + 'static,
     row: impl Fn(T) -> V + 'static,
 ) -> MessageFeed
@@ -120,14 +120,12 @@ where
     K: Eq + Hash + 'static,
     V: View,
 {
-    let items = Rc::new(items);
-    let items_for_count = Rc::clone(&items);
+    let items = items.into_list_source().reader();
     MessageFeed {
         build_list: Box::new(move |fixed, estimate, scroll, list_style| {
-            let items = Rc::clone(&items);
             let el = match fixed {
-                Some(h) => virtual_list(move || items(), move |t| key(t), h, move |t| row(t).into_element()),
-                None => virtual_list(move || items(), move |t| key(t), measured().estimate(estimate), move |t| row(t).into_element()),
+                Some(h) => virtual_list(items, move |t| key(t), h, move |t| row(t).into_element()),
+                None => virtual_list(items, move |t| key(t), measured().estimate(estimate), move |t| row(t).into_element()),
             };
             el.style(&part::LIST.style())
                 .style(list_style)
@@ -136,7 +134,7 @@ where
                 .accessibility_role(Role::Log)
                 .accessibility_live(Live::Polite)
         }),
-        count: Rc::new(move || items_for_count().len()),
+        count: Rc::new(move || items.with(<[T]>::len)),
         row_height: None,
         estimate_height: 64.0,
         bottom_threshold: 24.0,

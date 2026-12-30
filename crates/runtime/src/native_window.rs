@@ -60,9 +60,9 @@ pub(crate) trait NativeWindow: platform::PlatformWindow {
     /// 最小化或还原
     fn set_minimized(&self, _minimized: bool) {}
 
-    /// 窗口是否最大化
-    fn is_maximized(&self) -> bool {
-        false
+    /// 系统能安全读取最大化状态时才更新，其他情况沿用窗口请求登记的值。
+    fn is_maximized(&self) -> Option<bool> {
+        None
     }
 
     /// 最大化或还原
@@ -111,6 +111,29 @@ pub(crate) trait NativeWindow: platform::PlatformWindow {
     fn displays(&self) -> Vec<DisplayInfo> {
         Vec::new()
     }
+}
+
+/// 无标题栏、固定尺寸窗口没有可靠的原生缩放标记。直接比较外框和所在屏幕的可用区域，
+/// 都是 AppKit 屏幕坐标（点），不改样式，也能发现用户手动缩小了最大化窗口。
+#[cfg(target_os = "macos")]
+fn covers_work_area(window: &winit::window::Window) -> Option<bool> {
+    use objc2::{MainThreadMarker, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_foundation::NSRect;
+    MainThreadMarker::new()?;
+    let raw_window_handle::RawWindowHandle::AppKit(appkit) = window.window_handle().ok()?.as_raw() else { return None };
+    // SAFETY: 窗口在当前调用期间存活。主线程上的 NSView.window 和 NSWindow.screen
+    // 返回可空对象，NSWindow.frame 和 NSScreen.visibleFrame 均按值返回 NSRect。
+    let (frame, work): (NSRect, NSRect) = unsafe {
+        let view: &AnyObject = appkit.ns_view.cast().as_ref();
+        let native: Option<Retained<AnyObject>> = msg_send![view, window];
+        let native = native?;
+        let screen: Option<Retained<AnyObject>> = msg_send![&*native, screen];
+        let screen = screen?;
+        (msg_send![&*native, frame], msg_send![&*screen, visibleFrame])
+    };
+    let pixel = window.scale_factor().recip();
+    Some((frame.origin.x - work.origin.x).abs() <= pixel && (frame.origin.y - work.origin.y).abs() <= pixel
+        && (frame.size.width - work.size.width).abs() <= pixel && (frame.size.height - work.size.height).abs() <= pixel)
 }
 
 /// 窗口库的窗口对 [`NativeWindow`] 的实现：持有 `Arc`，建表面时交给 wgpu 保活原窗口句柄
@@ -176,8 +199,14 @@ impl NativeWindow for WinitNativeWindow {
         self.0.set_minimized(minimized);
     }
 
-    fn is_maximized(&self) -> bool {
-        self.0.is_maximized()
+    fn is_maximized(&self) -> Option<bool> {
+        // AppKit 无标题栏或不可调整尺寸时，窗口库查询缩放状态会临时切换样式掩码。
+        // 在尺寸通知里再查询会不断排入新通知，连定时器都无法执行。
+        #[cfg(target_os = "macos")]
+        if !self.0.is_decorated() || !self.0.is_resizable() {
+            return covers_work_area(&self.0);
+        }
+        Some(self.0.is_maximized())
     }
 
     fn set_maximized(&self, maximized: bool) {
@@ -272,20 +301,26 @@ pub(crate) fn sync_state(handle: WindowHandle, window: &dyn NativeWindow) {
     }
     let scale = window.scale_factor();
     let [width, height] = window.inner_size();
-    state.fullscreen.set(window.is_fullscreen());
-    // 框架画在内容区最上面的标题栏不算内容区（和系统的标题栏一样）
-    let title_bar = window::drawn_title_bar_height(handle);
-    state.size.set([(width as f64 / scale) as f32, ((height as f64 / scale) as f32 - title_bar).max(0.0)]);
-    if let Some([x, y]) = window.outer_position() {
-        state.position.set([(x as f64 / scale) as f32, (y as f64 / scale) as f32]);
-    }
-    if !window::is_zooming(handle) {
-        state.maximized.set_if_changed(window.is_maximized());
-    }
-    // 不告诉（Wayland）时留着最后一次设的值
-    if let Some(minimized) = minimized {
-        state.minimized.set_if_changed(minimized);
-    }
+    let fullscreen = window.is_fullscreen();
+    let position = window.outer_position();
+    let maximized = if window::is_zooming(handle) { None } else { window.is_maximized() };
+    // 一次跨屏可能连续收到移动、改尺寸和焦点事件。整批写入，让订阅者只读到同一次窗口快照。
+    reactive::batch(|| {
+        state.fullscreen.set_if_changed(fullscreen);
+        // 自绘标题栏高度取决于全屏状态，须在写入这一项后再读。
+        let title_bar = window::drawn_title_bar_height(handle);
+        state.size.set_if_changed([(width as f64 / scale) as f32, ((height as f64 / scale) as f32 - title_bar).max(0.0)]);
+        if let Some([x, y]) = position {
+            state.position.set_if_changed([(x as f64 / scale) as f32, (y as f64 / scale) as f32]);
+        }
+        if let Some(maximized) = maximized {
+            state.maximized.set_if_changed(maximized);
+        }
+        // 不告诉（Wayland）时留着最后一次设的值
+        if let Some(minimized) = minimized {
+            state.minimized.set_if_changed(minimized);
+        }
+    });
 }
 
 /// 物理尺寸与缩放换算成渲染视口（宽高至少 1 像素）

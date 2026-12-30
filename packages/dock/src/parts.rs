@@ -160,7 +160,7 @@ pub static TAB_CURVED_EAR: Part = Part::new("dock.tab.curved.ear", |_| Style::ne
 /// 选中标签的强调指示条（活动组用强调色，非活动组用淡边框色）。
 pub static TAB_INDICATOR: Part = Part::new("dock.tab.indicator", |_| {
     Style::new().background(tone(|p| p.border)).selected(|s| s.background(tone(|p| p.accent)))
-});
+}).unstyled(|s, _| s.background(tone(|p| p.muted)).selected(|s| s.background(tone(|p| p.text))));
 
 /// 连接式 / 弧角式标签之间的细分隔线（横向标签栏为竖线，竖向标签栏为横线）。
 pub static TAB_DIVIDER: Part = Part::new("dock.tab.divider", |_| Style::new().height(14).background(tone(|p| p.line)));
@@ -248,7 +248,7 @@ pub static SASH: Part = Part::new("dock.sash", |_| {
         .background(tone(|p| p.line))
         .hovered(|s| s.background(tone(|p| p.accent)))
         .selected(|s| s.background(tone(|p| p.accent)))
-});
+}).unstyled(|s, _| s.background(tone(|p| p.line)).hovered(|s| s.background(tone(|p| p.muted))).selected(|s| s.background(tone(|p| p.text))));
 
 /// 浮动窗口外框：默认无边框、仅以圆角和柔和悬浮阴影与主网格区分层次；
 /// 若需显式描边，可在 [`FloatingOptions::bordered`](crate::FloatingOptions::bordered) 中开启并由 [`FLOATING_BORDER`] 控制颜色。
@@ -267,7 +267,7 @@ pub static FLOATING: Part = Part::new("dock.floating", |m: &Metrics| {
         .shadow(idle)
         .clip(true)
         .selected(move |s| s.shadow(active))
-});
+}).unstyled(|s, _| s.background(tone(|p| p.surface)));
 
 /// 浮动窗口开启外边框（`floating.bordered = true`）时叠加的描边样式。
 pub static FLOATING_BORDER: Part = Part::new("dock.floating.border", |_| {
@@ -283,10 +283,10 @@ pub static DROP_PREVIEW: Part = Part::new("dock.drop.preview", |m: &Metrics| {
         .radius(m.radius)
         .background(tone(|p| p.accent.with_alpha(0.15)))
         .border(1.5, tone(|p| p.accent.with_alpha(0.75)))
-});
+}).unstyled(|s, _| s.border(1.0, tone(|p| p.text)));
 
 /// 拖入标签栏时的 2px 插入指示线（横向标签栏为竖线，竖向标签栏为横线）。
-pub static DROP_MARKER: Part = Part::new("dock.drop.marker", |_| Style::new().radius(1).background(tone(|p| p.accent)));
+pub static DROP_MARKER: Part = Part::new("dock.drop.marker", |_| Style::new().radius(1).background(tone(|p| p.accent))).unstyled(|s, _| s.background(tone(|p| p.text)));
 
 /// 拖动标签/整组时跟随指针的浮标胶囊。
 pub static GHOST: Part = Part::new("dock.ghost", |m: &Metrics| {
@@ -301,4 +301,4 @@ pub static GHOST: Part = Part::new("dock.ghost", |m: &Metrics| {
         .font_size((m.font_size - 1.0).max(11.0))
         .font_weight(500.0)
         .shadow(shadow)
-});
+}).unstyled(|s, _| s.background(tone(|p| p.surface)).color(tone(|p| p.text)));

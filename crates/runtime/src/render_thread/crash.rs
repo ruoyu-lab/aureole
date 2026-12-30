@@ -66,6 +66,7 @@ impl Crashed {
     pub(crate) fn restart(self) -> Result<JoinHandle<()>, String> {
         let Self { window, mut render, receiver, message } = self;
         if !render.crashes.record(Instant::now()) {
+            crate::performance::update_render_health(|h| h.failures += 1);
             return Err(format!(
                 "窗口「{}」的渲染线程 {} 秒内出错 {} 次，不再重建（最后一次：{message}）",
                 render.label,
@@ -76,12 +77,12 @@ impl Crashed {
         render.refill.store(true, Ordering::Release);
         // iOS 上 `CAMetalLayer` 的属性配置必须在主线程完成，重启前先在主线程重建表面配置与渲染器
         #[cfg(target_os = "ios")]
-        {
-            render.rebuild();
-            render.spawn(window, receiver, false)
-        }
-        #[cfg(not(target_os = "ios"))]
-        render.spawn(window, receiver, true)
+        render.rebuild();
+        let result = render.spawn(window, receiver, !cfg!(target_os = "ios"));
+        crate::performance::update_render_health(|h| {
+            if result.is_ok() { h.restarts += 1; } else { h.failures += 1; }
+        });
+        result
     }
 }
 
@@ -115,12 +116,14 @@ impl SimulatedPanic {
             None => (value, 1),
         };
         let seconds: f64 = seconds.trim().parse().ok()?;
-        (seconds.is_finite() && seconds >= 0.0 && times > 0).then(|| Self { after: Duration::from_secs_f64(seconds), remaining: times, at: None })
+        let after = Duration::try_from_secs_f64(seconds).ok()?;
+        Instant::now().checked_add(after)?;
+        (times > 0).then_some(Self { after, remaining: times, at: None })
     }
 
     /// 渲染线程（重新）开始了：还有次数时从 `now` 起计时
     pub(super) fn arm(&mut self, now: Instant) {
-        self.at = (self.remaining > 0).then(|| now + self.after);
+        self.at = if self.remaining > 0 { now.checked_add(self.after) } else { None };
     }
 
     /// 离到时还有多久（渲染线程空闲时按它醒来）

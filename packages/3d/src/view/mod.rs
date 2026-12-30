@@ -682,9 +682,7 @@ impl Viewport3D {
                 .height(move || px(marquee.get().map_or(0.0, |r| r[3])))
                 .opacity(move || if marquee.get().is_some() { 1.0 } else { 0.0 })
                 .hit_test(HitTest::None)
-                .radius(4)
-                .background(Color::rgba(59, 130, 246, 0.16))
-                .border(1.5, Color::rgba(96, 165, 250, 0.92)),
+                .style(&parts::MARQUEE.style()),
         );
         for overlay in self.overlays {
             container = container.child(overlay);

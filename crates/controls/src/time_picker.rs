@@ -9,7 +9,7 @@ use super::parts;
 use super::picker::{PickerValue, Shell, field_with_popup, line_icon};
 use super::{Changes, Flag, Press, Stored, part};
 use aureole_core::{
-    Builtin, ChangeSource, ClickEvent, Direction, Dismiss, Element, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, KeyEvent, Prop, Role, ScrollHandle, State, States, Style, Time, VectorPath, View, column,
+    Builtin, ChangeSource, ClickEvent, Direction, Dismiss, Element, FieldValue, FocusHandle, IntoChangeHandler, IntoProp, KeyEvent, Prop, Role, ScrollHandle, State, States, Style, Time, View, column,
     local_date_time, row, scroll_y, text,
 };
 
@@ -146,11 +146,6 @@ pub struct TimePicker<V> {
 
 /// 自己重做的弹出内容
 type TimeView = Rc<dyn Fn(TimeState) -> Element>;
-
-/// 钟的图标（24 的画布）
-fn clock_icon() -> VectorPath {
-    VectorPath::svg("M12 3.5 A8.5 8.5 0 1 1 11.99 3.5 M12 7.5 V12 L15 14").view_box(0.0, 0.0, 24.0, 24.0)
-}
 
 /// 十二小时制的钟点：1..=12
 fn twelve_hour_of(time: Time) -> u8 {
@@ -446,7 +441,7 @@ fn default_time_panel(state: TimeState, custom: &PanelParts) -> Element {
         footer = footer.child(part(button(texts.clear.clone()).name(texts.clear.clone()), &parts::calendar::ACTION.style(), &custom.action, &States::new()).on_click(move |e: &ClickEvent| state.clear(e.source.into())));
     }
     footer = footer.child(part(button(texts.done.clone()).name(texts.done.clone()), &parts::calendar::ACTION.style(), &custom.action, &States::new()).on_click(move || state.done()));
-    part(column(), &parts::calendar::ROOT.style(), &custom.panel, &States::new()).name("time-picker-panel").child(line).child(footer)
+    part(column().style(&parts::picker::POPUP.style()), &parts::calendar::ROOT.style(), &custom.panel, &States::new()).name("time-picker-panel").child(line).child(footer)
 }
 
 element_methods!([V: PickerValue<Time>] TimePicker<V>);
@@ -700,7 +695,7 @@ impl<V: PickerValue<Time>> TimePicker<V> {
         };
         let popup: Rc<dyn Fn() -> Element> = {
             let (write, finish, texts) = (write.clone(), finish.clone(), texts.clone());
-            let custom = PanelParts { panel: Style::new().shadow(aureole_core::theme::metrics().overlay_shadow).extend(&panel), column: column_style, item: item_style, action, footer: footer_style, now_button };
+            let custom = PanelParts { panel, column: column_style, item: item_style, action, footer: footer_style, now_button };
             Rc::new(move || {
                 opened_with.set(Some(value.get_untracked()));
                 let shared = TimeShared {
@@ -737,7 +732,7 @@ impl<V: PickerValue<Time>> TimePicker<V> {
             draft,
             placeholder: placeholder.unwrap_or_else(|| "时:分".into()),
             commit,
-            icon: line_icon(clock_icon()),
+            icon: line_icon(crate::icons::CLOCK.clone()),
             icon_name,
             report,
             popup,

@@ -65,6 +65,12 @@ impl AndroidAccessibility {
         }
     }
 
+    /// 释放代理及它持有的视图，不能等下次活动创建才放手。
+    pub(super) fn detach(&self) {
+        let old = self.installed.take();
+        drop(old);
+    }
+
     /// 读屏第一次问了：推整棵树（适配器这时从占位变成正式的）
     pub(super) fn activate(&self, full: TreeUpdate) {
         self.update(full);

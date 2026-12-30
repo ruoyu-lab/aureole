@@ -185,7 +185,7 @@ fn make_quad(bounds: Rect, paint: &Paint, center: [f32; 2], linear: [f32; 4], op
 /// 生成图元和原地修补（`tree/patch.rs`）都用它，两边写出来的逐位相同
 #[inline(always)]
 pub(super) fn style_quad(quad: &mut Quad, paint: &Paint) {
-    quad.radii = [paint.radius; 4];
+    quad.radii = paint.radii;
     quad.fill = paint.background.color();
     (quad.border_width, quad.border_color) = if paint.border_width > 0.0 { (paint.border_width, paint.border_color) } else { (0.0, scene::Color::TRANSPARENT) };
     match paint.shadow {
@@ -541,7 +541,8 @@ impl Tree {
 
         // 自己的形状：用祖先的裁剪
         let first = w.list.quads.len();
-        if opacity > 0.0 && (paint.visible() || paint.backdrop_blur > 0.0 || paint.shader > 0) {
+        let shader_id = paint.shader_id();
+        if opacity > 0.0 && (paint.visible() || paint.backdrop_blur > 0.0 || shader_id > 0) {
             let list = &mut w.list;
             let mut base = make_quad(bounds, paint, local.apply(center), local.linear, opacity, layer, clip);
             // 图片的边框画在图片上面（见下面的内容）
@@ -557,7 +558,7 @@ impl Tree {
                 list.quad_effects.push(scene::QuadEffect::Backdrop { quad: list.quads.len() as u32, blur: paint.backdrop_blur, saturation: paint.backdrop_saturation });
                 list.quads.push(backdrop);
             }
-            if paint.shader > 0 {
+            if shader_id > 0 {
                 // 自定义着色器代替背景色：阴影在下，内阴影和边框在上
                 let carrier = Quad { fill: scene::Color::TRANSPARENT, border_width: 0.0, ..base };
                 let layered = paint.layered();
@@ -567,9 +568,9 @@ impl Tree {
                 if !carrier.shadow_color.is_transparent() {
                     list.quads.push(carrier);
                 }
-                list.animated |= self.paint.shader_animated(paint.shader);
-                list.quad_effects.push(scene::QuadEffect::Shader { quad: list.quads.len() as u32, shader: u32::from(paint.shader) - 1 });
-                list.quads.push(Quad { kind: Quad::CUSTOM, uv: paint.shader_params, border_width: 0.0, shadow_color: scene::Color::TRANSPARENT, ..base });
+                list.animated |= self.paint.shader_animated(shader_id);
+                list.quad_effects.push(scene::QuadEffect::Shader { quad: list.quads.len() as u32, shader: u32::from(shader_id) - 1 });
+                list.quads.push(Quad { kind: Quad::CUSTOM, uv: paint.shader_params(), border_width: 0.0, shadow_color: scene::Color::TRANSPARENT, ..base });
                 if let Some(l) = layered {
                     crate::shadow::push_inner(list, &base, &l.shadows, paint.border_width);
                 }
@@ -615,7 +616,7 @@ impl Tree {
                 // 自己或祖先层带着 3D 设置（可能有透视）：着色器按投影算这个裁剪
                 layer: if may_project(&w.layers, layer) { layer | Clip::PROJECTIVE } else { layer },
                 parent: clip,
-                radii: [paint.radius; 4],
+                radii: paint.radii,
             });
             w.list.clips.len() as u32
         } else {

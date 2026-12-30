@@ -32,8 +32,13 @@ export function bindDocument(canvas, input, on, preventDefault) {
     proxy.hidden = true;
     canvas.after(proxy, tree);
     const nodes = new Map();
+    const apple = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgent);
     let root, focus, ime, selection = "", composing = false, suppressed = null;
-    let syncing = false, mirrored;
+    let syncing = false, mirrored, copyAt = -1, copyTimer;
+    let blurred = false, visible = true;
+    // pagehide、切出窗口和本页内转移焦点可以分别发生。代理输入必须同时满足这三项。
+    const accepts = () => visible && !blurred && inside(document.activeElement);
+    const editingProxy = () => visible && !blurred && !proxy.hidden && document.activeElement === proxy;
     // 与原生输入区共享的那个节点只读一次。焦点移动时恢复旧节点的可见性。
     function mirror(owner) {
         if (mirrored && mirrored !== owner) aria(mirrored.el, "aria-hidden", mirrored.data.hidden || null);
@@ -145,11 +150,26 @@ export function bindDocument(canvas, input, on, preventDefault) {
         }
     }
     function handleKey(e) {
-        if (e.isComposing || composing || e.keyCode === 229) return;
+        if (!accepts() || e.isComposing || composing || e.keyCode === 229) return;
         const down = e.type === "keydown";
+        const lower = e.key.toLowerCase();
         const shortcut = (e.metaKey || e.ctrlKey) && !e.altKey;
-        if (shortcut && ["c", "x", "v"].includes(e.key.toLowerCase())) return;
-        const bits = e.shiftKey | (e.ctrlKey << 1) | (e.altKey << 2) | (e.metaKey << 3);
+        if (shortcut && ["c", "x", "v"].includes(lower)) {
+            if (down && !ime && lower === "c") {
+                const stamp = performance.now();
+                clearTimeout(copyTimer);
+                copyTimer = setTimeout(() => {
+                    if (!accepts() || copyAt >= stamp) return;
+                    const copied = input("copy");
+                    if (typeof copied === "string" && copied) {
+                        navigator.clipboard?.writeText(copied).catch(() => {});
+                    }
+                }, 0);
+            }
+            return;
+        }
+        const mapPrimary = apple && e.metaKey && !e.ctrlKey && !e.altKey && ["a", "z", "y"].includes(lower);
+        const bits = e.shiftKey | ((mapPrimary || e.ctrlKey) << 1) | (e.altKey << 2) | ((!mapPrimary && e.metaKey) << 3);
         const handled = input("key", e.key, down, bits);
         // Worker 无法同步判断是否消费。原生编辑区避免按键与 beforeinput 重复插入。
         if (handled ?? (preventDefault(e) || (ime && !shortcut && (Array.from(e.key).length === 1 ||
@@ -157,6 +177,26 @@ export function bindDocument(canvas, input, on, preventDefault) {
             e.preventDefault();
         }
     }
+    function resetInput() {
+        clearTimeout(copyTimer);
+        if (composing) {
+            composing = false;
+            proxy.value = "";
+            input("preedit", "");
+        }
+        selection = "";
+        suppressed = null;
+    }
+    // 切到别的窗口不会触发元素的 focusout。结束旧的组字，忽略迟到的提交。
+    on(window, "blur", () => {
+        blurred = true;
+        resetInput();
+        if (inside(document.activeElement)) input("focus", false);
+    });
+    on(window, "focus", () => {
+        blurred = false;
+        if (accepts()) input("focus", true);
+    });
     for (const el of [canvas, proxy, tree]) {
         on(el, "focusin", e => {
             if (syncing) return;
@@ -165,9 +205,7 @@ export function bindDocument(canvas, input, on, preventDefault) {
         });
         on(el, "focusout", e => {
             if (!syncing && !inside(e.relatedTarget)) {
-                if (composing) input("preedit", "");
-                composing = false;
-                selection = "";
+                resetInput();
                 input("focus", false);
             }
         });
@@ -188,12 +226,16 @@ export function bindDocument(canvas, input, on, preventDefault) {
             break;
         }
     });
-    on(proxy, "compositionstart", () => { composing = true; suppressed = null; });
+    on(proxy, "compositionstart", () => {
+        if (!editingProxy()) return;
+        composing = true;
+        suppressed = null;
+    });
     on(proxy, "compositionupdate", e => {
-        if (composing) input("preedit", e.data ?? "");
+        if (composing && editingProxy()) input("preedit", e.data ?? "");
     });
     on(proxy, "compositionend", e => {
-        if (!composing) return;
+        if (!composing || !editingProxy()) return;
         composing = false;
         const text = e.data ?? "";
         input("preedit", "");
@@ -203,6 +245,7 @@ export function bindDocument(canvas, input, on, preventDefault) {
         setTimeout(() => { suppressed = null; }, 0);
     });
     on(proxy, "beforeinput", e => {
+        if (!editingProxy()) return e.preventDefault();
         if (composing || e.isComposing) return;
         if (e.inputType === "insertCompositionText" || e.inputType === "insertFromComposition" || e.inputType === "insertFromPaste") {
             e.preventDefault();
@@ -217,22 +260,54 @@ export function bindDocument(canvas, input, on, preventDefault) {
         e.preventDefault();
     });
     on(proxy, "input", () => { if (!composing) proxy.value = ""; });
-    for (const kind of ["copy", "cut"]) on(proxy, kind, e => {
-        // 原生输入区只是窗口代理，绝不能让默认剪切误删它持有的快照。
-        e.preventDefault();
-        if (!selection || !e.clipboardData || composing || ime?.mode === "password") return;
-        e.clipboardData.setData("text/plain", selection);
-        if (kind === "cut") input("cut", selection);
-    });
-    on(proxy, "paste", e => {
-        if (!e.clipboardData || !ime || composing) return;
-        const value = e.clipboardData.getData("text/plain");
-        if (value) input("commit", value);
-        e.preventDefault();
-    });
+    for (const el of [canvas, proxy, tree]) {
+        for (const kind of ["copy", "cut"]) on(el, kind, e => {
+            if (!accepts()) return;
+            if (el === proxy || ime) {
+                if (el !== proxy) return;
+                // 原生输入区只是窗口代理，绝不能让默认剪切误删它持有的快照。
+                e.preventDefault();
+                if (!selection || !e.clipboardData || composing || ime?.mode === "password") return;
+                e.clipboardData.setData("text/plain", selection);
+                if (kind === "cut") input("cut", selection);
+                return;
+            }
+            if (kind !== "copy" || !e.clipboardData) return;
+            copyAt = performance.now();
+            const copied = input("copy");
+            if (typeof copied === "string" && copied) {
+                e.clipboardData.setData("text/plain", copied);
+                e.preventDefault();
+            }
+        });
+        on(el, "paste", e => {
+            if (!accepts() || !e.clipboardData || composing) return;
+            const value = e.clipboardData.getData("text/plain");
+            if (el === proxy || ime) {
+                if (el !== proxy) return;
+                if (value) input("commit", value);
+                e.preventDefault();
+                return;
+            }
+            if (value) {
+                input("paste", value);
+                e.preventDefault();
+            }
+        });
+    }
     return {
         update,
         ownsFocus: () => inside(document.activeElement),
-        dispose() { tree.remove(); proxy.remove(); nodes.clear(); },
+        setVisible(value) {
+            visible = value;
+            if (!value) resetInput();
+        },
+        dispose() {
+            visible = false;
+            clearTimeout(copyTimer);
+            tree.remove();
+            proxy.remove();
+            nodes.clear();
+        },
     };
 }

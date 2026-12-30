@@ -109,6 +109,16 @@ impl Tree {
     /// 先后：覆盖着、正在动画、样式对象设的、绑定、静态值、从祖先继承、默认值
     #[cfg_attr(not(any(test, feature = "inspect")), allow(dead_code, reason = "属性系统按名字查来源与覆盖，供开发工具（inspect 特性）与测试使用"))]
     pub(crate) fn prop_source(&self, id: NodeId, prop: PropId) -> Option<ValueSource> {
+        let local = self.local_prop_source(id, prop)?;
+        if local == ValueSource::Default && prop.metadata().inherited
+            && self.ancestors(id).any(|a| self.nodes.cold(a).is_some_and(|c| c.sources.set.contains(prop))) {
+            return Some(ValueSource::Inherited);
+        }
+        Some(local)
+    }
+
+    // 批量快照按深度保存继承来源，无需为每个属性逐层查找。
+    pub(super) fn local_prop_source(&self, id: NodeId, prop: PropId) -> Option<ValueSource> {
         let node = self.nodes.get(id)?;
         if !self.overrides.is_empty() && self.overrides.contains_key(&(id, prop)) {
             return Some(ValueSource::Override);
@@ -127,8 +137,6 @@ impl Tree {
         } else if self.tool_state_value(id, prop) {
             // 元素自己没设、开发工具给的某个状态下的值正用着：是元素自己的（和样式对象按状态选的值一样），不算继承
             ValueSource::Style
-        } else if prop.metadata().inherited && self.ancestors(id).any(|a| self.nodes.cold(a).is_some_and(|c| c.sources.set.contains(prop))) {
-            ValueSource::Inherited
         } else {
             ValueSource::Default
         })

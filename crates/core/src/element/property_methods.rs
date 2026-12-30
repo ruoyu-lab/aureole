@@ -29,6 +29,21 @@ impl Element {
 
     // ---- 绘制的简写 ----
 
+    /// 分别设置四个角的圆角半径（顺序：左上、右上、右下、左下），
+    /// 同 `.radius_top_left(tl).radius_top_right(tr).radius_bottom_right(br).radius_bottom_left(bl)`
+    pub fn radii(
+        self,
+        top_left: impl IntoProp<f32>,
+        top_right: impl IntoProp<f32>,
+        bottom_right: impl IntoProp<f32>,
+        bottom_left: impl IntoProp<f32>,
+    ) -> Self {
+        self.radius_top_left(top_left)
+            .radius_top_right(top_right)
+            .radius_bottom_right(bottom_right)
+            .radius_bottom_left(bottom_left)
+    }
+
     /// 向内绘制的边框，同 `.border_width(width).border_color(color)`
     pub fn border<T: Into<Fill> + 'static>(self, width: impl IntoProp<f32>, color: impl IntoProp<T>) -> Self {
         self.border_width(width).border_color(color)

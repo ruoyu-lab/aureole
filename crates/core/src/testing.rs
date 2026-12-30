@@ -11,6 +11,8 @@ use crate::input::{Buttons, GestureInput, InputKind, Key, KeyInput, Modifiers, M
 pub mod glyph_probe;
 
 mod elements;
+#[doc(hidden)]
+pub use elements::{CascadeRule, StyleSnapshot};
 
 pub use elements::{AnimationInfo, Edges, ElementFlags, ElementInfo, ElementNode, ElementTree, PaintInfo};
 
@@ -46,6 +48,12 @@ impl Source {
         self.buttons.set(Buttons::from_button(button), pressed);
         let input = self.pointer_input(Some(button));
         if pressed { InputKind::PointerDown(input) } else { InputKind::PointerUp(input) }
+    }
+
+    /// 系统撤销鼠标或笔的捕获。只释放鼠标按钮，保留键盘修饰键和各个触点。
+    pub fn cancel_pointer(&mut self) -> InputKind {
+        self.buttons = Buttons::empty();
+        InputKind::PointerCancel(self.pointer_input(None))
     }
 
     /// 修饰键变了

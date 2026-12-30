@@ -65,7 +65,7 @@ impl ElementKind for TextBlock {
         let list = &mut *cx.list;
         let origin = [content.x, content.y];
         self.layout_at(&mut tree.text, content.width);
-        let theme = &tree.paint.colors().rich;
+        let theme = tree.colors_for(id).rich;
         // 行内代码的底、选区画在字的下面。没有焦点时选区还在，画成不活跃的颜色
         for (rect, size) in self.code_boxes() {
             list.quads.push(crate::editor::code_quad(origin, rect, size, &local, theme.code, opacity));

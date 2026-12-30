@@ -39,3 +39,32 @@ impl Default for Scope {
         Self::new()
     }
 }
+
+/// 由持有者管理的独立作用域，适用于由多个视图共享的控制器和会话。
+///
+/// 创建它的视图卸载时仍可访问其中的信号。持有者销毁后自动释放，
+/// 若在批量更新或副作用中销毁，则等本轮更新结束。不要让内部节点反过来持有它。
+#[derive(Debug)]
+pub struct OwnedScope(Scope);
+
+impl OwnedScope {
+    /// 创建一个与当前作用域无关的根。
+    pub fn new() -> Self {
+        Self(crate::detached(Scope::new))
+    }
+
+    /// 在独立作用域内创建信号、绑定或清理函数。
+    pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.0.run(f)
+    }
+}
+
+impl Default for OwnedScope {
+    fn default() -> Self { Self::new() }
+}
+
+impl Drop for OwnedScope {
+    fn drop(&mut self) {
+        crate::runtime::dispose_on_drop(self.0.id);
+    }
+}

@@ -13,7 +13,7 @@ use std::rc::Rc;
 use aureole::prelude::*;
 use aureole::{
     Builtin, Canvas, CanvasTextStyle, Cursor, DragEvent, ElementMethods, GesturePhase, Gradient, Key, KeyEvent,
-    MouseButton, NamedKey, PointerEvent, Rect, Role, Stroke, View, WheelDelta, WheelEvent, canvas, deg, effect, memo,
+    MouseButton, NamedKey, PointerEvent, Rect, Stroke, View, WheelDelta, WheelEvent, canvas, deg, effect, memo,
     signal, untracked,
 };
 
@@ -27,13 +27,20 @@ use crate::data::{
     YAxisSlot, downsample_lttb, visible_slice_indices,
 };
 use crate::export::export_cartesian_svg;
+use crate::frame::{self, ChartFrame};
 use crate::layout::{CartesianLayout, ResolvedScale, solve_cartesian};
 use crate::legend::{LegendEntry, LegendPosition, build_legend};
-use crate::parts::{self, ChartPalette};
+use crate::parts::ChartPalette;
 use crate::scale::format_precise_number;
 use crate::state::{ChartHover, ChartHoverItem, ChartState, ChartSync};
 use crate::tooltip::{TooltipViewFn, build_tooltip_layer};
 use crate::zoom::build_zoom_slider;
+
+mod interact;
+mod motion;
+mod scene;
+
+use scene::{ChartScene, ChartSpec};
 
 /// 自定义画布叠加层回调（第 3 层扩展接口：可在已求解的坐标系上绘制均线、标注或自定义图形）。
 pub type OverlayDrawFn = Rc<dyn Fn(&mut Canvas, &CartesianLayout)>;
@@ -85,6 +92,9 @@ struct SolvedSnapshot {
 /// 参与数值形变插值的最大总点数（超过此阈值视为海量数据，直接零开销直出）。
 const MAX_MORPH_POINTS: usize = 2_000;
 
+/// 各系列每个点的归一化值域区间 `(base_norm, top_norm)`。
+type Norms = Vec<Vec<(f32, f32)>>;
+
 /// 底层数据画布的 120Hz 双向显现/收起、形变与强调透明度状态（严格不订阅 hover，确保悬停时底层 0 重绘）。
 #[derive(Default)]
 struct CartesianDataAnim {
@@ -95,8 +105,8 @@ struct CartesianDataAnim {
     series_alpha: Vec<f32>,
     target_alpha: Vec<f32>,
     /// 归一化值域区间 `(base_norm, top_norm)`，与画布尺寸解耦，避免纵轴跨量级切换时出现过冲或刻度闪烁。
-    cur_norms: Vec<Vec<(f32, f32)>>,
-    target_norms: Vec<Vec<(f32, f32)>>,
+    cur_norms: Norms,
+    target_norms: Norms,
     morph_active: bool,
     last_zoom: [f64; 2],
     last_time: f64,
@@ -519,773 +529,50 @@ impl Chart {
             (None, Some(sync)) => ChartState::with_sync(sync),
             (None, None) => ChartState::new(),
         };
-        let data_loop = AnimLoop::new(self.animated);
-        let data_anim: Rc<RefCell<CartesianDataAnim>> = Rc::new(RefCell::new(CartesianDataAnim::default()));
-        let overlay_loop = AnimLoop::new(self.animated);
-        let overlay_anim: Rc<RefCell<OverlayAnimState>> = Rc::new(RefCell::new(OverlayAnimState::default()));
-
-        let snapshot: Rc<RefCell<Option<SolvedSnapshot>>> = Rc::new(RefCell::new(None));
-        let plot_bounds = signal(Rect::default());
-        let pan_origin = signal([0.0_f64, 1.0_f64]);
-        let dragging = signal(false);
-
-        let x_axis = Rc::new(self.x_axis);
-        let y_left = Rc::new(self.y_left);
-        let y_right = self.y_right.map(Rc::new);
-        let mark_lines = Rc::new(self.mark_lines);
-        let mark_areas = Rc::new(self.mark_areas);
-        let palette_override = self.palette;
-        let horizontal = self.horizontal;
-        let interactive = self.interactive;
-        let crosshair = self.crosshair;
-        let zoomable = self.zoomable;
-        let brush_zoom = self.brush_zoom;
-        let on_brush = self.on_brush;
-        let animated = self.animated;
-        let empty_text = self.empty_text;
-        let brush_origin = signal(0.0_f32);
-
-        // 驱动底层数据双向显现/收起（显示：左→右，关闭：右→左）、数据形变与图例悬停柔化过渡
-        // 严格不订阅 hover 或 cursor_x，确保指针扫过图表时底层数据画布始终 0 重绘！
-        {
-            let src_anim = Rc::clone(&self.source);
-            let xa_anim = Rc::clone(&x_axis);
-            let yl_anim = Rc::clone(&y_left);
-            let yr_anim = y_right.clone();
-            let anim_ref = Rc::clone(&data_anim);
-            let loop_ref = data_loop.clone();
-
-            effect(move || {
-                let series = src_anim();
-                let visible = state.visibility_vec(series.len());
-                let emphasized = state.emphasized_series();
-                let zoom = state.zoom();
-                let n = series.len();
-                let total_pts: usize = series.iter().map(|s| s.points.len()).sum();
-                let allow_morph = loop_ref.is_enabled() && total_pts <= MAX_MORPH_POINTS;
-                let now = clock_secs();
-
-                // 悬停图例柔化其余系列；显隐本身交给双向 RevealTrack（左→右画入 / 右→左收回）
-                let target_alpha: Vec<f32> = (0..n)
-                    .map(|i| {
-                        if let Some(em) = emphasized
-                            && em != i
-                        {
-                            if series[i].kind == SeriesKind::Scatter { 0.18 } else { 0.22 }
-                        } else {
-                            1.0
-                        }
-                    })
-                    .collect();
-
-                let mut target_norms = if allow_morph {
-                    compute_target_norms(&series, &visible, &xa_anim, &yl_anim, yr_anim.as_deref(), horizontal, zoom)
-                } else {
-                    Vec::new()
-                };
-
-                let mut st = anim_ref.borrow_mut();
-                let zoom_changed = st.initialized && ((st.last_zoom[0] - zoom[0]).abs() > 1e-6 || (st.last_zoom[1] - zoom[1]).abs() > 1e-6);
-                let shape_matches = st.cur_norms.len() == target_norms.len()
-                    && st.cur_norms.iter().zip(&target_norms).all(|(a, b)| a.len() == b.len());
-                let snap_all = !st.initialized || !loop_ref.is_enabled() || st.reveals.len() != n;
-
-                st.last_zoom = zoom;
-                if !loop_ref.is_running() {
-                    st.last_time = now;
-                }
-                st.target_alpha = target_alpha;
-
-                if snap_all {
-                    let wait_for_mount = loop_ref.is_enabled() && !st.mounted;
-                    st.reveals = (0..n)
-                        .map(|i| {
-                            let vis = visible.get(i).copied().unwrap_or(true);
-                            if !vis {
-                                RevealTrack::settled(0.0)
-                            } else if wait_for_mount {
-                                // 首次挂载前停在 0.0，待 on_mount 再从左侧画到右侧
-                                RevealTrack::settled(0.0)
-                            } else {
-                                RevealTrack::settled(1.0)
-                            }
-                        })
-                        .collect();
-                    st.series_alpha = st.target_alpha.clone();
-                    st.target_norms = target_norms;
-                    st.cur_norms = st.target_norms.clone();
-                    st.morph_active = false;
-                    st.initialized = true;
-                    drop(st);
-                    return;
-                }
-
-                // 1. 更新每条系列的双向显现/收起轨道（显示 0→1 左到右，关闭 1→0 右到左）
-                let is_mounted = st.mounted;
-                let mut reveal_moving = false;
-                let mut freshly_shown = vec![false; n];
-                for (i, tr) in st.reveals.iter_mut().enumerate() {
-                    let vis = visible.get(i).copied().unwrap_or(true);
-                    let tgt = if vis && is_mounted { 1.0 } else { 0.0 };
-                    if vis && tr.target() < 0.5 && tr.cur <= 0.01 {
-                        freshly_shown[i] = true;
-                    }
-                    let dur = if tgt > 0.5 { 0.52 } else { 0.44 };
-                    tr.animate_to(now, tgt, dur);
-                    if (tr.cur - tgt).abs() > 1e-4 {
-                        reveal_moving = true;
-                    }
-                }
-
-                // 2. 更新归一化高度形变：正在右→左收回的隐藏系列保留原高度不塌陷，刚重新开启的系列直接落位后从左向右画入
-                if !allow_morph || zoom_changed || !shape_matches {
-                    st.target_norms = target_norms;
-                    st.cur_norms = st.target_norms.clone();
-                    st.morph_active = false;
-                } else {
-                    for i in 0..n {
-                        let vis = visible.get(i).copied().unwrap_or(true);
-                        if !vis {
-                            // 正在收回的隐藏系列冻结在原画面高度，纯靠右→左擦除/波浪收回
-                            target_norms[i] = st.cur_norms[i].clone();
-                        } else if freshly_shown[i] {
-                            st.cur_norms[i] = target_norms[i].clone();
-                        }
-                    }
-                    let norms_differ = st.cur_norms.iter().zip(&target_norms).any(|(a, b)| {
-                        a.iter().zip(b).any(|(&(ab, at), &(bb, bt))| {
-                            (ab.is_finite() && bb.is_finite() && (ab - bb).abs() > 0.002)
-                                || (at.is_finite() && bt.is_finite() && (at - bt).abs() > 0.002)
-                        })
-                    });
-                    st.target_norms = target_norms;
-                    st.morph_active = norms_differ;
-                }
-
-                let alpha_differs = st
-                    .series_alpha
-                    .iter()
-                    .zip(&st.target_alpha)
-                    .any(|(a, b)| (a - b).abs() > 0.004);
-                let need_run = reveal_moving || st.morph_active || alpha_differs;
-                drop(st);
-
-                if need_run {
-                    kick_data_loop(&anim_ref, &loop_ref);
-                }
-            });
-        }
-
-        // 1. 底层静态/数据画布（严格不订阅 hover/cursor_x，指针移动时 0 重绘！）
-        let data_canvas = {
+        let spec = ChartSpec {
+            x_axis: self.x_axis,
+            y_left: self.y_left,
+            y_right: self.y_right,
+            mark_lines: self.mark_lines,
+            mark_areas: self.mark_areas,
+            series_colors: self.palette.clone(),
+            horizontal: self.horizontal,
+            interactive: self.interactive,
+            crosshair: self.crosshair,
+            zoomable: self.zoomable,
+            brush_zoom: self.brush_zoom,
+        };
+        let scene = ChartScene::new(state, Rc::clone(&self.source), spec, self.animated);
+        let data_canvas = scene.data_canvas(self.overlay_draw, self.on_data_paint);
+        let overlay_canvas = scene.overlay_canvas();
+        let (interactive, dragging) = (self.interactive, scene.dragging);
+        // 原生智能避障悬停浮卡层（合成层弹簧滑移 + 原地淡出）
+        let hover = move || if interactive && !dragging.get() { state.hover() } else { None };
+        let size = frame::stage_size(scene.plot_bounds);
+        let tooltip = build_tooltip_layer(hover, size, self.tooltip_style, self.tooltip_view, self.animated);
+        let source = Rc::clone(&self.source);
+        let has_data = memo(move || source().iter().any(Series::has_valid_data));
+        let empty = frame::empty_layer("charts:empty", has_data, self.empty_text);
+        scene.register_exporter();
+        let label = self.title.clone().unwrap_or_else(|| "数据图表".to_owned());
+        let stage = scene.stage(label, self.on_brush).child(data_canvas).child(overlay_canvas).child(tooltip).child(empty);
+        let slider = self.zoom_slider.then(|| {
             let source = Rc::clone(&self.source);
-            let x_axis = Rc::clone(&x_axis);
-            let y_left = Rc::clone(&y_left);
-            let y_right = y_right.clone();
-            let mark_lines = Rc::clone(&mark_lines);
-            let mark_areas = Rc::clone(&mark_areas);
-            let pal_ov = palette_override.clone();
-            let snap_write = Rc::clone(&snapshot);
-            let overlay_draw = self.overlay_draw;
-            let on_paint = self.on_data_paint;
-            let data_loop_draw = data_loop.clone();
-            let data_anim_draw = Rc::clone(&data_anim);
-
-            canvas(move |cx| {
-                let _frame = data_loop_draw.subscribe();
-                if let Some(cb) = &on_paint {
-                    cb();
-                }
-                let size = cx.size();
-                if size[0] < 20.0 || size[1] < 20.0 {
-                    return;
-                }
-                let series = source();
-                let visible = state.visibility_vec(series.len());
-                let emphasized = state.emphasized_series();
-                let zoom = state.zoom();
-
-                let mut pal = ChartPalette::from_theme();
-                if let Some(custom) = &pal_ov {
-                    pal = pal.with_series(custom.clone());
-                }
-
-                let tick_style = CanvasTextStyle::new(pal.tick_font_size).color(pal.label).tabular_numbers(true);
-                let layout = solve_cartesian(
-                    size,
-                    &series,
-                    &visible,
-                    &x_axis,
-                    &y_left,
-                    y_right.as_deref(),
-                    horizontal,
-                    zoom,
-                    pal.tick_font_size,
-                    |s| cx.text_metrics(s, &tick_style).map_or_else(|| (s.chars().count() as f32) * pal.tick_font_size * 0.6, |m| m.width),
-                );
-
-                // 先画网格、警戒区与参考线背景
-                paint_axes_and_grid(cx, &layout, &x_axis, &y_left, y_right.as_deref(), &pal);
-                paint_mark_areas(cx, &layout, &mark_areas, &pal);
-
-                // 绘图区内裁剪绘制各系列主图形
-                let anim_st = data_anim_draw.borrow();
-                cx.save();
-                cx.clip_rect(layout.plot.x - 1.0, layout.plot.y - 1.0, layout.plot.width + 2.0, layout.plot.height + 2.0);
-                paint_bar_series(cx, &layout, &series, &visible, emphasized, &anim_st, &pal);
-                paint_candlestick_series(cx, &layout, &series, &visible, emphasized, &anim_st, &pal);
-                paint_boxplot_series(cx, &layout, &series, &visible, emphasized, &anim_st, &pal);
-                paint_line_and_area_series(cx, &layout, &series, &visible, emphasized, &anim_st, &pal);
-                paint_scatter_series(cx, &layout, &series, &visible, emphasized, &anim_st, &pal);
-                paint_mark_lines(cx, &layout, &mark_lines, &pal);
-                if let Some(custom) = &overlay_draw {
-                    custom(cx, &layout);
-                }
-                cx.restore();
-                drop(anim_st);
-
-                *snap_write.borrow_mut() = Some(SolvedSnapshot { layout, series, visible, palette: pal });
-            })
-            .name("charts:data-canvas")
-            .position(px(0.0), px(0.0))
-            .full_size(true)
-        };
-
-        // 2. 顶层轻量交互覆盖画布（十字准星与高亮节点 120Hz 平滑滑移 + 原地淡出，与底层画布彻底隔离）
-        {
-            let x_axis_ov = Rc::clone(&x_axis);
-            let snap_ov = Rc::clone(&snapshot);
-            let ov_ref = Rc::clone(&overlay_anim);
-            let ov_loop = overlay_loop.clone();
-
-            effect(move || {
-                if !interactive {
-                    return;
-                }
-                let local_hover = state.hover();
-                let sync_x = state.sync().and_then(|s| s.cursor_x());
-                let snap_guard = snap_ov.borrow();
-                let active_hover = local_hover.or_else(|| {
-                    let snap = snap_guard.as_ref()?;
-                    let x = sync_x?;
-                    compute_hover_at_x(snap, &x_axis_ov, x)
-                });
-                drop(snap_guard);
-
-                let now = clock_secs();
-                let mut st = ov_ref.borrow_mut();
-                if !ov_loop.is_running() {
-                    st.last_time = now;
-                }
-
-                match active_hover {
-                    Some(hit) => {
-                        let pts: Vec<(usize, [f32; 2])> = hit.items.iter().map(|it| (it.series_index, it.point)).collect();
-                        let was_hidden = st.cur_alpha <= 0.05;
-                        st.target_anchor = hit.anchor;
-                        st.target_points = pts.clone();
-                        st.target_alpha = 1.0;
-                        st.last_hit = Some(hit);
-
-                        if !ov_loop.is_enabled() {
-                            st.cur_anchor = st.target_anchor;
-                            st.cur_points = st.target_points.clone();
-                            st.cur_alpha = 1.0;
-                            drop(st);
-                            ov_loop.invalidate();
-                            return;
-                        }
-                        if was_hidden {
-                            // 首次进入画布时就地显现，绝不从边缘飞入
-                            st.cur_anchor = st.target_anchor;
-                            st.cur_points = pts;
-                        } else {
-                            let old = st.cur_points.clone();
-                            st.cur_points = st
-                                .target_points
-                                .iter()
-                                .map(|&(si, tp)| {
-                                    let prev = old.iter().find(|&&(osi, _)| osi == si).map_or(tp, |&(_, p)| p);
-                                    (si, prev)
-                                })
-                                .collect();
-                        }
-                    }
-                    None => {
-                        st.target_alpha = 0.0;
-                        if !ov_loop.is_enabled() {
-                            st.cur_alpha = 0.0;
-                            st.last_hit = None;
-                            drop(st);
-                            ov_loop.invalidate();
-                            return;
-                        }
-                    }
-                }
-                drop(st);
-
-                let ov_step = Rc::clone(&ov_ref);
-                ov_loop.ensure_running(move || {
-                    let mut st = ov_step.borrow_mut();
-                    let t_now = clock_secs();
-                    let dt = ((t_now - st.last_time) as f32).clamp(0.0, 0.05);
-                    st.last_time = t_now;
-
-                    let mut moving = false;
-                    let (ax, mx) = exp_approach(st.cur_anchor[0], st.target_anchor[0], dt, 0.022, 0.25);
-                    let (ay, my) = exp_approach(st.cur_anchor[1], st.target_anchor[1], dt, 0.022, 0.25);
-                    st.cur_anchor = [ax, ay];
-                    moving |= mx || my;
-
-                    for i in 0..st.cur_points.len().min(st.target_points.len()) {
-                        let (si, cp) = st.cur_points[i];
-                        let (_, tp) = st.target_points[i];
-                        let (nx, mpx) = exp_approach(cp[0], tp[0], dt, 0.022, 0.25);
-                        let (ny, mpy) = exp_approach(cp[1], tp[1], dt, 0.022, 0.25);
-                        st.cur_points[i] = (si, [nx, ny]);
-                        moving |= mpx || mpy;
-                    }
-
-                    let (na, ma) = exp_approach(st.cur_alpha, st.target_alpha, dt, 0.025, 0.008);
-                    st.cur_alpha = na;
-                    moving |= ma;
-                    if st.cur_alpha <= 0.008 && st.target_alpha <= 0.0 {
-                        st.last_hit = None;
-                    }
-                    moving
-                });
-            });
+            build_zoom_slider(state, move || source(), self.palette, self.zoom_style)
+        });
+        let (legend_style, legend_item_style) = (self.legend_style, self.legend_item_style);
+        ChartFrame {
+            name: "charts:root",
+            style: self.root_style,
+            title: self.title,
+            subtitle: self.subtitle,
+            after: self.after,
         }
-
-        let snap_overlay = Rc::clone(&snapshot);
-        let ov_read = Rc::clone(&overlay_anim);
-        let ov_loop_draw = overlay_loop;
-        let overlay_canvas = canvas(move |cx| {
-            let _frame = ov_loop_draw.subscribe();
-            let brush = state.brush_pixels();
-            let size = cx.size();
-            if size[0] < 20.0 || size[1] < 20.0 || !interactive {
-                return;
-            }
-            let snap_guard = snap_overlay.borrow();
-            let Some(snap) = snap_guard.as_ref() else {
-                return;
-            };
-            // 框选拖拽高亮区（绘制在顶层画布，底层数据 0 重绘）
-            if let Some([bx0, bx1]) = brush {
-                let plot = snap.layout.plot;
-                let left = bx0.min(bx1).clamp(plot.x, plot.right());
-                let right = bx0.max(bx1).clamp(plot.x, plot.right());
-                let bw = right - left;
-                if bw > 1.0 {
-                    let accent = snap.palette.color_at(0);
-                    cx.fill_rect(left, plot.y, bw, plot.height, accent.with_alpha(0.14));
-                    let edge = Stroke::new(cx.pixel().max(1.0));
-                    cx.line([left, plot.y], [left, plot.bottom()], edge, accent.with_alpha(0.65));
-                    cx.line([right, plot.y], [right, plot.bottom()], edge, accent.with_alpha(0.65));
-                }
-                return;
-            }
-            let ov = ov_read.borrow();
-            if ov.cur_alpha <= 0.01 {
-                return;
-            }
-            let Some(hit) = &ov.last_hit else {
-                return;
-            };
-            paint_crosshair_and_highlights(
-                cx,
-                &snap.layout,
-                hit,
-                ov.cur_anchor,
-                &ov.cur_points,
-                ov.cur_alpha,
-                &snap.palette,
-                crosshair,
-            );
-        })
-        .name("charts:overlay-canvas")
-        .position(px(0.0), px(0.0))
-        .full_size(true)
-        .stack_order(10);
-
-        // 3. 原生智能避障悬停浮卡层（120Hz 合成层弹簧滑移 + 原地淡出）
-        let tooltip_layer = build_tooltip_layer(
-            move || if interactive && !dragging.get() { state.hover() } else { None },
-            move || {
-                let r = plot_bounds.get();
-                [r.width, r.height]
-            },
-            self.tooltip_style,
-            self.tooltip_view,
-            animated,
-        );
-
-        // 4. 空态提示层（全空或所有系列无有效数据时显示）
-        let has_data = {
-            let src = Rc::clone(&self.source);
-            memo(move || src().iter().any(Series::has_valid_data))
-        };
-        let empty_layer = rect()
-            .position(px(0.0), px(0.0))
-            .full_size(true)
-            .stack_order(15)
-            .child_when(move || !has_data.get(), move || {
-                row().name("charts:empty").style(&parts::EMPTY.style()).full_size(true).child(text(empty_text.clone()))
-            });
-
-        // 登记矢量 SVG 导出回调（允许外部按钮通过 state.export_svg() 一键导出当前图表）
-        {
-            let snap_export = Rc::clone(&snapshot);
-            let xa_exp = Rc::clone(&x_axis);
-            let yl_exp = Rc::clone(&y_left);
-            let yr_exp = y_right.clone();
-            let ml_exp = Rc::clone(&mark_lines);
-            let ma_exp = Rc::clone(&mark_areas);
-            state.set_exporter(Rc::new(move || {
-                let guard = snap_export.borrow();
-                match guard.as_ref() {
-                    Some(snap) => export_cartesian_svg(
-                        &snap.layout,
-                        &snap.series,
-                        &snap.visible,
-                        &xa_exp,
-                        &yl_exp,
-                        yr_exp.as_deref(),
-                        &ml_exp,
-                        &ma_exp,
-                        &snap.palette,
-                    ),
-                    None => String::new(),
-                }
-            }));
-        }
-
-        // 5. 画布交互舞台（指针命中、滚轮缩放、拖拽平移、双击复位、键盘无障碍导航）
-        let snap_move = Rc::clone(&snapshot);
-        let x_axis_move = Rc::clone(&x_axis);
-        let snap_wheel = Rc::clone(&snapshot);
-        let snap_drag = Rc::clone(&snapshot);
-        let snap_key = Rc::clone(&snapshot);
-        let x_axis_key = Rc::clone(&x_axis);
-        let anim_mount = Rc::clone(&data_anim);
-        let loop_mount = data_loop;
-
-        let a11y_title = self.title.clone().unwrap_or_else(|| "数据图表".to_owned());
-        let a11y_value = move || {
-            if let Some(h) = state.hover() {
-                let summary: Vec<String> = h.items.iter().map(|it| format!("{} {}", it.name, it.formatted_value)).collect();
-                format!("{}：{}", h.title, summary.join("，"))
-            } else {
-                "使用左右方向键查看数据点".to_owned()
-            }
-        };
-
-        let stage = rect()
-            .name("charts:stage")
-            .grow(1)
-            .min_width(80)
-            .min_height(120)
-            .report_bounds(plot_bounds)
-            .on_mount(move || {
-                let mut st = anim_mount.borrow_mut();
-                if st.mounted {
-                    return;
-                }
-                st.mounted = true;
-                if !loop_mount.is_enabled() {
-                    return;
-                }
-                let now = clock_secs();
-                if !loop_mount.is_running() {
-                    st.last_time = now;
-                }
-                let mut any_visible = false;
-                let n = st.reveals.len();
-                let vis = untracked(|| state.visibility_vec(n));
-                for (i, tr) in st.reveals.iter_mut().enumerate() {
-                    if vis.get(i).copied().unwrap_or(true) {
-                        tr.animate_to(now, 1.0, 0.62);
-                        any_visible = true;
-                    }
-                }
-                drop(st);
-                if any_visible {
-                    kick_data_loop(&anim_mount, &loop_mount);
-                }
-            })
-            .focusable(interactive)
-            .accessibility_role(Role::Region)
-            .accessibility_name(a11y_title)
-            .accessibility_value_text(a11y_value)
-            .cursor(move || {
-                if dragging.get() {
-                    if brush_zoom { Cursor::Crosshair } else { Cursor::Grabbing }
-                } else if zoomable && !brush_zoom && state.is_zoomed() {
-                    Cursor::Grab
-                } else if interactive {
-                    Cursor::Crosshair
-                } else {
-                    Cursor::Default
-                }
-            })
-            .on_pointer_move(move |e: &PointerEvent| {
-                if !interactive || dragging.get_untracked() {
-                    return;
-                }
-                let guard = snap_move.borrow();
-                let Some(snap) = guard.as_ref() else {
-                    return;
-                };
-                if !snap.layout.plot.contains(e.position) {
-                    state.clear_hover();
-                    return;
-                }
-                let hit = compute_hover_at_pointer(snap, &x_axis_move, e.position);
-                state.set_hover(hit);
-            })
-            .on_pointer_leave(move |_: &PointerEvent| {
-                if !dragging.get_untracked() {
-                    state.clear_hover();
-                }
-            })
-            .on_wheel(move |e: &WheelEvent| {
-                if !zoomable {
-                    return;
-                }
-                let dy = match e.delta {
-                    WheelDelta::Pixels([_, y]) => y,
-                    WheelDelta::Lines([_, y]) => y * 24.0,
-                };
-                if dy.abs() < 0.01 {
-                    return;
-                }
-                let guard = snap_wheel.borrow();
-                let Some(snap) = guard.as_ref() else {
-                    return;
-                };
-                if !snap.layout.plot.contains(e.position) {
-                    return;
-                }
-                let ratio = ((e.position[0] - snap.layout.plot.x) / snap.layout.plot.width.max(1.0)).clamp(0.0, 1.0);
-                // 向上滚（dy < 0）放大，向下滚（dy > 0）缩小
-                let factor = (1.0 + f64::from(dy.clamp(-120.0, 120.0)) * 0.0025).clamp(0.75, 1.35);
-                state.zoom_around(f64::from(ratio), factor);
-                e.stop_propagation();
-                e.prevent_builtin(Builtin::SCROLL);
-            })
-            .on_drag(move |e: &DragEvent| {
-                if (!zoomable && !brush_zoom && on_brush.is_none()) || e.button != MouseButton::Left {
-                    return;
-                }
-                let use_brush = (brush_zoom || on_brush.is_some()) && !horizontal;
-                match e.phase {
-                    GesturePhase::Start => {
-                        if use_brush {
-                            let in_plot = snap_drag.borrow().as_ref().is_some_and(|s| s.layout.plot.contains(e.position));
-                            if in_plot {
-                                brush_origin.set(e.position[0]);
-                                state.set_brush_pixels(Some([e.position[0], e.position[0]]));
-                                dragging.set(true);
-                                state.clear_hover();
-                                e.claim_gesture();
-                            }
-                        } else if state.is_zoomed() {
-                            pan_origin.set(state.zoom_untracked());
-                            dragging.set(true);
-                            state.clear_hover();
-                            e.claim_gesture();
-                        }
-                    }
-                    GesturePhase::Move => {
-                        if !dragging.get_untracked() {
-                            return;
-                        }
-                        if use_brush {
-                            let x0 = brush_origin.get_untracked();
-                            state.set_brush_pixels(Some([x0, e.position[0]]));
-                        } else {
-                            let plot_w = snap_drag.borrow().as_ref().map_or(200.0, |s| s.layout.plot.width.max(1.0));
-                            let [lo0, hi0] = pan_origin.get_untracked();
-                            let span = hi0 - lo0;
-                            let delta = -f64::from(e.translation[0] / plot_w) * span;
-                            let next_lo = (lo0 + delta).clamp(0.0, (1.0 - span).max(0.0));
-                            state.set_zoom(next_lo, next_lo + span);
-                        }
-                    }
-                    GesturePhase::End => {
-                        if use_brush && dragging.get_untracked() {
-                            if let Some([bx0, bx1]) = untracked(|| state.brush_pixels()) {
-                                let guard = snap_drag.borrow();
-                                if let Some(snap) = guard.as_ref() {
-                                    let plot = snap.layout.plot;
-                                    let left = bx0.min(bx1).clamp(plot.x, plot.right());
-                                    let right = bx0.max(bx1).clamp(plot.x, plot.right());
-                                    if right - left >= 10.0 {
-                                        if let Some(cb) = &on_brush {
-                                            let dx0 = snap.layout.invert_primary([left, plot.y]);
-                                            let dx1 = snap.layout.invert_primary([right, plot.y]);
-                                            cb((dx0.min(dx1), dx0.max(dx1)));
-                                        }
-                                        if brush_zoom {
-                                            let r0 = f64::from((left - plot.x) / plot.width.max(1.0));
-                                            let r1 = f64::from((right - plot.x) / plot.width.max(1.0));
-                                            let [zlo, zhi] = state.zoom_untracked();
-                                            let zspan = zhi - zlo;
-                                            state.set_zoom(zlo + zspan * r0, zlo + zspan * r1);
-                                        }
-                                    }
-                                }
-                            }
-                            state.set_brush_pixels(None);
-                        }
-                        dragging.set(false);
-                    }
-                    GesturePhase::Cancel => {
-                        state.set_brush_pixels(None);
-                        dragging.set(false);
-                    }
-                }
-            })
-            .on_double_click(move || {
-                if zoomable {
-                    state.reset_zoom();
-                }
-            })
-            .on_key_down(move |e: &KeyEvent| {
-                if !interactive {
-                    return;
-                }
-                let guard = snap_key.borrow();
-                let Some(snap) = guard.as_ref() else {
-                    return;
-                };
-                let max_len = snap.series.iter().map(Series::item_count).max().unwrap_or(0);
-                if max_len == 0 {
-                    return;
-                }
-                match &e.key {
-                    Key::Named(NamedKey::ArrowRight) => {
-                        let next = state.keyboard_index().map_or(0, |i| (i + 1).min(max_len - 1));
-                        state.set_keyboard_index(Some(next));
-                        if let Some(x) = first_x_at_index(&snap.series, &snap.visible, next) {
-                            state.set_hover(compute_hover_at_x(snap, &x_axis_key, x));
-                        }
-                        e.stop_propagation();
-                    }
-                    Key::Named(NamedKey::ArrowLeft) => {
-                        let next = state.keyboard_index().map_or(max_len - 1, |i| i.saturating_sub(1));
-                        state.set_keyboard_index(Some(next));
-                        if let Some(x) = first_x_at_index(&snap.series, &snap.visible, next) {
-                            state.set_hover(compute_hover_at_x(snap, &x_axis_key, x));
-                        }
-                        e.stop_propagation();
-                    }
-                    Key::Named(NamedKey::Home) => {
-                        state.set_keyboard_index(Some(0));
-                        if let Some(x) = first_x_at_index(&snap.series, &snap.visible, 0) {
-                            state.set_hover(compute_hover_at_x(snap, &x_axis_key, x));
-                        }
-                        e.stop_propagation();
-                    }
-                    Key::Named(NamedKey::End) => {
-                        let last = max_len - 1;
-                        state.set_keyboard_index(Some(last));
-                        if let Some(x) = first_x_at_index(&snap.series, &snap.visible, last) {
-                            state.set_hover(compute_hover_at_x(snap, &x_axis_key, x));
-                        }
-                        e.stop_propagation();
-                    }
-                    Key::Named(NamedKey::Escape) => {
-                        state.set_keyboard_index(None);
-                        state.clear_hover();
-                        e.stop_propagation();
-                    }
-                    Key::Character(ch) if zoomable && (ch == "+" || ch == "=") => {
-                        state.zoom_around(0.5, 0.78);
-                        e.stop_propagation();
-                    }
-                    Key::Character(ch) if zoomable && ch == "-" => {
-                        state.zoom_around(0.5, 1.28);
-                        e.stop_propagation();
-                    }
-                    Key::Character(ch) if zoomable && ch == "0" => {
-                        state.reset_zoom();
-                        e.stop_propagation();
-                    }
-                    _ => {}
-                }
-            })
-            .child(data_canvas)
-            .child(overlay_canvas)
-            .child(tooltip_layer)
-            .child(empty_layer);
-
-        // 6. 可交互图例
-        let build_legend_el = || {
-            let src = Rc::clone(&self.source);
-            let pal_ov = palette_override.clone();
-            let leg_style = self.legend_style.clone();
-            let item_style = self.legend_item_style.clone();
-            build_legend(
-                move || {
-                    let series = src();
-                    let mut pal = ChartPalette::from_theme();
-                    if let Some(custom) = &pal_ov {
-                        pal = pal.with_series(custom.clone());
-                    }
-                    series
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| LegendEntry {
-                            index: i,
-                            name: s.name.clone(),
-                            color: s.color.unwrap_or_else(|| pal.color_at(i)),
-                            visible: state.is_series_visible(i),
-                        })
-                        .collect()
-                },
-                leg_style,
-                item_style,
-                move |idx| state.toggle_series(idx),
-                move |idx| state.set_emphasized_series(idx),
-            )
-        };
-
-        let mut root = column().name("charts:root").style(&parts::ROOT.style()).style(&self.root_style);
-
-        // 头部：标题 + 副标题 + 顶置图例
-        let has_header = self.title.is_some() || self.subtitle.is_some();
-        if has_header || self.legend == LegendPosition::Top {
-            let mut top_row = row().width(pct(100)).align(Align::End).justify(Justify::SpaceBetween).gap(12).wrap(true);
-            if has_header {
-                let mut hdr = column().style(&parts::HEADER.style());
-                if let Some(t) = self.title {
-                    hdr = hdr.child(text(t).style(&parts::TITLE.style()));
-                }
-                if let Some(sub) = self.subtitle {
-                    hdr = hdr.child(text(sub).style(&parts::SUBTITLE.style()));
-                }
-                top_row = top_row.child(hdr);
-            }
-            if self.legend == LegendPosition::Top {
-                top_row = top_row.child(build_legend_el());
-            }
-            root = root.child(top_row);
-        }
-
-        root = root.child(stage);
-
-        if self.zoom_slider {
-            let src = Rc::clone(&self.source);
-            root = root.child(build_zoom_slider(state, move || src(), palette_override.clone(), self.zoom_style));
-        }
-
-        if self.legend == LegendPosition::Bottom {
-            root = root.child(build_legend_el());
-        }
-
-        self.after.into_iter().fold(root, |el, f| f(el))
+        .with_legend(
+            self.legend,
+            || scene.legend(legend_style.clone(), legend_item_style.clone()),
+            std::iter::once(stage).chain(slider),
+        )
     }
 }
 

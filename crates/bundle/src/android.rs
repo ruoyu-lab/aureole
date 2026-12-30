@@ -149,6 +149,14 @@ pub fn library_name(bin: &str) -> String {
     bin.replace('-', "_")
 }
 
+/// 构建时绑定动态库，冷启动无需向系统查询清单。
+fn activity_source(lib: &str) -> Result<String, String> {
+    if lib.is_empty() || !lib.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return Err(format!("无效的 Android 动态库名 {lib:?}"));
+    }
+    Ok(ACTIVITY_SOURCE.replace("__AUREOLE_LIBRARY__", lib))
+}
+
 /// 版本号换成 `versionCode`（每次发布要变大）：`主*1000000 + 次*1000 + 补丁`，至少 1
 pub fn version_code(version: &str) -> u32 {
     let mut parts = version.split(['.', '-', '+']).map(|p| p.parse::<u32>().unwrap_or(0));
@@ -161,7 +169,7 @@ fn xml_escape(text: &str) -> String {
 }
 
 /// 清单：包名是包标识符，活动是框架的 `AureoleActivity`，库名写在元数据里
-pub fn manifest(options: &BundleOptions, lib: &str, with_icon: bool) -> String {
+pub fn manifest(options: &BundleOptions, with_icon: bool) -> String {
     let icon = if with_icon { "\n        android:icon=\"@mipmap/ic_launcher\"" } else { "" };
     let url_schemes: String = options
         .url_schemes
@@ -214,7 +222,6 @@ pub fn manifest(options: &BundleOptions, lib: &str, with_icon: bool) -> String {
         android:label="{label}"{icon}
         android:hasCode="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
-        <meta-data android:name="org.aureole.lib_name" android:value="{lib}"/>
         <activity
             android:name="org.aureole.AureoleActivity"
             android:exported="true"
@@ -320,7 +327,7 @@ pub fn assemble(options: &BundleOptions, library: &Path, lib: &str, out_dir: &Pa
     let work = out_dir.join("android");
     let _ = std::fs::remove_dir_all(&work);
     let java = work.join("src/org/aureole/AureoleActivity.java");
-    write(&java, ACTIVITY_SOURCE)?;
+    write(&java, activity_source(lib)?)?;
 
     // Java 活动编成 class，再转成 dex
     let classes = work.join("classes");
@@ -375,7 +382,7 @@ pub fn assemble(options: &BundleOptions, library: &Path, lib: &str, out_dir: &Pa
     }
 
     let manifest_path = work.join("AndroidManifest.xml");
-    write(&manifest_path, manifest(options, lib, with_icon))?;
+    write(&manifest_path, manifest(options, with_icon))?;
     let unaligned = work.join("unaligned.apk");
     let mut link = Command::new(sdk.tool(&exe("aapt2")));
     link.arg("link")

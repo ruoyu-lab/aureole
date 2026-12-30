@@ -16,7 +16,14 @@ devtools = ["aureole/devtools"]
 workspace = true
 
 [dependencies]
-aureole.workspace = true
+aureole = { workspace = true, features = ["native", "cjk-words"] }
 aureole-dock.workspace = true
 aureole-kit.workspace = true
 aureole-theme.workspace = true
+
+# 原子交换和保留冲突副本都依赖文件系统提供的替换原语。
+[target.'cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
